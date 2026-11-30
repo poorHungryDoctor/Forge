@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Downloads the LLVM release forge pins (forge.h's clangFormatVersion) and unpacks the tools forge and
-# Arche use into the per-user toolchain cache: %LOCALAPPDATA%\toolchains\llvm-<version> on Windows
-# (uname -s MINGW*/MSYS*), ${XDG_CACHE_HOME:-$HOME/.cache}/toolchains/llvm-<version> on Linux; where
-# build.sh and forge look first. Checks free disk space before the download and the archive's sha256
+# the owner's other C/C++ builds use into the per-user toolchain cache:
+# %LOCALAPPDATA%\toolchains\llvm-<version> on Windows (uname -s MINGW*/MSYS*),
+# ${XDG_CACHE_HOME:-$HOME/.cache}/toolchains/llvm-<version> on Linux; where build.sh and forge look
+# first. Checks free disk space before the download and the archive's sha256
 # after it. Does nothing when the tools are already there. Used by CI and on a new machine.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -36,7 +37,7 @@ if [ "$platform" = windows ]; then
     sha256=c54ac8146b420fe72e11e6fdd56498d6818011ad23267196b6ab37b5ac9264c3
     unpacked=642995939
     # clang.exe and its copies (clang-cl, clang++, clang-cpp) are 113 MB each, and the whole archive
-    # unpacks to 4.3 GB, so only the tools forge and Arche run are unpacked, with clang's own headers
+    # unpacks to 4.3 GB, so only the tools those builds run are unpacked, with clang's own headers
     # and runtimes, and libclang (89 MB) with its C headers (14 files, 289 KB) for forge keys (keys
     # design, "Cost").
     members=(bin/clang-cl.exe bin/clang.exe bin/clang-format.exe bin/clang-tidy.exe bin/clangd.exe bin/lld-link.exe

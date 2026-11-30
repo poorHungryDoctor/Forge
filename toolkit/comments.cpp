@@ -461,7 +461,7 @@ std::size_t textStart(std::string_view source, const UnitLine& line)
 // Sets paragraph.breakAfter by design rule 5 (owner, 2026-09-10): a break follows line i when it
 // ends a sentence (. : ? or !) and the next line's first word would have fitted within the
 // paragraph's widest line. Widths stop at the end of each line's text, so a closing */ does not
-// widen the widest line; counting it turned ordinary wraps into breaks (Crucible src/delaunay.h:37).
+// widen the widest line; counting it turned ordinary wraps into breaks (seen in a real header).
 void computeHardBreaks(std::string_view source, Paragraph& paragraph)
 {
     std::size_t n = paragraph.lines.size();

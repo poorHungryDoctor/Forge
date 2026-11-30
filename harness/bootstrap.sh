@@ -2,7 +2,7 @@
 # Idempotent. Links a Claude Code plugin directory into ~/.claude/skills/<name>
 # so it loads in place. No argument: this directory (Forge's harness/), which
 # also imports PHILOSOPHY.md into ~/.claude/CLAUDE.md. With an argument: that
-# plugin directory, e.g. `bootstrap.sh AKU`.
+# plugin directory, e.g. `bootstrap.sh ../otherPlugin`.
 set -u
 SELF="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "${1:-$SELF}" 2>/dev/null && pwd)" || { echo "error: no such directory: $1" >&2; exit 1; }

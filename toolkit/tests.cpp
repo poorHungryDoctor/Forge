@@ -1361,9 +1361,9 @@ void emptyInputHasNoComments()
 // Real comments, a second fixture source beside the hand-written cases. They carry apostrophes
 // inside comments (can't, don't, N'_), which must not start character literals.
 
-void realClearViewBlockComment()
+void realBlockComment()
 {
-    // ClearView src/cv_render.c:28-31, commit 93e0d9c9d3391290e6dd6a09bec4bcfc328074fd.
+    // Verbatim from a real C source file.
     constexpr std::string_view source = R"cv1(/* True iff [vp.x, vp.x+vp.w) x [vp.y, vp.y+vp.h) lies entirely within
  * the target image. Compares in int64_t so negative offsets and the
  * signed/unsigned mix (x/y are int32_t, w/h and img->w/h are uint32_t)
@@ -1371,9 +1371,9 @@ void realClearViewBlockComment()
     CHECK_ONE_COMMENT(source, CommentKind::block, source);
 }
 
-void realPerformanceLineComments()
+void realLineComments()
 {
-    // Performance mat.h:27-28, commit 643208f215d45189426dd914ae45a1b306ae60a9.
+    // Verbatim from a real C++ header.
     constexpr std::string_view source = R"mat1(// NOTE: if you include this alongside <Windows.h>, define NOMINMAX first so the
 // Windows min/max macros don't collide with the min()/max() free functions below.)mat1";
     std::vector<Comment> comments = lex(source);
@@ -1384,9 +1384,9 @@ void realPerformanceLineComments()
     CHECK(commentText(source, comments[1]) == "// Windows min/max macros don't collide with the min()/max() free functions below.");
 }
 
-void realCrucibleFormulaComment()
+void realFormulaComment()
 {
-    // Crucible src/geomEval.cpp:57-58, commit 58907d87acf0f9fb4a430f5c10533e09990b9a81.
+    // Verbatim from a real C++ source file.
     constexpr std::string_view source = R"geom1(/* First derivative from the degree-1 basis (NURBS Book eq. 2.9):
        N'_{i,p}(t) = p/(k_{i+p}-k_i) N_{i,p-1}(t) - p/(k_{i+p+1}-k_{i+1}) N_{i+1,p-1}(t) */)geom1";
     CHECK_ONE_COMMENT(source, CommentKind::block, source);
@@ -1670,9 +1670,9 @@ void urlProtectsAnHttpLink()
 
 void labelWordOnFirstLineDoesNotProtect()
 {
-    // Performance mat.h:27-28, commit 643208f215d45189426dd914ae45a1b306ae60a9. NOTE is both the
-    // paragraph's first word and its first line, so the label rule (which excludes the first line)
-    // does not fire; the paragraph is left eligible for reflow.
+    // Verbatim from a real C++ header. NOTE is both the paragraph's first word and its first line,
+    // so the label rule (which excludes the first line) does not fire; the paragraph is left
+    // eligible for reflow.
     auto paragraph = SOLE_PARAGRAPH(
         "// NOTE: if you include this alongside <Windows.h>, define NOMINMAX first so the\n"
         "// Windows min/max macros don't collide with the min()/max() free functions below.\n");
@@ -1744,9 +1744,9 @@ void closingTailDoesNotWidenTheWidestLine()
         CHECK(paragraph->breakAfter[0] == false);
 }
 
-void realCrucibleDelaunayHardBreakAfterIndependentSentence()
+void realHardBreakAfterIndependentSentence()
 {
-    // Crucible src/delaunay.h:35-43, commit 58907d87acf0f9fb4a430f5c10533e09990b9a81.
+    // Verbatim from a real C++ header.
     auto paragraph = SOLE_PARAGRAPH(
         "    /* Are these `count` points (2 <= count <= dim) affinely independent -- do\n"
         "       they span a (count-1)-dimensional affine subspace? begin() needs this for\n"
@@ -1771,9 +1771,9 @@ void realCrucibleDelaunayHardBreakAfterIndependentSentence()
     }
 }
 
-void realCrucibleGeomEvalHardBreakAfterFormulaColon()
+void realHardBreakAfterFormulaColon()
 {
-    // Crucible src/geomEval.cpp:57-58, commit 58907d87acf0f9fb4a430f5c10533e09990b9a81.
+    // Verbatim from a real C++ source file.
     auto paragraph = SOLE_PARAGRAPH(
         "    /* First derivative from the degree-1 basis (NURBS Book eq. 2.9):\n"
         "       N'_{i,p}(t) = p/(k_{i+p}-k_i) N_{i,p-1}(t) - p/(k_{i+p+1}-k_{i+1}) N_{i+1,p-1}(t) */\n");
@@ -1793,9 +1793,9 @@ void realCrucibleGeomEvalHardBreakAfterFormulaColon()
 
 // --- Real fixtures: doxygen and a table/diagram ---
 
-void realNoemaDoxygenParamBlockIsProtected()
+void realDoxygenParamBlockIsProtected()
 {
-    // noema include/slm.h:109-119, commit bc8af6584384fecc3fbc0b8b6b1b3f5c726b72c1.
+    // Verbatim from a real C header.
     std::vector<CommentUnit> units = lexUnits(
         "/** @brief Rotate q and k in place for positions pos0..pos0+T-1.\n"
         " *\n"
@@ -1820,10 +1820,10 @@ void realNoemaDoxygenParamBlockIsProtected()
     CHECK(units[0].paragraphs[2].protection == Protection::doxygen);
 }
 
-void realNoemaNotationTableIsProtected()
+void realNotationTableIsProtected()
 {
-    // noema include/slm.h:128-134 (excerpt of the "paper (spec)/code/is" table inside a longer /*
-    // */ block starting at line 122), commit bc8af6584384fecc3fbc0b8b6b1b3f5c726b72c1.
+    // Verbatim excerpt from a real C header: the "paper (spec)/code/is" table inside a longer /* */
+    // block.
     std::vector<CommentUnit> units = lexUnits(
         "/*\n"
         " *   paper (spec)   code        is\n"
@@ -2140,15 +2140,15 @@ void tabInPrefixIsCopiedAsTab()
 void idempotenceOnRealFixtures()
 {
     std::string_view sources[] = {
-        // ClearView src/cv_render.c:28-31, commit 93e0d9c9d3391290e6dd6a09bec4bcfc328074fd.
+        // Verbatim from a real C source file.
         "/* True iff [vp.x, vp.x+vp.w) x [vp.y, vp.y+vp.h) lies entirely within\n"
         " * the target image. Compares in int64_t so negative offsets and the\n"
         " * signed/unsigned mix (x/y are int32_t, w/h and img->w/h are uint32_t)\n"
         " * can't overflow or misbehave under /W4. */\n",
-        // Performance mat.h:27-28, commit 643208f215d45189426dd914ae45a1b306ae60a9.
+        // Verbatim from a real C++ header.
         "// NOTE: if you include this alongside <Windows.h>, define NOMINMAX first so the\n"
         "// Windows min/max macros don't collide with the min()/max() free functions below.\n",
-        // Crucible src/delaunay.h:35-43, commit 58907d87acf0f9fb4a430f5c10533e09990b9a81.
+        // Verbatim from a real C++ header.
         "    /* Are these `count` points (2 <= count <= dim) affinely independent -- do\n"
         "       they span a (count-1)-dimensional affine subspace? begin() needs this for\n"
         "       the seed PREFIX, before it has kSimplexSize points and can call orient()\n"
@@ -2174,9 +2174,9 @@ void idempotenceOnRealFixtures()
 // --- Golden cases: the design doc's three real examples, worked out by the rules (not copied from
 // the doc, whose outputs predate rule 5's hard breaks and rule 6's " */" budget). ---
 
-void reflowsRealClearViewBlockComment()
+void reflowsRealBlockComment()
 {
-    // ClearView src/cv_render.c:28-31, commit 93e0d9c9d3391290e6dd6a09bec4bcfc328074fd.
+    // Verbatim from a real C source file.
     CHECK_REFLOW("/* True iff [vp.x, vp.x+vp.w) x [vp.y, vp.y+vp.h) lies entirely within\n"
                  " * the target image. Compares in int64_t so negative offsets and the\n"
                  " * signed/unsigned mix (x/y are int32_t, w/h and img->w/h are uint32_t)\n"
@@ -2188,9 +2188,9 @@ void reflowsRealClearViewBlockComment()
                  " * uint32_t) can't overflow or misbehave under /W4. */\n");
 }
 
-void reflowsRealPerformanceLineComments()
+void reflowsRealLineComments()
 {
-    // Performance mat.h:27-28, commit 643208f215d45189426dd914ae45a1b306ae60a9.
+    // Verbatim from a real C++ header.
     CHECK_REFLOW("// NOTE: if you include this alongside <Windows.h>, define NOMINMAX first so the\n"
                  "// Windows min/max macros don't collide with the min()/max() free functions below.\n",
                  "// NOTE: if you include this alongside <Windows.h>, define NOMINMAX first so the Windows "
@@ -2198,10 +2198,10 @@ void reflowsRealPerformanceLineComments()
                  "// macros don't collide with the min()/max() free functions below.\n");
 }
 
-void reflowsRealCrucibleDelaunayKeepsBreakAfterDistinctSentence()
+void reflowsRealKeepsBreakAfterDistinctSentence()
 {
-    // Crucible src/delaunay.h:35-43, commit 58907d87acf0f9fb4a430f5c10533e09990b9a81. The break
-    // after "are independent iff they are distinct." (design rule 5) must stay.
+    // Verbatim from a real C++ header. The break after "are independent iff they are distinct."
+    // (design rule 5) must stay.
     CHECK_REFLOW("    /* Are these `count` points (2 <= count <= dim) affinely independent -- do\n"
                  "       they span a (count-1)-dimensional affine subspace? begin() needs this for\n"
                  "       the seed PREFIX, before it has kSimplexSize points and can call orient()\n"
@@ -2221,8 +2221,8 @@ void reflowsRealCrucibleDelaunayKeepsBreakAfterDistinctSentence()
                  "       no epsilon. */\n");
 }
 // A block paragraph's continuation prefix comes from its own lines, not from another paragraph
-// whose lines the reflow merges away; otherwise a second pass rewrites it (seen in noema
-// src/slm.c).
+// whose lines the reflow merges away; otherwise a second pass rewrites it (seen in a real C source
+// file).
 void continuationPrefixSurvivesASecondPass()
 {
     constexpr std::string_view source = "/* one two\n"
@@ -2389,9 +2389,9 @@ void formatStyleKeepsLineCommentPrefixAsWritten(std::string_view clangFormat)
 }
 
 // clang-format adds an end comment to a namespace longer than one line, and with the style's
-// SpacesInLineCommentPrefix minimum at 0, 23.1.1 writes it as "} //namespace" (Crucible
-// test/testExactPredicates.cpp:382). The embedded style adds none, so clang-format writes no
-// comment text of its own (inspect design, "LLVM 23.1.1").
+// SpacesInLineCommentPrefix minimum at 0, 23.1.1 writes it as "} //namespace" (seen in a real C++
+// test file). The embedded style adds none, so clang-format writes no comment text of its own
+// (inspect design, "LLVM 23.1.1").
 void formatStyleAddsNoNamespaceEndComment(std::string_view clangFormat)
 {
     std::string_view source = "namespace {\nint x = 0;\nint y = 1;\n}\n";
@@ -2414,11 +2414,11 @@ void reflowAppliesAfterClangFormat(std::string_view clangFormat)
         CHECK(*result == "// short words\n");
 }
 
-// ClearView src/cv_field_inl.h:59-64, commit b0ac7efe7a05804cbeaba063ab0a0603b6af67c5: the aligned
-// short `case` lines the design names as needing clang-format's own pass 2 (design "Per file", "Why
-// 3 passes"), cut to the smallest excerpt that still needs it [verified against the real pinned
-// clang-format: pass 1 moves "break;" to its own line under CVREF_OP_SMOOTH, pass 2 also re-aligns
-// the other case bodies and is then stable] and wrapped in a function so it parses.
+// From a real C header: the aligned short `case` lines the design names as needing clang-format's
+// own pass 2 (design "Per file", "Why 3 passes"), cut to the smallest excerpt that still needs it
+// [verified against the real pinned clang-format: pass 1 moves "break;" to its own line under
+// CVREF_OP_SMOOTH, pass 2 also re-aligns the other case bodies and is then stable] and wrapped in a
+// function so it parses.
 void textNeedingASecondPassSettles(std::string_view clangFormat)
 {
     std::string_view fileName = "cv_field_inl_excerpt.cpp";
@@ -4828,8 +4828,8 @@ void spellHandlesApostrophesHyphensCapitalsAndIdentifiers(Dictionary& dictionary
 }
 
 // A comment word that is one part of an identifier, not the whole of it, is known through that part
-// (fixture: Crucible 58907d8, src/tessellate.cpp, the comment words of line 1163 and the
-// declaration on line 1474; "unmap" is in neither list, and "metricunmap" whole does not match it).
+// (fixture: from a real C++ source file, the comment words of one line and the declaration of
+// another; "unmap" is in neither list, and "metricunmap" whole does not match it).
 void spellKnowsAnIdentifierPartWrittenAlone(Dictionary& dictionary)
 {
     dictionary.added.clear();
@@ -15218,9 +15218,9 @@ int runAllTests()
     unterminatedRawStringIsANamedError();
     rawStringDelimiterWithASpaceIsANamedError();
     emptyInputHasNoComments();
-    realClearViewBlockComment();
-    realPerformanceLineComments();
-    realCrucibleFormulaComment();
+    realBlockComment();
+    realLineComments();
+    realFormulaComment();
     lineRunSplitsWhenMarkerChanges();
     lineRunSplitsWhenIndentationChanges();
     trailingLineCommentIsExcludedFromUnits();
@@ -15250,10 +15250,10 @@ int runAllTests()
     mixedContinuationPrefixProtectsEveryParagraphInTheUnit();
     hardBreakNeedsAnEarlyLineThatEndsASentence();
     closingTailDoesNotWidenTheWidestLine();
-    realCrucibleDelaunayHardBreakAfterIndependentSentence();
-    realCrucibleGeomEvalHardBreakAfterFormulaColon();
-    realNoemaDoxygenParamBlockIsProtected();
-    realNoemaNotationTableIsProtected();
+    realHardBreakAfterIndependentSentence();
+    realHardBreakAfterFormulaColon();
+    realDoxygenParamBlockIsProtected();
+    realNotationTableIsProtected();
     identicalTextsHaveNoChangedLines();
     emptyBaseAgainstTrailingNewlineGivesOneRangeCoveringEveryLine();
     emptyBaseAgainstNoTrailingNewlineGivesOneRangeCoveringEveryLine();
@@ -15277,9 +15277,9 @@ int runAllTests()
     codeOutsideCommentsIsUntouched();
     tabInPrefixIsCopiedAsTab();
     idempotenceOnRealFixtures();
-    reflowsRealClearViewBlockComment();
-    reflowsRealPerformanceLineComments();
-    reflowsRealCrucibleDelaunayKeepsBreakAfterDistinctSentence();
+    reflowsRealBlockComment();
+    reflowsRealLineComments();
+    reflowsRealKeepsBreakAfterDistinctSentence();
     continuationPrefixSurvivesASecondPass();
     reflowRangeTouchingOnlyTheSecondParagraphsLastLineReflowsOnlyIt();
     reflowWithEmptyRangesChangesNothing();

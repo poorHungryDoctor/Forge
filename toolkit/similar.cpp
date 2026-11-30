@@ -358,7 +358,7 @@ std::vector<std::string> dependencyPaths(std::string_view text)
 }
 
 // Version of the canonicalizer + binary token cache format. Bumping this invalidates stale
-// build/similar/ entries automatically (analogous to noema's bpe_fingerprint contract).
+// build/similar/ entries automatically, so tokens from an older canonicalizer are never mixed in.
 constexpr std::uint32_t similarTokenFormatVersion = 2;
 
 // The cache key of a unit: its format version, IR arguments (output paths left out), the contents

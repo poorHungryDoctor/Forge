@@ -592,7 +592,8 @@ On Windows (Git Bash) it finds clang-cl 23 or newer (the major version of the LL
 `C:\Program Files\LLVM`, or in the newest Visual Studio or Build Tools install; on Linux it finds clang++
 23 or newer in `${XDG_CACHE_HOME:-~/.cache}/toolchains/llvm-23.1.1/bin` or on `PATH`. Nobody sets a path.
 On a new machine, `bash toolkit/fetchLlvm.sh` puts the pinned LLVM in the first of those: it checks free
-disk space and the archive's sha256, and unpacks only the tools forge and Arche use (553 MB of the
+disk space and the archive's sha256, and unpacks only the tools forge and the owner's other C/C++
+builds use (553 MB of the
 Windows archive's 4.3 GB; 913 MB on Linux). It removes only build-owned Forge/test objects,
 binaries, PDBs/link outputs and generated `words.cpp`, preserving captures and isolated workload
 builds under `toolkit/build/`. It builds forge and its tests

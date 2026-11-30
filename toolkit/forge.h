@@ -1704,7 +1704,8 @@ struct UnitTokens {
 std::expected<UnitTokens, std::string> compileUnitTokens(std::string_view clang, const CompileCommand& command, bool inlined,
                                                          std::string_view cacheRoot, std::string_view unitPath);
 
-// Deterministic BPE idiom model over integer IR token IDs (adapted from noema's pair-merge loop).
+// Deterministic BPE idiom model over integer IR token IDs: a pair-merge loop on a max-heap of
+// (count, pair), stale entries revalidated when popped, ties broken on the lower pair.
 // Merges only pairs occurring at least minFreq times across the corpus so ubiquitous boilerplate
 // collapses to low-weight idiom tokens while rare 2-3 copy clones stay intact.
 struct IrBpeModel {

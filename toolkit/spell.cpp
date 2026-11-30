@@ -374,9 +374,9 @@ bool isKnownWord(const Dictionary& dictionary, std::string_view word)
     if (word.find('\'') != std::string_view::npos)
         return false; // other contractions are in the list or misspelled
     // No prefix rule (un+X, re+X, co+X): measured on 2026-09-10 against SCOWL's list, it let 69 of
-    // Wikipedia's 4,304 common misspellings through (recomend = re+co+mend, untill = un+till, destory
-    // = de+story) and 388 of Birkbeck's 33,030, for 73 word uses it made known in Crucible,
-    // Performance, ClearView and noema; words.txt lists those words instead.
+    // Wikipedia's 4,304 common misspellings through (recomend = re+co+mend, untill = un+till,
+    // destory = de+story) and 388 of Birkbeck's 33,030, for 73 word uses it made known in the four
+    // C/C++ repositories measured; words.txt lists those words instead.
     return isRuleInflection(dictionary, word);
 }
 
