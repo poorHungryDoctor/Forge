@@ -36,28 +36,45 @@ The [CLI reference](toolkit/README.md) documents every command and its platform
 requirements. When commands or user-facing capabilities change, keep this
 overview aligned; see the [contributor conventions](CONTRIBUTING.md#conventions).
 
-## Install
+## Getting started
+
+There are no packaged releases; Forge is built from source.
+
+### Prerequisites
+
+- **Windows x64:** [Git for Windows](https://git-scm.com/download/win) (for Git Bash) and
+  Visual Studio 2022 or its Build Tools with the **Desktop development with C++**
+  workload, which brings the C runtime and Windows SDK libraries the link needs.
+- **Linux x64:** Bash, `curl`, `tar` with xz support, and a C++ standard library with
+  C++23 support; CI builds on Ubuntu 24.04.
+- Free disk for the pinned LLVM, fetched once per machine: 1.6 GB on Windows (a 901 MB
+  download; 643 MB kept) and 3.2 GB on Linux (a 2.0 GB download; 1.1 GB kept).
 
 ### Build the CLI
 
-There are no packaged releases; build from source. In Git Bash (Windows x64) or
-Bash on Linux x64:
+In Git Bash on Windows, or Bash on Linux:
 
 ```bash
-git clone https://github.com/poorHungryDoctor/Forge.git
-bash Forge/toolkit/fetchLlvm.sh   # the pinned LLVM: a 901 MB download, once per machine
-bash Forge/toolkit/build.sh       # builds forge and runs its tests
+git clone https://github.com/poorHungryDoctor/Forge.git   # or: gh repo fork poorHungryDoctor/Forge --clone
+cd Forge
+bash toolkit/fetchLlvm.sh   # the pinned LLVM 23.1.1, once per machine
+bash toolkit/build.sh       # builds forge and runs its tests
+echo "export PATH=\"$PWD/toolkit/build:\$PATH\"" >> ~/.bashrc && source ~/.bashrc
+forge --version             # forge <commit>: the checkout it was built from
 ```
 
-Then put `Forge/toolkit/build` on `PATH`. The [build notes](toolkit/README.md#build)
-give the toolchain search order and what the Linux binary needs from glibc.
+The `PATH` line covers Bash. For PowerShell, cmd or the VS Code extensions on Windows,
+add `...\Forge\toolkit\build` to the user `PATH` in Settings (not with `setx`, which
+truncates `PATH` at 1,024 characters). To update, `git pull` and run `bash toolkit/build.sh`
+again. The [build notes](toolkit/README.md#build) give the toolchain search order and what
+the Linux binary needs from glibc.
 
 ### VS Code extensions
 
-With Node.js 22, package and install each extension from its folder:
+With Node.js 22, package and install each extension from its folder in the clone:
 
 ```bash
-cd Forge/vscode/branch-review   # or vscode/metrics
+cd vscode/branch-review   # or vscode/metrics
 npm ci && npm run package
 code --install-extension forge-*.vsix
 ```
@@ -65,11 +82,10 @@ code --install-extension forge-*.vsix
 ### Claude Code harness
 
 Needs [`uv`](https://docs.astral.sh/uv/) (no system Python assumed) and
-[Claude Code](https://claude.com/claude-code).
+[Claude Code](https://claude.com/claude-code). From the clone:
 
 ```bash
-git clone https://github.com/poorHungryDoctor/Forge.git
-bash Forge/harness/bootstrap.sh
+bash harness/bootstrap.sh
 ```
 
 Links `~/.claude/skills/forge` to the clone's `harness/` (a directory junction
