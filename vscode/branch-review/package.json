@@ -1,0 +1,71 @@
+{
+    "name": "forge-branch-review",
+    "displayName": "Forge Branch Review",
+    "description": "Review committed branch changes and Forge Similar Code findings in native VS Code diffs.",
+    "version": "0.0.1",
+    "publisher": "poorHungryDoctor",
+    "private": true,
+    "repository": { "type": "git", "url": "https://github.com/poorHungryDoctor/Forge.git" },
+    "license": "MIT",
+    "engines": { "vscode": "^1.90.0" },
+    "categories": ["SCM Providers"],
+    "extensionKind": ["workspace"],
+    "extensionDependencies": ["vscode.git"],
+    "capabilities": { "untrustedWorkspaces": { "supported": false }, "virtualWorkspaces": { "supported": false } },
+    "main": "./extension.js",
+    "contributes": {
+        "commands": [
+            { "command": "forgeReview.show", "title": "Forge Branch Review: Compare Current Branch...", "icon": "$(git-pull-request)" },
+            { "command": "forgeReview.selectBase", "title": "Forge Branch Review: Select Base Ref...", "icon": "$(git-branch)" },
+            { "command": "forgeReview.selectRepository", "title": "Forge Branch Review: Select Repository...", "icon": "$(repo)" },
+            { "command": "forgeReview.refresh", "title": "Forge Branch Review: Refresh Comparison", "icon": "$(refresh)" },
+            { "command": "forgeReview.openFile", "title": "Forge Branch Review: Open Branch Diff", "icon": "$(diff)" },
+            { "command": "forgeReview.previousFile", "title": "Forge Branch Review: Previous File", "icon": "$(arrow-up)" },
+            { "command": "forgeReview.nextFile", "title": "Forge Branch Review: Next File", "icon": "$(arrow-down)" },
+            { "command": "forgeReview.similarBase", "title": "Forge Branch Review: Find Branch Clones", "icon": "$(git-compare)" },
+            { "command": "forgeReview.similarAll", "title": "Forge Branch Review: Find Working-Tree Clones", "icon": "$(files)" },
+            { "command": "forgeReview.similarCurrentFile", "title": "Forge Branch Review: Find Clones of Current File", "icon": "$(file-code)" },
+            { "command": "forgeReview.similarFind", "title": "Forge Branch Review: Find Existing Helpers...", "icon": "$(search)" },
+            { "command": "forgeReview.openFinding", "title": "Forge Branch Review: Open Similar Code Finding" }
+        ],
+        "configuration": {
+            "title": "Forge Branch Review",
+            "properties": {
+                "forgeReview.forgePath": {
+                    "type": "string",
+                    "default": "",
+                    "scope": "machine",
+                    "description": "Absolute path to the Forge executable on the extension host, outside the workspace. Leave unset to use the host PATH. Workspace settings are ignored."
+                }
+            }
+        },
+        "views": { "scm": [
+            { "id": "forgeReview.files", "name": "Branch Review", "icon": "$(git-pull-request)" },
+            { "id": "forgeReview.similar", "name": "Similar Code", "icon": "$(git-compare)" }
+        ] },
+        "menus": {
+            "view/title": [
+                { "command": "forgeReview.selectRepository", "when": "view == forgeReview.files", "group": "navigation@1" },
+                { "command": "forgeReview.selectBase", "when": "view == forgeReview.files", "group": "navigation@2" },
+                { "command": "forgeReview.refresh", "when": "view == forgeReview.files", "group": "navigation@3" },
+                { "command": "forgeReview.previousFile", "when": "view == forgeReview.files", "group": "review@1" },
+                { "command": "forgeReview.nextFile", "when": "view == forgeReview.files", "group": "review@2" },
+                { "command": "forgeReview.similarBase", "when": "view == forgeReview.similar", "group": "navigation@1" },
+                { "command": "forgeReview.similarAll", "when": "view == forgeReview.similar", "group": "navigation@2" },
+                { "command": "forgeReview.similarCurrentFile", "when": "view == forgeReview.similar", "group": "navigation@3" },
+                { "command": "forgeReview.similarFind", "when": "view == forgeReview.similar", "group": "navigation@4" }
+            ],
+            "view/item/context": [{ "command": "forgeReview.openFile", "when": "view == forgeReview.files && viewItem == forgeReviewFile", "group": "navigation" }],
+            "commandPalette": [
+                { "command": "forgeReview.openFile", "when": "false" },
+                { "command": "forgeReview.openFinding", "when": "false" }
+            ]
+        }
+    },
+    "scripts": {
+        "test": "node --test test/*.test.js",
+        "test:integration": "node test/runIntegration.js",
+        "package": "vsce package --no-dependencies"
+    },
+    "devDependencies": { "@vscode/test-electron": "^2.5.2", "@vscode/vsce": "4.0.0" }
+}

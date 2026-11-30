@@ -1,0 +1,20 @@
+{
+    "$defs": {
+        "tolerance": {
+            "properties": {
+                "absolute": { "type": "number" },
+                "relative": { "type": "number" }
+            }
+        }
+    },
+    "properties": {
+        "solver": {
+            "properties": {
+                "method": { "enum": ["cg", "gmres", "bicgstab.fast"] },
+                "tol": { "$ref": "#/$defs/tolerance" },
+                "linear": { "properties": { "maxIterations": {} } }
+            }
+        },
+        "mesh": { "properties": { "cells": {} } }
+    }
+}

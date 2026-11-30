@@ -1,0 +1,39 @@
+{
+  "skill_name": "retro",
+  "note": "Behavioral evals (does the skill produce the right retrospective?). Run via skill-creator's with-skill vs without-skill harness. Distinct from trigger-eval.json, which tests description triggering.",
+  "evals": [
+    {
+      "id": 0,
+      "name": "recent-default-window",
+      "prompt": "I've been heads-down in my Forge repo (C:/Users/USER/Devel/Forge) the last couple of days. Can you pull together a retrospective of the work so I can see how it went?",
+      "assertions": [
+        "Produced a retro report (Retrospective header + Highlights/Watch-outs/Stats sections)",
+        "Honored save-AND-show default: a saved report .md from ~/.forge/retros was copied alongside the inline answer",
+        "Correlated sessions for the recent window (Sessions >= 1, not n/a)",
+        "Interpretation grounded in the tool's actual signals, no fabricated findings"
+      ]
+    },
+    {
+      "id": 1,
+      "name": "dated-feature-recap",
+      "prompt": "Give me a recap of how building the retrospective tool itself went in Forge (C:/Users/USER/Devel/Forge). That work happened on June 29-30, 2026. I especially want to know the effort it took versus what shipped.",
+      "assertions": [
+        "Report scoped to a 2026-06-29..06-30 window with --until made END-INCLUSIVE (--until 2026-07-01 or end-of-day), so 06-30 commits AND both sessions are captured",
+        "Surfaced and translated effort-vs-output (output tokens AND turns)",
+        "Correlated real session data (Sessions >= 1; effort not n/a)",
+        "Save-AND-show default honored"
+      ]
+    },
+    {
+      "id": 2,
+      "name": "honest-na-no-sessions",
+      "prompt": "Can you give me a retrospective of the conversation-capture work in Forge (C:/Users/USER/Devel/Forge)? It all happened on 2026-06-29 between 4pm and 7pm.",
+      "assertions": [
+        "Scoped to the 2026-06-29 16:00-19:00 window (commits present); kept the explicit same-day --until time since a time was given",
+        "Honestly reports the no-session-data case (0 sessions / 'n/a (no session data)')",
+        "Explains WHY sessions are absent (bootstrap gap: capture tool built during that window)",
+        "Does NOT fabricate session token/turn metrics"
+      ]
+    }
+  ]
+}

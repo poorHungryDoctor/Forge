@@ -1,0 +1,205 @@
+# Builds forge and runs its tests, on Windows and Linux, on every push to main, every pull request and
+# on demand. The pinned LLVM is cached under a key made from fetchLlvm.sh, which holds the archive's
+# version and sha256, so a new pin gets a new cache. Actions are pinned by commit, with their release
+# tag beside each.
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~\AppData\Local\toolchains
+          key: llvm-windows-x64-${{ hashFiles('toolkit/fetchLlvm.sh') }}
+      - name: Fetch LLVM
+        shell: bash
+        run: bash toolkit/fetchLlvm.sh
+      - name: Build and test
+        shell: bash
+        run: bash toolkit/build.sh
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: forgeWindowsX64
+          path: toolkit/build/forge.exe
+
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/toolchains
+          key: llvm-linux-x64-${{ hashFiles('toolkit/fetchLlvm.sh') }}
+      - name: Fetch LLVM
+        run: bash toolkit/fetchLlvm.sh
+      - name: Build and test
+        run: bash toolkit/build.sh
+      - name: Verify build/forge needs only glibc
+        run: |
+          ldd toolkit/build/forge
+          toolkit/build/forge inspect toolkit/build/forge
+          ! ldd toolkit/build/forge | grep -v -E "linux-vdso|libc.so|libm.so|ld-linux"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: forgeLinuxX64
+          path: toolkit/build/forge
+
+  extensions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        include:
+          - folder: metrics
+            package: forge-metrics
+          - folder: branch-review
+            package: forge-branch-review
+    env:
+      EXTENSION_PACKAGE: ${{ matrix.package }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: vscode/${{ matrix.folder }}/package-lock.json
+      - name: Test and package extension
+        working-directory: vscode/${{ matrix.folder }}
+        run: |
+          set -euo pipefail
+          npm ci
+          npm test
+          npm run package
+          cp "$EXTENSION_PACKAGE"-*.vsix "../../$EXTENSION_PACKAGE.vsix"
+          expected=('[Content_Types].xml' extension.vsixmanifest extension/LICENSE.txt extension/extension.js extension/package.json extension/readme.md)
+          if [[ "$EXTENSION_PACKAGE" == forge-metrics ]]; then
+            expected+=(extension/memoryProfile.js extension/memoryViewer.js extension/memoryCapture.js extension/cpuProfile.js extension/cpuViewer.js extension/media/memoryProfile.js extension/media/memoryProfile.css extension/media/THIRD-PARTY-NOTICES.txt)
+          fi
+          diff -u <(printf '%s\n' "${expected[@]}" | sort) \
+            <(unzip -Z1 "../../$EXTENSION_PACKAGE.vsix" | sort)
+
+  extensions-host:
+    needs: [windows, linux]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        include:
+          - folder: metrics
+            os: windows-2025
+            artifact: forgeWindowsX64
+          - folder: branch-review
+            os: windows-2025
+            artifact: forgeWindowsX64
+          - folder: branch-review
+            os: ubuntu-24.04
+            artifact: forgeLinuxX64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ matrix.artifact }}
+          path: artifacts/native
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: runner.os == 'Windows'
+        with:
+          path: ~\AppData\Local\toolchains
+          key: llvm-windows-x64-${{ hashFiles('toolkit/fetchLlvm.sh') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: runner.os == 'Linux'
+        with:
+          path: ~/.cache/toolchains
+          key: llvm-linux-x64-${{ hashFiles('toolkit/fetchLlvm.sh') }}
+      - name: Ensure pinned LLVM is present for the clone fixture
+        if: matrix.folder == 'branch-review'
+        shell: bash
+        run: bash toolkit/fetchLlvm.sh
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: vscode/${{ matrix.folder }}/package-lock.json
+      - name: Test extension in Windows VS Code host
+        if: runner.os == 'Windows'
+        working-directory: vscode/${{ matrix.folder }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $forge = (Resolve-Path "$env:GITHUB_WORKSPACE/artifacts/native/forge.exe").Path
+          if ('${{ matrix.folder }}' -eq 'metrics') {
+            $env:FORGE_MEMORY_FORGE_TEST = $forge
+          } else {
+            $env:FORGE_REVIEW_FORGE_TEST = $forge
+          }
+          npm ci
+          if ($LASTEXITCODE -ne 0) { throw 'Extension dependency install failed' }
+          npm run build --if-present
+          if ($LASTEXITCODE -ne 0) { throw 'Extension asset build failed' }
+          npm test
+          if ($LASTEXITCODE -ne 0) { throw 'Extension tests failed' }
+          npm run test:integration
+          if ($LASTEXITCODE -ne 0) { throw 'Extension host test failed' }
+      - name: Test Branch Review in Linux VS Code host
+        if: runner.os == 'Linux'
+        working-directory: vscode/${{ matrix.folder }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export FORGE_REVIEW_FORGE_TEST="$GITHUB_WORKSPACE/artifacts/native/forge"
+          chmod +x "$FORGE_REVIEW_FORGE_TEST"
+          npm ci
+          xvfb-run -a npm run test:integration
+
+  harness-tests:
+    needs: [windows, linux]
+    strategy:
+      matrix:
+        include:
+          - os: windows-2025
+            artifact: forgeWindowsX64
+            llvmCache: ~\AppData\Local\toolchains
+            llvmKey: windows-x64
+          - os: ubuntu-24.04
+            artifact: forgeLinuxX64
+            llvmCache: ~/.cache/toolchains
+            llvmKey: linux-x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ matrix.artifact }}
+          path: toolkit/build
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ matrix.llvmCache }}
+          key: llvm-${{ matrix.llvmKey }}-${{ hashFiles('toolkit/fetchLlvm.sh') }}
+      - name: Ensure pinned LLVM is present for the similarity hook test
+        shell: bash
+        run: bash toolkit/fetchLlvm.sh
+      - name: Test the CLI help and the similarity hook
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pytest --version || python -m pip install 'pytest>=8'
+          python -m pytest harness/tests/test_help.py harness/tests/test_similar_hook.py -q

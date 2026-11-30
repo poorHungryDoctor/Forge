@@ -1,0 +1,9 @@
+{
+    "a": ["inA", "sharedA"],
+    "b": ["inB"],
+    "plus": ["plusKey"],
+    "base": ["baseKey"],
+    "derived": ["derivedKey"],
+    "ctor": ["ctorKey"],
+    "mode": ["fast", "slow"]
+}

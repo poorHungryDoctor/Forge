@@ -1,0 +1,88 @@
+{
+  "name": "forge-metrics",
+  "displayName": "Forge Process Metrics",
+  "description": "Live CPU/RAM graphs, Windows profiling, CPU run comparisons and call paths, NUMA topology, memory timelines and flame graphs.",
+  "version": "0.0.1",
+  "publisher": "poorHungryDoctor",
+  "private": true,
+  "repository": { "type": "git", "url": "https://github.com/poorHungryDoctor/Forge.git" },
+  "license": "SEE LICENSE IN LICENSE",
+  "engines": { "vscode": "^1.90.0" },
+  "categories": ["Debuggers", "Visualization"],
+  "extensionKind": ["workspace"],
+  "main": "./extension.js",
+  "activationEvents": ["*", "onDebug"],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Saved reports remain viewable. CPU/memory capture requires trust and a local Windows extension host.",
+      "restrictedConfigurations": ["forgeMetrics.forgePath", "forgeMetrics.memoryProfileTarget", "forgeMetrics.cpuProfileTarget"]
+    },
+    "virtualWorkspaces": { "supported": true, "description": "Saved reports remain viewable; memory capture requires local file paths." }
+  },
+  "contributes": {
+    "commands": [
+      { "command": "forgeMetrics.show", "title": "Forge Metrics: Show Process Metrics" },
+      { "command": "forgeMetrics.monitorProcess", "title": "Forge Metrics: Monitor Process..." },
+      { "command": "forgeMetrics.selectPid", "title": "Forge Metrics: Enter Process ID..." },
+      { "command": "forgeMetrics.openMemoryProfile", "title": "Forge Metrics: Open Memory Profile..." },
+      { "command": "forgeMetrics.captureMemoryMonitor", "title": "Forge Metrics: Capture Memory Monitor..." },
+      { "command": "forgeMetrics.captureMemoryWindow", "title": "Forge Metrics: Capture Startup Allocation Window..." },
+      { "command": "forgeMetrics.openCpuProfile", "title": "Forge Metrics: Open CPU Profile..." },
+      { "command": "forgeMetrics.compareCpuProfiles", "title": "Forge Metrics: Compare CPU Profiles..." },
+      { "command": "forgeMetrics.captureCpuProfile", "title": "Forge Metrics: Capture Sampled CPU Profile..." }
+    ],
+    "views": { "explorer": [
+      { "id": "forgeMetrics.cpuProfile", "name": "Forge CPU Profile", "when": "forgeMetrics.hasCpuProfile" },
+      { "id": "forgeMetrics.cpuComparison", "name": "Forge CPU Comparison", "when": "forgeMetrics.hasCpuComparison" }
+    ] },
+    "configuration": {
+      "title": "Forge Metrics",
+      "properties": {
+        "forgeMetrics.forgePath": {
+          "type": "string", "default": "", "scope": "machine-overridable", "restricted": true,
+          "description": "Absolute path to an existing local Windows forge.exe supporting the selected memory or CPU capture mode. Empty means %LOCALAPPDATA%\\Forge\\bin\\forge.exe. Explicit paths take precedence. No automatic downloads. CPU capture explicitly permits recorder-only UAC after confirmation."
+        },
+        "forgeMetrics.cpuProfileTarget": {
+          "type": "object", "default": {}, "scope": "machine-overridable", "restricted": true,
+          "description": "Explicit local Windows CPU target with matching adjacent PDB. Literal arguments; no shell interpolation. Capture stops at duration or cancel without terminating a resumed target. Requires optional WPR/xperf; only the recorder requests elevation.",
+          "required": ["executable", "args", "cwd"], "additionalProperties": false,
+          "properties": {
+            "executable": { "type": "string", "description": "Absolute local .exe with matching adjacent .pdb." },
+            "args": { "type": "array", "items": { "type": "string" } },
+            "cwd": { "type": "string", "description": "Absolute existing local working directory." },
+            "durationMs": { "type": "integer", "minimum": 100, "maximum": 60000, "default": 10000 }
+          }
+        },
+        "forgeMetrics.memoryProfileTarget": {
+          "type": "object", "default": {}, "scope": "machine-overridable", "restricted": true,
+          "description": "Explicit owned local Windows target. Literal argument strings, without shell parsing or environment interpolation. Reports are saved in a separately chosen local folder.",
+          "required": ["executable", "args", "cwd"], "additionalProperties": false,
+          "properties": {
+            "executable": { "type": "string", "description": "Absolute local .exe path. Startup windows require its matching adjacent local .pdb." },
+            "args": { "type": "array", "items": { "type": "string" }, "description": "Literal arguments, including spaces where required." },
+            "cwd": { "type": "string", "description": "Absolute existing local working directory." },
+            "intervalMs": { "type": "integer", "minimum": 10, "maximum": 10000, "default": 50 },
+            "timeoutMs": { "type": "integer", "minimum": 100, "maximum": 3600000, "default": 60000, "description": "Monitor-only process deadline." },
+            "durationMs": { "type": "integer", "minimum": 10, "maximum": 1000, "default": 100, "description": "Startup allocation window duration. The process continues to exit after tracing stops." }
+          }
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node build.js",
+    "test": "node --test test/*.test.js",
+    "test:integration": "node test/run-integration.js",
+    "vscode:prepublish": "npm run build",
+    "package": "node node_modules/@vscode/vsce/vsce package --no-dependencies --allow-star-activation"
+  },
+  "devDependencies": {
+    "@vscode/test-electron": "^2.5.2",
+    "@vscode/vsce": "4.0.0",
+    "d3": "7.9.0",
+    "d3-flame-graph": "4.1.3",
+    "esbuild": "0.25.12",
+    "lucide": "0.468.0"
+  }
+}

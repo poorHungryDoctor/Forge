@@ -1,0 +1,182 @@
+"""Exercise native help, version output and build-time version embedding."""
+
+import errno
+import os
+import re
+import shutil
+import subprocess
+import uuid
+from pathlib import Path
+
+import pytest
+
+
+@pytest.fixture
+def forge():
+    path = Path(__file__).parents[2] / "toolkit/build" / ("forge.exe" if os.name == "nt" else "forge")
+    if not path.is_file():
+        pytest.skip("build Forge first")
+    if os.name != "nt":
+        path.chmod(path.stat().st_mode | 0o111)
+    return str(path)
+
+
+def terminalOutput(forge, args, environment):
+    if os.name == "nt":
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateNamedPipeW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                           wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+                                           wintypes.DWORD, wintypes.LPVOID]
+        kernel.CreateNamedPipeW.restype = wintypes.HANDLE
+        kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                      wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        kernel.CreateFileW.restype = wintypes.HANDLE
+        name = r"\\.\pipe\msys-forge-" + uuid.uuid4().hex + "-pty0"
+        reader = kernel.CreateNamedPipeW(name, 1, 0, 1, 65536, 65536, 0, None)
+        assert reader != wintypes.HANDLE(-1).value, ctypes.get_last_error()
+        with os.fdopen(msvcrt.open_osfhandle(reader, os.O_RDONLY | os.O_BINARY), "rb") as source:
+            writer = kernel.CreateFileW(name, 0x40000000, 0, None, 3, 0, None)
+            assert writer != wintypes.HANDLE(-1).value, ctypes.get_last_error()
+            with os.fdopen(msvcrt.open_osfhandle(writer, os.O_WRONLY | os.O_BINARY), "wb") as destination:
+                result = subprocess.run([forge, *args], stdout=destination, stderr=subprocess.PIPE,
+                                        env=environment, timeout=20)
+            output = source.read()
+    else:
+        import pty
+
+        reader, writer = pty.openpty()
+        try:
+            result = subprocess.run([forge, *args], stdout=writer, stderr=subprocess.PIPE,
+                                    env=environment, timeout=20)
+            os.close(writer)
+            writer = -1
+            output = bytearray()
+            while True:
+                try:
+                    block = os.read(reader, 65536)
+                except OSError as error:
+                    if error.errno == errno.EIO:
+                        break
+                    raise
+                if not block:
+                    break
+                output.extend(block)
+        finally:
+            os.close(reader)
+            if writer != -1:
+                os.close(writer)
+    assert result.returncode == 0, result.stderr
+    return bytes(output).replace(b"\r\n", b"\n")
+
+
+@pytest.mark.parametrize("args", [["help"], ["seek", "--help"], ["retro", "--help"], ["memory", "--help"]] if os.name == "nt"
+                         else [["help"], ["seek", "--help"], ["retro", "--help"]])
+def test_native_help_colors_only_terminal_handles_and_honors_opt_out(forge, args):
+    environment = {**os.environ, "TERM": "xterm-256color"}
+    environment.pop("NO_COLOR", None)
+    plain = subprocess.run([forge, *args], env=environment, capture_output=True, timeout=20)
+    assert plain.returncode == 0, plain.stderr
+    assert b"\x1b" not in plain.stdout
+    styled = terminalOutput(forge, args, environment)
+    assert b"\x1b[1;36m" in styled
+    for escape in (b"\x1b[1;36m", b"\x1b[1;32m", b"\x1b[0m"):
+        styled = styled.replace(escape, b"")
+    assert styled == plain.stdout
+    for override in ({"NO_COLOR": "1"}, {"TERM": "dumb"}):
+        assert terminalOutput(forge, args, {**environment, **override}) == plain.stdout
+
+
+def test_native_version_survives_copy_without_source_or_runtime_git(forge, tmp_path):
+    header = Path(forge).parent / "version.h"
+    copied = tmp_path / Path(forge).name
+    shutil.copy2(forge, copied)
+    environment = {**os.environ, "PATH": "", "TERM": "xterm-256color"}
+    environment.pop("NO_COLOR", None)
+    result = subprocess.run([str(copied), "--version"], cwd=tmp_path, env=environment,
+                            capture_output=True, timeout=20)
+    assert result.returncode == 0, result.stderr
+    assert re.fullmatch(rb"forge (?:v[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9.+-]*|[0-9a-f]+(?:-dirty)?)\n",
+                        result.stdout)
+    if header.is_file():
+        version = re.search(r'forgeVersion = "([^"]+)";', header.read_text()).group(1)
+        assert result.stdout == f"forge {version}\n".encode()
+    assert result.stderr == b""
+    assert terminalOutput(str(copied), ["--version"], environment) == result.stdout
+    invalid = subprocess.run([str(copied), "--version", "extra"], cwd=tmp_path,
+                             env=environment, capture_output=True, timeout=20)
+    assert invalid.returncode == 1
+    assert invalid.stdout == b""
+    assert invalid.stderr == b"forge --version: no arguments expected\n"
+
+
+@pytest.fixture
+def versionBuild(tmp_path):
+    bash = shutil.which("bash") if os.name != "nt" else r"C:\Program Files\Git\bin\bash.exe"
+    if not bash or not Path(bash).is_file():
+        pytest.skip("Bash unavailable")
+    root = tmp_path / "source with spaces"
+    toolkit = root / "toolkit"
+    toolkit.mkdir(parents=True)
+    shutil.copy2(Path(__file__).parents[2] / "toolkit/build.sh", toolkit / "build.sh")
+    (toolkit / "forge.h").write_text('inline constexpr auto clangFormatVersion = "23.1.1";\n')
+    for name in ("english.txt", "words.txt"):
+        (toolkit / name).write_text("fixture\n")
+    (root / ".gitignore").write_text("build/\n")
+    mocks = root / "mocks"
+    mocks.mkdir()
+    (mocks / "uname").write_text("#!/usr/bin/env bash\nprintf 'Linux\\n'\n", newline="\n")
+    (mocks / "uname").chmod(0o755)
+    compiler = root / "cache/toolchains/llvm-23.1.1/bin/clang++"
+    compiler.parent.mkdir(parents=True)
+    compiler.write_text("#!/usr/bin/env bash\necho 'version fixture: stopping before compilation' >&2\nexit 77\n",
+                        newline="\n")
+    compiler.chmod(0o755)
+
+    def git(*args):
+        result = subprocess.run(["git", "-c", "core.autocrlf=false", "-c", "commit.gpgsign=false",
+                                 "-c", "user.name=Forge version test", "-c", "user.email=version@example.invalid",
+                                 *args], cwd=root, capture_output=True, text=True, timeout=20)
+        assert result.returncode == 0, result.stderr
+        return result.stdout.strip()
+
+    git("init", "-b", "main")
+    git("add", ".")
+    git("commit", "-m", "Initial fixture")
+
+    def build():
+        environment = {**os.environ, "XDG_CACHE_HOME": (root / "cache").as_posix(),
+                       "FIXTURE_MOCKS": mocks.as_posix()}
+        entry = ('mockRoot="$FIXTURE_MOCKS"; '
+                 'if command -v cygpath >/dev/null; then mockRoot="$(cygpath -u "$mockRoot")"; fi; '
+                 'export PATH="$mockRoot:$PATH"; exec bash "$1" --seek')
+        result = subprocess.run([bash, "-c", entry, "fixture", (toolkit / "build.sh").as_posix()],
+                                cwd=root, env=environment, capture_output=True, text=True, timeout=20)
+        return result, toolkit / "build/version.h"
+
+    return root, git, build
+
+
+@pytest.mark.parametrize("state", ["untagged", "tagged", "development", "dirty"])
+def test_build_embeds_git_identity(versionBuild, state):
+    root, git, build = versionBuild
+    if state != "untagged":
+        git("tag", "v1.2.3")
+    if state == "development":
+        (root / "change.txt").write_text("next commit\n")
+        git("add", "change.txt")
+        git("commit", "-m", "Development fixture")
+    elif state == "dirty":
+        (root / "toolkit/words.txt").write_text("changed\n")
+    expected = git("describe", "--tags", "--match", "v[0-9]*.[0-9]*.[0-9]*", "--always", "--dirty")
+    result, header = build()
+    assert result.returncode == 77, result.stdout + result.stderr
+    assert "version fixture: stopping before compilation" in result.stderr
+    assert f'forgeVersion = "{expected}";' in header.read_text()
+    if state == "development":
+        assert expected.startswith("v1.2.3-1-g")
+    elif state == "dirty":
+        assert expected == "v1.2.3-dirty"

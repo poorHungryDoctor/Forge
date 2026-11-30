@@ -1,0 +1,4 @@
+LIBRARY forwarded
+EXPORTS
+    localFunction
+    forwardedAlloc=kernel32.HeapAlloc

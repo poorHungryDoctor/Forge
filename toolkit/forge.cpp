@@ -1,0 +1,2231 @@
+// forge: deterministic developer tools that an AI can call; they never call an AI.
+// This file: the command line, running child processes, and finding the tools forge runs.
+#include "forge.h"
+#include "build/version.h"
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+
+#include <cwctype>
+#include <fcntl.h>
+#include <io.h>
+#else
+#include <spawn.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <csignal>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#endif
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifndef _WIN32
+extern char** environ; // POSIX (not declared by any header) so posix_spawnp can pass it through
+#endif
+
+// --- Minimal RFC 8259 JSON DOM parser ---
+
+namespace {
+struct JsonParser {
+    std::string_view src;
+    std::size_t pos = 0;
+
+    std::size_t errOffset = 0;
+    std::string errMsg;
+
+    bool fail(std::size_t at, std::string msg)
+    {
+        if (errMsg.empty()) {
+            errOffset = at;
+            errMsg = std::move(msg);
+        }
+        return false;
+    }
+
+    static void computeLineCol(std::string_view text, std::size_t offset, std::size_t& line, std::size_t& column)
+    {
+        line = 1;
+        column = 1;
+        std::size_t limit = std::min(offset, text.size());
+        for (std::size_t i = 0; i < limit; ++i) {
+            if (text[i] == '\n') {
+                ++line;
+                column = 1;
+            } else if (text[i] != '\r') {
+                ++column;
+            }
+        }
+    }
+
+    void skipWs()
+    {
+        while (pos < src.size()) {
+            char c = src[pos];
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
+                ++pos;
+            else
+                break;
+        }
+    }
+
+    bool parseHex4(std::uint32_t& out)
+    {
+        if (pos + 4 > src.size())
+            return fail(pos, "incomplete \\uXXXX unicode escape");
+        out = 0;
+        for (int i = 0; i < 4; ++i) {
+            std::size_t digitPos = pos;
+            char c = src[pos++];
+            out <<= 4;
+            if (c >= '0' && c <= '9')
+                out |= static_cast<std::uint32_t>(c - '0');
+            else if (c >= 'a' && c <= 'f')
+                out |= static_cast<std::uint32_t>(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F')
+                out |= static_cast<std::uint32_t>(c - 'A' + 10);
+            else
+                return fail(digitPos, "invalid hex digit in \\uXXXX escape");
+        }
+        return true;
+    }
+
+    bool parseString(std::string& out)
+    {
+        if (pos >= src.size() || src[pos] != '"')
+            return fail(pos, "expected '\"' to start string");
+        std::size_t openPos = pos;
+        ++pos;
+        out.clear();
+        while (pos < src.size()) {
+            std::size_t charPos = pos;
+            char c = src[pos++];
+            if (c == '"')
+                return true;
+            if (static_cast<unsigned char>(c) < 0x20)
+                return fail(charPos, "unescaped control character in string");
+            if (c == '\\') {
+                if (pos >= src.size())
+                    return fail(pos, "unterminated escape sequence in string");
+                std::size_t escPos = pos;
+                char esc = src[pos++];
+                switch (esc) {
+                case '"':  out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                case '/':  out.push_back('/'); break;
+                case 'b':  out.push_back('\b'); break;
+                case 'f':  out.push_back('\f'); break;
+                case 'n':  out.push_back('\n'); break;
+                case 'r':  out.push_back('\r'); break;
+                case 't':  out.push_back('\t'); break;
+                case 'u':  {
+                    std::uint32_t cp = 0;
+                    if (!parseHex4(cp))
+                        return false;
+                    if (cp >= 0xD800 && cp <= 0xDBFF && pos + 2 <= src.size() && src[pos] == '\\' && src[pos + 1] == 'u') {
+                        pos += 2;
+                        std::uint32_t low = 0;
+                        if (!parseHex4(low))
+                            return false;
+                        if (low >= 0xDC00 && low <= 0xDFFF)
+                            cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
+                    }
+                    appendUtf8(out, cp);
+                    break;
+                }
+                default:
+                    return fail(escPos, std::string("invalid escape sequence '\\") + esc + "'");
+                }
+            } else {
+                out.push_back(c);
+            }
+        }
+        return fail(openPos, "unterminated string");
+    }
+
+    bool parseValue(JsonValue& val, int depth = 0)
+    {
+        if (depth > 128)
+            return fail(pos, "maximum nesting depth (128) exceeded");
+        skipWs();
+        if (pos >= src.size())
+            return fail(pos, "unexpected end of input");
+        char c = src[pos];
+        if (c == '"') {
+            val.kind = JsonValue::Kind::string;
+            return parseString(val.strVal);
+        }
+        if (c == '{') {
+            ++pos;
+            val.kind = JsonValue::Kind::object;
+            val.objKeys.clear();
+            val.objVals.clear();
+            skipWs();
+            if (pos < src.size() && src[pos] == '}') {
+                ++pos;
+                return true;
+            }
+            while (pos < src.size()) {
+                skipWs();
+                std::string key;
+                if (!parseString(key))
+                    return false;
+                skipWs();
+                if (pos >= src.size() || src[pos] != ':')
+                    return fail(pos, "expected ':' after object key");
+                ++pos;
+                JsonValue child;
+                if (!parseValue(child, depth + 1))
+                    return false;
+                val.objKeys.push_back(std::move(key));
+                val.objVals.push_back(std::move(child));
+                skipWs();
+                if (pos < src.size() && src[pos] == ',') {
+                    ++pos;
+                    continue;
+                }
+                if (pos < src.size() && src[pos] == '}') {
+                    ++pos;
+                    return true;
+                }
+                return fail(pos, "expected ',' or '}' in object");
+            }
+            return fail(pos, "unterminated object");
+        }
+        if (c == '[') {
+            ++pos;
+            val.kind = JsonValue::Kind::array;
+            val.arrVal.clear();
+            skipWs();
+            if (pos < src.size() && src[pos] == ']') {
+                ++pos;
+                return true;
+            }
+            while (pos < src.size()) {
+                JsonValue child;
+                if (!parseValue(child, depth + 1))
+                    return false;
+                val.arrVal.push_back(std::move(child));
+                skipWs();
+                if (pos < src.size() && src[pos] == ',') {
+                    ++pos;
+                    continue;
+                }
+                if (pos < src.size() && src[pos] == ']') {
+                    ++pos;
+                    return true;
+                }
+                return fail(pos, "expected ',' or ']' in array");
+            }
+            return fail(pos, "unterminated array");
+        }
+        if (c == 't') {
+            if (src.substr(pos, 4) == "true") {
+                pos += 4;
+                val.kind = JsonValue::Kind::boolean;
+                val.boolVal = true;
+                return true;
+            }
+            return fail(pos, "invalid literal (expected 'true')");
+        }
+        if (c == 'f') {
+            if (src.substr(pos, 5) == "false") {
+                pos += 5;
+                val.kind = JsonValue::Kind::boolean;
+                val.boolVal = false;
+                return true;
+            }
+            return fail(pos, "invalid literal (expected 'false')");
+        }
+        if (c == 'n') {
+            if (src.substr(pos, 4) == "null") {
+                pos += 4;
+                val.kind = JsonValue::Kind::nullValue;
+                return true;
+            }
+            return fail(pos, "invalid literal (expected 'null')");
+        }
+        if (c == '-' || (c >= '0' && c <= '9')) {
+            std::size_t start = pos;
+            if (src[pos] == '-')
+                ++pos;
+            auto isDigit = [&] { return pos < src.size() && src[pos] >= '0' && src[pos] <= '9'; };
+            if (!isDigit())
+                return fail(pos, "expected digit in number");
+            if (src[pos] == '0') {
+                ++pos;
+                if (isDigit())
+                    return fail(pos, "leading zero in number");
+            } else {
+                while (isDigit())
+                    ++pos;
+            }
+            bool isFloat = false;
+            if (pos < src.size() && src[pos] == '.') {
+                isFloat = true;
+                ++pos;
+                if (!isDigit())
+                    return fail(pos, "expected digit after decimal point");
+                while (isDigit())
+                    ++pos;
+            }
+            if (pos < src.size() && (src[pos] == 'e' || src[pos] == 'E')) {
+                isFloat = true;
+                ++pos;
+                if (pos < src.size() && (src[pos] == '+' || src[pos] == '-'))
+                    ++pos;
+                if (!isDigit())
+                    return fail(pos, "expected digit in exponent");
+                while (isDigit())
+                    ++pos;
+            }
+            const char* first = src.data() + start;
+            const char* last = src.data() + pos;
+            auto [end, error] = std::from_chars(first, last, val.numVal, std::chars_format::general);
+            if (error != std::errc() || end != last || !std::isfinite(val.numVal))
+                return fail(start, "number out of finite double range");
+            val.kind = JsonValue::Kind::number;
+            val.numRaw.assign(first, last);
+            val.intVal.reset();
+            if (!isFloat) {
+                std::int64_t iv = 0;
+                auto [p, ec] = std::from_chars(first, last, iv);
+                if (ec == std::errc() && p == last)
+                    val.intVal = iv;
+            } else if (val.numVal >= -0x1p63 && val.numVal < 0x1p63) {
+                // INT64_MAX rounds up to 2^63 as a double, so the upper bound is exclusive.
+                val.intVal = static_cast<std::int64_t>(val.numVal);
+            }
+            return true;
+        }
+        return fail(pos, std::string("unexpected character '") + c + "'");
+    }
+};
+} // namespace
+
+std::expected<JsonValue, JsonParseError> parseJsonDetailed(std::string_view text)
+{
+    JsonParser p{ text, 0, 0, {} };
+    JsonValue v;
+    if (!p.parseValue(v)) {
+        JsonParseError err;
+        err.offset = p.errOffset;
+        JsonParser::computeLineCol(text, p.errOffset, err.line, err.column);
+        err.message = p.errMsg.empty() ? "invalid JSON" : std::move(p.errMsg);
+        return std::unexpected(std::move(err));
+    }
+    p.skipWs();
+    if (p.pos != text.size()) {
+        JsonParseError err;
+        err.offset = p.pos;
+        JsonParser::computeLineCol(text, p.pos, err.line, err.column);
+        err.message = "unexpected trailing content";
+        return std::unexpected(std::move(err));
+    }
+    return v;
+}
+
+std::optional<JsonValue> parseJson(std::string_view text)
+{
+    auto res = parseJsonDetailed(text);
+    if (!res)
+        return std::nullopt;
+    return std::move(*res);
+}
+
+void JsonWriter::beginValue()
+{
+    if (open_.empty()) {
+        if (done_)
+            throw std::logic_error("JsonWriter: the document already has its value");
+        return;
+    }
+    Frame& frame = open_.back();
+    if (frame.isObject) {
+        if (!frame.keyPending)
+            throw std::logic_error("JsonWriter: a value in an object needs a key first");
+        frame.keyPending = false;
+    } else {
+        if (frame.hasItems)
+            text_ += ',';
+        frame.hasItems = true;
+    }
+}
+
+void JsonWriter::endValue()
+{
+    if (open_.empty())
+        done_ = true;
+}
+
+void JsonWriter::begin(bool isObject)
+{
+    beginValue();
+    open_.push_back(Frame{ isObject, false, false });
+    text_ += isObject ? '{' : '[';
+}
+
+void JsonWriter::end(bool isObject)
+{
+    if (open_.empty() || open_.back().isObject != isObject)
+        throw std::logic_error("JsonWriter: the end does not match what is open");
+    if (open_.back().keyPending)
+        throw std::logic_error("JsonWriter: a key is followed by its value");
+    open_.pop_back();
+    text_ += isObject ? '}' : ']';
+    endValue();
+}
+
+void JsonWriter::appendString(std::string_view text)
+{
+    constexpr char hex[] = "0123456789abcdef";
+    text_ += '"';
+    for (unsigned char c : text) {
+        switch (c) {
+        case '"':
+            text_ += "\\\"";
+            break;
+        case '\\':
+            text_ += "\\\\";
+            break;
+        case '\b':
+            text_ += "\\b";
+            break;
+        case '\f':
+            text_ += "\\f";
+            break;
+        case '\n':
+            text_ += "\\n";
+            break;
+        case '\r':
+            text_ += "\\r";
+            break;
+        case '\t':
+            text_ += "\\t";
+            break;
+        default:
+            if (c < 0x20) {
+                text_ += "\\u00";
+                text_ += hex[c >> 4];
+                text_ += hex[c & 15];
+            } else {
+                text_ += static_cast<char>(c);
+            }
+        }
+    }
+    text_ += '"';
+}
+
+JsonWriter& JsonWriter::beginObject()
+{
+    begin(true);
+    return *this;
+}
+
+JsonWriter& JsonWriter::endObject()
+{
+    end(true);
+    return *this;
+}
+
+JsonWriter& JsonWriter::beginArray()
+{
+    begin(false);
+    return *this;
+}
+
+JsonWriter& JsonWriter::endArray()
+{
+    end(false);
+    return *this;
+}
+
+JsonWriter& JsonWriter::key(std::string_view name)
+{
+    if (open_.empty() || !open_.back().isObject)
+        throw std::logic_error("JsonWriter: a key belongs in an object");
+    Frame& frame = open_.back();
+    if (frame.keyPending)
+        throw std::logic_error("JsonWriter: a key is followed by its value");
+    if (frame.hasItems)
+        text_ += ',';
+    frame.hasItems = true;
+    frame.keyPending = true;
+    appendString(name);
+    text_ += ':';
+    return *this;
+}
+
+JsonWriter& JsonWriter::string(std::string_view text)
+{
+    beginValue();
+    appendString(text);
+    endValue();
+    return *this;
+}
+
+JsonWriter& JsonWriter::boolean(bool value)
+{
+    beginValue();
+    text_ += value ? "true" : "false";
+    endValue();
+    return *this;
+}
+
+JsonWriter& JsonWriter::number(double value)
+{
+    if (!std::isfinite(value))
+        throw std::logic_error("JsonWriter: a number must be finite");
+    char digits[64];
+    auto [end, error] = std::to_chars(digits, digits + sizeof(digits), value);
+    if (error != std::errc())
+        throw std::logic_error("JsonWriter: number conversion failed");
+    return numberText(std::string_view(digits, end));
+}
+
+JsonWriter& JsonWriter::null()
+{
+    beginValue();
+    text_ += "null";
+    endValue();
+    return *this;
+}
+
+JsonWriter& JsonWriter::numberText(std::string_view digits)
+{
+    beginValue();
+    text_ += digits;
+    endValue();
+    return *this;
+}
+
+JsonWriter& JsonWriter::number(double value, int decimals)
+{
+    if (!std::isfinite(value))
+        throw std::logic_error("JsonWriter: a number must be finite");
+    int precision = decimals < 0 ? 6 : decimals;
+    char buffer[512];
+    auto result = std::to_chars(buffer, buffer + sizeof(buffer), value, std::chars_format::fixed, precision);
+    if (result.ec == std::errc())
+        return numberText(std::string_view(buffer, result.ptr));
+    if (result.ec != std::errc::value_too_large)
+        throw std::logic_error("JsonWriter: number conversion failed");
+    // Sign, decimal point, and up to max_exponent10 + 1 digits before the point.
+    std::string digits(static_cast<std::size_t>(precision) + std::numeric_limits<double>::max_exponent10 + 4, '\0');
+    result = std::to_chars(digits.data(), digits.data() + digits.size(), value, std::chars_format::fixed, precision);
+    if (result.ec != std::errc())
+        throw std::logic_error("JsonWriter: number conversion failed");
+    return numberText(std::string_view(digits.data(), result.ptr));
+}
+
+const std::string& JsonWriter::text() const
+{
+    if (!open_.empty() || !done_)
+        throw std::logic_error("JsonWriter: the document is not finished");
+    return text_;
+}
+
+namespace
+{
+#ifdef _WIN32
+std::wstring environmentVariable(const wchar_t* name);
+#else
+std::string environmentVariable(const char* name);
+#endif
+// The help: every command, what stdout and stderr carry, the exit codes, and what forge needs.
+// Commands are added here in the order they were built.
+std::string usage()
+{
+    std::string version(clangFormatVersion);
+#ifdef _WIN32
+    std::string needs = "It needs git, and clang-format " + version + " in %LOCALAPPDATA%\\toolchains\\llvm-" + version +
+                        "\\bin,\non PATH, in C:\\Program Files\\LLVM\\bin or under Visual Studio.\n";
+#else
+    std::string needs = "It needs git, and clang-format " + version + " in $XDG_CACHE_HOME/toolchains/llvm-" + version +
+                        "/bin\n(or ~/.cache/...), on PATH.\n";
+#endif
+    return "usage: forge <command> [arguments]\n"
+           "       forge help | --help | -h\n"
+           "       forge --version\n"
+           "\n"
+           "commands:\n"
+           "  format              format the lines that differ from HEAD; untracked C/C++ files whole\n"
+           "  format --all        format every tracked C/C++ file in the repository\n"
+           "  format <path>...    format the named files\n"
+           "  spell               check comment spelling on the lines that differ from HEAD; untracked C/C++ files whole\n"
+           "  spell --all         check comment spelling in every tracked C/C++ file in the repository\n"
+           "  spell <path>...     check comment spelling in the named files\n"
+           "  claims              explain conditional claims in comments or plain text; forge claims --help\n"
+           "  inspect <path>...   read PE and ELF files, or every one under a directory, and print their\n"
+           "                      needed libraries, exports and imports as JSON\n"
+           "  hardware            inspect local hardware (CPU, RAM/DIMMs, storage/SMART, GPU, displays, net, PCI/USB, power); forge hardware --help (Windows)\n"
+           "  ps                  list, filter, inspect, manage, wait on, or watch processes; forge ps --help (Windows)\n"
+           "  json                query, shape, format, validate, diff, and atomically edit JSON; forge json --help\n"
+           "  plan                DAG validation, waves, critical path, diff, cuts, scheduling, and optimization; forge plan --help\n"
+           "  deps                polyglot source dependency graph, cycles, lock groups, and --emit-plan; forge deps --help\n"
+           "  impact              change blast radius, affected tests/targets, and --emit-plan from git/paths; forge impact --help\n"
+           "  sort                sort, unique and count lines: numeric, human, version, keys, --top, --freq; forge sort --help\n"
+           "  grep                fast recursive text search: regex or fixed, .gitignore aware, context, --json; forge grep --help\n"
+           "  du                  fast parallel disk usage: largest directories, files and extensions; forge du --help (Windows)\n"
+           "  seek                indexed fuzzy filename search; forge seek --help (Windows)\n"
+           "  cpu                 sampled CPU capture with WPR/xperf; forge cpu --help (Windows)\n"
+           "  retro               deterministic retrospective & AI workflow cost monitor; forge retro --help\n"
+           "  similar             find code that resembles given lines, or every repeated region; forge similar --help\n"
+           "  bounds              bound roundoff in scalar LLVM IR; forge bounds --help\n"
+           "  keys                check string arguments of annotated functions against a JSON Schema; forge keys --help\n"
+#ifdef _WIN32
+           "  memory              profile an owned process; forge memory --help for modes (Windows)\n"
+#endif
+           "\n"
+           "format: clang-format " +
+           version + " with the .clang-format at the top of the file's repository, or\n"
+                     "forge's built-in style without one, then comment paragraphs reflowed to 100 columns, until a pass\n"
+                     "changes nothing (at most 3), on .c .h .cc .cpp .hpp .cu files.\n" +
+           needs +
+           "stdout: each file whose bytes changed. stderr: progress, errors and a summary.\n"
+           "Exit 0 on success, 1 on any error; an error names the file and leaves it untouched.\n"
+           "\n"
+           "spell: the words in comments against SCOWL's English list (US, GB, CA and AU spellings), forge's\n"
+           "own words and the code's identifiers, with English rules for possessives and for the inflections\n"
+           "of words the list lacks. It needs git for the bare form and --all.\n"
+           "stdout: <path>:<line>:<column>: <word> for each unknown word. stderr: errors and a summary.\n"
+           "Exit 0 when every word is known, 1 on any unknown word or error.\n"
+           "\n"
+           "inspect: PE32+ and little-endian ELF64 files (x86-64 and AArch64). A directory argument is\n"
+           "walked recursively in sorted report-path order; other files there are skipped and counted, not\n"
+           "errors. A PE needed library resolves to another file this run also read, beside the importer,\n"
+           "matched by name ignoring case; an API set (\"api-ms-\" or \"ext-ms-\") never resolves. An ELF\n"
+           "needed library resolves through the importer's DT_RUNPATH, or its DT_RPATH when there is no\n"
+           "DT_RUNPATH, with $ORIGIN expanded to the importer's own directory. Report paths use \"/\", even\n"
+           "on Windows.\n"
+           "stdout: one compact JSON document, {\"files\":[...]}. stderr: each error, then a summary.\n"
+           "Exit 0 when every path was read, 2 when any could not be (there is no exit 1).\n"
+           "\n"
+           "hardware: Windows-only local hardware inspection (CPU, SMBIOS/system, RAM/DIMMs, DXGI/CUDA,\n"
+           "displays, storage/NVMe SMART, network/Wi-Fi, PCI/USB/PnP problems, power/battery, thermals).\n"
+           "Run `forge hardware --help` for section filters and `--all`.\n"
+           "stdout: one compact JSON document. Exit 0 on success, 1 on error/unsupported platform, 2 on bad args.\n"
+           "Help uses color on terminals only; NO_COLOR=1 or TERM=dumb disables it.\n"
+           "AI: the Claude Code plugin in harness/ carries the forge-tools skill.\n"
+           "More: https://github.com/poorHungryDoctor/Forge (docs: toolkit/README.md).\n";
+}
+} // namespace
+
+void say(Sink sink, std::string_view text)
+{
+    sink.write(sink.context, text);
+}
+
+bool terminalHelpColor(FILE* stream)
+{
+#ifdef _WIN32
+    if (!environmentVariable(L"NO_COLOR").empty() || environmentVariable(L"TERM") == L"dumb")
+        return false;
+    HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stream)));
+    DWORD mode = 0;
+    if (GetConsoleMode(handle, &mode))
+        return SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0;
+    // Git Bash's mintty uses a named pipe for a native program's terminal.
+    if (GetFileType(handle) != FILE_TYPE_PIPE)
+        return false;
+    alignas(FILE_NAME_INFO) char storage[4096]{};
+    if (!GetFileInformationByHandleEx(handle, FileNameInfo, storage, sizeof(storage)))
+        return false;
+    auto* info = reinterpret_cast<FILE_NAME_INFO*>(storage);
+    std::wstring_view name(info->FileName, info->FileNameLength / sizeof(wchar_t));
+    return (name.find(L"msys-") != name.npos || name.find(L"cygwin-") != name.npos) &&
+           name.find(L"-pty") != name.npos;
+#else
+    if (!environmentVariable("NO_COLOR").empty() || environmentVariable("TERM") == "dumb")
+        return false;
+    return isatty(fileno(stream)) != 0;
+#endif
+}
+
+void sayHelp(Sink sink, std::string_view text)
+{
+    if (!sink.colorHelp) {
+        say(sink, text);
+        return;
+    }
+    std::vector<std::string_view> lines = splitLines(text);
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        std::string_view line = lines[i];
+        std::size_t begin = line.find_first_not_of(' ');
+        std::size_t end = line.npos;
+        if (begin == 0)
+            end = line.starts_with("--") ? line.find("  ") : line.find(':');
+        else if (begin != line.npos && begin < 4)
+            end = line.find("  ", begin);
+        if (begin != line.npos && end != line.npos && end > begin) {
+            say(sink, line.substr(0, begin));
+            say(sink, begin == 0 ? "\x1b[1;36m" : "\x1b[1;32m");
+            say(sink, line.substr(begin, end - begin));
+            say(sink, "\x1b[0m");
+            say(sink, line.substr(end));
+        } else {
+            say(sink, line);
+        }
+        if (i + 1 < lines.size() || text.ends_with('\n'))
+            say(sink, "\n");
+    }
+}
+
+std::string_view trim(std::string_view text)
+{
+    constexpr std::string_view blanks = " \t\r\n";
+    std::size_t begin = text.find_first_not_of(blanks);
+    if (begin == std::string_view::npos)
+        return std::string_view();
+    std::size_t end = text.find_last_not_of(blanks);
+    return text.substr(begin, end - begin + 1);
+}
+
+std::vector<std::string_view> splitLines(std::string_view text)
+{
+    std::vector<std::string_view> lines;
+    std::size_t start = 0;
+    while (start < text.size()) {
+        std::size_t newline = text.find('\n', start);
+        if (newline == std::string_view::npos) {
+            lines.push_back(text.substr(start));
+            break;
+        }
+        lines.push_back(text.substr(start, newline - start));
+        start = newline + 1;
+    }
+    return lines;
+}
+
+std::string slashes(std::string path)
+{
+    for (char& c : path)
+        if (c == '\\')
+            c = '/';
+    return path;
+}
+
+// Whether path's extension is one of the six `forge format` handles (design "Command line").
+bool hasFormatExtension(std::string_view path)
+{
+    constexpr std::string_view extensions[] = {".c", ".h", ".cc", ".cpp", ".hpp", ".cu"};
+    for (std::string_view extension : extensions)
+        if (path.ends_with(extension))
+            return true;
+    return false;
+}
+
+namespace
+{
+// The files a command's arguments select (design "Command line"), or the exit code to return now:
+// with no arguments, the files that differ from HEAD plus every untracked C/C++ file (0 when there
+// are none); with --all, every tracked C/C++ file whole; with paths, the named files whole; with
+// --help or -h among them, the help and 0. command: "format" or "spell", for messages. rest: the
+// arguments after the command.
+std::expected<std::vector<FormatTarget>, int> selectTargets(std::string_view command, std::span<const std::string_view> rest,
+                                                            Sink out, Sink err)
+{
+    std::string name = "forge " + std::string(command) + ": ";
+    bool all = false;
+    std::vector<std::string> paths;
+    for (std::string_view arg : rest)
+    {
+        if (arg == "--help" || arg == "-h")
+        {
+            sayHelp(out, usage());
+            return std::unexpected(0);
+        }
+        if (arg == "--all")
+            all = true;
+        else
+            paths.push_back(std::string(arg));
+    }
+    if (all && !paths.empty())
+    {
+        say(err, name + "give --all or file paths, not both\n");
+        return std::unexpected(1);
+    }
+
+    std::vector<FormatTarget> targets;
+    if (all)
+    {
+        auto tracked = listTrackedFiles(".");
+        if (!tracked)
+        {
+            say(err, name + tracked.error() + "\n");
+            return std::unexpected(1);
+        }
+        targets = std::move(*tracked);
+    }
+    else if (!paths.empty())
+    {
+        // A path takes the style of its own repository, looked up once per directory; spell has no use
+        // for a style, so it skips the lookup and its git call.
+        std::vector<std::pair<std::string, std::string>> styles; // directory, style
+        for (const std::string& path : paths)
+        {
+            if (!hasFormatExtension(path))
+            {
+                say(err, name + "not a C or C++ file: " + path + "\n");
+                return std::unexpected(1);
+            }
+            FormatTarget target{path, std::string()};
+            if (command == "format")
+            {
+                std::size_t slash = path.find_last_of("/\\");
+                std::string directory = slash == std::string::npos ? std::string(".") : path.substr(0, slash);
+                auto known = std::find_if(styles.begin(), styles.end(), [&](const auto& entry) { return entry.first == directory; });
+                if (known == styles.end())
+                {
+                    auto style = styleForDirectory(directory);
+                    if (!style)
+                    {
+                        say(err, name + style.error() + "\n");
+                        return std::unexpected(1);
+                    }
+                    styles.emplace_back(directory, std::move(*style));
+                    known = styles.end() - 1;
+                }
+                target.style = known->second;
+            }
+            targets.push_back(std::move(target));
+        }
+    }
+    else
+    {
+        auto changed = listChangedFiles(".");
+        if (!changed)
+        {
+            say(err, name + changed.error() + "\n");
+            return std::unexpected(1);
+        }
+        if (changed->empty())
+        {
+            say(err, name + "no C/C++ file differs from HEAD\n");
+            return std::unexpected(0);
+        }
+        targets = std::move(*changed);
+    }
+    return targets;
+}
+
+// Implements `forge format` (design "Command line"). rest: the arguments after "format".
+int runFormat(std::span<const std::string_view> rest, Sink out, Sink err)
+{
+    auto targets = selectTargets("format", rest, out, err);
+    if (!targets)
+        return targets.error();
+
+    auto candidates = findToolCandidates("clang-format");
+    auto clangFormat = selectTool("clang-format", candidates);
+    if (!clangFormat)
+    {
+        say(err, "forge format: " + clangFormat.error() + "\n");
+        return 1;
+    }
+
+    unsigned hardware = std::thread::hardware_concurrency();
+    int workers = std::max(1, std::min(static_cast<int>(hardware == 0 ? 1u : hardware), static_cast<int>(targets->size())));
+    say(err, "forge format: " + std::to_string(targets->size()) + " files, " + std::to_string(workers) + " workers\n");
+
+    return formatFiles(*clangFormat, *targets, workers, out, err);
+}
+
+// Implements `forge spell` (toolkit/README.md "forge spell"), on the same files format would take.
+// rest: the arguments after "spell".
+int runSpell(std::span<const std::string_view> rest, Sink out, Sink err)
+{
+    auto targets = selectTargets("spell", rest, out, err);
+    if (!targets)
+        return targets.error();
+    return spellFiles(*targets, out, err);
+}
+
+// Implements `forge inspect` (inspect design, "5. forge inspect", "Command"): --help/-h among rest
+// prints the help; with no path, a named error. Otherwise inspectPaths does the reading. rest: the
+// arguments after "inspect".
+int runInspect(std::span<const std::string_view> rest, Sink out, Sink err)
+{
+    for (std::string_view arg : rest)
+    {
+        if (arg == "--help" || arg == "-h")
+        {
+            sayHelp(out, usage());
+            return 0;
+        }
+    }
+    if (rest.empty())
+    {
+        say(err, "forge inspect: give at least one file or directory\n");
+        return 2;
+    }
+    std::vector<std::string> paths;
+    paths.reserve(rest.size());
+    for (std::string_view arg : rest)
+        paths.push_back(std::string(arg));
+    return inspectPaths(paths, out, err);
+}
+} // namespace
+
+int run(std::span<const std::string_view> args, Sink out, Sink err)
+{
+    if (args.empty())
+    {
+        sayHelp(err, usage());
+        return 1;
+    }
+    if (args[0] == "--help" || args[0] == "-h" || args[0] == "help")
+    {
+        sayHelp(out, usage());
+        return 0;
+    }
+    if (args[0] == "--version")
+    {
+        if (args.size() != 1)
+        {
+            say(err, "forge --version: no arguments expected\n");
+            return 1;
+        }
+        say(out, "forge ");
+        say(out, forgeVersion);
+        say(out, "\n");
+        return 0;
+    }
+    if (args[0] == "format")
+        return runFormat(args.subspan(1), out, err);
+    if (args[0] == "spell")
+        return runSpell(args.subspan(1), out, err);
+    if (args[0] == "claims")
+        return claimsCommand(args.subspan(1), out, err);
+    if (args[0] == "inspect")
+        return runInspect(args.subspan(1), out, err);
+    if (args[0] == "memory")
+        return memoryCommand(args.subspan(1), out, err);
+    if (args[0] == "cpu")
+        return cpuCommand(args.subspan(1), out, err);
+    if (args[0] == "retro")
+        return retroCommand(args.subspan(1), out, err);
+    if (args[0] == "seek")
+        return seekCommand(args.subspan(1), out, err);
+    if (args[0] == "ps")
+        return psCommand(args.subspan(1), out, err);
+    if (args[0] == "json")
+        return jsonCommand(args.subspan(1), out, err);
+    if (args[0] == "plan")
+        return planCommand(args.subspan(1), out, err);
+    if (args[0] == "deps")
+        return depsCommand(args.subspan(1), out, err);
+    if (args[0] == "impact")
+        return impactCommand(args.subspan(1), out, err);
+    if (args[0] == "du")
+        return duCommand(args.subspan(1), out, err);
+    if (args[0] == "sort")
+        return sortCommand(args.subspan(1), out, err);
+    if (args[0] == "grep")
+        return grepCommand(args.subspan(1), out, err);
+    if (args[0] == "keys")
+        return keysCommand(args.subspan(1), out, err);
+    if (args[0] == "similar")
+        return similarCommand(args.subspan(1), out, err);
+    if (args[0] == "bounds")
+        return boundsCommand(args.subspan(1), out, err);
+    if (args[0] == "hardware")
+        return hardwareCommand(args.subspan(1), out, err);
+    say(err, "forge: unknown command '");
+    say(err, args[0]);
+    say(err, "'\n");
+    sayHelp(err, usage());
+    return 1;
+}
+
+#ifdef _WIN32
+static std::optional<std::string> convertUtf16(std::wstring_view text, DWORD flags)
+{
+    if (text.empty())
+        return std::string();
+    if (text.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return std::nullopt;
+    }
+    int size = WideCharToMultiByte(CP_UTF8, flags, text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
+    if (size == 0)
+        return std::nullopt;
+    std::string result(static_cast<std::size_t>(size), '\0');
+    if (WideCharToMultiByte(CP_UTF8, flags, text.data(), static_cast<int>(text.size()), result.data(), size, nullptr, nullptr) == 0)
+        return std::nullopt;
+    return result;
+}
+
+std::string utf16ToUtf8(std::wstring_view text)
+{
+    return convertUtf16(text, 0).value_or(std::string());
+}
+
+std::optional<std::string> utf16ToUtf8Strict(std::wstring_view text)
+{
+    return convertUtf16(text, WC_ERR_INVALID_CHARS);
+}
+
+std::string formatGuidLower(const GUID& guid)
+{
+    char text[37];
+    std::snprintf(text, sizeof(text), "%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                  guid.Data1, guid.Data2, guid.Data3, guid.Data4[0], guid.Data4[1], guid.Data4[2],
+                  guid.Data4[3], guid.Data4[4], guid.Data4[5], guid.Data4[6], guid.Data4[7]);
+    return text;
+}
+
+// Exposed via forge.h (like utf16ToUtf8) rather than kept file-local: tests.cpp's own Windows-only
+// path fixtures need it too, and one conversion function should serve both.
+std::wstring utf8ToUtf16(std::string_view text)
+{
+    if (text.empty())
+        return std::wstring();
+    int size = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+    std::wstring result(static_cast<std::size_t>(size), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), result.data(), size);
+    return result;
+}
+
+void closeNativeHandle(void* handle)
+{
+    CloseHandle(handle);
+}
+#endif
+
+namespace
+{
+#ifdef _WIN32
+// Whether argument must be wrapped in quotes to survive CreateProcessW's command line: empty, or
+// holding a space, tab or double quote.
+bool needsQuoting(std::wstring_view argument)
+{
+    return argument.empty() || argument.find_first_of(L" \t\"") != std::wstring_view::npos;
+}
+
+// Appends argument to commandLine, quoted by the rules the MSVC runtime uses to split a command
+// line back into argv, so the child's argv equals argument byte for byte: quoted when
+// needsQuoting; otherwise copied verbatim.
+void appendArgument(std::wstring& commandLine, std::wstring_view argument)
+{
+    if (!needsQuoting(argument))
+    {
+        commandLine += argument;
+        return;
+    }
+    commandLine += quoteWindowsArg(argument);
+}
+
+// The full CreateProcessW command line for program followed by arguments, each quoted by
+// appendArgument. program: already UTF-16. arguments: UTF-8, converted here.
+std::wstring buildCommandLine(std::wstring_view program, std::span<const std::string> arguments)
+{
+    std::wstring commandLine;
+    appendArgument(commandLine, program);
+    for (const std::string& argument : arguments)
+    {
+        commandLine += L' ';
+        appendArgument(commandLine, utf8ToUtf16(argument));
+    }
+    return commandLine;
+}
+
+// One anonymous pipe's parent-side and child-side handles.
+struct PipeEnds
+{
+    HANDLE parent;
+    HANDLE child;
+};
+
+// Creates an anonymous pipe whose parent-side handle is not inheritable, so only the child's end
+// passes to the process CreateProcessW starts. childReadsFromPipe: true for stdin (the child
+// reads, the parent writes), false for stdout and stderr. Returns the ends, or the Windows error.
+std::expected<PipeEnds, DWORD> makePipe(bool childReadsFromPipe)
+{
+    SECURITY_ATTRIBUTES inheritable{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+    HANDLE readEnd = nullptr;
+    HANDLE writeEnd = nullptr;
+    if (!CreatePipe(&readEnd, &writeEnd, &inheritable, 0))
+        return std::unexpected(GetLastError());
+    HANDLE child = childReadsFromPipe ? readEnd : writeEnd;
+    HANDLE parent = childReadsFromPipe ? writeEnd : readEnd;
+    SetHandleInformation(parent, HANDLE_FLAG_INHERIT, 0);
+    return PipeEnds{parent, child};
+}
+
+// Closes both ends of a pipe that will not be used. pipe: its two handles.
+void closePipe(const PipeEnds& pipe)
+{
+    CloseHandle(pipe.parent);
+    CloseHandle(pipe.child);
+}
+
+// The error for a process that could not be started. program: its path. code: the Windows error.
+std::string startError(std::string_view program, DWORD code)
+{
+    return "cannot start " + std::string(program) + ": Windows error " + std::to_string(code);
+}
+
+// Reads handle to end of file, appending every byte read to out. Runs on its own thread for
+// stdout and stderr so a child that fills one pipe before reading its stdin cannot deadlock the
+// parent.
+void readAll(HANDLE handle, std::string& out)
+{
+    char buffer[65536];
+    DWORD bytesRead = 0;
+    while (ReadFile(handle, buffer, sizeof(buffer), &bytesRead, nullptr) && bytesRead > 0)
+        out.append(buffer, bytesRead);
+}
+
+// Writes all of input to handle, then closes it so the child sees end of file on its stdin. Runs
+// on the calling thread while readAll runs on the output pipes. A write failure (the child exited
+// without reading all of stdin) just stops the loop; it is not an error here.
+void writeAllThenClose(HANDLE handle, std::string_view input)
+{
+    const char* data = input.data();
+    std::size_t remaining = input.size();
+    while (remaining > 0)
+    {
+        DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(remaining, 1u << 20));
+        DWORD written = 0;
+        if (!WriteFile(handle, data, chunk, &written, nullptr))
+            break;
+        data += written;
+        remaining -= written;
+    }
+    CloseHandle(handle);
+}
+#else
+// The error for a process that could not be started. program: its path. code: errno from the failed
+// posix_spawnp (its return value, not the global errno).
+std::string startError(std::string_view program, int code)
+{
+    return "cannot start " + std::string(program) + ": " + std::strerror(code);
+}
+
+// Reads fd to end of file, appending every byte read to out. Runs on its own thread for stdout and
+// stderr so a child that fills one pipe before reading its stdin cannot deadlock the parent.
+void readAll(int fd, std::string& out)
+{
+    char buffer[65536];
+    ssize_t bytesRead;
+    while ((bytesRead = read(fd, buffer, sizeof(buffer))) > 0)
+        out.append(buffer, static_cast<std::size_t>(bytesRead));
+}
+
+// Writes all of input to fd, then closes it so the child sees end of file on its stdin. Runs on the
+// calling thread while readAll runs on the output pipes. A write failure (the child exited without
+// reading all of stdin, so write fails with errno set instead of raising SIGPIPE) just stops the
+// loop; it is not an error here.
+void writeAllThenClose(int fd, std::string_view input)
+{
+    const char* data = input.data();
+    std::size_t remaining = input.size();
+    while (remaining > 0)
+    {
+        ssize_t written = write(fd, data, remaining);
+        if (written < 0)
+        {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        data += written;
+        remaining -= static_cast<std::size_t>(written);
+    }
+    close(fd);
+}
+#endif
+} // namespace
+
+void appendUtf8(std::string& out, std::uint32_t cp)
+{
+    if (cp <= 0x7F)
+        out.push_back(static_cast<char>(cp));
+    else if (cp <= 0x7FF) {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0xFFFF) {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0x10FFFF) {
+        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+}
+
+std::optional<std::uint64_t> parseUnsignedInt64(std::string_view text)
+{
+    if (text.empty())
+        return std::nullopt;
+    for (char c : text)
+        if (c < '0' || c > '9')
+            return std::nullopt;
+    std::uint64_t value = 0;
+    auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (ec != std::errc() || ptr != text.data() + text.size())
+        return std::nullopt;
+    return value;
+}
+
+std::string pathToUtf8(const std::filesystem::path& path)
+{
+    std::u8string text = path.generic_u8string();
+    return std::string(reinterpret_cast<const char*>(text.data()), text.size());
+}
+
+#ifdef _WIN32
+std::wstring quoteWindowsArg(std::wstring_view argument)
+{
+    std::wstring result = L"\"";
+    std::size_t slashes = 0;
+    for (wchar_t ch : argument) {
+        if (ch == L'\\') {
+            ++slashes;
+        } else {
+            result.append(slashes * (ch == L'"' ? 2 : 1), L'\\');
+            if (ch == L'"')
+                result += L'\\';
+            result += ch;
+            slashes = 0;
+        }
+    }
+    result.append(slashes * 2, L'\\');
+    result += L'"';
+    return result;
+}
+#endif
+
+std::expected<LoadedCliInput, std::pair<int, std::string>> loadCliInput(std::string_view toolPrefix,
+                                                                        std::optional<std::string_view> fileArg,
+                                                                        const JsonIo& io)
+{
+    LoadedCliInput in;
+    if (!fileArg || *fileArg == "-") {
+        if (!fileArg && io.stdinIsTty && io.stdinIsTty()) {
+            return std::unexpected(std::make_pair(
+                2, std::string(toolPrefix) + ": no input file and stdin is a terminal; pass a file path or pipe JSON on stdin\n"));
+        }
+        in.sourceName = "<stdin>";
+        in.fromStdin = true;
+        auto data = io.readStdin();
+        if (!data)
+            return std::unexpected(std::make_pair(1, std::string(toolPrefix) + ": " + data.error() + "\n"));
+        in.owned = std::move(*data);
+        return in;
+    }
+    in.sourceName = std::string(*fileArg);
+    auto m = mapFile(*fileArg);
+    if (!m)
+        return std::unexpected(std::make_pair(1, std::string(toolPrefix) + ": " + m.error() + "\n"));
+    in.mapped = std::move(*m);
+    return in;
+}
+
+std::expected<ProcessResult, std::string> runProcess(std::string_view program, std::span<const std::string> arguments,
+                                                     std::string_view input, std::string_view workingDirectory)
+{
+#ifdef _WIN32
+    // Pipes are created one at a time so a failure reports its own error and closes only what exists.
+    auto stdinPipe = makePipe(true);
+    if (!stdinPipe)
+        return std::unexpected(startError(program, stdinPipe.error()));
+    auto stdoutPipe = makePipe(false);
+    if (!stdoutPipe)
+    {
+        closePipe(*stdinPipe);
+        return std::unexpected(startError(program, stdoutPipe.error()));
+    }
+    auto stderrPipe = makePipe(false);
+    if (!stderrPipe)
+    {
+        closePipe(*stdinPipe);
+        closePipe(*stdoutPipe);
+        return std::unexpected(startError(program, stderrPipe.error()));
+    }
+
+    std::wstring commandLine = buildCommandLine(utf8ToUtf16(program), arguments);
+    std::wstring cwd = workingDirectory.empty() ? std::wstring() : utf8ToUtf16(workingDirectory);
+
+    STARTUPINFOW startupInfo{};
+    startupInfo.cb = sizeof(startupInfo);
+    startupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startupInfo.hStdInput = stdinPipe->child;
+    startupInfo.hStdOutput = stdoutPipe->child;
+    startupInfo.hStdError = stderrPipe->child;
+    PROCESS_INFORMATION processInfo{};
+
+    BOOL started = CreateProcessW(nullptr, commandLine.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
+                                  cwd.empty() ? nullptr : cwd.c_str(), &startupInfo, &processInfo);
+    DWORD startCode = started ? 0 : GetLastError();
+
+    // The child's ends are only needed by the child; close them in the parent right after the
+    // call so the parent's read of stdout/stderr can see end of file once the child exits.
+    CloseHandle(stdinPipe->child);
+    CloseHandle(stdoutPipe->child);
+    CloseHandle(stderrPipe->child);
+
+    if (!started)
+    {
+        CloseHandle(stdinPipe->parent);
+        CloseHandle(stdoutPipe->parent);
+        CloseHandle(stderrPipe->parent);
+        return std::unexpected(startError(program, startCode));
+    }
+
+    ProcessResult result{};
+    std::thread outThread([&] { readAll(stdoutPipe->parent, result.out); });
+    std::thread errThread([&] { readAll(stderrPipe->parent, result.err); });
+    writeAllThenClose(stdinPipe->parent, input); // runs while outThread and errThread drain the output pipes
+    outThread.join();
+    errThread.join();
+
+    WaitForSingleObject(processInfo.hProcess, INFINITE);
+    DWORD exitCode = 0;
+    GetExitCodeProcess(processInfo.hProcess, &exitCode);
+    result.exitCode = static_cast<int>(exitCode);
+
+    CloseHandle(stdoutPipe->parent);
+    CloseHandle(stderrPipe->parent);
+    CloseHandle(processInfo.hProcess);
+    CloseHandle(processInfo.hThread);
+    return result;
+#else
+    // Pipes are created one at a time so a failure reports its own error and closes only what
+    // exists. Each is [readEnd, writeEnd]; O_CLOEXEC so the parent's ends do not leak into
+    // unrelated children spawned from another thread between here and posix_spawn_file_actions
+    // taking the ones this child needs.
+    int stdinFds[2];
+    int stdoutFds[2];
+    int stderrFds[2];
+    if (pipe2(stdinFds, O_CLOEXEC) != 0)
+        return std::unexpected(startError(program, errno));
+    if (pipe2(stdoutFds, O_CLOEXEC) != 0)
+    {
+        close(stdinFds[0]);
+        close(stdinFds[1]);
+        return std::unexpected(startError(program, errno));
+    }
+    if (pipe2(stderrFds, O_CLOEXEC) != 0)
+    {
+        close(stdinFds[0]);
+        close(stdinFds[1]);
+        close(stdoutFds[0]);
+        close(stdoutFds[1]);
+        return std::unexpected(startError(program, errno));
+    }
+
+    // dup2 in the child clears O_CLOEXEC on 0/1/2, so the child's own stdin/stdout/stderr survive
+    // its exec; the pipe ends that stay above fd 2 keep it and close automatically on exec.
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    std::string cwdOwned(workingDirectory);
+    if (!cwdOwned.empty())
+        posix_spawn_file_actions_addchdir_np(&actions, cwdOwned.c_str());
+    posix_spawn_file_actions_adddup2(&actions, stdinFds[0], 0);
+    posix_spawn_file_actions_adddup2(&actions, stdoutFds[1], 1);
+    posix_spawn_file_actions_adddup2(&actions, stderrFds[1], 2);
+
+    std::string programOwned(program);
+    std::vector<char*> argv;
+    argv.push_back(programOwned.data());
+    std::vector<std::string> argumentsOwned(arguments.begin(), arguments.end());
+    for (std::string& argument : argumentsOwned)
+        argv.push_back(argument.data());
+    argv.push_back(nullptr);
+
+    pid_t pid = 0;
+    int spawnError = posix_spawnp(&pid, programOwned.c_str(), &actions, nullptr, argv.data(), environ);
+    posix_spawn_file_actions_destroy(&actions);
+
+    // The child's ends are only needed by the child; close them in the parent right after the call
+    // so the parent's read of stdout/stderr can see end of file once the child exits.
+    close(stdinFds[0]);
+    close(stdoutFds[1]);
+    close(stderrFds[1]);
+
+    if (spawnError != 0)
+    {
+        close(stdinFds[1]);
+        close(stdoutFds[0]);
+        close(stderrFds[0]);
+        return std::unexpected(startError(program, spawnError));
+    }
+
+    ProcessResult result{};
+    std::thread outThread([&] { readAll(stdoutFds[0], result.out); });
+    std::thread errThread([&] { readAll(stderrFds[0], result.err); });
+    writeAllThenClose(stdinFds[1], input); // runs while outThread and errThread drain the output pipes
+    outThread.join();
+    errThread.join();
+
+    close(stdoutFds[0]);
+    close(stderrFds[0]);
+
+    int status = 0;
+    waitpid(pid, &status, 0);
+    // The shell's convention for a signalled child (design "Processes"), since ProcessResult has no
+    // separate field for "killed by a signal": callers only compare exitCode to 0.
+    result.exitCode = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    return result;
+#endif
+}
+
+std::string parseToolVersion(std::string_view output)
+{
+    constexpr std::string_view marker = "version ";
+    std::size_t at = output.find(marker);
+    if (at == std::string_view::npos)
+        return std::string();
+
+    auto scanDigits = [&](std::size_t from)
+    {
+        std::size_t p = from;
+        while (p < output.size() && output[p] >= '0' && output[p] <= '9')
+            ++p;
+        return p;
+    };
+    std::size_t start = at + marker.size();
+    std::size_t afterMajor = scanDigits(start);
+    if (afterMajor == start || afterMajor >= output.size() || output[afterMajor] != '.')
+        return std::string();
+    std::size_t afterMinor = scanDigits(afterMajor + 1);
+    if (afterMinor == afterMajor + 1 || afterMinor >= output.size() || output[afterMinor] != '.')
+        return std::string();
+    std::size_t afterPatch = scanDigits(afterMinor + 1);
+    if (afterPatch == afterMinor + 1)
+        return std::string();
+    return std::string(output.substr(start, afterPatch - start));
+}
+
+namespace
+{
+#ifdef _WIN32
+// The value of the environment variable name, or empty when it is unset.
+std::wstring environmentVariable(const wchar_t* name)
+{
+    DWORD needed = GetEnvironmentVariableW(name, nullptr, 0);
+    if (needed == 0)
+        return std::wstring();
+    std::wstring value(needed, L'\0');
+    DWORD written = GetEnvironmentVariableW(name, value.data(), needed);
+    value.resize(written);
+    return value;
+}
+
+// The directories on PATH, in order, each as given (not normalised).
+std::vector<std::wstring> pathDirectories()
+{
+    std::vector<std::wstring> dirs;
+    std::wstring path = environmentVariable(L"PATH");
+
+    std::size_t start = 0;
+    while (start <= path.size())
+    {
+        std::size_t sep = path.find(L';', start);
+        std::size_t len = sep == std::wstring::npos ? path.size() - start : sep - start;
+        if (len > 0)
+            dirs.push_back(path.substr(start, len));
+        if (sep == std::wstring::npos)
+            break;
+        start = sep + 1;
+    }
+    return dirs;
+}
+
+// Whether dir holds tool.exe (a file, not a directory). tool: the executable's name without .exe.
+bool hasTool(std::wstring_view dir, std::wstring_view tool)
+{
+    std::wstring candidate = std::wstring(dir) + L"\\" + std::wstring(tool) + L".exe";
+    DWORD attributes = GetFileAttributesW(candidate.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+// The immediate subdirectory names of dir (not full paths), excluding "." and "..".
+std::vector<std::wstring> subdirectories(const std::wstring& dir)
+{
+    std::vector<std::wstring> names;
+    WIN32_FIND_DATAW data;
+    HANDLE handle = FindFirstFileW((dir + L"\\*").c_str(), &data);
+    if (handle == INVALID_HANDLE_VALUE)
+        return names;
+    do
+    {
+        std::wstring name = data.cFileName;
+        if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && name != L"." && name != L"..")
+            names.push_back(std::move(name));
+    } while (FindNextFileW(handle, &data));
+    FindClose(handle);
+    return names;
+}
+
+// Every tool.exe under root\<year>\<edition>\VC\Tools\Llvm\x64\bin, sorted by descending full path:
+// newest year first, since a year sorts as a 4-digit string.
+std::vector<std::wstring> vsToolPaths(const std::wstring& root, const std::wstring& tool)
+{
+    std::vector<std::wstring> found;
+    for (const std::wstring& year : subdirectories(root))
+    {
+        std::wstring yearDir = root + L"\\" + year;
+        for (const std::wstring& edition : subdirectories(yearDir))
+        {
+            std::wstring candidate = yearDir + L"\\" + edition + L"\\VC\\Tools\\Llvm\\x64\\bin";
+            if (hasTool(candidate, tool))
+                found.push_back(candidate + L"\\" + tool + L".exe");
+        }
+    }
+    std::sort(found.begin(), found.end(), [](const std::wstring& a, const std::wstring& b) { return a > b; });
+    return found;
+}
+#else
+// The value of the environment variable name, or empty when it is unset.
+std::string environmentVariable(const char* name)
+{
+    const char* value = std::getenv(name);
+    return value ? std::string(value) : std::string();
+}
+
+// The directories on PATH, in order, each as given (not normalised).
+std::vector<std::string> pathDirectories()
+{
+    std::vector<std::string> dirs;
+    std::string path = environmentVariable("PATH");
+
+    std::size_t start = 0;
+    while (start <= path.size())
+    {
+        std::size_t sep = path.find(':', start);
+        std::size_t len = sep == std::string::npos ? path.size() - start : sep - start;
+        if (len > 0)
+            dirs.push_back(path.substr(start, len));
+        if (sep == std::string::npos)
+            break;
+        start = sep + 1;
+    }
+    return dirs;
+}
+
+// Whether dir holds tool as a regular, executable file. tool: the executable's name.
+bool hasTool(std::string_view dir, std::string_view tool)
+{
+    std::string candidate = std::string(dir) + "/" + std::string(tool);
+    struct stat info{};
+    if (stat(candidate.c_str(), &info) != 0 || !S_ISREG(info.st_mode))
+        return false;
+    return access(candidate.c_str(), X_OK) == 0;
+}
+#endif
+} // namespace
+
+std::string toolchainDirectory(std::string_view cacheRoot)
+{
+    if (cacheRoot.empty())
+        return std::string();
+#ifdef _WIN32
+    return std::string(cacheRoot) + "\\toolchains\\llvm-" + std::string(clangFormatVersion) + "\\bin";
+#else
+    return std::string(cacheRoot) + "/toolchains/llvm-" + std::string(clangFormatVersion) + "/bin";
+#endif
+}
+
+#ifdef _WIN32
+std::string toolchainCacheRoot()
+{
+    return utf16ToUtf8(environmentVariable(L"LOCALAPPDATA"));
+}
+
+std::vector<ToolCandidate> findToolCandidates(std::string_view tool)
+{
+    std::wstring wideTool = utf8ToUtf16(tool);
+    std::vector<std::wstring> paths;
+    std::vector<std::wstring> seenLowered;
+    auto addIfNew = [&](std::wstring path)
+    {
+        std::wstring lowered = path;
+        for (wchar_t& c : lowered)
+            c = static_cast<wchar_t>(std::towlower(c));
+        if (std::find(seenLowered.begin(), seenLowered.end(), lowered) != seenLowered.end())
+            return;
+        seenLowered.push_back(lowered);
+        paths.push_back(std::move(path));
+    };
+
+    std::wstring toolchain = utf8ToUtf16(toolchainDirectory(toolchainCacheRoot()));
+    if (!toolchain.empty() && hasTool(toolchain, wideTool))
+        addIfNew(toolchain + L"\\" + wideTool + L".exe");
+
+    for (const std::wstring& dir : pathDirectories())
+        if (hasTool(dir, wideTool))
+            addIfNew(dir + L"\\" + wideTool + L".exe");
+
+    if (hasTool(L"C:\\Program Files\\LLVM\\bin", wideTool))
+        addIfNew(L"C:\\Program Files\\LLVM\\bin\\" + wideTool + L".exe");
+
+    for (const wchar_t* root : {L"C:\\Program Files\\Microsoft Visual Studio", L"C:\\Program Files (x86)\\Microsoft Visual Studio"})
+        for (std::wstring& candidate : vsToolPaths(root, wideTool))
+            addIfNew(std::move(candidate));
+
+    std::vector<ToolCandidate> candidates;
+    std::vector<std::string> versionFlag{"--version"};
+    for (const std::wstring& path : paths)
+    {
+        std::string narrowPath = utf16ToUtf8(path);
+        std::string version;
+        if (auto result = runProcess(narrowPath, versionFlag, ""))
+            version = parseToolVersion(result->out);
+        candidates.push_back(ToolCandidate{std::move(narrowPath), std::move(version)});
+    }
+    return candidates;
+}
+#else
+// $XDG_CACHE_HOME, or else $HOME/.cache (the XDG base directory specification's fallback when the
+// variable is unset or empty).
+std::string toolchainCacheRoot()
+{
+    std::string xdg = environmentVariable("XDG_CACHE_HOME");
+    if (!xdg.empty())
+        return xdg;
+    std::string home = environmentVariable("HOME");
+    return home.empty() ? std::string() : home + "/.cache";
+}
+
+std::vector<ToolCandidate> findToolCandidates(std::string_view tool)
+{
+    std::vector<std::string> paths;
+    auto addIfNew = [&](std::string path)
+    {
+        if (std::find(paths.begin(), paths.end(), path) == paths.end())
+            paths.push_back(std::move(path));
+    };
+
+    std::string toolchain = toolchainDirectory(toolchainCacheRoot());
+    if (!toolchain.empty() && hasTool(toolchain, tool))
+        addIfNew(toolchain + "/" + std::string(tool));
+
+    for (const std::string& dir : pathDirectories())
+        if (hasTool(dir, tool))
+            addIfNew(dir + "/" + std::string(tool));
+
+    std::vector<ToolCandidate> candidates;
+    std::vector<std::string> versionFlag{"--version"};
+    for (const std::string& path : paths)
+    {
+        std::string version;
+        if (auto result = runProcess(path, versionFlag, ""))
+            version = parseToolVersion(result->out);
+        candidates.push_back(ToolCandidate{path, std::move(version)});
+    }
+    return candidates;
+}
+#endif
+
+std::expected<std::string, std::string> selectTool(std::string_view tool, std::span<const ToolCandidate> candidates)
+{
+    for (const ToolCandidate& candidate : candidates)
+        if (candidate.version == clangFormatVersion)
+            return candidate.path;
+
+    std::string error = std::string(tool) + " " + std::string(clangFormatVersion) + " not found";
+    if (candidates.empty())
+    {
+#ifdef _WIN32
+        error += "; none in %LOCALAPPDATA%\\toolchains\\llvm-" + std::string(clangFormatVersion) +
+                 "\\bin, on PATH, in C:\\Program Files\\LLVM\\bin, or under Visual Studio's VC\\Tools\\Llvm";
+#else
+        error += "; none in $XDG_CACHE_HOME/toolchains/llvm-" + std::string(clangFormatVersion) +
+                 "/bin (or ~/.cache/...), on PATH";
+#endif
+        return std::unexpected(error);
+    }
+    error += "; found: ";
+    for (std::size_t i = 0; i < candidates.size(); ++i)
+    {
+        if (i != 0)
+            error += ", ";
+        error += candidates[i].path + " (" + (candidates[i].version.empty() ? "unknown" : candidates[i].version) + ")";
+    }
+    return std::unexpected(error);
+}
+
+namespace
+{
+// Splits git's -z output at NUL, its separator between every entry, the last included.
+// text: outlives the returned views.
+std::vector<std::string_view> splitNulSeparated(std::string_view text)
+{
+    std::vector<std::string_view> parts;
+    for (std::size_t start = 0, nul; (nul = text.find('\0', start)) != std::string_view::npos; start = nul + 1)
+        parts.push_back(text.substr(start, nul - start));
+    return parts;
+}
+
+// `git -C directory rev-parse --show-toplevel` (design "Files and HEAD versions"), whatever its exit
+// code, or the error starting git. directory: UTF-8.
+std::expected<ProcessResult, std::string> runTopLevel(std::string_view directory)
+{
+    std::vector<std::string> args = {"-C", std::string(directory), "rev-parse", "--show-toplevel"};
+    return runProcess("git", args, "");
+}
+
+// The repository root containing directory, or a named error. directory: a directory inside the
+// repository, UTF-8.
+std::expected<std::string, std::string> repoRoot(std::string_view directory)
+{
+    auto result = runTopLevel(directory);
+    if (!result)
+        return std::unexpected(result.error());
+    if (result->exitCode != 0)
+        return std::unexpected("git failed in " + std::string(directory) + ": " + std::string(trim(result->err)));
+    return std::string(trim(result->out));
+}
+
+// Runs `git -C root <args...>`, requiring it to start and exit 0. root: the repository root, also
+// named in the error. input: the bytes for git's stdin. Returns stdout, or a named error.
+std::expected<std::string, std::string> runGitInRoot(const std::string& root, std::vector<std::string> args,
+                                                     std::string_view input = "")
+{
+    std::vector<std::string> full = {"-C", root};
+    full.insert(full.end(), args.begin(), args.end());
+    auto result = runProcess("git", full, input);
+    if (!result)
+        return std::unexpected(result.error());
+    if (result->exitCode != 0)
+        return std::unexpected("git failed in " + root + ": " + std::string(trim(result->err)));
+    return result->out;
+}
+} // namespace
+
+std::string styleForRoot(std::string_view root)
+{
+    std::string path = std::string(root) + "/.clang-format";
+#ifdef _WIN32
+    DWORD attributes = GetFileAttributesW(utf8ToUtf16(path).c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY))
+        return std::string(formatStyle);
+#else
+    struct stat info{};
+    if (stat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode))
+        return std::string(formatStyle);
+#endif
+    return "file:" + path;
+}
+
+std::expected<std::string, std::string> styleForDirectory(std::string_view directory)
+{
+    auto result = runTopLevel(directory);
+    if (!result)
+        return std::unexpected(result.error());
+    if (result->exitCode != 0)
+        return std::string(formatStyle); // not inside a repository
+    return styleForRoot(trim(result->out));
+}
+
+std::expected<std::vector<FormatTarget>, std::string> listTrackedFiles(std::string_view directory)
+{
+    auto root = repoRoot(directory);
+    if (!root)
+        return std::unexpected(root.error());
+
+    auto listing = runGitInRoot(*root, {"ls-files", "-z"});
+    if (!listing)
+        return std::unexpected(listing.error());
+
+    std::string style = styleForRoot(*root);
+    std::vector<FormatTarget> targets;
+    for (std::string_view entry : splitNulSeparated(*listing))
+        if (hasFormatExtension(entry))
+            targets.push_back(FormatTarget{*root + "/" + std::string(entry), std::string(), style});
+    return targets;
+}
+
+std::expected<std::vector<FormatTarget>, std::string> listChangedFiles(std::string_view directory)
+{
+    auto root = repoRoot(directory);
+    if (!root)
+        return std::unexpected(root.error());
+    std::string style = styleForRoot(*root);
+
+    // `git diff --name-status -z -M HEAD` does not report a conflicted path as "U": it differs from
+    // HEAD like any other modification (verified with git 2.29.2). Unmerged is a property of the
+    // index, so `--diff-filter=U` against the index (no HEAD argument) finds those paths instead.
+    auto unmergedListing = runGitInRoot(*root, {"diff", "--name-only", "--diff-filter=U", "-z"});
+    if (!unmergedListing)
+        return std::unexpected(unmergedListing.error());
+    std::vector<std::string_view> unmergedTokens = splitNulSeparated(*unmergedListing);
+    std::vector<std::string> unmerged(unmergedTokens.begin(), unmergedTokens.end());
+
+    auto diffListing = runGitInRoot(*root, {"diff", "--name-status", "-z", "-M", "HEAD"});
+    if (!diffListing)
+        return std::unexpected(diffListing.error());
+
+    // One entry per changed file: path is the target's final path; headPath is what to ask
+    // `cat-file` for, or nullopt for an added file, which has no HEAD version.
+    struct Pending
+    {
+        std::string path;
+        std::optional<std::string> headPath;
+    };
+    std::vector<Pending> pending;
+
+    std::vector<std::string_view> tokens = splitNulSeparated(*diffListing);
+    for (std::size_t i = 0; i < tokens.size();)
+    {
+        std::string_view status = tokens[i++];
+        bool isRename = status.starts_with('R');
+        if (status.empty() || i + (isRename ? 2 : 1) > tokens.size())
+            return std::unexpected("git diff --name-status gave an entry without its paths in " + *root);
+        std::string_view oldPath;
+        std::string_view newPath;
+        if (isRename)
+        {
+            oldPath = tokens[i++];
+            newPath = tokens[i++];
+        }
+        else
+        {
+            newPath = tokens[i++];
+        }
+
+        if (!hasFormatExtension(newPath))
+            continue;
+        std::string path(newPath);
+        if (std::find(unmerged.begin(), unmerged.end(), path) != unmerged.end())
+            return std::unexpected(path + ": unresolved merge conflict; resolve it first");
+
+        if (status[0] == 'D')
+            continue;
+        if (status[0] == 'A')
+            pending.push_back(Pending{std::move(path), std::nullopt});
+        else if (isRename)
+            pending.push_back(Pending{std::move(path), std::string(oldPath)});
+        else
+        {
+            std::optional<std::string> headPath = path; // path's own HEAD version, same path
+            pending.push_back(Pending{std::move(path), std::move(headPath)});
+        }
+    }
+
+    auto untrackedListing = runGitInRoot(*root, {"ls-files", "-z", "--others", "--exclude-standard"});
+    if (!untrackedListing)
+        return std::unexpected(untrackedListing.error());
+    std::vector<std::string> untracked;
+    for (std::string_view entry : splitNulSeparated(*untrackedListing))
+        if (hasFormatExtension(entry))
+            untracked.push_back(std::string(entry));
+
+    // One `cat-file --batch` process reads every HEAD version needed (design "Files and HEAD
+    // versions"): its request order fixes the response order, so responses pair back to requests
+    // positionally without needing to parse the oid it also reports.
+    std::vector<std::string> requests;
+    for (const Pending& item : pending)
+        if (item.headPath)
+        {
+            if (item.headPath->find('\n') != std::string::npos)
+                return std::unexpected(*item.headPath + ": path contains a newline; cat-file --batch cannot look it up");
+            requests.push_back(*item.headPath);
+        }
+
+    std::vector<std::string> heads(requests.size());
+    if (!requests.empty())
+    {
+        std::string batchInput;
+        for (const std::string& path : requests)
+            batchInput += "HEAD:" + path + "\n";
+        auto batch = runGitInRoot(*root, { "cat-file", "--batch" }, batchInput);
+        if (!batch)
+            return std::unexpected(batch.error());
+
+        std::string_view out = *batch;
+        std::size_t pos = 0;
+        for (std::size_t r = 0; r < requests.size(); ++r)
+        {
+            std::size_t lineEnd = out.find('\n', pos);
+            if (lineEnd == std::string_view::npos)
+                return std::unexpected(requests[r] + ": cat-file --batch gave no header for HEAD:" + requests[r]);
+            std::string_view header = out.substr(pos, lineEnd - pos);
+            pos = lineEnd + 1;
+            if (header.ends_with(" missing"))
+                return std::unexpected(requests[r] + ": HEAD:" + requests[r] + " is missing");
+
+            std::size_t firstSpace = header.find(' ');
+            std::size_t secondSpace = firstSpace == std::string_view::npos ? std::string_view::npos : header.find(' ', firstSpace + 1);
+            if (firstSpace == std::string_view::npos || secondSpace == std::string_view::npos)
+                return std::unexpected(requests[r] + ": cat-file --batch gave an unrecognised header");
+            std::string_view type = header.substr(firstSpace + 1, secondSpace - firstSpace - 1);
+            if (type != "blob")
+                return std::unexpected(requests[r] + ": HEAD version is a " + std::string(type) + ", not a blob");
+
+            std::size_t size = 0;
+            for (char c : header.substr(secondSpace + 1))
+            {
+                if (c < '0' || c > '9')
+                    return std::unexpected(requests[r] + ": cat-file --batch gave a malformed size");
+                size = size * 10 + static_cast<std::size_t>(c - '0');
+            }
+            if (pos + size >= out.size() || out[pos + size] != '\n')
+                return std::unexpected(requests[r] + ": cat-file --batch gave fewer bytes than its header promised");
+            heads[r] = std::string(out.substr(pos, size));
+            pos += size + 1;
+        }
+    }
+
+    std::vector<FormatTarget> targets;
+    targets.reserve(pending.size() + untracked.size());
+    std::size_t nextHead = 0;
+    for (Pending& item : pending)
+    {
+        std::string base = item.headPath ? heads[nextHead++] : std::string();
+        targets.push_back(FormatTarget{*root + "/" + std::move(item.path), std::move(base), style});
+    }
+    for (std::string& path : untracked)
+        targets.push_back(FormatTarget{*root + "/" + std::move(path), std::string(), style});
+    return targets;
+}
+
+namespace
+{
+#ifdef _WIN32
+// Writes all of bytes to handle in <=1 MiB chunks. Returns true on success, false (with
+// GetLastError set by the failing WriteFile) otherwise.
+bool writeAll(HANDLE handle, std::string_view bytes)
+{
+    const char* data = bytes.data();
+    std::size_t remaining = bytes.size();
+    while (remaining > 0)
+    {
+        DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(remaining, 1u << 20));
+        DWORD written = 0;
+        if (!WriteFile(handle, data, chunk, &written, nullptr))
+            return false;
+        data += written;
+        remaining -= written;
+    }
+    return true;
+}
+#else
+// Writes all of bytes to fd. Returns true on success, false (with errno set by the failing write)
+// otherwise.
+bool writeAll(int fd, std::string_view bytes)
+{
+    const char* data = bytes.data();
+    std::size_t remaining = bytes.size();
+    while (remaining > 0)
+    {
+        ssize_t written = write(fd, data, remaining);
+        if (written < 0)
+        {
+            if (errno == EINTR)
+                continue;
+            return false;
+        }
+        data += written;
+        remaining -= static_cast<std::size_t>(written);
+    }
+    return true;
+}
+#endif
+} // namespace
+
+std::expected<std::string, std::string> readFile(std::string_view path)
+{
+#ifdef _WIN32
+    std::wstring widePath = utf8ToUtf16(path);
+    HANDLE handle = CreateFileW(widePath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE)
+        return std::unexpected("cannot read " + std::string(path) + ": Windows error " + std::to_string(GetLastError()));
+
+    LARGE_INTEGER size{};
+    bool ok = GetFileSizeEx(handle, &size) != 0;
+    std::string contents;
+    if (ok)
+    {
+        contents.resize(static_cast<std::size_t>(size.QuadPart));
+        std::size_t totalRead = 0;
+        while (ok && totalRead < contents.size())
+        {
+            DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(contents.size() - totalRead, 1u << 20));
+            DWORD bytesRead = 0;
+            ok = ReadFile(handle, contents.data() + totalRead, chunk, &bytesRead, nullptr) != 0 && bytesRead > 0;
+            totalRead += bytesRead;
+        }
+    }
+    DWORD error = ok ? 0 : GetLastError();
+    CloseHandle(handle);
+    if (!ok)
+        return std::unexpected("cannot read " + std::string(path) + ": Windows error " + std::to_string(error));
+    return contents;
+#else
+    std::string pathOwned(path);
+    int fd = open(pathOwned.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return std::unexpected("cannot read " + pathOwned + ": " + std::strerror(errno));
+
+    struct stat info{};
+    bool ok = fstat(fd, &info) == 0;
+    std::string contents;
+    std::size_t totalRead = 0;
+    if (ok)
+    {
+        contents.resize(static_cast<std::size_t>(info.st_size));
+        while (ok && totalRead < contents.size())
+        {
+            ssize_t n = read(fd, contents.data() + totalRead, contents.size() - totalRead);
+            if (n < 0)
+            {
+                if (errno == EINTR)
+                    continue;
+                ok = false;
+                break;
+            }
+            if (n == 0) // the file shrank since fstat; the shorter contents are still what is there now
+                break;
+            totalRead += static_cast<std::size_t>(n);
+        }
+    }
+    int error = ok ? 0 : errno;
+    close(fd);
+    if (!ok)
+        return std::unexpected("cannot read " + pathOwned + ": " + std::strerror(error));
+    contents.resize(totalRead);
+    return contents;
+#endif
+}
+
+MappedFile::MappedFile(MappedFile&& other) noexcept : data_(other.data_), size_(other.size_)
+{
+    other.data_ = nullptr;
+    other.size_ = 0;
+}
+
+MappedFile& MappedFile::operator=(MappedFile&& other) noexcept
+{
+    if (this != &other)
+    {
+        unmap();
+        data_ = other.data_;
+        size_ = other.size_;
+        other.data_ = nullptr;
+        other.size_ = 0;
+    }
+    return *this;
+}
+
+MappedFile::~MappedFile()
+{
+    unmap();
+}
+
+void MappedFile::unmap() noexcept
+{
+    if (data_ == nullptr)
+        return;
+#ifdef _WIN32
+    UnmapViewOfFile(data_);
+#else
+    munmap(data_, size_);
+#endif
+    data_ = nullptr;
+}
+
+std::expected<MappedFile, std::string> mapFile(std::string_view path)
+{
+#ifdef _WIN32
+    std::wstring widePath = utf8ToUtf16(path);
+    HANDLE file = CreateFileW(widePath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        return std::unexpected("cannot read " + std::string(path) + ": Windows error " + std::to_string(GetLastError()));
+
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(file, &size))
+    {
+        DWORD error = GetLastError();
+        CloseHandle(file);
+        return std::unexpected("cannot read " + std::string(path) + ": Windows error " + std::to_string(error));
+    }
+    MappedFile mapped;
+    if (size.QuadPart == 0) // Windows refuses a zero-length mapping
+    {
+        CloseHandle(file);
+        return mapped;
+    }
+    HANDLE mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (mapping == nullptr)
+    {
+        DWORD error = GetLastError();
+        CloseHandle(file);
+        return std::unexpected("cannot read " + std::string(path) + ": Windows error " + std::to_string(error));
+    }
+    void* view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+    DWORD error = view == nullptr ? GetLastError() : 0;
+    CloseHandle(mapping); // the view keeps the mapping alive
+    CloseHandle(file);
+    if (view == nullptr)
+        return std::unexpected("cannot read " + std::string(path) + ": Windows error " + std::to_string(error));
+    mapped.data_ = view;
+    mapped.size_ = static_cast<std::size_t>(size.QuadPart);
+    return mapped;
+#else
+    std::string pathOwned(path);
+    int fd = open(pathOwned.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return std::unexpected("cannot read " + pathOwned + ": " + std::strerror(errno));
+
+    struct stat info{};
+    if (fstat(fd, &info) != 0)
+    {
+        int error = errno;
+        close(fd);
+        return std::unexpected("cannot read " + pathOwned + ": " + std::strerror(error));
+    }
+    MappedFile mapped;
+    if (info.st_size == 0) // nothing to map; bytes() is already an empty view
+    {
+        close(fd);
+        return mapped;
+    }
+    void* view = mmap(nullptr, static_cast<std::size_t>(info.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
+    int error = view == MAP_FAILED ? errno : 0;
+    close(fd);
+    if (view == MAP_FAILED)
+        return std::unexpected("cannot read " + pathOwned + ": " + std::strerror(error));
+    mapped.data_ = view;
+    mapped.size_ = static_cast<std::size_t>(info.st_size);
+    return mapped;
+#endif
+}
+
+std::expected<void, std::string> replaceFileContents(std::string_view path, std::string_view bytes)
+{
+    // A name that cannot collide with another writer: the target name, this process's id and a
+    // per-process counter that never repeats, so no coordination with other forge runs is needed.
+    static std::atomic<unsigned> counter{0};
+#ifdef _WIN32
+    std::string tempPath = std::string(path) + ".forge-" + std::to_string(GetCurrentProcessId()) + "-" +
+                           std::to_string(counter.fetch_add(1)) + ".tmp";
+    std::wstring wideTemp = utf8ToUtf16(tempPath);
+
+    HANDLE handle = CreateFileW(wideTemp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE)
+        return std::unexpected("cannot write " + std::string(path) + ": Windows error " + std::to_string(GetLastError()));
+
+    bool ok = writeAll(handle, bytes);
+    if (ok)
+        ok = FlushFileBuffers(handle) != 0;
+    DWORD error = ok ? 0 : GetLastError();
+    CloseHandle(handle);
+
+    if (ok)
+    {
+        std::wstring wideTarget = utf8ToUtf16(path);
+        ok = ReplaceFileW(wideTarget.c_str(), wideTemp.c_str(), nullptr, REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr) != 0;
+        if (!ok)
+            error = GetLastError();
+    }
+    if (!ok)
+    {
+        DeleteFileW(wideTemp.c_str());
+        return std::unexpected("cannot write " + std::string(path) + ": Windows error " + std::to_string(error));
+    }
+    return {};
+#else
+    std::string pathOwned(path);
+    struct stat original{};
+    if (stat(pathOwned.c_str(), &original) != 0)
+        return std::unexpected("cannot write " + pathOwned + ": " + std::strerror(errno));
+
+    std::string tempPath = pathOwned + ".forge-" + std::to_string(getpid()) + "-" +
+                           std::to_string(counter.fetch_add(1)) + ".tmp";
+    int fd = open(tempPath.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return std::unexpected("cannot write " + pathOwned + ": " + std::strerror(errno));
+
+    // fchmod to the original file's mode: rename (unlike ReplaceFileW) keeps the replacement file's
+    // own mode, not the target's, so without this a file's permissions would drift to 0600 on every
+    // format.
+    bool ok = writeAll(fd, bytes);
+    if (ok)
+        ok = fchmod(fd, original.st_mode & 07777) == 0;
+    if (ok)
+        ok = fsync(fd) == 0;
+    int error = ok ? 0 : errno;
+    close(fd);
+
+    if (ok)
+    {
+        ok = rename(tempPath.c_str(), pathOwned.c_str()) == 0;
+        if (!ok)
+            error = errno;
+    }
+    if (!ok)
+    {
+        unlink(tempPath.c_str());
+        return std::unexpected("cannot write " + pathOwned + ": " + std::strerror(error));
+    }
+    return {};
+#endif
+}
+
+#ifndef FORGE_TESTS
+namespace
+{
+// Writes text to the C stream passed as context.
+void writeStream(void* context, std::string_view text)
+{
+    std::fwrite(text.data(), 1, text.size(), static_cast<FILE*>(context));
+}
+} // namespace
+
+#ifdef _WIN32
+// wmain rather than main: Windows passes arguments as UTF-16, and narrow argv loses non-ANSI paths.
+int wmain(int argc, wchar_t** argv)
+{
+    // Binary mode: stdout carries file paths for other tools, so "\n" must not become "\r\n".
+    _setmode(_fileno(stdout), _O_BINARY);
+    _setmode(_fileno(stderr), _O_BINARY);
+    if (argc >= 2 && (std::wstring_view(argv[1]) == L"claims" || std::wstring_view(argv[1]) == L"json" || std::wstring_view(argv[1]) == L"plan" || std::wstring_view(argv[1]) == L"deps" || std::wstring_view(argv[1]) == L"impact" || std::wstring_view(argv[1]) == L"sort" || std::wstring_view(argv[1]) == L"grep"))
+        _setmode(_fileno(stdin), _O_BINARY);
+    SetConsoleOutputCP(CP_UTF8);
+    if (argc >= 2 && std::wstring_view(argv[1]) == L"memory")
+        return runMemory(argc - 1, argv + 1);
+    std::vector<std::string> owned;
+    for (int i = 1; i < argc; ++i)
+        owned.push_back(utf16ToUtf8(argv[i]));
+    std::vector<std::string_view> args(owned.begin(), owned.end());
+    return run(args, Sink{stdout, writeStream, terminalHelpColor(stdout)},
+               Sink{stderr, writeStream, terminalHelpColor(stderr)});
+}
+#else
+// Linux argv is already UTF-8 bytes, so no conversion is needed here as wmain's is on Windows.
+int main(int argc, char** argv)
+{
+    // runProcess writes a child's stdin; a child that exits before reading all of it would
+    // otherwise kill forge with SIGPIPE instead of letting that write fail with errno set, for
+    // writeAllThenClose to handle.
+    std::signal(SIGPIPE, SIG_IGN);
+    std::vector<std::string_view> args(argv + 1, argv + argc);
+    return run(args, Sink{stdout, writeStream, terminalHelpColor(stdout)},
+               Sink{stderr, writeStream, terminalHelpColor(stderr)});
+}
+#endif
+#endif

@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv run --no-project python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/similarStop.py\"",
+            "timeout": 300
+          }
+        ]
+      }
+    ]
+  }
+}

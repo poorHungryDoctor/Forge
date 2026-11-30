@@ -1,0 +1,8 @@
+{
+  "name": "forge",
+  "description": "Self-hosted marketplace for the Forge harness plugin.",
+  "owner": { "name": "Forge Maintainers" },
+  "plugins": [
+    { "name": "forge", "source": "./harness", "description": "The Forge harness plugin (harness/)." }
+  ]
+}

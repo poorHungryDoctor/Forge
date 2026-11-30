@@ -1,0 +1,6 @@
+*.sh text eol=lf
+*.dll binary
+*.so binary
+toolkit/fixtures/*/executable binary
+toolkit/fixtures/*/noPieExecutable binary
+toolkit/fixtures/*.json text eol=lf

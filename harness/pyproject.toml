@@ -1,0 +1,12 @@
+[project]
+name = "harness"
+version = "0.1.0"
+description = "Tests for Forge's native CLI help and the similarity Stop hook."
+requires-python = ">=3.12"
+dependencies = []
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+addopts = "--import-mode=importlib"

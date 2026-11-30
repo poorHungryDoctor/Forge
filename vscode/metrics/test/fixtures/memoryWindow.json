@@ -1,0 +1,32 @@
+{
+    "mode": "window",
+    "targetPath": "C:\\sample\\app.exe",
+    "childPid": 42,
+    "captureComplete": true,
+    "accountingComplete": true,
+    "monitoringComplete": true,
+    "eventsLost": 0,
+    "logBuffersLost": 0,
+    "gaps": { "unmatchedFree": 0, "missingAllocationStack": 0 },
+    "localSymbols": { "matchingPdb": true, "unresolvedExeFrames": 0, "unmappedFrames": 0 },
+    "cumulativeAllocatedBytes": 150,
+    "windowEndObservedLiveBytes": 30,
+    "peakObservedLiveBytes": 99,
+    "counts": { "alloc": 2, "realloc": 1 },
+    "window": { "traceReadyQpc": 1100, "resumeQpc": 1102, "stopRequestedQpc": 1198, "stopReturnedQpc": 1200, "requestedDurationMs": 100, "lastObservedQpc": 1199, "endReason": "duration" },
+    "monitor": {
+        "monitoringComplete": true,
+        "qpcFrequency": 1000,
+        "originQpc": 1000,
+        "sampledPeaksAreLowerBounds": true,
+        "timeline": [
+            { "phase": "preResume", "queryStartQpc": 1000, "queryEndQpc": 1001, "elapsedMs": 0, "queryMs": 1, "privateCommitBytes": 60, "workingSetBytes": 40 },
+            { "phase": "window", "queryStartQpc": 1150, "queryEndQpc": 1152, "elapsedMs": 150, "queryMs": 2, "privateCommitBytes": 160, "workingSetBytes": 80 },
+            { "phase": "postWindow", "queryStartQpc": 1300, "queryEndQpc": 1301, "elapsedMs": 300, "queryMs": 1, "privateCommitBytes": 100, "workingSetBytes": 70 }
+        ]
+    },
+    "allocationStackGroups": [
+        { "allocationCount": 2, "trafficBytes": 100, "windowEndObservedLiveBytes": 10, "peakObservedLiveBytes": 999, "frames": [ { "pc": "0x11", "module": "app.exe", "moduleOffset": "0x11", "symbol": "allocateA" }, { "pc": "0x01", "module": "app.exe", "moduleOffset": "0x01", "symbol": "main" } ] },
+        { "allocationCount": 1, "trafficBytes": 50, "windowEndObservedLiveBytes": 20, "peakObservedLiveBytes": 888, "frames": [ { "pc": "0x22", "module": "app.exe", "moduleOffset": "0x22", "symbol": "" }, { "pc": "0x01", "module": "app.exe", "moduleOffset": "0x01", "symbol": "main" } ] }
+    ]
+}

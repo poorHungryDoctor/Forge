@@ -1,0 +1,6 @@
+FIXTURE_1.0 {
+    global: namedExport; dataExport; weakExport;
+};
+FIXTURE_2.0 {
+    global: protectedExport;
+} FIXTURE_1.0;

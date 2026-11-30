@@ -1,0 +1,1 @@
+{"files":[{"path":"peMsvc/forwarded.dll","format":"pe","machine":"x86-64","kind":"library","name":"forwarded.dll","needed":[],"runpath":[],"rpath":[],"exports":[{"name":"forwardedAlloc","kind":null,"forwarder":"kernel32.HeapAlloc","version":null},{"name":"localFunction","kind":"function","forwarder":null,"version":null}],"imports":[],"requiredVersions":[]}]}

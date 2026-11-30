@@ -1,0 +1,97 @@
+---
+name: forge-tools
+description: >-
+  Use Forge CLI tools for C/C++ formatting and comment spelling, PE/ELF binary
+  dependencies, Windows hardware topology, fast Windows process listing and
+  management (`forge ps`), indexed fuzzy filename search, sampled CPU profiling,
+  process memory profiling, and AI workflow/session cost retrospectives
+  (`forge retro`). Also use for building Forge from source, Forge Process
+  Metrics, and Forge Branch Review in VS Code.
+---
+
+# Use Forge tools
+
+Forge is a local deterministic CLI; it never calls an AI. Invoke `forge help`
+first, and `forge hardware --help`, `forge ps --help`, `forge json --help`, `forge plan --help`, `forge deps --help`, `forge impact --help`, `forge du --help`, `forge sort --help`, `forge grep --help`, `forge similar --help`, `forge seek --help`, `forge cpu --help`,
+`forge memory --help`, or `forge retro --help` before those commands.
+Help is plain text when captured; stdout data must not be mixed with stderr.
+Do not invent flags, capabilities, measurements, or a successful check.
+Use `forge --version` to identify the executable on PATH; it reports the Git
+description of the checkout it was built from. Forge is built from source
+(`toolkit/README.md`, "Build"); there are no packaged releases.
+
+## Select the tool
+
+| Need | Command | Output and exit status |
+| --- | --- | --- |
+| Format changed C/C++ | `forge format` | Writes changed files; stdout names changed paths. 0 success, 1 error. |
+| Format named files / all tracked files | `forge format <path>...` / `forge format --all` | Mutates selected files. Do not use `--all` for a scoped edit. |
+| Check changed comment spelling | `forge spell` | Read-only; stdout `path:line:column: word`. 0 known, 1 unknown word or error. |
+| Check named files / all tracked files | `forge spell <path>...` / `forge spell --all` | Same selection rules as format. |
+| Find existing helpers before writing new code | `forge similar --find "<intent>" [--limit N] [--lang cpp\|js\|py]` | Polyglot BM25 helper/intent search across C/C++ sources & headers, JS/TS, and Python (no compile needed); compact JSON. 0 ok, 2 bad args. |
+| Find repeated / similar C/C++ code in IR | `forge similar --changed\|--all\|<file:a-b>\|--like <file:a-b>` | Compiles `compile_commands.json` units to canonical IR (cached in `build/similar/*.tok`), discounts corpus idioms via IR-BPE; `--like` scores edited/reordered functions by weighted IR shingles. 0 ok, 2 error/compile failure. |
+| Review repeats introduced on a committed branch | `forge similar --base <rev>` | Clean tracked checkout; checks `<rev>...HEAD` added/modified lines against existing code. Read `groups[].here` and `groups[].occurrences`; exit 2 means the scan was incomplete. No fetch. |
+| Decide whether two matches can share a helper | `forge similar --explain <left:a-b> <right:a-b>` | Aligns source and canonical IR, identifies potential literal/type/callee parameters, and estimates duplicate lines/bits before helper overhead. Review correctness; the result is advisory. |
+| Read binary dependencies/exports/imports | `forge inspect <path>...` | PE32+/ELF64 or recursive directories; JSON. 0 success, 2 any error. |
+| Inspect Windows hardware | `forge hardware [section...\|--all]` | Windows only, compact JSON (~90 ms fast default; ~25 ms single section like `storage`/`pci`; pass `thermals` or `--all` for ACPI thermal zones). Covers CPU/clocks/NUMA, SMBIOS/BIOS/DIMMs, DXGI/CUDA, displays/EDID/HDR, disks/NVMe SMART/volumes, network/Wi-Fi, PCIe/USB/PnP problems, power/battery health. 0 ok, 1 error, 2 bad args. |
+| List, filter, inspect, or manage processes | `forge ps [--name X\|--port P\|--tree\|--sample 200\|--top 10]` | Windows only; compact JSON (~52 ms vs ~500 ms for `tasklist`/PowerShell). Also `wait`, guarded `kill`/`suspend`/`resume`/`priority` (`--dry-run`, `--create-time`, `--yes`), and interactive `top`. 0 ok, 1 error, 2 bad args/confirmation required. |
+| Query, shape, format, diff, check, or edit JSON | `forge json shape\|get\|pretty\|compact\|check\|diff\|set\|del` | Cross-platform (~24–37 ms vs 438–592 ms for PowerShell `ConvertFrom-Json`/`ConvertTo-Json`); pipes stdin or reads files, preserves exact 64-bit numbers, `--in-place` atomic writes, explicit truncation metadata on `--limit`. 0 ok/equal, 1 error/mismatch, 2 bad args/missing path. |
+| Validate DAGs, critical paths, diffs, cuts, schedules, or mode/crash costs | `forge plan check\|waves\|critical\|diff\|cut\|schedule\|optimize` | Cross-platform; compact JSON (`--text`, `--mermaid` alternatives), strict 64-bit integers. Covers Tarjan SCC cycles & `--reduce`, canonical `--done` waves, CPM + dominator choke points + `--slip`, `diff` (structural/CPM/scheduled churn), exact Dinic min s–t vertex/edge cuts, event-based RCPSP (`-j N`, `--pin <id>:<start>`, locks/capacities, `cpm`/`sgs-best`/`exact-bnb`), and precedence-only mode & unit-step crashing optimization (`mcf-crash`/`sp-dp`/`dtctp-bnb`, `--pareto`, `--emit-plan`). 0 ok/feasible, 1 invalid/infeasible/unseparable/unknown/overflow, 2 bad args/schema. |
+| Analyze source dependency graphs, cycles, and file locks | `forge deps [--root DIR] [--of PATH] [--cycles\|--fail-on-cycle] [--locks] [--emit-plan]` | Cross-platform; parses C/C++ (`compile_commands.json` + `-I`), JS/TS (`tsconfig.json`), and Python imports respecting `.gitignore`. Emits compact JSON (`--text`, `--mermaid`, or `--emit-plan` piping directly into `forge plan`). 0 ok, 1 error/cycle, 2 bad args. |
+| Compute change blast radius and affected tests/targets | `forge impact [--diff\|--base REV\|--stdin\|PATH...] [--emit-plan]` | Cross-platform; computes direct/transitive reverse dependents with shortest `via` chains, `affectedTests`, `affectedTargets`, `outsideGraph`, `lockGroups`, and `--emit-plan` for `forge plan`. Defaults to working-tree git diff + untracked. 0 ok, 1 error, 2 bad args/TTY stdin. |
+| Find indexed filenames | `forge seek "query" --limit 20` | Windows only; paths on stdout, age/status on stderr. 0 matches, 1 none, 2 error. |
+| Find what uses disk space | `forge du [path...] [--depth N] [--top N] [--largest-files N] [--by-ext] [--ext a,b] [--older-than 30d]` | Windows only; compact JSON (`--text`, `--pretty` alternatives): logical and allocated bytes per directory, hardlinks counted once, junctions/symlinks reported not followed. Check `complete` (false when a directory was denied or failed) and `truncated`. 0 ok, 1 path unreadable, 2 bad args. |
+| Sort, de-duplicate, or count lines | `forge sort [-n\|-h\|-V] [-i] [-r] [-u] [-k F,Gn] [--top N] [--freq] [--json] [file...]` | Cross-platform, bytewise UTF-8 order; reads files or stdin (a terminal with no file is exit 2). `-u` keeps the first line per key, `--freq` counts identical lines, `--top N` reports `truncated`/`total`. Unsupported GNU options are rejected, never approximated. Not faster than Git Bash `sort` on large files (single-threaded). 0 ok, 1 unreadable, 2 bad args. |
+| Search text in files (regex or `-F`) | `forge grep [-F] [-i] [-w] [-v] [-l\|-c] [-C N] [--glob PAT] [--type NAME] [--json] PATTERN [path...]` | Cross-platform, parallel, honours `.gitignore` (`--no-ignore` off), skips and counts binary files, reads stdin when piped (a terminal with no path is exit 2). Prints `path:line:text`, at most `--limit` (default 1000) matches; read `total`/`truncated`. Linear-time regex; backreferences/lookaround are rejected, never approximated. 4-7x faster than `findstr /s` and Git Bash `grep -rn` on 18,597 files (warm cache); about equal to `git grep` in a git repo. 0 match, 1 none, 2 bad args/pattern. |
+| Sample CPU hotspots | `forge cpu --window NEW.etl --duration-ms 1000 -- C:\Work\app.exe` | Windows only; elevated WPR/xperf sampled CPU profile JSON. 0 success, 1 error. |
+| AI workflow & cost retrospective | `forge retro [--since YYYY-MM-DD] [--stdout]` | Correlates git commits with Claude Code, Copilot CLI / Agent Host, and VS Code Chat sessions (tokens, credits, skill prompt/span cost, subagents). 0 success, 2 error. |
+| Live AI workflow watcher | `forge retro --watch` | Keeps `~/.forge/retros/live.json` continuously updated as session transcripts change. |
+
+Format/spell support `.c .h .cc .cpp .hpp .cu`. With no paths, staged and unstaged
+changes relative to HEAD plus whole untracked C/C++ files are selected. `--all`
+means tracked files. Format uses pinned clang-format 23.1.1 and the repository
+style, then reflows comments; inspect the diff afterward. Do not combine `--all`
+with paths. Read stderr: an empty stdout is not proof that files were checked.
+
+Seek matches filename/path subsequences, not file contents or typo corrections.
+It needs no administrator and no watcher. A query brings the index up to date
+from the NTFS journal first; with no usable index it builds one by listing
+every directory, which takes minutes on a large drive, and says so on stderr.
+Tell the user before a first query on a machine. `--as-indexed` searches
+without updating or building. It needs fixed local NTFS and an existing USN
+journal, and never creates one. Report what stderr says about the snapshot.
+An old packaged v0.5.8 or earlier differs: there `--index` and `--watch` need an
+administrator terminal and queries never refresh; check `forge --version`.
+
+## Profile only an explicitly owned Windows process
+
+Confirm the executable, literal arguments, cwd, and new output names first.
+Use absolute local paths and no shell interpolation. Start with:
+
+```text
+forge memory --monitor NEW.json --interval-ms 50 --timeout-ms 60000 -- C:\Work\app.exe
+forge memory --window NEW.etl --duration-ms 100 -- C:\Work\app.exe
+```
+
+Monitor samples private commit/working set; it does not attach a debugger or
+attribute allocations. It creates its JSON exclusively and also writes it to
+stdout: never redirect stdout to the same JSON path. Window is intrusive startup
+heap ETW with stacks, a debugger through exit, and a matching adjacent target
+PDB. Save window stdout to a separate new JSON sidecar, not to the ETL path.
+Neither tool proves leaks, CPU function time, or whole-run allocation coverage.
+Check exit status, completeness flags, event loss, errors, and symbol quality.
+Cancellation controls only the launched PID, not descendants. Do not silently
+retry by elevating or weakening capture validation.
+
+## VS Code and maintenance
+
+Forge Metrics offers live CPU/RAM graphs, explicit monitor/window capture, and
+saved JSON profile viewing. An empty `forgeMetrics.forgePath` means
+`%LOCALAPPDATA%\Forge\bin\forge.exe`; otherwise set it to the absolute path of
+the built `forge.exe`.
+The capture target must still be explicitly configured and confirmed.
+Forge Branch Review shows committed merge-base-to-HEAD diffs, not working-tree
+edits; cached remote refs can be stale. It never fetches or checks out branches.
+
+Never edit unrelated user skills, settings, hooks, or instructions to make
+Forge work.

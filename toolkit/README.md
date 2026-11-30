@@ -1,0 +1,1116 @@
+# toolkit
+
+`forge`: one executable of deterministic developer tools, for Windows and Linux. Nothing in it calls an
+AI; the AI side of Forge is `harness/`.
+
+## Shared JSON number handling
+
+The shared parser and writer use C++ `std::from_chars` and `std::to_chars`, independent
+of the numeric locale. Parsing requires a complete document and JSON number syntax.
+Numbers must fit a finite `double`; overflow and nonzero values that underflow to zero
+are rejected. Integer literals in signed 64-bit range retain their exact integer value,
+even when the double approximation differs. The integer representation is optional:
+`intOr(fallback)` returns the fallback outside signed 64-bit range; in-range fractional
+values truncate toward zero.
+
+The writer preserves fixed-decimal report formatting, rounding to the requested number
+of places, including trailing zeros and negative zero. Negative precision means six
+decimal places, matching the previous printf behavior. Signed and unsigned integer
+output remains exact. Callers can also request shortest-round-trip double output,
+including scientific notation; existing fixed-decimal callers are unchanged.
+This does not make the parser a complete JSON conformance validator.
+
+## Install and help
+
+Forge is built from source; there are no packaged releases. See [Build](#build), then put
+`toolkit/build` on `PATH`. `forge help`, `forge --help`, and `forge -h` are equivalent. Help headings and command
+labels use color only on terminals (including Git Bash); captured/redirected help and
+all JSON/path data stay plain. `NO_COLOR=1` or `TERM=dumb` disables help color.
+
+`forge --version` prints the version embedded in the executable on PATH: Git's
+description of the checkout it was built from, such as `forge 1a2b3c4-dirty` (the
+abbreviated commit ID, and `-dirty` when tracked files differ; with a `vX.Y.Z` tag, the
+distance from it, such as `forge v1.0.0-3-g1a2b3c4`). It writes one plain-text line to
+stdout, nothing to stderr, and exits 0. Git is needed at build time, not to report a version.
+
+## forge hardware (Windows)
+
+```
+forge hardware [section...] [--all] [--help]
+forge hardware > hardware.json
+forge hardware storage
+forge hardware pci usb
+forge hardware --all
+```
+
+Fast, unelevated Windows hardware investigation printed as one compact JSON document. Bare
+`forge hardware` collects every fast section (~90 ms cold vs 2,259 ms for multi-class PowerShell
+CIM and 3,594 ms for `systeminfo`) while preserving all original top-level keys (`cpu`,
+`physicalCores`, `logicalProcessors`, `groups`, `packages`, `cores`, `numaNodes`, `caches`,
+`memory`, `dxgi`, `cuda`) and adding `system`, `displays`, `storage`, `network`, `pci`, `usb`,
+`power`, and `problems`. Pass one or more section names to emit only those sections, or `--all` to
+also include `thermals` (~315 ms via PerfLib v2 `Thermal Zone Information`).
+
+Sections:
+- `system` — SMBIOS (`GetSystemFirmwareTable('RSMB')`) system/SKU/family, BIOS, baseboard, chassis,
+  and `GetFirmwareType` (`uefi` / `bios`).
+- `cpu` — CPUID brand/vendor/family/model/stepping and usable x86 instruction sets (with OS AVX/AVX-512
+  state checks on the executing core), SMBIOS socket, per-CPU clocks and idle states
+  (`CallNtPowerInformation`), plus top-level physical/logical counts, processor groups, packages,
+  per-core affinity masks (hex strings scoped to their group), caches, and NUMA nodes.
+- `memory` — `GlobalMemoryStatusEx` total/available physical RAM plus SMBIOS Type 16 memory array
+  (slots, max capacity, ECC) and Type 17 per-DIMM specs (locator, bank, populated, size, DDR/LPDDR
+  type, form factor, rated/configured MT/s, manufacturer, part number).
+- `gpu` — DXGI 1.4 adapters (`software` flag, dedicated & shared memory, `IDXGIAdapter3` local/non-local
+  VRAM budget and usage, LUID) and optional dynamically loaded `nvcuda.dll` CUDA devices (`dxgiIndex`
+  LUID match and `TCC`/`WDDM`/`null` driver mode).
+- `displays` — active `QueryDisplayConfig` outputs: resolution, preferred mode, rational refresh rate,
+  output technology, EDID 3-letter manufacturer & product code, bits per channel, HDR support/enabled,
+  and DXGI `adapterLuid`.
+- `storage` — physical disks opened unelevated with `dwDesiredAccess = 0` (`IOCTL_STORAGE_QUERY_PROPERTY`,
+  `IOCTL_DISK_GET_DRIVE_GEOMETRY_EX`, `IOCTL_DISK_GET_DRIVE_LAYOUT_EX`): bus type, model, firmware,
+  serial, size, sector size, SSD/HDD seek penalty, TRIM, GPT/MBR partition layout, drive temperature
+  and thresholds, 512-byte NVMe SMART / Health Information Log (page `0x02`: temperature, spare %,
+  percentage used, data read/written bytes, power cycles/hours, unsafe shutdowns, media errors), and
+  volumes mapped to physical disk numbers.
+- `network` — non-loopback `GetAdaptersAddresses` interfaces (type, status, MAC, MTU, TX/RX link
+  speed, IPv4/IPv6 CIDR, gateways, DNS) plus conditionally loaded `wlanapi.dll` Wi-Fi radio info
+  (SSID, PHY `802.11a`..`802.11be`, signal %, RX/TX Kbps) when a Wi-Fi adapter is up.
+- `pci` / `usb` — present PCI/PCIe and USB devices via `cfgmgr32` + direct `HKLM\...\Enum` registry
+  reads (avoiding DriverStore INF loading), with parsed vendor/device/product IDs, class, driver
+  version, location, PCIe current/max link generation & width, and Device Manager `problemCode`.
+- `power` — AC status, active power plan (`PowerGetActiveScheme`), charge %, and smart battery health
+  (`IOCTL_BATTERY_*`: design vs full capacity mWh, health %, cycle count, chemistry, voltage, live rate).
+- `problems` — count of all present PnP devices and any device with a non-zero `problemCode`.
+- `thermals` — ACPI thermal zones via PerfLib v2 (`Thermal Zone Information`, 0.1 K resolution,
+  passive throttle limit %, throttle reasons); excluded from default unless `thermals` or `--all` is passed.
+
+Every section includes a `"status"` string so partial or unavailable APIs fail visibly rather than
+silently returning empty arrays. Windows-only; writes no files; exits 0 on success, 1 on runtime
+error or unsupported platform, and 2 on invalid arguments.
+
+## forge ps (Windows)
+
+Fast Windows process list, inspection, process manager, wait, and interactive terminal view.
+Designed for both humans and AI agents: listing, wait, and actions write one compact JSON document
+to stdout via `JsonWriter`, with errors and confirmation prompts on stderr.
+
+```
+forge ps [list options]
+forge ps wait <pid...> [--timeout <ms>] [--create-time <ticks>]
+forge ps kill <pid...> | --name <substr> | --port <port>
+              [--tree] [--graceful] [--force] [--timeout <ms>]
+              [--create-time <ticks>] [--dry-run] [--yes]
+forge ps suspend|resume <pid...> | --name <substr> | --port <port> [--tree] [--create-time <ticks>] [--dry-run] [--yes]
+forge ps priority <pid...> | --name <substr> | --port <port> <class> [--tree] [--create-time <ticks>] [--dry-run] [--yes]
+forge ps top [--interval <ms>] [--sort <field>] [--asc|--desc] [--name <substr>] [--port <port>] [--tree]
+             [--once] [--width <cols>] [--height <rows>]
+```
+
+Mechanism: one `NtQuerySystemInformation(SystemProcessInformation)` call reads every process's
+kernel counters (PID, PPID, name, thread/handle counts, session, base priority, `createTime`,
+CPU times, cycle time, working set, private working set, commit, virtual size, page faults, I/O
+counters, and per-thread suspended state) without opening handles, so even inaccessible system
+processes remain visible (`"accessDenied":true`, handle-only fields `null`). `GetExtendedTcpTable`
+and `GetExtendedUdpTable` (IPv4 + IPv6) attach listening TCP and bound UDP ports plus established
+TCP counts to every PID. Accessible processes add executable path, command line (via
+`ProcessCommandLineInformation`, requiring only `PROCESS_QUERY_LIMITED_INFORMATION`), priority
+class, and SID-cached owner/elevation/integrity. `--cwd` opts into `PROCESS_VM_READ` to read
+current working directories for native 64-bit processes (WOW64 32-bit processes stay `null`);
+`--fast` skips per-process handles completely.
+
+List filters and options: `--pid <id[,id...]>`, `--name <substr>` (name or exe), `--cmd <substr>`,
+`--port <1..65535>`, `--listening`, `--user <substr>`, `--parent <pid>`, `--descendants <pid>`,
+`--ancestors <pid>`, `--state <running|suspended>`, `--tree` (DFS forest with `treeDepth` and
+`children[]`, guarding parent links with `parent.createTime <= child.createTime`), `--sort
+<cpu|mem|commit|io|threads|handles|pid|name|start>`, `--asc`/`--desc`, `--top <N>`, and `--sample
+<10..60000>` (`cpuPercent = ((deltaKernelNs + deltaUserNs) / (deltaWallNs * logicalProcessors)) *
+100`; PID 0 idle ticks are excluded from `cpuPercent` and reported in `summary.systemCpuPercent`).
+
+Action safety: PID 0, PID 4, `forge` itself, and `forge`'s ancestors are always refused
+(`"status":"refused"`). Bulk selectors (`--name`, `--port`) matching more than one process require
+`--yes` or `--dry-run` (otherwise exit 2 with `"status":"confirmation_required"`). `--create-time
+<ticks>` verifies creation time right before acting and refuses recycled PIDs (`"pid_reused"`).
+Default `kill` posts `WM_CLOSE` to top-level windows and waits `--timeout` (default 3000 ms);
+headless processes report `"no_window"` unless `--force` is passed. `kill --tree --force` suspends
+the subtree root-to-leaves (best effort) before terminating leaves-to-root.
+
+`forge ps top` renders an ANSI VT live view (alternate screen, restored on exit/Ctrl-C) with
+`j`/`k`/arrows, `c`/`m`/`i`/`p`/`n` sort, `r` reverse, `t` tree, `/` live filter, `Enter` detail
+drawer (with on-demand CWD), `Space` pause, `+`/`-` interval, and confirmed `K`/`S`/`P` actions
+sharing the CLI safety rules. `--once` renders one frame and exits 0.
+
+Benchmark (i5-1035G4, Windows 11 26200, unelevated, 243–250 processes, 5 interleaved rounds,
+minima, 2026-11-25): `forge ps --fast` 43.0 ms, `forge ps` 52.5 ms, `forge ps --cwd` 55.3 ms,
+against Git Bash `ps -W` 59.0 ms, PowerShell `Get-Process` 479.0 ms, `tasklist /fo csv` 517.0 ms,
+PowerShell `Get-CimInstance Win32_Process` 676.2 ms, and `tasklist /v /fo csv` 20,682 ms (`wmic` is
+absent on Windows 11 26200). On Linux, `forge ps` exits 1 with a named error; its pure logic is
+compiled and tested on both platforms (`bash toolkit/build.sh --ps`).
+
+## forge json
+
+Fast cross-platform JSON query, structure summary, formatting, validation, semantic diff, and
+atomic surgical edits. Reuses Forge's shared RFC 8259 parser (`parseJsonDetailed` with line/column
+diagnostics and exact numeric lexeme preservation via `numRaw`), `JsonWriter`, `MappedFile`, and
+atomic `replaceFileContents`.
+
+```
+forge json shape   [file|-] [--depth N] [--max-keys N] [--pretty]
+forge json get     <path> [file|-] [--raw] [--pretty] [--limit N] [--count] [--first]
+forge json pretty  [file|-] [--indent N] [--sort-keys] [--in-place]
+forge json compact [file|-] [--sort-keys] [--in-place]
+forge json check   [file...]
+forge json diff    <fileA> <fileB> [--limit N] [--pretty]
+forge json set     <path> <value> [file|-] [--raw] [--pretty] [--in-place]
+forge json del     <path> [file|-] [--pretty] [--in-place]
+```
+
+Input: pass a file path, `"-"` for stdin, or omit the file when stdin is piped/redirected. Omitting
+the file on an interactive terminal fails immediately with exit 2 instead of blocking.
+
+Path grammar (shared by `get`, `set`, `del`): root `.`, field `.foo` or bracket string `.["a.b"]` /
+`["a b"]`, positive/negative array index `[0]` / `[-1]`, and `[-]` (append, final segment of `set`
+only). Read-only `get` also supports wildcards (`[]`, `.*`), slices (`[start:end]`), and object
+array filters (`[?field]` for truthy presence, or `[?field op value]` with `==`, `!=`, `<`, `<=`,
+`>`, `>=`, `~=` case-insensitive substring; `field` may be dotted, `value` may be a JSON literal or
+bare string token). Duplicate object keys use last-write semantics.
+
+- `shape` summarizes nested objects and arrays (default `--depth 4`, `--max-keys 32`, adding
+  `"omittedKeys"` when truncated and merging array element schemas into unions such as `"string|null"`).
+- `get` emits one value for concrete paths or a JSON array for multi-match paths (`--limit N` wraps
+  multi-match JSON output in `{"totalMatches":M,"truncated":bool,"matches":[...]}` so capped lists
+  never look complete; `--raw` prints strings unquoted, one per line).
+- `pretty` / `compact` preserve exact numeric lexemes (`1.5`, `1.0`, `1e20`, `18446744073709551615`),
+  support recursive `--sort-keys`, and write atomically with `--in-place` (real file paths only).
+- `check` validates one or more files (or stdin), writing `<source>:<line>:<col>: <error>` to stderr
+  and a summary JSON object to stdout; exits 0 if all valid, 1 if any invalid.
+- `diff` compares semantics ignoring formatting and object key order (including exact 64-bit integer
+  comparison), emits `{"equal":bool,"totalChanges":N,"truncated":bool,"changes":[...]}`, and exits 0
+  if equal, 1 if different, 2 on error.
+- `set` / `del` reject wildcards/slices/filters by name (exit 2) and write atomically with `--in-place`.
+
+Benchmark (i5-1035G4, Windows 11 26200, 5 interleaved rounds, minima, cold spawn, 2026-11-26) on
+live `forge hardware --all` (`hw.json`, 19,471 B) and `forge ps` (`ps.json`, 228,793 B):
+`forge json get` nested path 23.5 ms vs PowerShell `ConvertFrom-Json` 438.3 ms (**18.7×**);
+`forge json get` filter+project 24.6 ms vs PowerShell 569.3 ms (**23.1×**); `forge json pretty`
+37.2 ms vs PowerShell `ConvertTo-Json -Depth 10` 592.3 ms (**15.9×**); `forge json shape` 30.6 ms;
+`forge json check` 31.1 ms; `forge json diff` 36.3 ms. Test selector: `bash toolkit/build.sh --json`.
+
+## forge plan
+
+Cross-platform DAG validation, topological waves, critical-path method (CPM), plan diffs, exact
+Dinic min s–t cuts, resource-constrained scheduling (RCPSP with live `--pin`), discrete mode and
+exact Fulkerson min-cost flow unit-step crashing optimization, and full `--pareto` frontier
+enumeration. Emits one compact JSON object on stdout by default (pipe to `forge json pretty` if
+indentation is desired), with `--text` tables/ASCII Gantt and `--mermaid` diagram options.
+
+```
+forge plan check    [--redundant] [--reduce] [--text] [file|-]
+forge plan waves    [--done <id>...] [--reach <id>...] [--group <name>] [--text|--mermaid] [file|-]
+forge plan critical [--limit N] [--slip <id>:<+delta>...] [--blast-radius] [--reach <id>...] [--group <name>] [--text|--mermaid] [file|-]
+forge plan diff     [--schedule] [-j N] [--pin <id>:<start>...] [--text] <old-file|-> <new-file|->
+forge plan cut      [--vertex|--edge] [--weight unit|duration|cost] [--from <id>...] [--to <id>...] [--include-endpoints] [--text|--mermaid] [file|-]
+forge plan schedule [-j N] [--deadline T] [--pin <id>:<start>...] [--exact-limit N] [--max-nodes N] [--reach <id>...] [--group <name>] [--width N] [--text|--mermaid] [file|-]
+forge plan optimize (--deadline T | --budget B | --pareto [--deadline T] [--budget B] [--max-points N]) [--max-states N] [--max-nodes N] [--reach <id>...] [--emit-plan|--text] [file|-]
+```
+
+Schema & arithmetic: strict 64-bit integer durations, costs, workers, capacities, and paired
+`minDuration`/`crashCostPerUnit` crashing bounds (decimals, exponents, duplicate JSON keys, unknown
+keys outside `meta`, lock/uses conflicts, `modes` + crashing on the same task, and zero-duration
+tasks holding locks/uses are rejected with exit 2); checked 128-bit intermediates report arithmetic
+overflow with exit 1. All task-ID flags (`--done`, `--reach`, `--from`, `--to`, `--slip`, `--pin`)
+are repeatable single-value flags. `--reach` restricts to the predecessor closure; `--group` is a
+report-only filter on full-graph results.
+
+- `check`: Tarjan SCCs with shortest directed cycle witnesses (`|SCC| <= 256`), bitset transitive
+  reduction (auto `V <= 4096`, `--redundant` above), and `--reduce` to emit reduced plan JSON.
+- `waves`: canonical lexicographic Kahn order, parallel waves, and `--done` ready frontier
+  (enforcing predecessor closure).
+- `critical`: exact CPM (`es/ef/ls/lf/slack`), saturating critical-path counts, structural and
+  critical DAG dominator choke points, downstream `--blast-radius`, `--slip` sensitivity, and
+  per-group rollups.
+- `diff`: structural diff (`addedTasks`, `removedTasks`, `modifiedTasks`, `addedEdges`,
+  `removedEdges`), CPM impact diff (`makespanDelta`, `costDelta`, `newlyCritical`,
+  `noLongerCritical`, `startShifts`, `slackChanges`, `churnCount`), and optional constrained
+  `scheduleDiff` (`--schedule`, `-j N`, `--pin` on `<new>`).
+- `cut`: exact Dinic min s–t vertex/edge cuts with explicit unlimited arcs (distinct `"cut"`,
+  `"disconnected"`, and `"unseparable"` statuses) and original-graph reachability partitions.
+- `schedule`: `objectiveScope: "resource-constrained"`, event-based resource profiles (supporting
+  `10^9` durations), zero-duration milestones, live `--pin <id>:<start>` task pinning with
+  precedence/deadline/resource validation, unconstrained CPM fast path, Serial SGS (`sgs-best`,
+  supporting intentional idle and pinned-deadline priority rules), and bounded exact
+  active-schedule BnB (`exact-bnb`) with honest `optimal`/`feasible`/`infeasible`/`unknown` statuses.
+- `optimize`: `objectiveScope: "precedence-only"`, exact Fulkerson primal-dual residual min-cost
+  flow unit-step crashing (`mcf-crash`, supporting backward uncrashing arcs), exact activity-on-node
+  Series–Parallel poset DP (`sp-dp`, `--max-states`), bounded exact branch-and-bound (`dtctp-bnb`,
+  `--max-nodes`), `--pareto` time-vs-cost frontier (`--max-points` separate from search budgets),
+  and `--emit-plan` for piping concrete plans into `forge plan schedule`.
+
+Benchmark (Windows 11, 5 cold-spawn rounds, minima, 2026-11-28): 10,000-task sparse DAG `check`
+59.9 ms / `waves` 64.9 ms / `critical` 73.7 ms; 1,000-task dense DAG (10k edges + bitset reduction/
+blast-radius) `check` 28.8 ms / `critical` 31.4 ms / `cut --vertex` 31.9 ms; 5,000-task constrained
+schedule (`10^9` durations, 8 workers, locks, GPU capacity) 49.7 ms; 500-task 25-stage biclique
+SP-DP `optimize` 33.1 ms. Test selector: `bash toolkit/build.sh --plan`.
+
+## forge deps / forge impact
+
+Cross-platform polyglot source-level dependency graph (`forge deps`) and change blast-radius
+analyzer (`forge impact`). Distinct from `forge inspect` (which reads compiled PE/ELF binaries),
+`deps` and `impact` scan C/C++ `#include` trees (reading `compile_commands.json` include flags and
+`-I` paths), JS/TS imports (`import`, `export ... from`, `require`, dynamic `import()`, reading
+`tsconfig.json`/`jsconfig.json` `baseUrl` and `paths`), and Python imports (`import`, `from ...
+import`, relative package imports, `src/` and `--python-path`). Emits compact JSON on stdout by
+default, with `--text`, `--mermaid`, and strict `forge plan`-compatible `--emit-plan`.
+
+```
+forge deps   [--root DIR] [--lang cpp|js|ts|python]... [--of PATH]... [--rdeps-of PATH]... [--depth N] [-I DIR]... [--python-path DIR]... [--compile-commands FILE|--no-compile-commands] [--tsconfig FILE] [--exclude GLOB]... [--test-glob GLOB]... [--no-ignore] [--cycles] [--fail-on-cycle] [--locks] [--emit-plan] [--group-by file|dir] [--direction bottom-up|top-down] [--lock-shared] [--strict-acyclic] [--threads N] [--text|--mermaid] [root]
+forge impact [--root DIR] [--diff | --base REV | --stdin | PATH...] [--depth N] [--limit N] [--lang ...] [-I DIR]... [--python-path DIR]... [--compile-commands FILE|--no-compile-commands] [--tsconfig FILE] [--exclude GLOB]... [--test-glob GLOB]... [--target-glob GLOB]... [--no-ignore] [--emit-plan] [--group-by file|dir] [--direction bottom-up|top-down] [--lock-shared] [--strict-acyclic] [--threads N] [--text|--mermaid]
+```
+
+- Respects nested `.gitignore` files (`.git` always skipped; `--no-ignore` disables `.gitignore`)
+  and skips directory symlinks cleanly without looping. Output is thread-count invariant and sorted
+  lexicographically by canonical `/`-separated root-relative path.
+- Reports `external` imports, `unresolved` local imports (with file + line), and `dynamicImports`
+  honestly; never drops unparseable or non-graph changed files (`outsideGraph` in `impact`).
+- Iterative Tarjan SCC + exact shortest directed cycle witnesses (`|SCC| <= 256`), `--fail-on-cycle`
+  (exit 1), `sharedFiles` fan-in analysis, and file-ownership `lockGroups`.
+- `forge impact` defaults to `git status --porcelain=v1 -z -uall` (staged + unstaged + untracked)
+  when no paths, `--base`, or `--stdin` are supplied; emits `directlyAffected`,
+  `transitivelyAffected` (with `distance` and shortest `via` witness chain), `affectedTests`, and
+  `affectedTargets`.
+- `--emit-plan` collapses cyclic SCCs into single tasks (unless `--strict-acyclic`) and writes a
+  valid `forge plan` JSON document that pipes directly into `forge plan check|waves|critical|schedule`.
+- Benchmark (Windows 11, 5 cold-spawn rounds, minima, 2026-11-29, Forge repo 116 files): `forge deps`
+  58.6 ms, `forge deps --emit-plan` 60.1 ms, `forge impact toolkit/forge.h` 59.9 ms,
+  `forge impact --emit-plan toolkit/forge.h` 70.3 ms. Test selector: `bash toolkit/build.sh --deps`.
+
+## forge sort
+
+Cross-platform line sorter: sort, unique and frequency count over UTF-8 lines of files or stdin,
+bytewise (locale-independent) order, rows into memory-mapped input, no per-line allocation.
+
+```
+forge sort [-n|-h|-V] [-i] [-r] [-s] [-u] [-t SEP] [-k F[,G][nhVri]]... [--top N] [--json] [-o FILE] [file...]
+forge sort --freq [--top N] [--json] [file...]
+```
+
+`-n` exact decimal numbers (no floating point), `-h` human sizes (K..Y, 1024), `-V` version order,
+`-i` ASCII case-insensitive, `-k` fields (GNU rules for blanks and modifiers), `-u` first line of each
+key, `--freq` count identical lines, `--top N` first N results with an explicit `truncated: --top N of M`
+note (JSON: `total`, `truncated`), `-o FILE` atomic in-place write (FILE may also be an input).
+Unsupported GNU options (`-b -d -f -g -M -z`, `-k` character positions) are rejected with exit 2,
+never approximated. No file on an interactive terminal fails with exit 2 instead of blocking. Exit
+0 ok, 1 unreadable input/output, 2 bad arguments.
+
+Agrees byte for byte with Git Bash `sort` (`LC_ALL=C`) on 42 of 42 cross-checks. Benchmark
+(i5-1035G4, Windows 11, 7 interleaved rounds, minima, cold spawn, 2026-11-28; background load 6-10%):
+60,000 paths sorted 84 ms vs Git Bash `sort` 91 ms, `sort.exe` 90 ms, PowerShell 7 `Sort-Object`
+4,026 ms; `--freq --top 10` 76 ms vs PowerShell 7 `Group-Object` 2,633 ms. forge is not faster
+than Git Bash `sort` for `-n` on 30,000 lines (67 vs 63 ms) and is slower on a 600,000-line file
+(531 vs 325 ms; single-threaded). Test selector: `bash toolkit/build.sh --sort`.
+
+## forge grep
+
+Cross-platform fast recursive text search: a linear-time regex engine (no backtracking) or `-F`
+literals, `.gitignore` aware (nested files, `!`, `**`, ancestors up to the repository top), binary files
+skipped and counted, context lines, `--json`. The directory walk and the search both run on `--threads`
+workers; output is sorted by path then line and never depends on the thread count.
+
+```
+forge grep [options] PATTERN [PATH...]        command | forge grep [options] PATTERN
+```
+
+`-F` literal, `-i` ASCII/Latin-1/Greek/Cyrillic case folding, `-w`, `-v`, `-l`, `-c`, `-A/-B/-C N`,
+`--limit N` (default 1000; `total` stays exact and `truncated` says so), `-m N`, `--glob`, `--type`,
+`--no-ignore`, `-a` (search binary files). Backreferences, lookaround, named groups and inline flags are
+rejected with exit 2, never approximated. No path on an interactive terminal fails with exit 2 instead
+of blocking. Exit 0 a match, 1 none, 2 bad arguments or pattern. `.git/info/exclude` and global excludes
+are not read; symlinks and junctions are skipped and counted.
+
+Benchmark (i5-1035G4, Windows 11, warm cache, 7 interleaved rounds, minima, cold spawn, 2026-11-28;
+background load 5-15%, so noisy): `include` in 18,597 files (61,269 lines, counts verified equal) 451 ms with
+`--no-ignore` (554 ms honouring `.gitignore`) vs `findstr /s` 2,369 ms, Git Bash `grep -rnI` 3,070 ms,
+PowerShell `Select-String` 11,431 ms. forge is **not** clearly faster than `git grep` (97 vs 106 ms on a
+1,671-file repository, within noise). Test selector: `bash toolkit/build.sh --grep`.
+
+## forge du (Windows)
+
+Fast parallel disk-usage and space-hog analyzer. Directories are listed with
+`GetFileInformationByHandleEx(FileIdExtdDirectoryInfo)`, which returns size, allocation, times and
+the file ID in one call per batch, on a few threads; no per-file open. The aggregation core is
+cross-platform and runs on a synthetic `DuSource` in the tests; only the scanner is Windows-only.
+
+```
+forge du [path...] [--depth N] [--top N] [--largest-files N] [--by-ext] [--ext a,b]
+         [--older-than 30d|12h|2024-01-31] [--sort logical|allocated] [--threads N] [--text|--pretty]
+```
+
+- stdout is one compact JSON document: per-root tree (logical and allocated bytes, files,
+  directories; `--depth` default 1, `--top` default 20 children per directory with the cut part counted
+  in `omittedChildren`), `totals`, `hardlinks`, `reparsePoints`, `accessDenied`, `errors`, `complete`,
+  `truncated`. Totals stay exact when a list is cut.
+- Hardlinks are counted once (by volume and file ID; the link in the first directory by name order is
+  kept, so output does not depend on thread timing). Symlinks and junctions are reported, never followed.
+- A directory that cannot be read is named and makes `complete` false, with a summary on stderr; the
+  exit code stays 0 (the scan ran), so check `complete`. Exit 1: a path cannot be opened; 2: bad arguments.
+- Overlapping paths are rejected (a shared file would be attributed to one root only).
+
+Benchmark (4-core/8-thread laptop, Windows 11, Forge repo: 33,199 files, 8.2 GB, 5 interleaved rounds, minima,
+cold spawn, 2026-11-28): `forge du --depth 0` 130 ms vs `dir /s /a` 1316 ms (**10.1×**), PowerShell 7
+`Get-ChildItem -Recurse -Force -File | Measure-Object Length -Sum` 2501 ms (**19.2×**), Git Bash
+`du -sb` 4374 ms (**33.6×**); all agree on file count and bytes. Test selector: `bash toolkit/build.sh --du`.
+
+## forge memory (Windows)
+
+Memory profiling is part of the same `forge.exe`, not a second tool. From the Forge root:
+
+```powershell
+$target = (Resolve-Path .\bin\program.exe).Path
+.\toolkit\build\forge.exe memory --help
+.\toolkit\build\forge.exe memory --monitor .\toolkit\build\monitor-user.json --interval-ms 50 -- $target 'input with spaces.dat'
+.\toolkit\build\forge.exe memory --window .\toolkit\build\window-user.etl --duration-ms 100 -- $target 'input with spaces.dat' > .\toolkit\build\window-user.json
+```
+
+Use an absolute local target path and new output names. Monitor launches one owned child without
+debugger, ETW or PDB; it samples private commit and working set. Its JSON file is created exclusively
+and is byte-identical to stdout. **Never redirect monitor stdout to the JSON file it owns.**
+Progress/errors go to stderr; target output goes to a new target log.
+
+Window is intrusive: heap ETW and stacks cover a startup prefix, synchronous STOP/flush can extend
+it, and a debugger remains attached through target exit. Duration is 10..1,000 ms, interval
+10..10,000 ms (default 50), and window target deadline 60 seconds. Monitor timeout is
+100..3,600,000 ms (default 60,000). Detailed capture is bounded at 500,000 heap/stack records and
+fails on event loss or accounting gaps. Window needs the target's matching adjacent local PDB;
+Forge's own PDB is only for development fixture verification, not monitor/window runtime.
+These are process counters and observed allocation stacks, not CPU function times, whole-process
+heap coverage or leak proof. Linux memory runtime is unsupported.
+
+Cancellation/timeout cleans up only the launched PID and this run's ETW session, not descendants.
+`--cancel-stdin` opts monitor/window into cooperative pipe byte/EOF cancellation; callers must
+drain output and await Forge exit. Setup/waits/STOP can delay it; forced termination is outside
+that contract. One executable uses only Windows system DLLs, with no symbol download, registry
+change or automatic elevation. `forge memory --help` lists the launch, ablation, fixture, capture,
+inspection and self-test modes.
+
+## forge cpu (Windows)
+
+CPU sampling is an optional explicit workflow in the same executable:
+
+```powershell
+.\toolkit\build\forge.exe cpu --help
+.\toolkit\build\forge.exe cpu --capture C:\Profiles\new-cpu-run --duration-ms 10000 --elevate-recorder -- C:\Work\program.exe "input with spaces.dat"
+.\toolkit\build\forge.exe cpu --self-test
+```
+
+Run from an unelevated terminal. WPR and Windows Performance Toolkit `xperf.exe`
+must already be installed; only this feature requires them. `--elevate-recorder`
+explicitly permits UAC for an isolated recorder helper, never for the target.
+Without that flag no UAC is requested. A matching adjacent local target PDB is
+required. Directory parents and the target must be canonical local Windows paths;
+the output directory must not exist. Nothing is installed, no registry setting is
+changed, no symbol server is configured, and unrelated WPR instances are not stopped.
+
+The duration (100..60,000 ms, default 10,000) ends recording, **not the application**.
+Ctrl+C or cooperative `--cancel-stdin` pipe byte/EOF similarly leaves a resumed
+target running. Only a child never resumed during failed setup is terminated.
+The command returns new `profile.json` (also byte-identical stdout), `cpu.etl`,
+target output and tool logs. Do not redirect stdout into its owned `profile.json`.
+The JSON distinguishes capture/analysis quality, target outcome at trace stop,
+recording stop reason, measured period, verified transport loss and per-function
+self/inclusive sampled-stack hits. Target completion and workload correctness
+are not inferred from valid capture. Errors go to stderr and preserve evidence;
+failed prerequisites cannot produce a completed capture.
+
+WPR records the system; xperf analysis is limited to the launched PID, not descendants.
+Raw ETL is potentially sensitive. A sampled 256 MiB recording evidence-size guard
+is not a disk quota, and a continuing target can keep growing `target.log`.
+The Process Metrics extension opens the saved report as native hotspot rankings;
+see its [CPU quick start](../vscode/metrics/README.md#quick-start-find-cpu-hotspots-on-windows).
+CPU parser self-tests also run in normal builds on both platforms; capture is
+Windows-only. The parser rejects unrecognized WPT report layouts instead of
+inventing empty or zero-loss results.
+
+## forge seek (Windows)
+
+`seek` finds filenames and paths in a private local index, with case-insensitive ranked fuzzy
+subsequence matching. It does not search file contents or correct typos. It needs no administrator,
+service, scheduled task or watcher: the first query builds the index, and every later query brings
+it up to date from the NTFS change journal before searching.
+
+```powershell
+.\toolkit\build\forge.exe seek "frgcpp"
+.\toolkit\build\forge.exe seek "toolkit/forge.cpp" --limit 10
+.\toolkit\build\forge.exe seek --index          # build or rebuild the snapshot on request
+```
+
+### Building the snapshot
+
+`--index` lists every directory as the ordinary user and writes one immutable snapshot. A query
+does the same, saying so on stderr, when it finds no snapshot, one it cannot read, or one the NTFS
+journal no longer reaches, and then answers. On the development machine that took 172 s for
+1,083,190 names on C: (2026-11-19); it happens on first use and after the snapshot has gone unused
+for longer than the journal's history.
+
+With no drive operands, indexing selects fixed local NTFS drives with drive letters; a query that
+rebuilds keeps the drives its snapshot covered. Explicit operands are drive letters (`C:` or
+`C:\`), not arbitrary directories. Network drives, non-NTFS filesystems, and USN record versions
+other than V2 are unsupported. A drive without an existing USN journal fails explicitly rather than
+changing its configuration.
+
+- Names are what the ordinary user can list. From an administrator terminal the desktop shell's
+  unelevated token is used, which must belong to the same account; with no unelevated desktop shell
+  (user account control off, or a headless host) nothing is listed or brought up to date, since it
+  would be with administrative visibility, and the query exits 2 naming `--as-indexed`.
+- Inaccessible or vanished directories and what is below a reparse point are excluded and counted.
+  Reparse entries themselves can appear in results; their targets are not traversed.
+- Hard-link names and ordinary Unicode names are included. NTFS names containing unpaired UTF-16
+  surrogates or ASCII control characters cannot be represented as UTF-8 output lines; those entries
+  (and subtrees below such directory names) are excluded and counted, not silently substituted.
+- The default snapshot is `%LOCALAPPDATA%\Forge\seek\index.bin`, with a protected ACL granting
+  access to that user and SYSTEM. An exclusive sibling lock prevents simultaneous builds, and atomic
+  replacement lets a search finish against the previous snapshot. The snapshot, its overlay, the
+  lock and their temporary files are never names. No file contents are read or cloud placeholders
+  hydrated.
+
+### Queries bring the snapshot up to date
+
+Every snapshot records, for each volume, the journal position it is complete up to. A query reads
+the journal from there as an ordinary user (`FSCTL_READ_UNPRIVILEGED_USN_JOURNAL`, which reports file
+IDs and no names), asks Windows what each touched ID is called now, and applies the difference:
+created, renamed and deleted names, every hard-link name, and everything below a directory that
+moved. A directory whose permissions changed is listed again. It then searches the snapshot and
+those changes as one list. The snapshot file is never rewritten by a query; the changes are saved
+beside it as `index.bin.overlay`, and the next query reads the journal only from where the last one
+stopped.
+
+- A name counts only when every directory above it can be listed by the user, as in a fresh
+  snapshot: a file inside a directory the user cannot list still opens by ID, and is left out.
+- The journal keeps a limited history (2.2 days on the development machine, measured 2026-11-17).
+  A snapshot whose position the journal no longer holds is rebuilt by listing, as above. A query
+  never answers from stale names unasked.
+- `--as-indexed` searches the snapshot exactly as it was indexed, without reading the journal, and
+  says so on stderr. It never builds: with no snapshot, or one it cannot read, it exits 2.
+- Snapshots written by v0.5.8 and earlier (format 1) carry no file IDs and cannot be read, so the
+  first query with this version replaces one by listing.
+- Those versions also had `--watch` and an `--index` that read the MFT from an administrator
+  terminal. Both are gone: a query reading the journal itself made the watcher unnecessary, and
+  listing as the ordinary user made the administrator unnecessary.
+
+### Search and options
+
+Quote a query containing spaces. Ranking prefers exact basenames, prefixes, substrings, then fuzzy
+subsequences; only then does it fall back to the full path. A query with `/` or `\` searches the
+full path directly. Fuzzy matches preserve character order: `frgcpp` can match `frameGraph.cpp`.
+Ties use skipped characters, match position, candidate length, then the original path.
+Matching uses invariant Unicode lowercase, not accent removal or Unicode normalization.
+
+| Option | Meaning |
+| --- | --- |
+| `--database PATH` | Override the snapshot file for either indexing or queries. Its parent must already exist; index writes reject reparse-point parents. |
+| `--limit N` | Return at most 1..10,000 results; default 20. Search only. |
+| `--threads N` | Use at most 1..64 workers; default up to four logical processors. Volumes are independent jobs. Searches use at least 25,000 entries per worker, keeping small indexes serial. |
+| `--as-indexed` | Search only: use the snapshot as it was indexed, without bringing it up to date from the journal. |
+| `--` | End option parsing, for a query starting with `-` or named `--help`. |
+| `--help`, `-h` | Print the full command contract and examples. |
+
+stdout contains paths, one per line. stderr contains snapshot timestamp/age, entry count, whether
+it was brought up to date and how many file IDs had changed, progress, exclusions, and errors.
+Exit 0 means matches, successful
+indexing, or clean cancellation; 1 means no matches; 2 means an error or unsupported platform.
+Failed publication preserves the previous snapshot.
+
+### Development and measurements
+
+```powershell
+bash toolkit\build.sh --seek
+.\toolkit\build\tests.exe --seek
+.\toolkit\build\tests.exe --seek-benchmark
+```
+
+The benchmark builds synthetic absolute paths and measures the complete in-memory validation,
+ranking, and top-20 selection; it excludes CLI startup, mapping/page faults, and initial indexing.
+It interleaves five runs at each worker limit and reports the minimum. Output ordering must agree
+with the serial reference in every run. These are not `find` traversal benchmarks.
+
+On this Windows development machine (Intel Core i5-1035G4, 4 cores/8 logical processors, optimized
+clang-cl 23.1.1 build), the 100,000-name/12,355,812-byte fixture measured:
+
+| Query | 1 worker | Up to 4 workers |
+| --- | ---: | ---: |
+| `frgcpp` | 47.222 ms | 17.717 ms |
+| `not-present-xyz` | 42.168 ms | 13.308 ms |
+
+An earlier run starting workers for a 10,000-name index regressed `frgcpp` from 3.421 ms serial
+to 4.883 ms with two workers. The conservative 25,000-entry worker grain avoids that small-index
+overhead. These observations describe this dataset and machine, not guaranteed latency or
+performance versus Everything or `find`. Earlier runs of the parallel-validation implementation
+measured 27.975/10.633 ms for `frgcpp`; the spread illustrates shared-machine variability.
+
+The final build was also exercised against a real C: snapshot on Windows 11 Home, build 26200:
+1,085,733 names, 296,474,018 bytes. Three interleaved runs, without an active watcher, measured
+the following minimum complete process times (startup, mapping/validation, search and output):
+
+| Invocation | Minimum |
+| --- | ---: |
+| `forge seek seek.cpp --threads 1 --limit 10000` | 1,046.226 ms |
+| `forge seek seek.cpp --threads 4 --limit 10000` | 426.200 ms |
+| GNU findutils 4.7.0: `find -P 'C:\' -xdev -iname seek.cpp` | 41,669.664 ms |
+
+This is **warm indexed lookup versus a directory traversal**, not a comparison of initial scans.
+Seek's capped fuzzy results and find's exact-basename results are different contracts: filtering
+seek's output to the exact basename produced the same single path as find, and seek's complete
+ranked output was byte-identical with one and four workers. Find exited 1 with 373 filesystem
+errors; matching target paths agreed, not necessarily complete filesystem coverage.
+No performance claim against Everything has been established.
+
+With queries bringing the snapshot up to date first (2026-11-19, same machine, a snapshot of C:
+built by `forge seek --index` from an ordinary terminal: 1,083,190 names, 299,860,460 bytes, 172 s),
+three interleaved rounds of one query, minimum complete process times:
+
+| Invocation | Minimum |
+| --- | ---: |
+| `forge seek restriction.cpp` (brought up to date) | 507 ms |
+| `forge seek --as-indexed restriction.cpp` | 453 ms |
+| `where /r C:\Users\<user>\Devel restriction.cpp` (136,476 files) | 2,529 ms |
+| Git Bash `find <same tree> -iname restriction.cpp` | 3,630 ms |
+
+Seek searched the whole drive, the other two one tree of it. Bringing the snapshot up to date
+costs about 50 ms here when few files changed. Before entries were selected by file ID and by
+bisection, the same step read and validated every path twice and cost about 1,240 ms (1,706 ms for
+the query). On that drive the query then found a file created seconds earlier, a file inside a
+directory renamed after the file was made, neither once they were deleted, and
+`toolkit\retro.cpp` first for `toolkit/retro.cpp`, the file a 35-day-old snapshot had missed.
+
+## Build
+
+```
+bash toolkit/build.sh
+```
+
+On Windows (Git Bash) it finds clang-cl 23 or newer (the major version of the LLVM forge formats with,
+`clangFormatVersion` in `forge.h`) in `%LOCALAPPDATA%\toolchains\llvm-23.1.1\bin`, on `PATH`, in
+`C:\Program Files\LLVM`, or in the newest Visual Studio or Build Tools install; on Linux it finds clang++
+23 or newer in `${XDG_CACHE_HOME:-~/.cache}/toolchains/llvm-23.1.1/bin` or on `PATH`. Nobody sets a path.
+On a new machine, `bash toolkit/fetchLlvm.sh` puts the pinned LLVM in the first of those: it checks free
+disk space and the archive's sha256, and unpacks only the tools forge and Arche use (553 MB of the
+Windows archive's 4.3 GB; 913 MB on Linux). It removes only build-owned Forge/test objects,
+binaries, PDBs/link outputs and generated `words.cpp`, preserving captures and isolated workload
+builds under `toolkit/build/`. It builds forge and its tests
+(C++23; `/O2 /MT /W4 /WX` with clang-cl, `-O2 -Wall -Wextra -Werror -static-libstdc++ -static-libgcc` with clang++), and runs the
+tests; a compile error, a warning or a failed test fails the build. The Windows `forge.exe` needs no DLL
+beyond Windows' own; the Linux `forge` needs only glibc, one that has every symbol version it references (`forge inspect
+build/forge` lists them; GLIBC_2.38 at most for CI's Ubuntu 24.04 build, so glibc 2.38
+or newer): forge keys loads libclang, which cannot be loaded into a fully static binary.
+`bash toolkit/build.sh --seek`, `--claims`, `--bounds`, `--ps`, `--hardware`, `--json`, `--du`, `--sort`, or `--grep` builds the same binaries but runs only
+the selected tests and skips the unrelated Windows memory self-tests. With no argument, the full
+existing test suite still runs.
+The build generates `build/version.h` from Git metadata (`git describe --tags --always
+--dirty`). Native CI checks out full history. Windows builds also emit development PDBs and automatically run `forge.exe memory --self-test`
+before the normal tests. [memory.cpp](memory.cpp) is compiled on both platforms, with an
+unsupported-platform stub on Linux. The Windows public archive still contains only `forge.exe`.
+
+## forge format
+
+```
+forge format              the lines that differ from HEAD (staged and unstaged); untracked C/C++ files whole
+forge format --all        every tracked C/C++ file in the repository
+forge format <path>...    the named files, whole
+```
+
+It formats `.c .h .cc .cpp .hpp .cu` files: clang-format with the `.clang-format` at the top of the
+file's git repository, or with forge's built-in style when there is none or the file is in no
+repository, then comment paragraphs reflowed to 100 columns, repeated until a pass changes nothing (at
+most 3 passes). The bare form and `--all` run inside a git repository; on a clean tree the bare form
+changes nothing and says so. Each file keeps its line endings and any UTF-8 byte-order mark, and is written only if its bytes
+change, through a temporary file, so an interrupted run never leaves a truncated file.
+
+- stdout: the path of each file whose bytes changed, one per line.
+- stderr: the file and worker counts, each error, and `<C> changed, <U> unchanged, <E> errors`.
+- Exit 0 on success, 1 on any error. An error names the file and the cause and leaves the file
+  untouched.
+
+It needs `git` on `PATH`, and clang-format 23.1.1: on Windows in `%LOCALAPPDATA%\toolchains\llvm-23.1.1\bin`,
+on `PATH`, in `C:\Program Files\LLVM\bin`, or under Visual Studio; on Linux in
+`${XDG_CACHE_HOME:-~/.cache}/toolchains/llvm-23.1.1/bin` or on `PATH`. Any other version is refused with a
+list of every clang-format found.
+
+## forge spell
+
+```
+forge spell               comment words on the lines that differ from HEAD; untracked C/C++ files whole
+forge spell --all         every tracked C/C++ file in the repository
+forge spell <path>...     the named files, whole
+```
+
+It checks the words in the comments of the files `forge format` would take, and writes no file.
+
+- A word is known when `english.txt` lists it (SCOWL's English Speller Database: size 85, US, GB,
+  Canadian and Australian spellings, variant level 8; its header holds the licence), when
+  `words.txt` lists it, or when it is an identifier in the checked files' code, matched ignoring case,
+  whole or by its camelCase and snake_case parts.
+- English rules add the possessive and `'d` of a known word (`widget's`, `users'`, `calloc'd`), and
+  the regular forms of a `words.txt` word or identifier that `english.txt` does not list: -s, -es,
+  -ies, -ed, -er, -est, -ing, -ers, -ings and -ly, spelled by the rules for a final e, y, ie and o and
+  for doubling the last consonant. A word `english.txt` lists keeps only the forms it lists, so
+  `commit` never gives `commited`. There is no prefix rule; `spell.cpp` records the measurement.
+- A chunk between spaces is skipped as code when, after its surrounding punctuation, it starts or ends
+  with a hyphen or holds anything but letters, apostrophes and hyphens (`e.g.`, `foo_bar()`, `x86`,
+  URLs, `@param`, `--all`). Words under 3
+  letters are not checked. A camelCase word not known whole is checked by part; an all-capitals word
+  may take a plural s (`GPUs`).
+- stdout: `<path>:<line>:<column>: <word>` for each unknown word, the column in code points.
+- stderr: each error and `<F> files, <W> words checked, <S> skipped as code, <U> unknown, <E> errors`.
+- Exit 0 when every word is known, 1 on any unknown word or error.
+
+## forge claims
+
+```powershell
+forge claims .\toolkit\spell.cpp
+forge claims --text "The function does not modify the buffer unless validation succeeds."
+'Q only if P.' | forge claims --stdin
+```
+
+An offline, deterministic **conditional-claim inspector**, not a general grammar checker.
+It writes no files, calls no model or service, and does not verify comments against code.
+Pass one or more C/C++ file paths (`.c .h .cc .cpp .hpp .cu`) to inspect their comments,
+`--text` with exactly one plain-text argument, or `--stdin` to read plain text through EOF.
+The modes cannot be combined. Unlike `spell`, it has no changed-lines or `--all` mode.
+Input must be UTF-8; a BOM and CRLF endings are accepted.
+
+The parser recognizes these bounded patterns, ignoring capitalization:
+
+| Pattern | Interpretation |
+| --- | --- |
+| `If P, Q` / `If P, then Q` / `Q if P` | `P => Q` |
+| `Q only if P` | `Q => P` |
+| `Q if and only if P` / `If and only if P, Q` | Both directions |
+| `Unless P, Q` / `Q unless P` | `NOT P => Q` (inclusive "unless") |
+
+`A => B` means A is sufficient for B, and B is necessary for A; it does not generally
+mean B is sufficient for A.
+
+Clauses are **opaque propositions**: recognizing a connective does not establish that its
+clauses are grammatical, true, equivalent to other wording, or correct descriptions of code.
+For example, `P` and `Q` above can be literal symbolic names. Natural-language conditionals
+can have temporal, causal or counterfactual readings that this material-implication model
+does not capture. In particular, "unless" does not assert that the exception guarantees an
+opposite outcome.
+
+One explicit negation per clause is supported: `not` immediately after `am/is/are/was/were`,
+`do/does/did`, `has/have/had`, `can` or `will`, plus their ordinary `n't` contractions,
+`can't`, `won't`, and `cannot`. For example, `does not modify` becomes the negation of
+`does modify`; lexical opposites such as `empty` and `nonempty` are not inferred.
+Nested conditions, additional clauses, coordination, quantifiers (`all`, `any`, `never`,
+etc.), relative clauses and unsupported negation scope are reported as **ambiguous**.
+Unrecognized sentences, complex punctuation, code/quoted forms and non-ASCII clauses are
+**unsupported**. This deliberately conservative vocabulary is not a full English parser.
+
+Sentences end at `.`, `?` or `!` followed by whitespace or EOF; a blank line also ends a
+fragment. Wrapped lines are joined. Period abbreviations and embedded code are not fully
+understood, so inspect the displayed sentence before trusting its interpretation. Consecutive
+`//` comments separated only by one newline and indentation are joined; block comments may
+use a leading `*` on continuation lines. Code and string literals are not inspected.
+
+stdout gives `<input>:<line>:<column>: <status>: <sentence>`, followed by an explanation.
+Locations are 1-based, with code-point columns in the decoded input. Recognized claims show
+their implication, equivalent contrapositive, and (except for biconditionals) converse and
+inverse not implied **by that conditional alone**. `NOT [clause]` is logical negation, not
+a suggested English rewrite. Identical propositions are noted instead of claiming their
+converse is not implied. Ambiguous/unsupported results explain why no interpretation
+was produced. stderr gives input errors and counts for all three statuses.
+Exit 0 means analysis completed, including ambiguous/unsupported results; exit 1 means a
+usage, reading, encoding or comment-lexing error. It never silently classifies uncertainty
+as a proof or a grammar error.
+
+For development, `bash toolkit/build.sh --claims` builds Forge and runs the focused claim
+tests; the normal build also includes them.
+
+### Experimental local grammar foundation
+
+```powershell
+forge claims --grammar --text "The list of entries are empty."
+forge claims --grammar .\toolkit\spell.cpp
+'The buffer is not empty.' | forge claims --grammar --stdin
+```
+
+`--grammar` must be the first option after `claims`. It selects a small grammar-analysis
+stub **instead of** the conditional interpretation; the default claims mode is unchanged.
+It reuses the same UTF-8 input handling, sentence/comment extraction, locations and exit
+codes. Findings are suggestions, not build failures: exit 0 means the analysis completed,
+not that the text is grammatical.
+
+The local parser exposes structured C++ results (`GrammarAnalysis`, `GrammarParse` and
+`GrammarDiagnostic`) and explains the subject head, noun number, finite verb, predicate
+adjective and explicit `not` scope. For example:
+
+```text
+subject head: list (singular)
+of-phrase head: entries (plural; not the subject)
+finite verb: are (plural)
+finding [subject-verb-number]: Possible subject-verb disagreement ...
+```
+
+The supported skeleton is a noun phrase, optionally `of` another noun phrase for a
+`list/lists` subject, followed by `is/are/was/were`, optional `not`, and one adjective.
+Determiners are `the/a/an/this/that/these/those`; singular count nouns require one,
+while plural nouns may stand alone. The fixed noun pairs are buffer/buffers, list/lists,
+entry/entries, item/items, value/values, result/results, function/functions,
+operation/operations, element/elements, pointer/pointers, child/children and index/indices.
+Adjectives are empty, valid, ready, available, unchanged, null, full, safe, known, complete,
+enabled and disabled. Matching ignores case.
+
+Unknown words or constructions are **unsupported**, not spelling or grammar errors.
+No plural is inferred merely from a final `s`. Context-dependent nouns such as `data`,
+coordination, conditions, relative clauses, quantifiers, conflicting determiner/noun
+number and multiple negations are **ambiguous**, with no agreement diagnostic emitted.
+Other `of` constructions are deliberately deferred because partitives can have different
+agreement rules. Punctuation other than an optional final period, contractions and non-ASCII
+words are not yet supported.
+
+This is a foundation for extending explicit grammar rules, not a general English parser:
+it does not check articles (`a` versus `an`), every grammatical constraint, sentence meaning
+or code behavior. No findings means only that the supported subject-verb number check
+found no mismatch. There are no LLM hooks, model downloads, network calls or automatic edits.
+Grammar regressions are included in the focused `--claims` tests.
+
+To accept a word, add it to `toolkit/words.txt` and rebuild: both lists are compiled into forge.exe.
+It needs `git` for the bare form and `--all`.
+
+## forge inspect
+
+```
+forge inspect <path>...   read PE files, or directories of them, and print JSON
+```
+
+It reads PE32+ and little-endian ELF64 files (x86-64 and AArch64), on Windows and Linux alike: each
+`<path>` is inspected as a file whatever its name, or, if it names a directory, every regular file below
+it (recursively, including links to files, not into linked directories) is inspected in sorted
+report-path order, skipping any that is neither PE nor ELF. A PE report's `needed` entry resolves to
+another file this run also read when one sits beside the importer (case-insensitive), never elsewhere;
+an API set (`api-ms-` or `ext-ms-`) never resolves, since Windows maps those names itself. An ELF
+report's `needed` entry resolves through its `DT_RUNPATH`, or its `DT_RPATH` when there is no
+`DT_RUNPATH` (the loader ignores `DT_RPATH` once `DT_RUNPATH` exists), each directory's `$ORIGIN` and
+`${ORIGIN}` expanded to the importer's own directory and matched against another file this run also
+read; a needed name holding `/` is never searched. Neither ever searches `PATH`, `LD_LIBRARY_PATH` or a
+system directory, so the answer never depends on the machine. Report paths always use `/`, even on
+Windows.
+
+- stdout: one compact JSON document, `{"files":[...]}`.
+- stderr: each error as it is met, then `<R> read, <S> skipped, <E> errors`.
+- Exit 0 when every path was read, 2 when any could not be or is not supported; there is no exit 1,
+  since inspect checks nothing.
+
+## forge similar
+
+```
+forge similar <file>:<first>-<last> ...              groups that cover each range
+forge similar --changed                              the same, for lines changed since HEAD and untracked C/C++ files
+forge similar --base <rev>                           branch-added/modified lines versus existing code
+forge similar --all                                  audit: every group in the repository
+forge similar --like <file>:<first>-<last> ...       function-level IDF-weighted IR shingle similarity
+forge similar --explain <left>:<a>-<b> <right>:<a>-<b>  align one clone pair for review
+forge similar --find <query> [--limit N] [--lang L]  proactive BM25 helper/intent search (C/C++ headers+sources, JS/TS, Python)
+```
+
+It finds code that does the same work under other names (a helper written twice, a loop copied and
+edited) and lets agents search existing helpers *before* writing new code. For IR modes, each
+translation unit in `compile_commands.json` (both `"arguments"` arrays and quote-aware `"command"`
+strings) is compiled to LLVM IR with the pinned clang (`-O2 -gline-tables-only -S -emit-llvm`) in
+the database entry's `directory` (so relative `-I` flags resolve), twice: as built, and with
+`-fno-inline`. Vectorisation and unrolling are off (`-fno-vectorize -fno-slp-vectorize
+-fno-unroll-loops`). The IR is read as canonical tokens: names, integer/float/hex constants, and
+block order are gone, a foreign library call inlined into the code is one token, unwind-only
+cleanup pads are skipped, and only the unit's own functions are read. Parsed canonical tokens are
+cached in compact binary form under `build/similar/*.tok` (intermediate `.ll` files are removed).
+Successful exact scans also cache clone groups in `build/similar/groups.index`, keyed by the
+canonical token corpus, and `--like` caches its shingle corpus in `build/similar/shingles.index`.
+If the corpus is unchanged, the scan skips suffix-array matching and IR-BPE training. A run that
+compiles nothing validates one manifest, `build/similar/manifest.bin` (drivers, unit arguments,
+dependency hashes and directory listings), instead of every unit's cache; warm `--all` on Forge's
+24 units takes 0.053 s by the summary's clock against 0.481 s without it (`docs/similar.md`). An
+invalid manifest or index is ignored and rewritten; one over the size cap is never written.
+Corpus-wide deterministic **IR-BPE** idiom compression (`minFreq = 8`, `maxMerges = 1024`) collapses
+ubiquitous boilerplate (such as fluent `JsonWriter` chains or repeated error-return idioms) into
+low-weight idiom tokens while keeping rare 2–7 copy clones at full weight. Dominant line-cluster
+attribution prevents own-file inlining from creating multi-hundred-line bounding boxes. Workflow
+and limits: [`docs/similar.md`](../docs/similar.md).
+
+- `<file>:<first>-<last>` / `--changed` / `--all`: exact left-maximal IR repeats ($\ge 4$ tokens)
+  scored in bits. `--all` suppresses groups subsumed by a stronger group (strict containment or
+  $\ge 50\%$ line-span overlap).
+- `--base <rev>`: review committed changes from the single local merge base of `<rev>` and
+  `HEAD`, not from the base branch's tip. The JSON includes the resolved `base`, `head` and
+  `mergeBase` commit IDs, followed by `groups` with `bits`, `tokens`, `here` (branch occurrences
+  with matching IR on an added or modified line), and `occurrences` (unchanged counterparts on
+  `HEAD`). Branch-only and existing-only groups are omitted, as are pure renames and deletions
+  on the `here` side. Use a clean, full tracked checkout and regenerate the compile database for
+  `HEAD`; generated build inputs may still affect compilation but are not reported as committed
+  occurrences. No Git fetch or checkout is performed. In CI, a successful query exits 0 even if
+  it finds clones; check `groups` separately and treat exit 2 as an incomplete scan.
+- `--like <file>:<first>-<last> ... [--limit N]`: compares functions via IDF-weighted 4-token
+  shingles over IR-BPE-compressed tokens across both passes, catching edited/reordered clones and
+  shared loop skeletons even when exact contiguous runs break.
+- `--explain <left-range> <right-range>`: aligns the selected source lines and no-inline canonical
+  IR. Use it on two reported occurrence spans to see equal, varying, and unmatched material.
+  Simple literal, type, and callee substitutions are advisory helper-parameter candidates; the
+  reported savings are duplicated lines and pair-local information bits before any helper or
+  call overhead. It only compiles the selected units. Ranges are capped at 512 lines and 2,048
+  line-attributed tokens each; no files are rewritten.
+- `--find <query> [--limit N] [--lang cpp|js|py]`: proactive BM25 search across all repository
+  functions (C/C++ sources **and headers**, JS/TS, Python), indexing camelCase/snake_case-split
+  names, signatures, adjacent doc comments, and body calls. Respects `.gitignore`, needs no
+  `compile_commands.json`, or LLVM.
+- The plugin's Stop hook (`harness/hooks/similarStop.py`) runs `forge similar --changed` at the end
+  of a turn in a repository with `compile_commands.json`, keys reported matches by content hash (so
+  line shifts above a match do not re-trigger), suppresses overlapping superset sub-matches and
+  test-vs-test boilerplate, and exits 1 if a changed unit fails to compile instead of silently
+  passing. Timeout 300 s.
+
+Measured on the development machine (8 threads, 7.6 GB, about 1.0 to 1.6 GB free), 2026-10-21, this
+repository's 13 units (the toolkit and its tests, 26 compiles): 143,661 tokens as built, 86,075 with
+`-fno-inline`, 15,018 groups, 7,343 of them listed by `--all`; 48.6 s with an empty cache (3 workers,
+the minimum of 2 interleaved runs; the other took 55.5 s with 2) and 2.0 s with a full one (the
+minimum of 2); the output was identical in all four runs.
+
+Limits: the inline functions of headers are not read, only each unit's own; code that does not
+compile, templates nobody instantiates and branches of an inactive `#if` are invisible. The constant 4
+and the information weighting are the probe's choices, not tuned. Two loops with the same skeleton and
+different work in the body share only the skeleton, so they are found as a group of that skeleton and
+not as one function (design, "Open problems").
+
+## forge bounds
+
+```powershell
+.\toolkit\build\forge.exe bounds .\toolkit\fixtures\bounds\dot3.ll --function dot3 --magnitudes 1,1,1,1,1,1
+```
+
+Analyzes a selected function in textual LLVM IR and reports conservative numerical bounds on
+its absolute roundoff error. The reference is **the same instruction graph evaluated over the
+reals**, not the original source before compiler transformations. The pinned Clang LLVM reader
+validates and canonicalizes the input with optimization passes disabled; no LLVM development
+libraries or new runtime DLLs are needed.
+
+`--function` is the LLVM linkage name without `@` (retain LLVM identifier quotes for a quoted
+name). `--magnitudes` supplies finite nonnegative upper bounds on the absolute values of the
+function's exact floating-point arguments, in argument order. Decimal magnitudes are rounded
+outward to binary64. Give `--magnitudes ""` for a function with no arguments. Arguments are
+already-represented floating-point values: conversion of physical measurements or real inputs
+to those values is **not** included.
+
+### Supported graph and assumptions
+
+- One basic block, a scalar `float` or `double` return, and scalar floating-point arguments.
+- `fadd`, `fsub`, `fmul`, exact `fneg`, `float` to `double` `fpext`, `double` to `float`
+  `fptrunc`, and explicit `llvm.fma.f32` / `llvm.fma.f64`.
+- IEEE binary32/binary64, round-to-nearest ties-to-even, gradual underflow, and finite inputs.
+  No flush-to-zero or denormals-are-zero. The analyzer checks its own binary64 rounding and
+  subnormal behavior before computing bounds.
+- Execution must follow the analyzed graph. Later reassociation, approximate lowering, or
+  contraction of separate operations is outside this certificate.
+
+Loops, branches, phi/select, memory operations, vectors, division, arbitrary calls, constrained
+floating-point operations, `llvm.fmuladd`, fast-math flags, accuracy-relaxing metadata, and
+nondefault floating-point function attributes are rejected with named errors. Debug locations
+and ordinary compiler attributes are accepted; `no-trapping-math` does not change the
+finite-value arithmetic model. Even explicit denormal attributes are currently rejected rather
+than interpreted. Only attributes belonging to the selected function and its calls are checked.
+A graph whose magnitude bounds permit overflow is rejected even if a particular execution or
+cancellation would avoid it.
+
+### Bound computation
+
+Each SSA value carries `magnitude` M and `absoluteError` E:
+
+```text
+|x| <= M, |computed_x - x| <= E
+```
+
+Input E is zero. For addition/subtraction, the inherited error is Ea + Eb, with exact-result
+magnitude at most Ma + Mb. For multiplication it is:
+
+```text
+Ma*Eb + Mb*Ea + Ea*Eb
+```
+
+The bound on the operation applied to computed operands uses Ma + Ea and Mb + Eb. Its rounding
+contribution is `u*work + eta/2`, where u is 2^-24 or 2^-53 and eta is the smallest positive
+subnormal. For binary64, unrepresentable eta/2 is conservatively replaced by eta. FMA propagates
+the product and addend errors but adds **one** rounding contribution, not two. Widening and
+negation introduce none. Exact zero operations add no rounding error.
+
+All bound additions/multiplications are nonnegative and rounded outward with `nextafter`,
+including analysis-host underflow. Higher-order products of errors are retained: this is not
+a first-order sensitivity estimate. Reused SSA values are retained; subtracting a value from
+itself has zero error. Other dependencies and cancellation are not generally exploited, so
+bounds may be loose.
+
+### Report and tests
+
+stdout is one compact JSON document with `status: "bounded"`, reference semantics, assumptions,
+argument bounds, `roundingOperations`, per-instruction bounds, and the returned value's
+`magnitude` / `absoluteError`. `irLine` is a line in **canonicalized IR**, not an original source
+line. Scientific notation preserves tiny errors; serialized numbers are also rounded outward.
+Exit 0 means bounded **under the listed assumptions**, not verified accuracy of an executable.
+Exit 2 means no bound; errors go to stderr and stdout stays empty.
+
+A computed result with absolute value larger than E has a certified sign relative to the
+reference graph. A result inside [-E,E] is unresolved, **not proven equal to zero**. These error
+budgets do not replace measurement, discretization, or convergence tolerances.
+
+To produce real scalar IR from the example source on Windows, from the repository root:
+
+```powershell
+& "$env:LOCALAPPDATA\toolchains\llvm-23.1.1\bin\clang.exe" -O1 -ffp-contract=off -fno-vectorize -fno-slp-vectorize -S -emit-llvm .\toolkit\fixtures\bounds\operations.cpp -o .\toolkit\build\bounds-operations.ll
+.\toolkit\build\forge.exe bounds .\toolkit\build\bounds-operations.ll --function matvec_row1 --magnitudes 4,5,6
+```
+
+On Linux, use the pinned `clang` with the same compiler flags.
+`bash toolkit/build.sh --bounds` runs the focused tests. They check hand-derived arithmetic
+budgets, sequential versus pairwise sums, the 8u leading-order unit-magnitude three-term dot bound, all three cross-product
+components, componentwise matrix-vector bounds, fused versus unfused operations, mixed precision,
+higher-order error terms, gradual underflow, known catastrophic cancellation, and 1,000
+deterministic binary32 dot products against exact binary64 references. The dot/cross/matvec
+source fixture is compiled with the real pinned Clang and its resulting IR is analyzed.
+Rejection tests cover malformed IR, unsupported semantics, bad arguments and possible overflow.
+
+## forge keys
+
+```
+forge keys               every unit in compile_commands.json
+forge keys <path>...     the units the database has for these paths
+```
+
+It checks the string arguments of annotated functions against a JSON Schema, so a misspelt
+configuration key or option name fails the check and not the run. The codebase defines the macro
+itself; forge supplies no header:
+
+```c
+#if defined(__clang__) && defined(FORGE_KEYS)
+#define FORGE_KEY(source) __attribute__((annotate("forge.keys:" source)))
+#else
+#define FORGE_KEY(source)
+#endif
+
+void configSet(Config* config, FORGE_KEY("solver.json#/properties") const char* key, double value);
+```
+
+`source` is `<file>#<pointer>`: a JSON file, relative to the directory of the file holding the
+declaration, and a JSON Pointer (RFC 6901) to a `properties` object (a key is a path of names joined
+by `.`, each a member of the current `properties`, and may stop at a section) or to an array of strings
+(a key is one of them, whole). Each unit is parsed with libclang with `FORGE_KEYS` defined, so every
+other build sees an empty macro. A call is checked when its argument folds to string literals: a
+literal, a `const` variable, either branch of a `?:`, a `std::string` or `std::string_view` built from
+one. Anything else is reported as unchecked.
+
+An API that creates an object by name and then sets its parameters by name through the returned handle
+takes two more macros. Objects and their parameters share one `properties` map, told apart by their
+schemas: a member whose schema (after local `$ref`s) has `properties` or a `type` of `"object"` is an
+object, every other member is a parameter, and a `type` array holding `"object"` and another type is
+reported as unchecked.
+
+```c
+#if defined(__clang__) && defined(FORGE_KEYS)
+#define FORGE_OBJECT(source) __attribute__((annotate("forge.keys.object:" source)))
+#define FORGE_PARAMETER_OF(n) __attribute__((annotate("forge.keys.parameterOf:" #n)))
+#else
+#define FORGE_OBJECT(source)
+#define FORGE_PARAMETER_OF(n)
+#endif
+
+void* Create(FORGE_OBJECT("objects.json#/properties") const char* name);
+void Set(void* object, FORGE_PARAMETER_OF(0) const char* name, double value);
+
+void* s = Create("solver.gmres");
+Set(s, "restart", 30);
+```
+
+The key of `Create` must be a path ending at an object (`"solver.gmres"`, not `"solver.tolerance"`), and
+the call's return value is a handle to that object. The key of `Set` must name a parameter, one level
+down, of the object that argument 0 is a handle to: after `Create("solver.gmres")`, `"restart"` passes,
+and `"tolerance"` (solver's), `"gmres"` (an object) and `"basis.size"` (a path) are errors. A handle is
+traced within one function: a call of the creating function, a local variable that is not static,
+initialised from such a call and written nowhere in its function (no assignment, `++`, `--`, `&` or
+binding to a non-const reference), or a `?:` of such handles. Any other handle (a parameter, a global, a
+member, a written or address-taken variable, a key that is not constant or not valid) is reported as
+unchecked with its reason. Not designed: checking the value against the parameter's schema, a handle
+as a method's `this`, and handles across functions. An annotation that cannot work is an error at the
+annotation: an index past the function's parameters, naming the annotated parameter itself or not a
+number, an object rule on a function returning `void`, two object rules on one function, or a reference
+that does not reach a `properties` object.
+
+- stdout: `<path>:<line>:<column>: error: "<key>" is not in <file>#<pointer>` for each key outside its
+  set (`"<key>" is not an object in <file>#<pointer>` and `"<key>" is not a parameter of <object> in
+  <file>#<pointer>` for the two object rules), `<path>:<line>:<column>: unchecked: <reason>` for each
+  place forge could not check, and, when
+  the key is written inside a macro, a second line `<path>:<line>:<column>: note: the key is written
+  here` at its spelling (the first line is where the macro is used). Paths are relative to the
+  repository root, with `/`. A finding in a header is printed once per run, not once per unit
+  including it.
+- stderr: a progress line per unit, each error as `<path>:<line>:<column>: error: <message>` (an
+  unparsable unit, a bad schema reference, a parameter annotated with a type that is not a string), then
+  `<U> units (<X> from the cache), <A> annotated parameters, <C> calls checked, <K> keys not in their set, <N> unchecked, <E> errors`.
+  A is the distinct annotated parameters (a function and a parameter index) and C the distinct checked
+  calls (a file, line and column) over the run, so a header read by several units counts once; K, N and
+  E count what was printed, so a header's finding counts once. An unparsable
+  unit is one error whatever the number of diagnostics printed for it. Arguments that make warnings
+  errors (`/WX`, `-Werror`) are dropped before libclang parses: it adds flags clang-cl warns about, and
+  `/WX` turned each of those into an error (every unit of this repository's own database, 2026-10-27).
+- Every run checks every unit; a unit's result is kept in `build/keys/` under the root and reused only
+  while its key is unchanged: the libclang version, the unit's arguments as passed to libclang, the path
+  and contents of every file the parse read and of every schema file its annotations reached (a missing
+  one included, so one that appears changes the key), and the sorted file names in every include
+  directory the command names (`-I`, `-isystem`, `-iquote`, `-idirafter`, `/I`, `/imsvc`, `/external:I`,
+  `-external:I`) and, beside each file the parse read, the names equal (case aside) to a component of a
+  path it read, so a new header that shadows an included one changes the key while a build output
+  written beside a source does not. A slot that does not parse, or whose fields are wrong, is
+  recomputed. A unit that does not parse is not stored. On this repository's 14 units: 39 s with no
+  cache, 0.65 s with every unit cached (2026-10-27, the development machine).
+- Exit 0 when no key is outside its set and there are no errors; 1 otherwise, which includes an
+  argument, a path the database lacks, a missing libclang and a run in which no parameter carries
+  `forge.keys` (the codebase's macro is not reaching forge). Unchecked places do not fail the run.
+- Needs `git`, `compile_commands.json` at the top level of the working directory's repository (the
+  `"arguments"` form, as for `forge similar`), and the pinned LLVM's libclang in the toolchain cache,
+  which `bash toolkit/fetchLlvm.sh` puts there.
+
+## forge retro
+
+```
+forge retro [--project <path>] [--since <date>] [--until <date>] [--branch <name>] [--session <id>]
+forge retro --source all|claude|copilot|vscode [--stdout] [--json]
+forge retro --watch [--watch-once] [--live-path <path>]
+```
+
+Correlates a repository's git history with AI session transcripts across **Claude Code**
+(`~/.claude/projects/<encoded-cwd>/*.jsonl` plus `<session>/subagents/agent-*.jsonl`),
+**Copilot CLI / VS Code Agent Host** (`~/.copilot/session-state/<uuid>/events.jsonl`), and
+**VS Code Native Chat** (`workspaceStorage/<hash>/chatSessions/*.jsonl`).
+
+- Reports **Highlights / Watch-outs / Stats**, Commits and Sessions tables, **Cost & Subagent
+  breakdown** (input, cached input, and output tokens separated between the main agent and
+  subagents, plus native Copilot `premiumRequests`, `copilotCredits`, and `nanoAiu`, and Claude
+  Code's own USD total), **Skills & workflow cost** (both `SKILL.md` prompt character/token
+  footprint and downstream active-span turns, tool calls, subagents, tokens, and credits), and
+  **Subagents across the window** by type (`general-purpose`, `Explore`, `fork`,
+  `execution_subagent`, `runSubagent`) with each subagent's nano-AIU.
+- Sessions show **active** time (the sum over prompts of prompt to last agent event) beside
+  **wall clock**; `long_session` uses active time. A Copilot session left open measured 62 s of
+  work against 7361 min of wall clock because `session.shutdown` came five days later. For
+  Copilot, only assistant output, tool completion and subagent completion count as work; for
+  VS Code Chat, each request's response time.
+- A value a host did not write is `not recorded`, never zero, and the reason is listed under
+  `Not recorded:`. Copilot sessions with no `session.shutdown` or `session.usage_record` have
+  unknown tokens (their nano-AIU checkpoints exist). `session-store.db` is not read: every
+  session with usage rows there also had a `session.shutdown` with the same totals. A
+  Claude Code transcript without a `cost-state` line has unknown USD. USD is the last
+  `cost-state` `totalCostUSD` (the lines are cumulative and sometimes repeated); it is never
+  computed from tokens. Sessions with unrecorded tokens are left out of the effort-vs-output
+  ratio, and the signal says how many.
+- `--json` prints one compact JSON document, one trailing newline. It carries `activeMs`, `usageGap`,
+  and `costUsd` (null when absent) per session, `usageGap` per skill span, and `nanoAiu` per subagent.
+- Without `--stdout` or `--json`, writes the Markdown report to
+  `~/.forge/retros/<project>/<stamp>_<unit>.md` (or `$FORGE_RETROS_DIR`) and prints that path
+  to stdout.
+- `--watch` monitors the three transcript directories in the background (`ReadDirectoryChangesW`
+  on Windows) and atomically updates `~/.forge/retros/live.json` (or `--live-path <path>`) as
+  turns, skills, and subagents land on disk.
+- Exit 0 on success, 2 on argument or runtime error.

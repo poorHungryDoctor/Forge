@@ -1,0 +1,6899 @@
+// forge plan: DAG validation, waves, critical path, min-cuts, scheduling, and mode optimization.
+#include "forge.h"
+
+#include <algorithm>
+#include <bit>
+#include <charconv>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <expected>
+#include <functional>
+#include <limits>
+#include <map>
+#include <numeric>
+#include <optional>
+#include <queue>
+#include <set>
+#include <span>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using i128 = __int128;
+using u128 = unsigned __int128;
+
+double i128ToDouble(i128 v)
+{
+    if (v < 0)
+        return -i128ToDouble(-v);
+    u128 u = static_cast<u128>(v);
+    std::uint64_t hi = static_cast<std::uint64_t>(u >> 64);
+    std::uint64_t lo = static_cast<std::uint64_t>(u);
+    return static_cast<double>(hi) * 18446744073709551616.0 + static_cast<double>(lo);
+}
+
+// Exact unsigned 128-bit by 64-bit division without calling compiler-rt __divti3/__udivti3 (MSVC's
+// libcmt.lib does not provide them under clang-cl /MT).
+u128 u128DivU64(u128 num, std::uint64_t den)
+{
+    std::uint64_t hi = static_cast<std::uint64_t>(num >> 64);
+    std::uint64_t lo = static_cast<std::uint64_t>(num);
+    if (hi == 0)
+        return static_cast<u128>(lo / den);
+    std::uint64_t qHi = hi / den;
+    std::uint64_t rem = hi % den;
+    std::uint64_t qLo = 0;
+    for (int bit = 63; bit >= 0; --bit) {
+        bool carry = (rem >> 63) != 0;
+        rem = (rem << 1) | ((lo >> bit) & 1ULL);
+        if (carry || rem >= den) {
+            rem -= den;
+            qLo |= (1ULL << bit);
+        }
+    }
+    return (static_cast<u128>(qHi) << 64) | static_cast<u128>(qLo);
+}
+
+constexpr std::int64_t kI64Max = std::numeric_limits<std::int64_t>::max();
+constexpr std::int64_t kI64Min = std::numeric_limits<std::int64_t>::min();
+constexpr std::size_t kAutoBitsetLimit = 4096;
+
+bool checkedAdd(std::int64_t a, std::int64_t b, std::int64_t& out)
+{
+    i128 s = static_cast<i128>(a) + static_cast<i128>(b);
+    if (s > kI64Max || s < kI64Min)
+        return false;
+    out = static_cast<std::int64_t>(s);
+    return true;
+}
+
+bool checkedSub(std::int64_t a, std::int64_t b, std::int64_t& out)
+{
+    i128 d = static_cast<i128>(a) - static_cast<i128>(b);
+    if (d > kI64Max || d < kI64Min)
+        return false;
+    out = static_cast<std::int64_t>(d);
+    return true;
+}
+
+std::int64_t satAddI64(std::int64_t a, std::int64_t b, bool& saturated)
+{
+    i128 s = static_cast<i128>(a) + static_cast<i128>(b);
+    if (s > kI64Max) {
+        saturated = true;
+        return kI64Max;
+    }
+    return static_cast<std::int64_t>(s);
+}
+
+std::string planUsage()
+{
+    return "usage: forge plan <subcommand> [options] [file|-]\n"
+           "\n"
+           "subcommands:\n"
+           "  check      Validate graph, report SCCs/cycles and redundant edges; --reduce writes reduced plan JSON\n"
+           "  waves      Canonical topological order, parallel waves, and ready frontier (--done <id>...)\n"
+           "  critical   CPM (es/ef/ls/lf/slack, critical paths), dominator choke points, --slip, group rollups\n"
+           "  cut        Exact Dinic min s-t vertex/edge cut (--from <id>... --to <id>... --vertex|--edge)\n"
+           "  schedule   Worker/lock/resource-constrained schedule (-j N, --pin <id>:<start>, serial SGS + exact BnB)\n"
+           "  optimize   Precedence-only optimization: modes, unit-step crashing (mcf-crash), --pareto, --emit-plan\n"
+           "  diff       Compare two plans: structural diff, CPM impact, and optional scheduled diff (--schedule/-j/--pin)\n"
+           "\n"
+           "shared options:\n"
+           "  --reach <id>     Restrict to predecessor closure of <id> (repeatable; waves/critical/schedule/optimize)\n"
+           "  --group <name>   Report filter only on full-graph results (waves/critical/schedule)\n"
+           "  --text           Human-readable tables / ASCII Gantt instead of compact JSON\n"
+           "  --mermaid        Mermaid diagram output (waves/critical/cut/schedule)\n"
+           "  --help, -h       Show help\n"
+           "\n"
+           "input: file path, '-' for stdin, or omitted file when stdin is piped/redirected.\n"
+           "       Omitting the file on an interactive terminal exits 2 instead of blocking.\n"
+           "exit codes: 0 success, 1 invalid graph / infeasible / unseparable / budget exhausted / overflow / I/O error,\n"
+           "            2 invalid CLI arguments, TTY stdin with no file, malformed JSON, or schema validation error.\n";
+}
+
+// --- Input loading ---
+
+std::expected<LoadedCliInput, std::pair<int, std::string>> loadInput(std::optional<std::string_view> fileArg,
+                                                                     const JsonIo& io)
+{
+    return loadCliInput("forge plan", fileArg, io);
+}
+
+std::expected<std::int64_t, std::string> parseCliInt64(std::string_view text, std::string_view flag,
+                                                       std::int64_t minVal = kI64Min)
+{
+    if (text.empty())
+        return std::unexpected("invalid value for " + std::string(flag) + ": empty");
+    std::size_t start = 0;
+    if (text[0] == '-') {
+        if (text.size() == 1)
+            return std::unexpected("invalid value for " + std::string(flag) + ": '" + std::string(text) + "'");
+        start = 1;
+    }
+    for (std::size_t i = start; i < text.size(); ++i) {
+        if (text[i] < '0' || text[i] > '9')
+            return std::unexpected("invalid integer for " + std::string(flag) + ": '" + std::string(text) + "'");
+    }
+    std::int64_t val = 0;
+    auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), val);
+    if (ec != std::errc() || end != text.data() + text.size())
+        return std::unexpected("integer out of range for " + std::string(flag) + ": '" + std::string(text) + "'");
+    if (val < minVal)
+        return std::unexpected(std::string(flag) + " must be >= " + std::to_string(minVal) + ", got " +
+                               std::to_string(val));
+    return val;
+}
+
+// --- Schema types & strict parser ---
+
+struct PlanMode {
+    std::string name;
+    std::int64_t duration = 1;
+    std::int64_t cost = 0;
+    std::vector<std::string> locks; // deduplicated, preserving input order
+    std::map<std::string, std::int64_t> uses;
+};
+
+struct PlanTask {
+    std::string id;
+    std::vector<std::string> after; // deduplicated, preserving first-seen input order
+    std::vector<std::string> duplicateAfter;
+    bool hasModes = false;
+    bool hasDuration = false;
+    bool hasCost = false;
+    bool hasMinDuration = false;
+    bool hasCrashCostPerUnit = false;
+    bool hasAfter = false;
+    bool hasLocks = false;
+    bool hasUses = false;
+    bool hasGroup = false;
+    std::int64_t duration = 1;
+    std::int64_t cost = 0;
+    std::int64_t minDuration = 1;
+    std::int64_t crashCostPerUnit = 0;
+    std::vector<std::string> locks;
+    std::map<std::string, std::int64_t> uses;
+    std::vector<PlanMode> modes;
+    std::string group;
+    std::optional<JsonValue> meta;
+
+    bool isCrashable() const { return hasMinDuration; }
+
+    // Baseline values used by waves/critical/cut/schedule (modes[0] if hasModes).
+    std::int64_t baseDuration() const { return hasModes ? modes[0].duration : duration; }
+    std::int64_t baseCost() const { return hasModes ? modes[0].cost : cost; }
+    const std::vector<std::string>& baseLocks() const { return hasModes ? modes[0].locks : locks; }
+    const std::map<std::string, std::int64_t>& baseUses() const { return hasModes ? modes[0].uses : uses; }
+};
+
+struct PlanDocument {
+    std::map<std::string, std::int64_t> capacities;
+    bool hasCapacities = false;
+    std::optional<std::int64_t> workers;
+    std::optional<JsonValue> meta;
+    std::vector<PlanTask> tasks; // in original input order
+};
+
+std::expected<std::int64_t, std::string> parseStrictInt64(const JsonValue& v, std::string_view ctx,
+                                                          std::int64_t minVal)
+{
+    if (!v.isNumber())
+        return std::unexpected(std::string(ctx) + " must be an integer");
+    if (v.numRaw.empty() || v.numRaw.find_first_of(".eE") != std::string::npos)
+        return std::unexpected(std::string(ctx) + " must be a strict integer without decimals or exponent, got '" +
+                               v.numRaw + "'");
+    std::int64_t val = 0;
+    auto [end, ec] = std::from_chars(v.numRaw.data(), v.numRaw.data() + v.numRaw.size(), val);
+    if (ec != std::errc() || end != v.numRaw.data() + v.numRaw.size())
+        return std::unexpected(std::string(ctx) + " is outside 64-bit signed integer range: '" + v.numRaw + "'");
+    if (val < minVal)
+        return std::unexpected(std::string(ctx) + " must be >= " + std::to_string(minVal) + ", got " +
+                               std::to_string(val));
+    return val;
+}
+
+std::expected<void, std::string> validateObjectKeys(const JsonValue& obj, std::string_view ctx,
+                                                    std::span<const std::string_view> allowed, bool allowAny = false)
+{
+    if (!obj.isObject())
+        return std::unexpected(std::string(ctx) + " must be a JSON object");
+    std::unordered_set<std::string_view> seen;
+    seen.reserve(obj.objKeys.size());
+    for (const std::string& k : obj.objKeys) {
+        if (!seen.insert(k).second)
+            return std::unexpected("duplicate key '" + k + "' in " + std::string(ctx));
+        if (!allowAny) {
+            bool ok = false;
+            for (std::string_view a : allowed) {
+                if (a == k) {
+                    ok = true;
+                    break;
+                }
+            }
+            if (!ok)
+                return std::unexpected("unknown key '" + k + "' in " + std::string(ctx));
+        }
+    }
+    return {};
+}
+
+std::expected<void, std::string> parseLocksAndUses(const JsonValue& obj, std::string_view ctx,
+                                                   const std::map<std::string, std::int64_t>& capacities,
+                                                   std::int64_t duration, std::vector<std::string>& outLocks,
+                                                   std::map<std::string, std::int64_t>& outUses, bool& hasLocks,
+                                                   bool& hasUses)
+{
+    if (const JsonValue* locksVal = obj.get("locks")) {
+        hasLocks = true;
+        if (!locksVal->isArray())
+            return std::unexpected(std::string(ctx) + ".locks must be an array of non-empty strings");
+        std::unordered_set<std::string> seen;
+        for (std::size_t i = 0; i < locksVal->arrVal.size(); ++i) {
+            const JsonValue& elem = locksVal->arrVal[i];
+            if (!elem.isString() || elem.strVal.empty())
+                return std::unexpected(std::string(ctx) + ".locks[" + std::to_string(i) +
+                                       "] must be a non-empty string");
+            auto capIt = capacities.find(elem.strVal);
+            if (capIt != capacities.end() && capIt->second != 1)
+                return std::unexpected(std::string(ctx) + ".locks references '" + elem.strVal +
+                                       "' which has capacity " + std::to_string(capIt->second) + " (must be 1)");
+            if (seen.insert(elem.strVal).second)
+                outLocks.push_back(elem.strVal);
+        }
+    }
+    if (const JsonValue* usesVal = obj.get("uses")) {
+        hasUses = true;
+        auto okKeys = validateObjectKeys(*usesVal, std::string(ctx) + ".uses", {}, true);
+        if (!okKeys)
+            return std::unexpected(okKeys.error());
+        for (std::size_t i = 0; i < usesVal->objKeys.size(); ++i) {
+            const std::string& res = usesVal->objKeys[i];
+            if (res.empty())
+                return std::unexpected(std::string(ctx) + ".uses contains empty resource name");
+            auto capIt = capacities.find(res);
+            if (capIt == capacities.end())
+                return std::unexpected(std::string(ctx) + ".uses references undeclared resource '" + res + "'");
+            auto amt = parseStrictInt64(usesVal->objVals[i], std::string(ctx) + ".uses." + res, 1);
+            if (!amt)
+                return std::unexpected(amt.error());
+            if (*amt > capIt->second)
+                return std::unexpected(std::string(ctx) + ".uses." + res + " (" + std::to_string(*amt) +
+                                       ") exceeds capacity (" + std::to_string(capIt->second) + ")");
+            outUses.emplace(res, *amt);
+        }
+    }
+    for (const std::string& lk : outLocks) {
+        if (outUses.contains(lk))
+            return std::unexpected(std::string(ctx) + " lists '" + lk + "' in both locks and uses");
+    }
+    if (duration == 0 && (!outLocks.empty() || !outUses.empty())) {
+        return std::unexpected(std::string(ctx) +
+                               " has duration 0 with non-empty locks or uses (milestones cannot hold resources)");
+    }
+    return {};
+}
+
+std::expected<PlanDocument, std::string> parsePlanDocument(const JsonValue& root)
+{
+    static constexpr std::string_view kTopKeys[] = { "capacities", "workers", "tasks", "meta" };
+    static constexpr std::string_view kTaskKeys[] = { "id",     "after", "duration",         "cost",  "minDuration",
+                                                      "crashCostPerUnit", "modes", "locks", "uses", "group", "meta" };
+    static constexpr std::string_view kModeKeys[] = { "name", "duration", "cost", "locks", "uses" };
+
+    auto topOk = validateObjectKeys(root, "plan", kTopKeys);
+    if (!topOk)
+        return std::unexpected(topOk.error());
+
+    PlanDocument doc;
+
+    if (const JsonValue* metaVal = root.get("meta")) {
+        if (!metaVal->isObject())
+            return std::unexpected("plan.meta must be a JSON object");
+        doc.meta = *metaVal;
+    }
+
+    if (const JsonValue* capVal = root.get("capacities")) {
+        doc.hasCapacities = true;
+        auto capOk = validateObjectKeys(*capVal, "plan.capacities", {}, true);
+        if (!capOk)
+            return std::unexpected(capOk.error());
+        for (std::size_t i = 0; i < capVal->objKeys.size(); ++i) {
+            const std::string& name = capVal->objKeys[i];
+            if (name.empty())
+                return std::unexpected("plan.capacities contains empty resource name");
+            auto v = parseStrictInt64(capVal->objVals[i], "plan.capacities." + name, 1);
+            if (!v)
+                return std::unexpected(v.error());
+            doc.capacities.emplace(name, *v);
+        }
+    }
+
+    if (const JsonValue* wVal = root.get("workers")) {
+        auto w = parseStrictInt64(*wVal, "plan.workers", 1);
+        if (!w)
+            return std::unexpected(w.error());
+        doc.workers = *w;
+    }
+
+    const JsonValue* tasksVal = root.get("tasks");
+    if (!tasksVal || !tasksVal->isArray())
+        return std::unexpected("plan.tasks is required and must be an array");
+
+    doc.tasks.reserve(tasksVal->arrVal.size());
+    for (std::size_t i = 0; i < tasksVal->arrVal.size(); ++i) {
+        const JsonValue& tv = tasksVal->arrVal[i];
+        std::string ctx = "tasks[" + std::to_string(i) + "]";
+        auto tOk = validateObjectKeys(tv, ctx, kTaskKeys);
+        if (!tOk)
+            return std::unexpected(tOk.error());
+
+        PlanTask task;
+        const JsonValue* idVal = tv.get("id");
+        if (!idVal || !idVal->isString() || idVal->strVal.empty())
+            return std::unexpected(ctx + ".id is required and must be a non-empty string");
+        task.id = idVal->strVal;
+        ctx = "task '" + task.id + "'";
+
+        if (const JsonValue* afterVal = tv.get("after")) {
+            task.hasAfter = true;
+            if (!afterVal->isArray())
+                return std::unexpected(ctx + ".after must be an array of non-empty strings");
+            std::unordered_set<std::string> seenAfter;
+            for (std::size_t j = 0; j < afterVal->arrVal.size(); ++j) {
+                const JsonValue& av = afterVal->arrVal[j];
+                if (!av.isString() || av.strVal.empty())
+                    return std::unexpected(ctx + ".after[" + std::to_string(j) + "] must be a non-empty string");
+                if (seenAfter.insert(av.strVal).second)
+                    task.after.push_back(av.strVal);
+                else
+                    task.duplicateAfter.push_back(av.strVal);
+            }
+        }
+
+        if (const JsonValue* groupVal = tv.get("group")) {
+            if (!groupVal->isString())
+                return std::unexpected(ctx + ".group must be a string");
+            task.hasGroup = true;
+            task.group = groupVal->strVal;
+        }
+
+        if (const JsonValue* metaVal = tv.get("meta")) {
+            if (!metaVal->isObject())
+                return std::unexpected(ctx + ".meta must be a JSON object");
+            task.meta = *metaVal;
+        }
+
+        const JsonValue* modesVal = tv.get("modes");
+        if (modesVal) {
+            task.hasModes = true;
+            if (tv.get("duration") || tv.get("cost") || tv.get("locks") || tv.get("uses") ||
+                tv.get("minDuration") || tv.get("crashCostPerUnit")) {
+                return std::unexpected(
+                    ctx + " cannot combine 'modes' with task-level duration, cost, locks, uses, minDuration, or crashCostPerUnit");
+            }
+            if (!modesVal->isArray() || modesVal->arrVal.empty())
+                return std::unexpected(ctx + ".modes must be a non-empty array");
+            std::unordered_set<std::string> seenModeNames;
+            task.modes.reserve(modesVal->arrVal.size());
+            for (std::size_t m = 0; m < modesVal->arrVal.size(); ++m) {
+                const JsonValue& mv = modesVal->arrVal[m];
+                std::string mctx = ctx + ".modes[" + std::to_string(m) + "]";
+                auto mOk = validateObjectKeys(mv, mctx, kModeKeys);
+                if (!mOk)
+                    return std::unexpected(mOk.error());
+                PlanMode mode;
+                const JsonValue* nameVal = mv.get("name");
+                if (!nameVal || !nameVal->isString() || nameVal->strVal.empty())
+                    return std::unexpected(mctx + ".name is required and must be a non-empty string");
+                if (!seenModeNames.insert(nameVal->strVal).second)
+                    return std::unexpected(ctx + " has duplicate mode name '" + nameVal->strVal + "'");
+                mode.name = nameVal->strVal;
+                mctx = ctx + ".mode '" + mode.name + "'";
+
+                const JsonValue* dVal = mv.get("duration");
+                if (!dVal)
+                    return std::unexpected(mctx + ".duration is required");
+                auto d = parseStrictInt64(*dVal, mctx + ".duration", 0);
+                if (!d)
+                    return std::unexpected(d.error());
+                mode.duration = *d;
+
+                const JsonValue* cVal = mv.get("cost");
+                if (!cVal)
+                    return std::unexpected(mctx + ".cost is required");
+                auto c = parseStrictInt64(*cVal, mctx + ".cost", 0);
+                if (!c)
+                    return std::unexpected(c.error());
+                mode.cost = *c;
+
+                bool dummyL = false, dummyU = false;
+                auto resOk = parseLocksAndUses(mv, mctx, doc.capacities, mode.duration, mode.locks, mode.uses, dummyL,
+                                               dummyU);
+                if (!resOk)
+                    return std::unexpected(resOk.error());
+                task.modes.push_back(std::move(mode));
+            }
+        } else {
+            if (const JsonValue* dVal = tv.get("duration")) {
+                task.hasDuration = true;
+                auto d = parseStrictInt64(*dVal, ctx + ".duration", 0);
+                if (!d)
+                    return std::unexpected(d.error());
+                task.duration = *d;
+            }
+            if (const JsonValue* cVal = tv.get("cost")) {
+                task.hasCost = true;
+                auto c = parseStrictInt64(*cVal, ctx + ".cost", 0);
+                if (!c)
+                    return std::unexpected(c.error());
+                task.cost = *c;
+            }
+            const JsonValue* minDurVal = tv.get("minDuration");
+            const JsonValue* crashCostVal = tv.get("crashCostPerUnit");
+            if ((minDurVal != nullptr) != (crashCostVal != nullptr)) {
+                return std::unexpected(ctx + " must specify both 'minDuration' and 'crashCostPerUnit' together");
+            }
+            if (minDurVal && crashCostVal) {
+                auto md = parseStrictInt64(*minDurVal, ctx + ".minDuration", 0);
+                if (!md)
+                    return std::unexpected(md.error());
+                if (*md > task.duration) {
+                    return std::unexpected(ctx + ".minDuration (" + std::to_string(*md) +
+                                           ") cannot exceed duration (" + std::to_string(task.duration) + ")");
+                }
+                auto cc = parseStrictInt64(*crashCostVal, ctx + ".crashCostPerUnit", 0);
+                if (!cc)
+                    return std::unexpected(cc.error());
+                task.hasMinDuration = true;
+                task.hasCrashCostPerUnit = true;
+                task.minDuration = *md;
+                task.crashCostPerUnit = *cc;
+            } else {
+                task.minDuration = task.duration;
+            }
+            auto resOk = parseLocksAndUses(tv, ctx, doc.capacities, task.duration, task.locks, task.uses, task.hasLocks,
+                                           task.hasUses);
+            if (!resOk)
+                return std::unexpected(resOk.error());
+            if (task.hasMinDuration && task.minDuration == 0 && (!task.locks.empty() || !task.uses.empty())) {
+                return std::unexpected(
+                    ctx + " has minDuration 0 with non-empty locks or uses (milestones cannot hold resources)");
+            }
+        }
+
+        doc.tasks.push_back(std::move(task));
+    }
+
+    return doc;
+}
+
+// --- Graph validation, SCCs, canonical topological order, transitive reduction ---
+
+struct UnknownDep {
+    std::string task;
+    std::string missing;
+};
+
+struct DuplicateAfterEntry {
+    std::string task;
+    std::string after;
+};
+
+struct CyclicScc {
+    std::vector<std::string> nodes;
+    std::vector<std::string> cycle;
+    bool shortestInScc = true;
+};
+
+struct EdgePair {
+    std::string from;
+    std::string to;
+};
+
+struct PlanGraph {
+    std::size_t n = 0;
+    std::size_t edgeCount = 0;
+    // Canonical vertex order: sorted lexicographically by task id.
+    std::vector<std::size_t> origIndex; // canonIdx -> index in PlanDocument::tasks
+    std::vector<std::size_t> canonOfOrig;
+    std::unordered_map<std::string, std::size_t> idToCanon;
+    std::vector<const PlanTask*> taskPtr; // canonIdx -> PlanTask*
+    std::vector<std::vector<std::size_t>> succs; // sorted ascending (lexicographic by id)
+    std::vector<std::vector<std::size_t>> preds; // sorted ascending (lexicographic by id)
+    std::vector<bool> hasSelfLoop;
+
+    // Validation diagnostics
+    std::vector<std::string> duplicateIds;
+    std::vector<UnknownDep> unknownDeps;
+    std::vector<DuplicateAfterEntry> duplicateAfter;
+    std::vector<CyclicScc> cyclicSccs;
+
+    bool isValidDag() const { return duplicateIds.empty() && unknownDeps.empty() && cyclicSccs.empty(); }
+
+    // Valid only when isValidDag() == true:
+    std::vector<std::size_t> topoOrder; // canonical Kahn order (min-heap by id)
+    std::vector<std::size_t> topoPos;
+};
+
+std::vector<std::size_t> canonicalizeCycle(const std::vector<std::size_t>& cyc)
+{
+    if (cyc.empty())
+        return {};
+    std::size_t best = 0;
+    for (std::size_t i = 1; i < cyc.size(); ++i) {
+        if (cyc[i] < cyc[best])
+            best = i;
+    }
+    std::vector<std::size_t> rot;
+    rot.reserve(cyc.size() + 1);
+    for (std::size_t i = 0; i < cyc.size(); ++i)
+        rot.push_back(cyc[(best + i) % cyc.size()]);
+    rot.push_back(rot[0]);
+    return rot;
+}
+
+std::vector<std::size_t> bfsShortestCycleFrom(std::size_t start, const std::vector<std::vector<std::size_t>>& succs,
+                                              const std::vector<bool>& inScc)
+{
+    const std::size_t n = succs.size();
+    constexpr std::size_t kNone = std::numeric_limits<std::size_t>::max();
+    std::vector<std::size_t> parent(n, kNone);
+    std::vector<bool> vis(n, false);
+    std::queue<std::size_t> q;
+    for (std::size_t nxt : succs[start]) {
+        if (!inScc[nxt])
+            continue;
+        if (nxt == start)
+            return { start, start };
+        if (!vis[nxt]) {
+            vis[nxt] = true;
+            parent[nxt] = start;
+            q.push(nxt);
+        }
+    }
+    while (!q.empty()) {
+        std::size_t u = q.front();
+        q.pop();
+        for (std::size_t v : succs[u]) {
+            if (!inScc[v])
+                continue;
+            if (v == start) {
+                std::vector<std::size_t> rev;
+                for (std::size_t cur = u; cur != start; cur = parent[cur])
+                    rev.push_back(cur);
+                rev.push_back(start);
+                std::reverse(rev.begin(), rev.end());
+                return canonicalizeCycle(rev);
+            }
+            if (!vis[v]) {
+                vis[v] = true;
+                parent[v] = u;
+                q.push(v);
+            }
+        }
+    }
+    return {};
+}
+
+PlanGraph buildGraph(const PlanDocument& doc)
+{
+    PlanGraph g;
+
+    // Collect duplicate after entries across all tasks (sorted deterministically)
+    for (const PlanTask& t : doc.tasks) {
+        std::set<std::string> dupSet(t.duplicateAfter.begin(), t.duplicateAfter.end());
+        for (const std::string& a : dupSet)
+            g.duplicateAfter.push_back({ t.id, a });
+    }
+    std::sort(g.duplicateAfter.begin(), g.duplicateAfter.end(), [](const DuplicateAfterEntry& a, const DuplicateAfterEntry& b) {
+        return std::tie(a.task, a.after) < std::tie(b.task, b.after);
+    });
+
+    // Check duplicate task IDs
+    std::set<std::string> seenIds;
+    std::set<std::string> dupIds;
+    for (const PlanTask& t : doc.tasks) {
+        if (!seenIds.insert(t.id).second)
+            dupIds.insert(t.id);
+    }
+    g.duplicateIds.assign(dupIds.begin(), dupIds.end());
+
+    // Check unknown dependencies against all declared IDs
+    std::set<std::pair<std::string, std::string>> unkSet;
+    for (const PlanTask& t : doc.tasks) {
+        for (const std::string& a : t.after) {
+            if (!seenIds.contains(a))
+                unkSet.emplace(t.id, a);
+        }
+    }
+    for (const auto& [taskId, missingId] : unkSet)
+        g.unknownDeps.push_back({ taskId, missingId });
+
+    if (!g.duplicateIds.empty() || !g.unknownDeps.empty()) {
+        g.n = doc.tasks.size();
+        return g;
+    }
+
+    // Build canonical order sorted by id
+    g.n = doc.tasks.size();
+    g.origIndex.resize(g.n);
+    std::iota(g.origIndex.begin(), g.origIndex.end(), 0);
+    std::sort(g.origIndex.begin(), g.origIndex.end(),
+              [&](std::size_t a, std::size_t b) { return doc.tasks[a].id < doc.tasks[b].id; });
+
+    g.canonOfOrig.resize(g.n);
+    g.taskPtr.resize(g.n);
+    g.idToCanon.reserve(g.n);
+    for (std::size_t c = 0; c < g.n; ++c) {
+        g.canonOfOrig[g.origIndex[c]] = c;
+        g.taskPtr[c] = &doc.tasks[g.origIndex[c]];
+        g.idToCanon.emplace(g.taskPtr[c]->id, c);
+    }
+
+    g.succs.resize(g.n);
+    g.preds.resize(g.n);
+    g.hasSelfLoop.assign(g.n, false);
+    for (std::size_t v = 0; v < g.n; ++v) {
+        for (const std::string& predId : g.taskPtr[v]->after) {
+            std::size_t u = g.idToCanon.at(predId);
+            if (u == v)
+                g.hasSelfLoop[v] = true;
+            g.preds[v].push_back(u);
+            g.succs[u].push_back(v);
+            ++g.edgeCount;
+        }
+    }
+    for (std::size_t u = 0; u < g.n; ++u) {
+        std::sort(g.succs[u].begin(), g.succs[u].end());
+        std::sort(g.preds[u].begin(), g.preds[u].end());
+    }
+
+    // Iterative Tarjan's SCC (avoids call-stack overflow on deep 100k-node chains)
+    constexpr std::size_t kUnvisited = std::numeric_limits<std::size_t>::max();
+    std::vector<std::size_t> disc(g.n, kUnvisited), low(g.n, 0);
+    std::vector<bool> onStack(g.n, false);
+    std::vector<std::size_t> tarjanStack;
+    tarjanStack.reserve(g.n);
+    std::size_t timer = 0;
+
+    struct Frame {
+        std::size_t u;
+        std::size_t nextEdge;
+    };
+    std::vector<Frame> callStack;
+    callStack.reserve(g.n);
+
+    std::vector<std::vector<std::size_t>> rawSccs;
+    for (std::size_t root = 0; root < g.n; ++root) {
+        if (disc[root] != kUnvisited)
+            continue;
+        disc[root] = low[root] = timer++;
+        tarjanStack.push_back(root);
+        onStack[root] = true;
+        callStack.push_back({ root, 0 });
+
+        while (!callStack.empty()) {
+            Frame& f = callStack.back();
+            std::size_t u = f.u;
+            if (f.nextEdge < g.succs[u].size()) {
+                std::size_t v = g.succs[u][f.nextEdge++];
+                if (disc[v] == kUnvisited) {
+                    disc[v] = low[v] = timer++;
+                    tarjanStack.push_back(v);
+                    onStack[v] = true;
+                    callStack.push_back({ v, 0 });
+                } else if (onStack[v]) {
+                    low[u] = std::min(low[u], disc[v]);
+                }
+            } else {
+                callStack.pop_back();
+                if (!callStack.empty()) {
+                    std::size_t p = callStack.back().u;
+                    low[p] = std::min(low[p], low[u]);
+                }
+                if (low[u] == disc[u]) {
+                    std::vector<std::size_t> comp;
+                    while (true) {
+                        std::size_t w = tarjanStack.back();
+                        tarjanStack.pop_back();
+                        onStack[w] = false;
+                        comp.push_back(w);
+                        if (w == u)
+                            break;
+                    }
+                    if (comp.size() > 1 || g.hasSelfLoop[comp[0]]) {
+                        std::sort(comp.begin(), comp.end());
+                        rawSccs.push_back(std::move(comp));
+                    }
+                }
+            }
+        }
+    }
+
+    std::sort(rawSccs.begin(), rawSccs.end());
+    std::vector<bool> inScc(g.n, false);
+    for (const auto& comp : rawSccs) {
+        CyclicScc cs;
+        cs.nodes.reserve(comp.size());
+        for (std::size_t v : comp) {
+            cs.nodes.push_back(g.taskPtr[v]->id);
+            inScc[v] = true;
+        }
+        std::vector<std::size_t> bestCycle;
+        if (comp.size() == 1) {
+            bestCycle = { comp[0], comp[0] };
+            cs.shortestInScc = true;
+        } else if (comp.size() <= 256) {
+            cs.shortestInScc = true;
+            for (std::size_t s : comp) {
+                auto cyc = bfsShortestCycleFrom(s, g.succs, inScc);
+                if (!cyc.empty() &&
+                    (bestCycle.empty() || cyc.size() < bestCycle.size() ||
+                     (cyc.size() == bestCycle.size() && cyc < bestCycle))) {
+                    bestCycle = std::move(cyc);
+                }
+            }
+        } else {
+            cs.shortestInScc = false;
+            bestCycle = bfsShortestCycleFrom(comp[0], g.succs, inScc);
+        }
+        for (std::size_t v : bestCycle)
+            cs.cycle.push_back(g.taskPtr[v]->id);
+        for (std::size_t v : comp)
+            inScc[v] = false;
+        g.cyclicSccs.push_back(std::move(cs));
+    }
+
+    if (!g.cyclicSccs.empty())
+        return g;
+
+    // Canonical Kahn topological order (min-heap by canonical index == lexicographic id)
+    std::vector<std::size_t> indeg(g.n, 0);
+    std::priority_queue<std::size_t, std::vector<std::size_t>, std::greater<std::size_t>> pq;
+    for (std::size_t v = 0; v < g.n; ++v) {
+        indeg[v] = g.preds[v].size();
+        if (indeg[v] == 0)
+            pq.push(v);
+    }
+    g.topoOrder.reserve(g.n);
+    g.topoPos.assign(g.n, 0);
+    while (!pq.empty()) {
+        std::size_t u = pq.top();
+        pq.pop();
+        g.topoPos[u] = g.topoOrder.size();
+        g.topoOrder.push_back(u);
+        for (std::size_t v : g.succs[u]) {
+            if (--indeg[v] == 0)
+                pq.push(v);
+        }
+    }
+    return g;
+}
+
+// Exact transitive reduction using bitset reachability in reverse topological order. Returns
+// redundant edges (u -> v) as pairs of canonical indices, sorted by (u, v).
+std::vector<std::pair<std::size_t, std::size_t>> computeRedundantEdges(const PlanGraph& g)
+{
+    const std::size_t n = g.n;
+    const std::size_t words = (n + 63) / 64;
+    std::vector<std::uint64_t> reach(n * words, 0);
+    std::vector<std::pair<std::size_t, std::size_t>> redundant;
+
+    for (std::size_t idx = n; idx-- > 0;) {
+        std::size_t u = g.topoOrder[idx];
+        std::vector<std::size_t> orderedSuccs = g.succs[u];
+        std::sort(orderedSuccs.begin(), orderedSuccs.end(),
+                  [&](std::size_t a, std::size_t b) { return g.topoPos[a] < g.topoPos[b]; });
+        std::uint64_t* ru = reach.data() + u * words;
+        for (std::size_t v : orderedSuccs) {
+            if ((ru[v >> 6] >> (v & 63)) & 1ULL) {
+                redundant.emplace_back(u, v);
+            } else {
+                ru[v >> 6] |= (1ULL << (v & 63));
+                const std::uint64_t* rv = reach.data() + v * words;
+                for (std::size_t w = 0; w < words; ++w)
+                    ru[w] |= rv[w];
+            }
+        }
+    }
+    std::sort(redundant.begin(), redundant.end());
+    return redundant;
+}
+
+// --- Predecessor closure (--reach) ---
+
+std::expected<PlanDocument, std::string> applyReachFilter(const PlanDocument& doc, const PlanGraph& g,
+                                                          std::span<const std::string> reachIds)
+{
+    if (reachIds.empty())
+        return doc;
+    std::vector<bool> keep(g.n, false);
+    std::queue<std::size_t> q;
+    for (const std::string& id : reachIds) {
+        auto it = g.idToCanon.find(id);
+        if (it == g.idToCanon.end())
+            return std::unexpected("unknown task id for --reach: '" + id + "'");
+        if (!keep[it->second]) {
+            keep[it->second] = true;
+            q.push(it->second);
+        }
+    }
+    while (!q.empty()) {
+        std::size_t v = q.front();
+        q.pop();
+        for (std::size_t p : g.preds[v]) {
+            if (!keep[p]) {
+                keep[p] = true;
+                q.push(p);
+            }
+        }
+    }
+    PlanDocument sub;
+    sub.capacities = doc.capacities;
+    sub.hasCapacities = doc.hasCapacities;
+    sub.workers = doc.workers;
+    sub.meta = doc.meta;
+    for (std::size_t i = 0; i < doc.tasks.size(); ++i) {
+        std::size_t c = g.canonOfOrig[i];
+        if (keep[c])
+            sub.tasks.push_back(doc.tasks[i]);
+    }
+    return sub;
+}
+
+// --- Plan JSON emitter (for --reduce and --emit-plan) ---
+
+JsonValue makeIntJson(std::int64_t v)
+{
+    JsonValue j;
+    j.kind = JsonValue::Kind::number;
+    j.intVal = v;
+    j.numVal = static_cast<double>(v);
+    char buf[32];
+    auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+    if (ec == std::errc())
+        j.numRaw.assign(buf, end);
+    return j;
+}
+
+JsonValue makeStringJson(std::string s)
+{
+    JsonValue j;
+    j.kind = JsonValue::Kind::string;
+    j.strVal = std::move(s);
+    return j;
+}
+
+JsonValue makeLocksJson(const std::vector<std::string>& locks)
+{
+    JsonValue arr;
+    arr.kind = JsonValue::Kind::array;
+    for (const std::string& lk : locks)
+        arr.arrVal.push_back(makeStringJson(lk));
+    return arr;
+}
+
+JsonValue makeUsesJson(const std::map<std::string, std::int64_t>& uses)
+{
+    JsonValue obj;
+    obj.kind = JsonValue::Kind::object;
+    for (const auto& [k, v] : uses)
+        obj.setKey(k, makeIntJson(v));
+    return obj;
+}
+
+struct ConcreteTaskOverride {
+    std::optional<std::size_t> modeIdx;
+    std::optional<std::pair<std::int64_t, std::int64_t>> durCost; // concrete (duration, cost)
+};
+
+JsonValue buildPlanJson(const PlanDocument& doc,
+                        const std::function<std::vector<std::string>(const PlanTask&)>& afterFn,
+                        const std::function<std::optional<ConcreteTaskOverride>(const PlanTask&)>& chosenFn)
+{
+    JsonValue root;
+    root.kind = JsonValue::Kind::object;
+    if (doc.hasCapacities && !doc.capacities.empty()) {
+        JsonValue caps;
+        caps.kind = JsonValue::Kind::object;
+        for (const auto& [k, v] : doc.capacities)
+            caps.setKey(k, makeIntJson(v));
+        root.setKey("capacities", std::move(caps));
+    }
+    if (doc.workers)
+        root.setKey("workers", makeIntJson(*doc.workers));
+    if (doc.meta)
+        root.setKey("meta", *doc.meta);
+
+    JsonValue tasksArr;
+    tasksArr.kind = JsonValue::Kind::array;
+    for (const PlanTask& t : doc.tasks) {
+        JsonValue tj;
+        tj.kind = JsonValue::Kind::object;
+        tj.setKey("id", makeStringJson(t.id));
+
+        std::vector<std::string> afterList = afterFn(t);
+        if (!afterList.empty()) {
+            JsonValue a;
+            a.kind = JsonValue::Kind::array;
+            for (const std::string& dep : afterList)
+                a.arrVal.push_back(makeStringJson(dep));
+            tj.setKey("after", std::move(a));
+        }
+
+        auto chosen = chosenFn(t);
+        if (chosen.has_value()) {
+            // Concrete mode/crash emitted (--emit-plan): strip modes and minDuration/crashCostPerUnit.
+            std::int64_t d = t.duration;
+            std::int64_t c = t.cost;
+            const std::vector<std::string>* lks = &t.locks;
+            const std::map<std::string, std::int64_t>* us = &t.uses;
+            if (chosen->modeIdx && t.hasModes) {
+                const PlanMode& m = t.modes[*chosen->modeIdx];
+                d = m.duration;
+                c = m.cost;
+                lks = &m.locks;
+                us = &m.uses;
+            } else if (chosen->durCost) {
+                d = chosen->durCost->first;
+                c = chosen->durCost->second;
+            }
+            tj.setKey("duration", makeIntJson(d));
+            if (c != 0 || t.hasCost || t.hasModes || t.isCrashable())
+                tj.setKey("cost", makeIntJson(c));
+            if (!lks->empty())
+                tj.setKey("locks", makeLocksJson(*lks));
+            if (!us->empty())
+                tj.setKey("uses", makeUsesJson(*us));
+        } else if (t.hasModes) {
+            JsonValue modesArr;
+            modesArr.kind = JsonValue::Kind::array;
+            for (const PlanMode& m : t.modes) {
+                JsonValue mj;
+                mj.kind = JsonValue::Kind::object;
+                mj.setKey("name", makeStringJson(m.name));
+                mj.setKey("duration", makeIntJson(m.duration));
+                mj.setKey("cost", makeIntJson(m.cost));
+                if (!m.locks.empty())
+                    mj.setKey("locks", makeLocksJson(m.locks));
+                if (!m.uses.empty())
+                    mj.setKey("uses", makeUsesJson(m.uses));
+                modesArr.arrVal.push_back(std::move(mj));
+            }
+            tj.setKey("modes", std::move(modesArr));
+        } else {
+            if (t.hasDuration || t.duration != 1)
+                tj.setKey("duration", makeIntJson(t.duration));
+            if (t.hasCost || t.cost != 0)
+                tj.setKey("cost", makeIntJson(t.cost));
+            if (t.hasMinDuration)
+                tj.setKey("minDuration", makeIntJson(t.minDuration));
+            if (t.hasCrashCostPerUnit)
+                tj.setKey("crashCostPerUnit", makeIntJson(t.crashCostPerUnit));
+            if (!t.locks.empty())
+                tj.setKey("locks", makeLocksJson(t.locks));
+            if (!t.uses.empty())
+                tj.setKey("uses", makeUsesJson(t.uses));
+        }
+
+        if (t.hasGroup)
+            tj.setKey("group", makeStringJson(t.group));
+        if (t.meta)
+            tj.setKey("meta", *t.meta);
+        tasksArr.arrVal.push_back(std::move(tj));
+    }
+    root.setKey("tasks", std::move(tasksArr));
+    return root;
+}
+
+// --- Shared loader for valid DAG subcommands ---
+
+struct LoadedPlan {
+    PlanDocument doc;
+    PlanGraph graph;
+};
+
+std::expected<LoadedPlan, std::pair<int, std::string>> loadValidatedPlan(std::optional<std::string_view> fileArg,
+                                                                         const JsonIo& io, bool requireValidDag,
+                                                                         std::span<const std::string> reachIds = {})
+{
+    auto input = loadInput(fileArg, io);
+    if (!input)
+        return std::unexpected(input.error());
+    auto parsed = parseJsonDetailed(input->bytes());
+    if (!parsed) {
+        return std::unexpected(std::make_pair(2, input->sourceName + ":" + std::to_string(parsed.error().line) + ":" +
+                                                     std::to_string(parsed.error().column) + ": " +
+                                                     parsed.error().message + "\n"));
+    }
+    auto doc = parsePlanDocument(*parsed);
+    if (!doc)
+        return std::unexpected(std::make_pair(2, "forge plan: schema error: " + doc.error() + "\n"));
+
+    PlanGraph g = buildGraph(*doc);
+    if (requireValidDag) {
+        if (!g.duplicateIds.empty()) {
+            return std::unexpected(
+                std::make_pair(1, "forge plan: duplicate task id '" + g.duplicateIds[0] + "'\n"));
+        }
+        if (!g.unknownDeps.empty()) {
+            return std::unexpected(std::make_pair(1, "forge plan: task '" + g.unknownDeps[0].task +
+                                                         "' depends on unknown task '" + g.unknownDeps[0].missing +
+                                                         "'\n"));
+        }
+        if (!g.cyclicSccs.empty()) {
+            std::string cycStr;
+            for (std::size_t i = 0; i < g.cyclicSccs[0].cycle.size(); ++i) {
+                if (i)
+                    cycStr += " -> ";
+                cycStr += g.cyclicSccs[0].cycle[i];
+            }
+            return std::unexpected(std::make_pair(1, "forge plan: graph contains a cycle: " + cycStr + "\n"));
+        }
+        if (!reachIds.empty()) {
+            auto subDoc = applyReachFilter(*doc, g, reachIds);
+            if (!subDoc)
+                return std::unexpected(std::make_pair(2, "forge plan: " + subDoc.error() + "\n"));
+            doc = std::move(*subDoc);
+            g = buildGraph(*doc);
+        }
+    }
+
+    LoadedPlan out;
+    out.doc = std::move(*doc);
+    out.graph = std::move(g);
+    return out;
+}
+
+// Helper for splitting `--flag=value` or consuming next argument element.
+bool matchFlagValue(std::span<const std::string_view> args, std::size_t& i, std::string_view flagName,
+                    std::string_view& outVal, std::string& errOut)
+{
+    std::string_view a = args[i];
+    if (a == flagName) {
+        if (i + 1 >= args.size()) {
+            errOut = "missing value for " + std::string(flagName);
+            return true;
+        }
+        outVal = args[++i];
+        return true;
+    }
+    if (a.size() > flagName.size() + 1 && a.starts_with(flagName) && a[flagName.size()] == '=') {
+        outVal = a.substr(flagName.size() + 1);
+        return true;
+    }
+    return false;
+}
+
+// Matches an integer CLI option and parses it with parseCliInt64. Returns true if the flag matched
+// (writing errOut on missing or invalid value).
+bool matchIntFlag(std::span<const std::string_view> args, std::size_t& i, std::string_view flagName,
+                  std::int64_t minVal, std::int64_t& outNum, std::string& errOut)
+{
+    std::string_view val;
+    if (!matchFlagValue(args, i, flagName, val, errOut))
+        return false;
+    if (!errOut.empty())
+        return true;
+    auto parsed = parseCliInt64(val, flagName, minVal);
+    if (!parsed) {
+        errOut = parsed.error();
+        return true;
+    }
+    outNum = *parsed;
+    return true;
+}
+
+// Writes groupFilter / externalIncoming / externalOutgoing JSON fields shared by critical and schedule.
+void writeGroupExternalEdges(JsonWriter& jw, const PlanGraph& g, std::string_view groupFilter,
+                             const std::vector<std::pair<std::size_t, std::size_t>>& extIn,
+                             const std::vector<std::pair<std::size_t, std::size_t>>& extOut)
+{
+    jw.key("groupFilter").string(groupFilter);
+    jw.key("externalIncoming").beginArray();
+    for (auto [u, v] : extIn) {
+        jw.beginObject().key("from").string(g.taskPtr[u]->id).key("to").string(g.taskPtr[v]->id);
+        if (!g.taskPtr[u]->group.empty())
+            jw.key("fromGroup").string(g.taskPtr[u]->group);
+        jw.endObject();
+    }
+    jw.endArray();
+    jw.key("externalOutgoing").beginArray();
+    for (auto [u, v] : extOut) {
+        jw.beginObject().key("from").string(g.taskPtr[u]->id).key("to").string(g.taskPtr[v]->id);
+        if (!g.taskPtr[v]->group.empty())
+            jw.key("toGroup").string(g.taskPtr[v]->group);
+        jw.endObject();
+    }
+    jw.endArray();
+}
+
+// Mermaid safe node identifier helper: m0, m1, ... with escaped label.
+std::string mermaidLabel(std::string_view id)
+{
+    std::string out;
+    out.reserve(id.size() + 2);
+    for (char c : id) {
+        if (c == '"' || c == '\\')
+            out += '\'';
+        else if (c == '\n' || c == '\r')
+            out += ' ';
+        else
+            out.push_back(c);
+    }
+    return out;
+}
+
+// --- 5.1 check ---
+
+int cmdCheck(std::span<const std::string_view> args, Sink out, Sink err, const JsonIo& io)
+{
+    bool flagRedundant = false;
+    bool flagReduce = false;
+    bool flagText = false;
+    std::optional<std::string_view> fileArg;
+    bool endOfFlags = false;
+
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        std::string_view a = args[i];
+        if (!endOfFlags && (a == "--help" || a == "-h")) {
+            sayHelp(out,
+                    "usage: forge plan check [--redundant] [--reduce] [--text] [file|-]\n"
+                    "Validate a plan DAG, detect cycles/SCCs and redundant transitive edges.\n"
+                    "  --redundant   Force redundant-edge detection even when V > 4096\n"
+                    "  --reduce      Emit reduced plan JSON on stdout (drops redundant/duplicate edges)\n"
+                    "  --text        Human-readable summary\n");
+            return 0;
+        }
+        if (!endOfFlags && a == "--") {
+            endOfFlags = true;
+            continue;
+        }
+        if (!endOfFlags && a.starts_with("-") && a != "-") {
+            if (a == "--redundant") {
+                flagRedundant = true;
+            } else if (a == "--reduce") {
+                flagReduce = true;
+            } else if (a == "--text") {
+                flagText = true;
+            } else {
+                say(err, "forge plan check: unknown option '" + std::string(a) + "'\n");
+                return 2;
+            }
+            continue;
+        }
+        if (fileArg) {
+            say(err, "forge plan check: unexpected extra argument '" + std::string(a) + "'\n");
+            return 2;
+        }
+        fileArg = a;
+    }
+
+    if (flagReduce && flagText) {
+        say(err, "forge plan check: --reduce cannot be combined with --text\n");
+        return 2;
+    }
+
+    auto loaded = loadValidatedPlan(fileArg, io, false);
+    if (!loaded) {
+        say(err, loaded.error().second);
+        return loaded.error().first;
+    }
+    const PlanDocument& doc = loaded->doc;
+    const PlanGraph& g = loaded->graph;
+    bool valid = g.isValidDag();
+
+    bool redundantChecked = false;
+    std::vector<std::pair<std::size_t, std::size_t>> redundantIdx;
+    if (valid && (g.n <= kAutoBitsetLimit || flagRedundant || flagReduce)) {
+        redundantChecked = true;
+        redundantIdx = computeRedundantEdges(g);
+    }
+
+    if (flagReduce) {
+        if (!valid) {
+            say(err, "forge plan check --reduce: cannot reduce invalid graph\n");
+            return 1;
+        }
+        std::set<std::pair<std::size_t, std::size_t>> redSet(redundantIdx.begin(), redundantIdx.end());
+        JsonValue reduced = buildPlanJson(
+            doc,
+            [&](const PlanTask& t) {
+                std::size_t v = g.idToCanon.at(t.id);
+                std::vector<std::string> kept;
+                for (const std::string& dep : t.after) {
+                    std::size_t u = g.idToCanon.at(dep);
+                    if (!redSet.contains({ u, v }))
+                        kept.push_back(dep);
+                }
+                return kept;
+            },
+            [](const PlanTask&) -> std::optional<ConcreteTaskOverride> { return std::nullopt; });
+        say(out, formatJsonValue(reduced, 0) + "\n");
+        return 0;
+    }
+
+    if (flagText) {
+        std::string txt;
+        txt += "valid: " + std::string(valid ? "true" : "false") + "\n";
+        txt += "tasks: " + std::to_string(g.n) + ", edges: " + std::to_string(g.edgeCount) + "\n";
+        if (!g.duplicateIds.empty()) {
+            txt += "duplicate IDs:";
+            for (const auto& id : g.duplicateIds)
+                txt += " " + id;
+            txt += "\n";
+        }
+        if (!g.unknownDeps.empty()) {
+            txt += "unknown dependencies:\n";
+            for (const auto& u : g.unknownDeps)
+                txt += "  " + u.task + " -> missing " + u.missing + "\n";
+        }
+        if (!g.duplicateAfter.empty()) {
+            txt += "duplicate after entries:\n";
+            for (const auto& d : g.duplicateAfter)
+                txt += "  " + d.task + " repeats " + d.after + "\n";
+        }
+        if (!g.cyclicSccs.empty()) {
+            txt += "cycles (" + std::to_string(g.cyclicSccs.size()) + " SCCs):\n";
+            for (const auto& cs : g.cyclicSccs) {
+                txt += "  cycle: ";
+                for (std::size_t i = 0; i < cs.cycle.size(); ++i) {
+                    if (i)
+                        txt += " -> ";
+                    txt += cs.cycle[i];
+                }
+                txt += "\n";
+            }
+        }
+        if (redundantChecked) {
+            txt += "redundant edges: " + std::to_string(redundantIdx.size()) + "\n";
+            for (auto [u, v] : redundantIdx)
+                txt += "  " + g.taskPtr[u]->id + " -> " + g.taskPtr[v]->id + "\n";
+        } else if (valid) {
+            txt += "redundant edges: not checked (use --redundant for V > 4096)\n";
+        }
+        say(out, txt);
+        return valid ? 0 : 1;
+    }
+
+    JsonWriter jw;
+    jw.beginObject();
+    jw.key("valid").boolean(valid);
+    jw.key("taskCount").integer(g.n);
+    jw.key("edgeCount").integer(g.edgeCount);
+    jw.key("duplicateIds").beginArray();
+    for (const auto& id : g.duplicateIds)
+        jw.string(id);
+    jw.endArray();
+    jw.key("unknownDependencies").beginArray();
+    for (const auto& u : g.unknownDeps) {
+        jw.beginObject().key("task").string(u.task).key("missing").string(u.missing).endObject();
+    }
+    jw.endArray();
+    jw.key("duplicateAfter").beginArray();
+    for (const auto& d : g.duplicateAfter) {
+        jw.beginObject().key("task").string(d.task).key("after").string(d.after).endObject();
+    }
+    jw.endArray();
+    jw.key("sccs").beginArray();
+    for (const auto& cs : g.cyclicSccs) {
+        jw.beginObject();
+        jw.key("nodes").beginArray();
+        for (const auto& id : cs.nodes)
+            jw.string(id);
+        jw.endArray();
+        jw.key("cycle").beginArray();
+        for (const auto& id : cs.cycle)
+            jw.string(id);
+        jw.endArray();
+        jw.key("shortestInScc").boolean(cs.shortestInScc);
+        jw.endObject();
+    }
+    jw.endArray();
+    jw.key("redundantEdgesChecked").boolean(redundantChecked);
+    jw.key("redundantEdges").beginArray();
+    for (auto [u, v] : redundantIdx) {
+        jw.beginObject().key("from").string(g.taskPtr[u]->id).key("to").string(g.taskPtr[v]->id).endObject();
+    }
+    jw.endArray();
+    jw.endObject();
+    say(out, jw.text() + "\n");
+    return valid ? 0 : 1;
+}
+
+// --- 5.2 waves ---
+
+int cmdWaves(std::span<const std::string_view> args, Sink out, Sink err, const JsonIo& io)
+{
+    std::vector<std::string> doneIds;
+    std::vector<std::string> reachIds;
+    std::optional<std::string> groupFilter;
+    bool flagText = false;
+    bool flagMermaid = false;
+    std::optional<std::string_view> fileArg;
+    bool endOfFlags = false;
+
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        std::string_view a = args[i];
+        if (!endOfFlags && (a == "--help" || a == "-h")) {
+            sayHelp(out,
+                    "usage: forge plan waves [--done <id>...] [--reach <id>...] [--group <name>] [--text|--mermaid] [file|-]\n"
+                    "Compute canonical topological order, parallel waves, and ready frontier.\n");
+            return 0;
+        }
+        if (!endOfFlags && a == "--") {
+            endOfFlags = true;
+            continue;
+        }
+        if (!endOfFlags && a.starts_with("-") && a != "-") {
+            std::string_view val;
+            std::string ferr;
+            if (matchFlagValue(args, i, "--done", val, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan waves: " + ferr + "\n");
+                    return 2;
+                }
+                doneIds.emplace_back(val);
+            } else if (matchFlagValue(args, i, "--reach", val, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan waves: " + ferr + "\n");
+                    return 2;
+                }
+                reachIds.emplace_back(val);
+            } else if (matchFlagValue(args, i, "--group", val, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan waves: " + ferr + "\n");
+                    return 2;
+                }
+                groupFilter = std::string(val);
+            } else if (a == "--text") {
+                flagText = true;
+            } else if (a == "--mermaid") {
+                flagMermaid = true;
+            } else {
+                say(err, "forge plan waves: unknown option '" + std::string(a) + "'\n");
+                return 2;
+            }
+            continue;
+        }
+        if (fileArg) {
+            say(err, "forge plan waves: unexpected extra argument '" + std::string(a) + "'\n");
+            return 2;
+        }
+        fileArg = a;
+    }
+
+    if (flagText && flagMermaid) {
+        say(err, "forge plan waves: --text and --mermaid are mutually exclusive\n");
+        return 2;
+    }
+
+    auto loaded = loadValidatedPlan(fileArg, io, true, reachIds);
+    if (!loaded) {
+        say(err, loaded.error().second);
+        return loaded.error().first;
+    }
+    const PlanGraph& g = loaded->graph;
+
+    // Validate --done IDs and require predecessor closure.
+    std::vector<bool> isDone(g.n, false);
+    for (const std::string& id : doneIds) {
+        auto it = g.idToCanon.find(id);
+        if (it == g.idToCanon.end()) {
+            say(err, "forge plan waves: unknown task id for --done: '" + id + "'\n");
+            return 2;
+        }
+        isDone[it->second] = true;
+    }
+    for (std::size_t v = 0; v < g.n; ++v) {
+        if (!isDone[v])
+            continue;
+        for (std::size_t p : g.preds[v]) {
+            if (!isDone[p]) {
+                say(err, "forge plan waves: task '" + g.taskPtr[v]->id +
+                             "' marked --done has unfinished predecessor '" + g.taskPtr[p]->id + "'\n");
+                return 2;
+            }
+        }
+    }
+
+    // Remaining graph Kahn topological order & waves.
+    std::vector<std::size_t> indeg(g.n, 0);
+    std::priority_queue<std::size_t, std::vector<std::size_t>, std::greater<std::size_t>> pq;
+    for (std::size_t v = 0; v < g.n; ++v) {
+        if (isDone[v])
+            continue;
+        for (std::size_t p : g.preds[v]) {
+            if (!isDone[p])
+                ++indeg[v];
+        }
+        if (indeg[v] == 0)
+            pq.push(v);
+    }
+
+    std::vector<std::size_t> remTopo;
+    std::vector<std::size_t> waveOf(g.n, 0);
+    std::size_t maxWave = 0;
+    bool hasRem = false;
+    while (!pq.empty()) {
+        std::size_t u = pq.top();
+        pq.pop();
+        hasRem = true;
+        remTopo.push_back(u);
+        maxWave = std::max(maxWave, waveOf[u]);
+        for (std::size_t v : g.succs[u]) {
+            if (isDone[v])
+                continue;
+            waveOf[v] = std::max(waveOf[v], waveOf[u] + 1);
+            if (--indeg[v] == 0)
+                pq.push(v);
+        }
+    }
+
+    std::vector<std::vector<std::size_t>> fullWaves;
+    if (hasRem) {
+        fullWaves.resize(maxWave + 1);
+        for (std::size_t v = 0; v < g.n; ++v) {
+            if (!isDone[v])
+                fullWaves[waveOf[v]].push_back(v);
+        }
+    }
+
+    auto matchesGroup = [&](std::size_t v) { return !groupFilter || g.taskPtr[v]->group == *groupFilter; };
+
+    std::vector<std::size_t> dispTopo;
+    for (std::size_t v : remTopo) {
+        if (matchesGroup(v))
+            dispTopo.push_back(v);
+    }
+    std::vector<std::size_t> dispReady;
+    if (!fullWaves.empty()) {
+        for (std::size_t v : fullWaves[0]) {
+            if (matchesGroup(v))
+                dispReady.push_back(v);
+        }
+    }
+    std::size_t maxWidth = 0;
+    for (const auto& w : fullWaves) {
+        std::size_t cnt = 0;
+        for (std::size_t v : w)
+            if (matchesGroup(v))
+                ++cnt;
+        maxWidth = std::max(maxWidth, cnt);
+    }
+
+    // External incoming/outgoing for --group report filter
+    struct ExtEdge {
+        std::size_t u;
+        std::size_t v;
+    };
+    std::vector<ExtEdge> extIn, extOut;
+    if (groupFilter) {
+        for (std::size_t u = 0; u < g.n; ++u) {
+            if (isDone[u])
+                continue;
+            for (std::size_t v : g.succs[u]) {
+                if (isDone[v])
+                    continue;
+                bool uIn = matchesGroup(u);
+                bool vIn = matchesGroup(v);
+                if (!uIn && vIn)
+                    extIn.push_back({ u, v });
+                else if (uIn && !vIn)
+                    extOut.push_back({ u, v });
+            }
+        }
+    }
+
+    if (flagMermaid) {
+        std::string m = "graph LR\n";
+        for (std::size_t wi = 0; wi < fullWaves.size(); ++wi) {
+            std::vector<std::size_t> members;
+            for (std::size_t v : fullWaves[wi])
+                if (matchesGroup(v))
+                    members.push_back(v);
+            if (members.empty())
+                continue;
+            m += "  subgraph wave_" + std::to_string(wi) + " [\"Wave " + std::to_string(wi) + "\"]\n";
+            for (std::size_t v : members)
+                m += "    n" + std::to_string(v) + "[\"" + mermaidLabel(g.taskPtr[v]->id) + "\"]\n";
+            m += "  end\n";
+        }
+        for (std::size_t u = 0; u < g.n; ++u) {
+            if (isDone[u] || !matchesGroup(u))
+                continue;
+            for (std::size_t v : g.succs[u]) {
+                if (isDone[v] || !matchesGroup(v))
+                    continue;
+                m += "  n" + std::to_string(u) + " --> n" + std::to_string(v) + "\n";
+            }
+        }
+        say(out, m);
+        return 0;
+    }
+
+    if (flagText) {
+        std::string txt;
+        txt += "tasks: " + std::to_string(dispTopo.size()) + ", waves: " + std::to_string(fullWaves.size()) +
+               ", maxWidth: " + std::to_string(maxWidth) + "\n";
+        for (std::size_t wi = 0; wi < fullWaves.size(); ++wi) {
+            std::vector<std::size_t> members;
+            for (std::size_t v : fullWaves[wi])
+                if (matchesGroup(v))
+                    members.push_back(v);
+            if (groupFilter && members.empty())
+                continue;
+            txt += "Wave " + std::to_string(wi) + (wi == 0 ? " (ready): " : ": ");
+            for (std::size_t k = 0; k < members.size(); ++k) {
+                if (k)
+                    txt += ", ";
+                txt += g.taskPtr[members[k]]->id;
+            }
+            txt += "\n";
+        }
+        say(out, txt);
+        return 0;
+    }
+
+    JsonWriter jw;
+    jw.beginObject();
+    jw.key("taskCount").integer(dispTopo.size());
+    jw.key("waveCount").integer(fullWaves.size());
+    jw.key("maxWidth").integer(maxWidth);
+    jw.key("topoOrder").beginArray();
+    for (std::size_t v : dispTopo)
+        jw.string(g.taskPtr[v]->id);
+    jw.endArray();
+    jw.key("ready").beginArray();
+    for (std::size_t v : dispReady)
+        jw.string(g.taskPtr[v]->id);
+    jw.endArray();
+    jw.key("waves").beginArray();
+    for (const auto& w : fullWaves) {
+        jw.beginArray();
+        for (std::size_t v : w) {
+            if (matchesGroup(v))
+                jw.string(g.taskPtr[v]->id);
+        }
+        jw.endArray();
+    }
+    jw.endArray();
+    if (groupFilter) {
+        jw.key("group").string(*groupFilter);
+        jw.key("taskWaves").beginObject();
+        for (std::size_t v : dispTopo)
+            jw.key(g.taskPtr[v]->id).integer(waveOf[v]);
+        jw.endObject();
+        jw.key("externalIncoming").beginArray();
+        for (const auto& e : extIn) {
+            jw.beginObject().key("from").string(g.taskPtr[e.u]->id).key("to").string(g.taskPtr[e.v]->id);
+            if (!g.taskPtr[e.u]->group.empty())
+                jw.key("fromGroup").string(g.taskPtr[e.u]->group);
+            jw.endObject();
+        }
+        jw.endArray();
+        jw.key("externalOutgoing").beginArray();
+        for (const auto& e : extOut) {
+            jw.beginObject().key("from").string(g.taskPtr[e.u]->id).key("to").string(g.taskPtr[e.v]->id);
+            if (!g.taskPtr[e.v]->group.empty())
+                jw.key("toGroup").string(g.taskPtr[e.v]->group);
+            jw.endObject();
+        }
+        jw.endArray();
+    }
+    jw.endObject();
+    say(out, jw.text() + "\n");
+    return 0;
+}
+
+// --- 5.3 critical (CPM, dominator choke points, blast radius, slip, group rollups) ---
+
+struct CpmResult {
+    std::int64_t makespan = 0;
+    std::vector<std::int64_t> es;
+    std::vector<std::int64_t> ef;
+    std::vector<std::int64_t> ls;
+    std::vector<std::int64_t> lf;
+    std::vector<std::int64_t> slack;
+    std::vector<bool> critical;
+};
+
+std::expected<CpmResult, std::string> computeCpm(const PlanGraph& g, std::span<const std::int64_t> durations)
+{
+    CpmResult res;
+    const std::size_t n = g.n;
+    res.es.assign(n, 0);
+    res.ef.assign(n, 0);
+    res.ls.assign(n, 0);
+    res.lf.assign(n, 0);
+    res.slack.assign(n, 0);
+    res.critical.assign(n, false);
+
+    for (std::size_t u : g.topoOrder) {
+        std::int64_t bestEs = 0;
+        for (std::size_t p : g.preds[u])
+            bestEs = std::max(bestEs, res.ef[p]);
+        res.es[u] = bestEs;
+        if (!checkedAdd(bestEs, durations[u], res.ef[u]))
+            return std::unexpected("integer overflow computing earliest finish for task '" + g.taskPtr[u]->id + "'");
+        res.makespan = std::max(res.makespan, res.ef[u]);
+    }
+
+    for (std::size_t i = n; i-- > 0;) {
+        std::size_t u = g.topoOrder[i];
+        std::int64_t bestLf = res.makespan;
+        if (!g.succs[u].empty()) {
+            bestLf = kI64Max;
+            for (std::size_t w : g.succs[u])
+                bestLf = std::min(bestLf, res.ls[w]);
+        }
+        res.lf[u] = bestLf;
+        res.ls[u] = bestLf - durations[u];
+        res.slack[u] = res.ls[u] - res.es[u];
+        res.critical[u] = (res.slack[u] == 0);
+    }
+
+    return res;
+}
+
+// Computes exact DAG dominators of virtual T from virtual S via binary-lifting LCA on the dominator
+// tree. Returns real node indices dominating T (in topological start-to-end order).
+std::vector<std::size_t> computeDagChokePoints(std::size_t n, const std::vector<std::vector<std::size_t>>& adj,
+                                               const std::vector<std::size_t>& sources,
+                                               const std::vector<std::size_t>& sinks,
+                                               const std::vector<std::size_t>& topoOrder)
+{
+    if (n == 0 || sources.empty() || sinks.empty())
+        return {};
+
+    const std::size_t S = n;
+    const std::size_t T = n + 1;
+    const std::size_t total = n + 2;
+
+    std::vector<std::vector<std::size_t>> fullAdj(total);
+    std::vector<std::vector<std::size_t>> fullPred(total);
+    for (std::size_t s : sources) {
+        fullAdj[S].push_back(s);
+        fullPred[s].push_back(S);
+    }
+    for (std::size_t u = 0; u < n; ++u) {
+        for (std::size_t v : adj[u]) {
+            fullAdj[u].push_back(v);
+            fullPred[v].push_back(u);
+        }
+    }
+    for (std::size_t t : sinks) {
+        fullAdj[t].push_back(T);
+        fullPred[T].push_back(t);
+    }
+
+    // Reachable from S
+    std::vector<bool> reach(total, false);
+    std::queue<std::size_t> q;
+    reach[S] = true;
+    q.push(S);
+    while (!q.empty()) {
+        std::size_t u = q.front();
+        q.pop();
+        for (std::size_t v : fullAdj[u]) {
+            if (!reach[v]) {
+                reach[v] = true;
+                q.push(v);
+            }
+        }
+    }
+    if (!reach[T])
+        return {};
+
+    std::size_t logN = 1;
+    while ((std::size_t{ 1 } << logN) <= total)
+        ++logN;
+
+    std::vector<std::size_t> depth(total, 0);
+    std::vector<std::size_t> idom(total, S);
+    std::vector<std::vector<std::size_t>> up(total, std::vector<std::size_t>(logN, S));
+
+    auto lca = [&](std::size_t a, std::size_t b) {
+        if (depth[a] < depth[b])
+            std::swap(a, b);
+        std::size_t diff = depth[a] - depth[b];
+        for (std::size_t k = 0; k < logN; ++k) {
+            if ((diff >> k) & 1u)
+                a = up[a][k];
+        }
+        if (a == b)
+            return a;
+        for (std::size_t k = logN; k-- > 0;) {
+            if (up[a][k] != up[b][k]) {
+                a = up[a][k];
+                b = up[b][k];
+            }
+        }
+        return up[a][0];
+    };
+
+    auto processNode = [&](std::size_t v) {
+        if (!reach[v])
+            return;
+        bool first = true;
+        std::size_t dom = S;
+        for (std::size_t p : fullPred[v]) {
+            if (!reach[p])
+                continue;
+            if (first) {
+                dom = p;
+                first = false;
+            } else {
+                dom = lca(dom, p);
+            }
+        }
+        idom[v] = dom;
+        depth[v] = depth[dom] + 1;
+        up[v][0] = dom;
+        for (std::size_t k = 1; k < logN; ++k)
+            up[v][k] = up[up[v][k - 1]][k - 1];
+    };
+
+    for (std::size_t v : topoOrder)
+        processNode(v);
+    processNode(T);
+
+    std::vector<std::size_t> chokes;
+    for (std::size_t cur = idom[T]; cur != S; cur = idom[cur])
+        chokes.push_back(cur);
+    std::reverse(chokes.begin(), chokes.end());
+    return chokes;
+}
+
+std::vector<std::size_t> computeBlastRadius(const PlanGraph& g)
+{
+    const std::size_t n = g.n;
+    const std::size_t words = (n + 63) / 64;
+    std::vector<std::uint64_t> desc(n * words, 0);
+    std::vector<std::size_t> counts(n, 0);
+
+    for (std::size_t i = n; i-- > 0;) {
+        std::size_t u = g.topoOrder[i];
+        std::uint64_t* du = desc.data() + u * words;
+        for (std::size_t v : g.succs[u]) {
+            du[v >> 6] |= (1ULL << (v & 63));
+            const std::uint64_t* dv = desc.data() + v * words;
+            for (std::size_t w = 0; w < words; ++w)
+                du[w] |= dv[w];
+        }
+        std::size_t cnt = 0;
+        for (std::size_t w = 0; w < words; ++w)
+            cnt += static_cast<std::size_t>(std::popcount(du[w]));
+        counts[u] = cnt;
+    }
+    return counts;
+}
+
+int cmdCritical(std::span<const std::string_view> args, Sink out, Sink err, const JsonIo& io)
+{
+    std::int64_t limit = 20;
+    std::vector<std::pair<std::string, std::int64_t>> slips;
+    bool flagBlastRadius = false;
+    std::vector<std::string> reachIds;
+    std::optional<std::string> groupFilter;
+    bool flagText = false;
+    bool flagMermaid = false;
+    std::optional<std::string_view> fileArg;
+    bool endOfFlags = false;
+
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        std::string_view a = args[i];
+        if (!endOfFlags && (a == "--help" || a == "-h")) {
+            sayHelp(out,
+                    "usage: forge plan critical [--limit N] [--slip <id>:<+delta>...] [--blast-radius] [--reach <id>...] [--group <name>] [--text|--mermaid] [file|-]\n"
+                    "Compute CPM schedule (es/ef/ls/lf/slack), critical paths, dominator choke points, slip sensitivity, and group rollups.\n");
+            return 0;
+        }
+        if (!endOfFlags && a == "--") {
+            endOfFlags = true;
+            continue;
+        }
+        if (!endOfFlags && a.starts_with("-") && a != "-") {
+            std::string_view val;
+            std::string ferr;
+            if (matchFlagValue(args, i, "--limit", val, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan critical: " + ferr + "\n");
+                    return 2;
+                }
+                auto lim = parseCliInt64(val, "--limit", 0);
+                if (!lim) {
+                    say(err, "forge plan critical: " + lim.error() + "\n");
+                    return 2;
+                }
+                limit = *lim;
+            } else if (matchFlagValue(args, i, "--slip", val, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan critical: " + ferr + "\n");
+                    return 2;
+                }
+                std::size_t colon = val.rfind(':');
+                if (colon == std::string_view::npos || colon == 0 || colon + 1 >= val.size()) {
+                    say(err, "forge plan critical: invalid --slip '" + std::string(val) +
+                                 "', expected <id>:<+delta>\n");
+                    return 2;
+                }
+                std::string_view idPart = val.substr(0, colon);
+                std::string_view deltaPart = val.substr(colon + 1);
+                if (!deltaPart.empty() && deltaPart[0] == '+')
+                    deltaPart.remove_prefix(1);
+                auto delta = parseCliInt64(deltaPart, "--slip delta", 0);
+                if (!delta) {
+                    say(err, "forge plan critical: " + delta.error() + "\n");
+                    return 2;
+                }
+                slips.emplace_back(std::string(idPart), *delta);
+            } else if (matchFlagValue(args, i, "--reach", val, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan critical: " + ferr + "\n");
+                    return 2;
+                }
+                reachIds.emplace_back(val);
+            } else if (matchFlagValue(args, i, "--group", val, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan critical: " + ferr + "\n");
+                    return 2;
+                }
+                groupFilter = std::string(val);
+            } else if (a == "--blast-radius") {
+                flagBlastRadius = true;
+            } else if (a == "--text") {
+                flagText = true;
+            } else if (a == "--mermaid") {
+                flagMermaid = true;
+            } else {
+                say(err, "forge plan critical: unknown option '" + std::string(a) + "'\n");
+                return 2;
+            }
+            continue;
+        }
+        if (fileArg) {
+            say(err, "forge plan critical: unexpected extra argument '" + std::string(a) + "'\n");
+            return 2;
+        }
+        fileArg = a;
+    }
+
+    if (flagText && flagMermaid) {
+        say(err, "forge plan critical: --text and --mermaid are mutually exclusive\n");
+        return 2;
+    }
+
+    auto loaded = loadValidatedPlan(fileArg, io, true, reachIds);
+    if (!loaded) {
+        say(err, loaded.error().second);
+        return loaded.error().first;
+    }
+    const PlanGraph& g = loaded->graph;
+
+    std::vector<std::int64_t> durations(g.n, 0);
+    for (std::size_t v = 0; v < g.n; ++v)
+        durations[v] = g.taskPtr[v]->baseDuration();
+
+    auto cpmExp = computeCpm(g, durations);
+    if (!cpmExp) {
+        say(err, "forge plan critical: " + cpmExp.error() + "\n");
+        return 1;
+    }
+    const CpmResult& cpm = *cpmExp;
+
+    // Tight critical subgraph
+    std::vector<std::vector<std::size_t>> tightSucc(g.n);
+    std::vector<std::size_t> tightInDeg(g.n, 0);
+    for (std::size_t u = 0; u < g.n; ++u) {
+        if (!cpm.critical[u])
+            continue;
+        for (std::size_t v : g.succs[u]) {
+            if (cpm.critical[v] && cpm.ef[u] == cpm.es[v]) {
+                tightSucc[u].push_back(v);
+                ++tightInDeg[v];
+            }
+        }
+    }
+
+    std::vector<std::size_t> critSources, critSinks;
+    for (std::size_t v = 0; v < g.n; ++v) {
+        if (!cpm.critical[v])
+            continue;
+        if (cpm.es[v] == 0 && tightInDeg[v] == 0)
+            critSources.push_back(v);
+        if (cpm.ef[v] == cpm.makespan && tightSucc[v].empty())
+            critSinks.push_back(v);
+    }
+
+    // Saturating DP for critical path count
+    std::vector<std::int64_t> ways(g.n, 0);
+    bool saturated = false;
+    for (std::size_t i = g.n; i-- > 0;) {
+        std::size_t u = g.topoOrder[i];
+        if (!cpm.critical[u])
+            continue;
+        if (cpm.ef[u] == cpm.makespan && tightSucc[u].empty())
+            ways[u] = 1;
+        for (std::size_t v : tightSucc[u])
+            ways[u] = satAddI64(ways[u], ways[v], saturated);
+    }
+    std::int64_t critPathCount = 0;
+    for (std::size_t s : critSources)
+        critPathCount = satAddI64(critPathCount, ways[s], saturated);
+
+    // Lexicographic enumeration of up to `limit` critical paths (iterative to handle deep chains)
+    std::vector<std::vector<std::string>> critPaths;
+    if (limit > 0) {
+        struct PathFrame {
+            std::size_t u;
+            std::size_t nextEdge;
+        };
+        std::vector<PathFrame> frames;
+        for (std::size_t s : critSources) {
+            if (ways[s] <= 0 || static_cast<std::int64_t>(critPaths.size()) >= limit)
+                continue;
+            frames.push_back({ s, 0 });
+            while (!frames.empty()) {
+                PathFrame& f = frames.back();
+                std::size_t u = f.u;
+                if (cpm.ef[u] == cpm.makespan && tightSucc[u].empty()) {
+                    std::vector<std::string> path;
+                    path.reserve(frames.size());
+                    for (const PathFrame& pf : frames)
+                        path.push_back(g.taskPtr[pf.u]->id);
+                    critPaths.push_back(std::move(path));
+                    frames.pop_back();
+                    if (static_cast<std::int64_t>(critPaths.size()) >= limit) {
+                        frames.clear();
+                        break;
+                    }
+                    continue;
+                }
+                bool pushed = false;
+                while (f.nextEdge < tightSucc[u].size()) {
+                    std::size_t v = tightSucc[u][f.nextEdge++];
+                    if (ways[v] > 0) {
+                        frames.push_back({ v, 0 });
+                        pushed = true;
+                        break;
+                    }
+                }
+                if (!pushed)
+                    frames.pop_back();
+            }
+        }
+    }
+    bool truncated = saturated || critPathCount > static_cast<std::int64_t>(critPaths.size());
+
+    // Dominator choke points (structural and critical)
+    std::vector<std::size_t> structSources, structSinks;
+    for (std::size_t v = 0; v < g.n; ++v) {
+        if (g.preds[v].empty())
+            structSources.push_back(v);
+        if (g.succs[v].empty())
+            structSinks.push_back(v);
+    }
+    std::vector<std::size_t> structuralChokes =
+        computeDagChokePoints(g.n, g.succs, structSources, structSinks, g.topoOrder);
+    std::vector<std::size_t> criticalChokes =
+        computeDagChokePoints(g.n, tightSucc, critSources, critSinks, g.topoOrder);
+
+    // Blast radius
+    bool blastComputed = (g.n <= kAutoBitsetLimit || flagBlastRadius);
+    std::vector<std::size_t> blastRadius;
+    if (blastComputed)
+        blastRadius = computeBlastRadius(g);
+
+    // Slip sensitivity
+    struct SlipReport {
+        std::int64_t oldMakespan = 0;
+        std::int64_t newMakespan = 0;
+        std::int64_t makespanDelta = 0;
+        std::vector<std::pair<std::string, std::int64_t>> applied;
+        std::vector<std::string> newlyCritical;
+    };
+    std::optional<SlipReport> slipReport;
+    if (!slips.empty()) {
+        std::vector<std::int64_t> slippedDur = durations;
+        std::map<std::string, std::int64_t> slipMap;
+        for (const auto& [id, delta] : slips) {
+            auto it = g.idToCanon.find(id);
+            if (it == g.idToCanon.end()) {
+                say(err, "forge plan critical: unknown task id for --slip: '" + id + "'\n");
+                return 2;
+            }
+            std::int64_t nextD = 0;
+            if (!checkedAdd(slippedDur[it->second], delta, nextD)) {
+                say(err, "forge plan critical: integer overflow applying --slip to task '" + id + "'\n");
+                return 1;
+            }
+            slippedDur[it->second] = nextD;
+            std::int64_t prevAcc = slipMap[id];
+            std::int64_t nextAcc = 0;
+            if (!checkedAdd(prevAcc, delta, nextAcc)) {
+                say(err, "forge plan critical: integer overflow accumulating --slip for task '" + id + "'\n");
+                return 1;
+            }
+            slipMap[id] = nextAcc;
+        }
+        auto slipCpm = computeCpm(g, slippedDur);
+        if (!slipCpm) {
+            say(err, "forge plan critical: " + slipCpm.error() + "\n");
+            return 1;
+        }
+        SlipReport sr;
+        sr.oldMakespan = cpm.makespan;
+        sr.newMakespan = slipCpm->makespan;
+        if (!checkedSub(sr.newMakespan, sr.oldMakespan, sr.makespanDelta)) {
+            say(err, "forge plan critical: integer overflow computing slip makespanDelta\n");
+            return 1;
+        }
+        for (const auto& [id, d] : slipMap)
+            sr.applied.emplace_back(id, d);
+        for (std::size_t v = 0; v < g.n; ++v) {
+            if (!cpm.critical[v] && slipCpm->critical[v])
+                sr.newlyCritical.push_back(g.taskPtr[v]->id);
+        }
+        slipReport = std::move(sr);
+    }
+
+    // Group rollups
+    struct GroupRollup {
+        std::int64_t start = kI64Max;
+        std::int64_t end = 0;
+        std::int64_t totalDuration = 0;
+        std::int64_t totalCost = 0;
+        std::size_t taskCount = 0;
+        std::size_t criticalCount = 0;
+        std::size_t externalIncomingCount = 0;
+        std::size_t externalOutgoingCount = 0;
+    };
+    std::map<std::string, GroupRollup> rollups;
+    for (std::size_t v = 0; v < g.n; ++v) {
+        const std::string& grp = g.taskPtr[v]->group;
+        if (grp.empty())
+            continue;
+        GroupRollup& r = rollups[grp];
+        r.start = std::min(r.start, cpm.es[v]);
+        r.end = std::max(r.end, cpm.ef[v]);
+        if (!checkedAdd(r.totalDuration, durations[v], r.totalDuration)) {
+            say(err, "forge plan critical: integer overflow summing duration for group '" + grp + "'\n");
+            return 1;
+        }
+        if (!checkedAdd(r.totalCost, g.taskPtr[v]->baseCost(), r.totalCost)) {
+            say(err, "forge plan critical: integer overflow summing cost for group '" + grp + "'\n");
+            return 1;
+        }
+        ++r.taskCount;
+        if (cpm.critical[v])
+            ++r.criticalCount;
+    }
+    for (std::size_t u = 0; u < g.n; ++u) {
+        const std::string& gu = g.taskPtr[u]->group;
+        for (std::size_t v : g.succs[u]) {
+            const std::string& gv = g.taskPtr[v]->group;
+            if (gu != gv) {
+                if (!gu.empty())
+                    ++rollups[gu].externalOutgoingCount;
+                if (!gv.empty())
+                    ++rollups[gv].externalIncomingCount;
+            }
+        }
+    }
+
+    auto matchesGroup = [&](std::size_t v) { return !groupFilter || g.taskPtr[v]->group == *groupFilter; };
+
+    std::vector<std::pair<std::size_t, std::size_t>> extIn, extOut;
+    if (groupFilter) {
+        for (std::size_t u = 0; u < g.n; ++u) {
+            for (std::size_t v : g.succs[u]) {
+                bool uIn = matchesGroup(u);
+                bool vIn = matchesGroup(v);
+                if (!uIn && vIn)
+                    extIn.emplace_back(u, v);
+                else if (uIn && !vIn)
+                    extOut.emplace_back(u, v);
+            }
+        }
+    }
+
+    if (flagMermaid) {
+        std::string m = "graph LR\n  classDef critical stroke:#e11d48,stroke-width:2px;\n";
+        for (std::size_t v = 0; v < g.n; ++v) {
+            if (!matchesGroup(v))
+                continue;
+            m += "  n" + std::to_string(v) + "[\"" + mermaidLabel(g.taskPtr[v]->id) + " (" +
+                 std::to_string(durations[v]) + ")\"]";
+            if (cpm.critical[v])
+                m += ":::critical";
+            m += "\n";
+        }
+        for (std::size_t u = 0; u < g.n; ++u) {
+            if (!matchesGroup(u))
+                continue;
+            for (std::size_t v : g.succs[u]) {
+                if (!matchesGroup(v))
+                    continue;
+                bool tight = cpm.critical[u] && cpm.critical[v] && cpm.ef[u] == cpm.es[v];
+                m += "  n" + std::to_string(u) + (tight ? " ==> " : " --> ") + "n" + std::to_string(v) + "\n";
+            }
+        }
+        say(out, m);
+        return 0;
+    }
+
+    if (flagText) {
+        std::ostringstream oss;
+        oss << "makespan: " << cpm.makespan << ", criticalPaths: " << critPathCount
+            << (saturated ? " (saturated)" : "") << "\n";
+        if (!structuralChokes.empty()) {
+            oss << "structuralChokePoints:";
+            for (std::size_t v : structuralChokes)
+                oss << " " << g.taskPtr[v]->id;
+            oss << "\n";
+        }
+        if (!criticalChokes.empty()) {
+            oss << "criticalChokePoints:";
+            for (std::size_t v : criticalChokes)
+                oss << " " << g.taskPtr[v]->id;
+            oss << "\n";
+        }
+        oss << "ID\tDUR\tES\tEF\tLS\tLF\tSLACK\tCRIT\n";
+        for (std::size_t v = 0; v < g.n; ++v) {
+            if (!matchesGroup(v))
+                continue;
+            oss << g.taskPtr[v]->id << "\t" << durations[v] << "\t" << cpm.es[v] << "\t" << cpm.ef[v] << "\t"
+                << cpm.ls[v] << "\t" << cpm.lf[v] << "\t" << cpm.slack[v] << "\t" << (cpm.critical[v] ? "*" : "")
+                << "\n";
+        }
+        if (slipReport) {
+            oss << "slip: " << slipReport->oldMakespan << " -> " << slipReport->newMakespan << " (+"
+                << slipReport->makespanDelta << ")\n";
+        }
+        say(out, oss.str());
+        return 0;
+    }
+
+    JsonWriter jw;
+    jw.beginObject();
+    jw.key("makespan").integer(cpm.makespan);
+    jw.key("taskCount").integer(g.n);
+    jw.key("criticalPathCount").integer(critPathCount);
+    jw.key("criticalPathsSaturated").boolean(saturated);
+    jw.key("truncated").boolean(truncated);
+    jw.key("criticalPaths").beginArray();
+    for (const auto& p : critPaths) {
+        jw.beginArray();
+        for (const auto& id : p)
+            jw.string(id);
+        jw.endArray();
+    }
+    jw.endArray();
+
+    jw.key("structuralChokePoints").beginArray();
+    for (std::size_t v : structuralChokes)
+        jw.string(g.taskPtr[v]->id);
+    jw.endArray();
+    jw.key("criticalChokePoints").beginArray();
+    for (std::size_t v : criticalChokes)
+        jw.string(g.taskPtr[v]->id);
+    jw.endArray();
+    jw.key("blastRadiusComputed").boolean(blastComputed);
+
+    jw.key("tasks").beginArray();
+    for (std::size_t v = 0; v < g.n; ++v) {
+        if (!matchesGroup(v))
+            continue;
+        jw.beginObject();
+        jw.key("id").string(g.taskPtr[v]->id);
+        jw.key("duration").integer(durations[v]);
+        jw.key("es").integer(cpm.es[v]);
+        jw.key("ef").integer(cpm.ef[v]);
+        jw.key("ls").integer(cpm.ls[v]);
+        jw.key("lf").integer(cpm.lf[v]);
+        jw.key("slack").integer(cpm.slack[v]);
+        jw.key("critical").boolean(cpm.critical[v]);
+        if (!g.taskPtr[v]->group.empty())
+            jw.key("group").string(g.taskPtr[v]->group);
+        if (blastComputed)
+            jw.key("blastRadius").integer(blastRadius[v]);
+        jw.endObject();
+    }
+    jw.endArray();
+
+    if (slipReport) {
+        jw.key("slip").beginObject();
+        jw.key("oldMakespan").integer(slipReport->oldMakespan);
+        jw.key("newMakespan").integer(slipReport->newMakespan);
+        jw.key("makespanDelta").integer(slipReport->makespanDelta);
+        jw.key("applied").beginArray();
+        for (const auto& [id, d] : slipReport->applied)
+            jw.beginObject().key("id").string(id).key("delta").integer(d).endObject();
+        jw.endArray();
+        jw.key("newlyCritical").beginArray();
+        for (const auto& id : slipReport->newlyCritical)
+            jw.string(id);
+        jw.endArray();
+        jw.endObject();
+    }
+
+    if (!rollups.empty()) {
+        jw.key("groups").beginArray();
+        for (const auto& [name, r] : rollups) {
+            if (groupFilter && name != *groupFilter)
+                continue;
+            std::int64_t span = r.taskCount == 0 ? 0 : (r.end - r.start);
+            jw.beginObject();
+            jw.key("group").string(name);
+            jw.key("start").integer(r.taskCount == 0 ? 0 : r.start);
+            jw.key("end").integer(r.end);
+            jw.key("span").integer(span);
+            jw.key("totalDuration").integer(r.totalDuration);
+            jw.key("totalCost").integer(r.totalCost);
+            jw.key("taskCount").integer(r.taskCount);
+            jw.key("criticalCount").integer(r.criticalCount);
+            jw.key("externalIncomingCount").integer(r.externalIncomingCount);
+            jw.key("externalOutgoingCount").integer(r.externalOutgoingCount);
+            jw.endObject();
+        }
+        jw.endArray();
+    }
+
+    if (groupFilter)
+        writeGroupExternalEdges(jw, g, *groupFilter, extIn, extOut);
+
+    jw.endObject();
+    say(out, jw.text() + "\n");
+    return 0;
+}
+
+// --- 5.4 cut (Exact Dinic min s-t vertex/edge cut) ---
+
+struct Dinic {
+    struct Arc {
+        std::size_t to;
+        std::size_t rev;
+        i128 cap;
+        bool unlimited;
+    };
+
+    std::size_t n;
+    std::vector<std::vector<Arc>> adj;
+    std::vector<int> level;
+    std::vector<std::size_t> ptr;
+
+    explicit Dinic(std::size_t nodes) : n(nodes), adj(nodes), level(nodes, -1), ptr(nodes, 0) {}
+
+    void addEdge(std::size_t u, std::size_t v, i128 cap, bool unlimited)
+    {
+        std::size_t a = adj[u].size();
+        std::size_t b = adj[v].size();
+        adj[u].push_back({ v, b, unlimited ? 0 : cap, unlimited });
+        adj[v].push_back({ u, a, 0, false });
+    }
+
+    bool hasUnlimitedPath(std::size_t s, std::size_t t) const
+    {
+        std::vector<bool> vis(n, false);
+        std::queue<std::size_t> q;
+        vis[s] = true;
+        q.push(s);
+        while (!q.empty()) {
+            std::size_t u = q.front();
+            q.pop();
+            if (u == t)
+                return true;
+            for (const Arc& e : adj[u]) {
+                if (e.unlimited && !vis[e.to]) {
+                    vis[e.to] = true;
+                    q.push(e.to);
+                }
+            }
+        }
+        return false;
+    }
+
+    bool bfs(std::size_t s, std::size_t t)
+    {
+        std::fill(level.begin(), level.end(), -1);
+        std::queue<std::size_t> q;
+        level[s] = 0;
+        q.push(s);
+        while (!q.empty()) {
+            std::size_t u = q.front();
+            q.pop();
+            for (const Arc& e : adj[u]) {
+                if ((e.unlimited || e.cap > 0) && level[e.to] == -1) {
+                    level[e.to] = level[u] + 1;
+                    q.push(e.to);
+                }
+            }
+        }
+        return level[t] != -1;
+    }
+
+    // Iterative blocking-flow augmentation (avoids call-stack overflow on deep 10k+ chains).
+    i128 pushFlow(std::size_t s, std::size_t t)
+    {
+        struct Frame {
+            std::size_t u;
+            std::size_t edgeIdx;
+            i128 pushed;
+            bool pushedUnlimited;
+        };
+        std::vector<Frame> st;
+        st.push_back({ s, 0, 0, true });
+        while (!st.empty()) {
+            std::size_t u = st.back().u;
+            if (u == t) {
+                i128 tr = st.back().pushed;
+                for (std::size_t k = 1; k < st.size(); ++k) {
+                    std::size_t p = st[k - 1].u;
+                    Arc& e = adj[p][st[k].edgeIdx];
+                    if (!e.unlimited)
+                        e.cap -= tr;
+                    adj[e.to][e.rev].cap += tr;
+                }
+                return tr;
+            }
+            bool advanced = false;
+            while (ptr[u] < adj[u].size()) {
+                std::size_t cid = ptr[u];
+                Arc& e = adj[u][cid];
+                if (level[e.to] != level[u] + 1 || (!e.unlimited && e.cap <= 0)) {
+                    ++ptr[u];
+                    continue;
+                }
+                bool nextUnlimited = st.back().pushedUnlimited && e.unlimited;
+                i128 nextCap = st.back().pushed;
+                if (!e.unlimited)
+                    nextCap = st.back().pushedUnlimited ? e.cap : std::min(st.back().pushed, e.cap);
+                st.push_back({ e.to, cid, nextCap, nextUnlimited });
+                advanced = true;
+                break;
+            }
+            if (!advanced) {
+                st.pop_back();
+                if (!st.empty())
+                    ++ptr[st.back().u];
+            }
+        }
+        return 0;
+    }
+
+    // Precondition: !hasUnlimitedPath(s, t).
+    i128 maxFlow(std::size_t s, std::size_t t)
+    {
+        i128 flow = 0;
+        while (bfs(s, t)) {
+            std::fill(ptr.begin(), ptr.end(), 0);
+            while (true) {
+                i128 pushed = pushFlow(s, t);
+                if (pushed == 0)
+                    break;
+                flow += pushed;
+            }
+        }
+        return flow;
+    }
+
+    std::vector<bool> residualReachable(std::size_t s) const
+    {
+        std::vector<bool> vis(n, false);
+        std::queue<std::size_t> q;
+        vis[s] = true;
+        q.push(s);
+        while (!q.empty()) {
+            std::size_t u = q.front();
+            q.pop();
+            for (const Arc& e : adj[u]) {
+                if ((e.unlimited || e.cap > 0) && !vis[e.to]) {
+                    vis[e.to] = true;
+                    q.push(e.to);
+                }
+            }
+        }
+        return vis;
+    }
+};
+
+int cmdCut(std::span<const std::string_view> args, Sink out, Sink err, const JsonIo& io)
+{
+    bool sawVertex = false;
+    bool sawEdge = false;
+    std::string weightKind = "unit";
+    std::vector<std::string> fromIds;
+    std::vector<std::string> toIds;
+    bool includeEndpoints = false;
+    bool flagText = false;
+    bool flagMermaid = false;
+    std::optional<std::string_view> fileArg;
+    bool endOfFlags = false;
+
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        std::string_view a = args[i];
+        if (!endOfFlags && (a == "--help" || a == "-h")) {
+            sayHelp(out,
+                    "usage: forge plan cut [--vertex|--edge] [--weight unit|duration|cost] [--from <id>...] [--to <id>...] [--include-endpoints] [--text|--mermaid] [file|-]\n"
+                    "Compute exact minimum s-t vertex or edge cut via Dinic max-flow.\n");
+            return 0;
+        }
+        if (!endOfFlags && a == "--") {
+            endOfFlags = true;
+            continue;
+        }
+        if (!endOfFlags && a.starts_with("-") && a != "-") {
+            std::string_view val;
+            std::string ferr;
+            if (a == "--vertex") {
+                sawVertex = true;
+            } else if (a == "--edge") {
+                sawEdge = true;
+            } else if (a == "--include-endpoints") {
+                includeEndpoints = true;
+            } else if (a == "--text") {
+                flagText = true;
+            } else if (a == "--mermaid") {
+                flagMermaid = true;
+            } else if (matchFlagValue(args, i, "--weight", val, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan cut: " + ferr + "\n");
+                    return 2;
+                }
+                if (val != "unit" && val != "duration" && val != "cost") {
+                    say(err, "forge plan cut: invalid --weight '" + std::string(val) +
+                                 "' (expected unit, duration, or cost)\n");
+                    return 2;
+                }
+                weightKind = std::string(val);
+            } else if (matchFlagValue(args, i, "--from", val, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan cut: " + ferr + "\n");
+                    return 2;
+                }
+                fromIds.emplace_back(val);
+            } else if (matchFlagValue(args, i, "--to", val, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan cut: " + ferr + "\n");
+                    return 2;
+                }
+                toIds.emplace_back(val);
+            } else {
+                say(err, "forge plan cut: unknown option '" + std::string(a) + "'\n");
+                return 2;
+            }
+            continue;
+        }
+        if (fileArg) {
+            say(err, "forge plan cut: unexpected extra argument '" + std::string(a) + "'\n");
+            return 2;
+        }
+        fileArg = a;
+    }
+
+    if (sawVertex && sawEdge) {
+        say(err, "forge plan cut: --vertex and --edge are mutually exclusive\n");
+        return 2;
+    }
+    if (flagText && flagMermaid) {
+        say(err, "forge plan cut: --text and --mermaid are mutually exclusive\n");
+        return 2;
+    }
+    bool isEdgeCut = sawEdge;
+    if (isEdgeCut && weightKind != "unit") {
+        say(err, "forge plan cut: --edge supports only --weight unit\n");
+        return 2;
+    }
+
+    auto loaded = loadValidatedPlan(fileArg, io, true);
+    if (!loaded) {
+        say(err, loaded.error().second);
+        return loaded.error().first;
+    }
+    const PlanGraph& g = loaded->graph;
+
+    std::vector<bool> inFrom(g.n, false), inTo(g.n, false);
+    if (fromIds.empty()) {
+        for (std::size_t v = 0; v < g.n; ++v)
+            if (g.preds[v].empty())
+                inFrom[v] = true;
+    } else {
+        for (const std::string& id : fromIds) {
+            auto it = g.idToCanon.find(id);
+            if (it == g.idToCanon.end()) {
+                say(err, "forge plan cut: unknown task id for --from: '" + id + "'\n");
+                return 2;
+            }
+            inFrom[it->second] = true;
+        }
+    }
+    if (toIds.empty()) {
+        for (std::size_t v = 0; v < g.n; ++v)
+            if (g.succs[v].empty())
+                inTo[v] = true;
+    } else {
+        for (const std::string& id : toIds) {
+            auto it = g.idToCanon.find(id);
+            if (it == g.idToCanon.end()) {
+                say(err, "forge plan cut: unknown task id for --to: '" + id + "'\n");
+                return 2;
+            }
+            inTo[it->second] = true;
+        }
+    }
+
+    // Reachability in original graph
+    std::vector<bool> reachFrom(g.n, false), reachesTo(g.n, false);
+    {
+        std::queue<std::size_t> q;
+        for (std::size_t v = 0; v < g.n; ++v) {
+            if (inFrom[v]) {
+                reachFrom[v] = true;
+                q.push(v);
+            }
+        }
+        while (!q.empty()) {
+            std::size_t u = q.front();
+            q.pop();
+            for (std::size_t v : g.succs[u]) {
+                if (!reachFrom[v]) {
+                    reachFrom[v] = true;
+                    q.push(v);
+                }
+            }
+        }
+    }
+    {
+        std::queue<std::size_t> q;
+        for (std::size_t v = 0; v < g.n; ++v) {
+            if (inTo[v]) {
+                reachesTo[v] = true;
+                q.push(v);
+            }
+        }
+        while (!q.empty()) {
+            std::size_t v = q.front();
+            q.pop();
+            for (std::size_t u : g.preds[v]) {
+                if (!reachesTo[u]) {
+                    reachesTo[u] = true;
+                    q.push(u);
+                }
+            }
+        }
+    }
+
+    std::vector<bool> onPath(g.n, false);
+    bool connected = false;
+    for (std::size_t v = 0; v < g.n; ++v) {
+        if (reachFrom[v] && reachesTo[v]) {
+            onPath[v] = true;
+            connected = true;
+        }
+    }
+
+    std::string status;
+    std::int64_t cutWeight = 0;
+    std::vector<std::size_t> cutVertices;
+    std::vector<std::pair<std::size_t, std::size_t>> cutEdges;
+    std::vector<std::size_t> sourceSide, sinkSide;
+
+    if (!connected) {
+        status = "disconnected";
+    } else if (!isEdgeCut) {
+        // Vertex cut on onPath subgraph: v_in = v, v_out = v + n, S = 2n, T = 2n + 1
+        const std::size_t S = 2 * g.n;
+        const std::size_t T = 2 * g.n + 1;
+        Dinic dinic(2 * g.n + 2);
+        for (std::size_t v = 0; v < g.n; ++v) {
+            if (!onPath[v])
+                continue;
+            bool prot = !includeEndpoints && (inFrom[v] || inTo[v]);
+            std::int64_t w = 1;
+            if (weightKind == "duration")
+                w = g.taskPtr[v]->baseDuration();
+            else if (weightKind == "cost")
+                w = g.taskPtr[v]->baseCost();
+            dinic.addEdge(v, v + g.n, w, prot);
+            if (inFrom[v])
+                dinic.addEdge(S, v, 0, true);
+            if (inTo[v])
+                dinic.addEdge(v + g.n, T, 0, true);
+            for (std::size_t nxt : g.succs[v]) {
+                if (onPath[nxt])
+                    dinic.addEdge(v + g.n, nxt, 0, true);
+            }
+        }
+
+        if (dinic.hasUnlimitedPath(S, T)) {
+            status = "unseparable";
+        } else {
+            i128 flow = dinic.maxFlow(S, T);
+            if (flow > kI64Max) {
+                say(err, "forge plan cut: integer overflow computing minimum cut weight\n");
+                return 1;
+            }
+            cutWeight = static_cast<std::int64_t>(flow);
+            status = "cut";
+            std::vector<bool> vis = dinic.residualReachable(S);
+            std::vector<bool> isCut(g.n, false);
+            for (std::size_t v = 0; v < g.n; ++v) {
+                if (onPath[v] && vis[v] && !vis[v + g.n]) {
+                    cutVertices.push_back(v);
+                    isCut[v] = true;
+                }
+            }
+            // Post-cut reachability from `from` among onPath vertices
+            std::vector<bool> postReach(g.n, false);
+            std::queue<std::size_t> q;
+            for (std::size_t v = 0; v < g.n; ++v) {
+                if (onPath[v] && inFrom[v] && !isCut[v]) {
+                    postReach[v] = true;
+                    q.push(v);
+                }
+            }
+            while (!q.empty()) {
+                std::size_t u = q.front();
+                q.pop();
+                for (std::size_t v : g.succs[u]) {
+                    if (onPath[v] && !isCut[v] && !postReach[v]) {
+                        postReach[v] = true;
+                        q.push(v);
+                    }
+                }
+            }
+            for (std::size_t v = 0; v < g.n; ++v) {
+                if (!onPath[v] || isCut[v])
+                    continue;
+                if (postReach[v])
+                    sourceSide.push_back(v);
+                else
+                    sinkSide.push_back(v);
+            }
+        }
+    } else {
+        // Edge cut on onPath subgraph: 0..n-1, S = n, T = n + 1
+        const std::size_t S = g.n;
+        const std::size_t T = g.n + 1;
+        Dinic dinic(g.n + 2);
+        for (std::size_t v = 0; v < g.n; ++v) {
+            if (!onPath[v])
+                continue;
+            if (inFrom[v])
+                dinic.addEdge(S, v, 0, true);
+            if (inTo[v])
+                dinic.addEdge(v, T, 0, true);
+            for (std::size_t nxt : g.succs[v]) {
+                if (onPath[nxt])
+                    dinic.addEdge(v, nxt, 1, false);
+            }
+        }
+
+        if (dinic.hasUnlimitedPath(S, T)) {
+            status = "unseparable";
+        } else {
+            i128 flow = dinic.maxFlow(S, T);
+            if (flow > kI64Max) {
+                say(err, "forge plan cut: integer overflow computing minimum cut weight\n");
+                return 1;
+            }
+            cutWeight = static_cast<std::int64_t>(flow);
+            status = "cut";
+            std::vector<bool> vis = dinic.residualReachable(S);
+            for (std::size_t u = 0; u < g.n; ++u) {
+                if (!onPath[u])
+                    continue;
+                for (std::size_t v : g.succs[u]) {
+                    if (onPath[v] && vis[u] && !vis[v])
+                        cutEdges.emplace_back(u, v);
+                }
+            }
+            for (std::size_t v = 0; v < g.n; ++v) {
+                if (!onPath[v])
+                    continue;
+                if (vis[v])
+                    sourceSide.push_back(v);
+                else
+                    sinkSide.push_back(v);
+            }
+        }
+    }
+
+    int exitCode = (status == "unseparable") ? 1 : 0;
+
+    if (flagMermaid) {
+        std::set<std::size_t> cutVSet(cutVertices.begin(), cutVertices.end());
+        std::set<std::pair<std::size_t, std::size_t>> cutESet(cutEdges.begin(), cutEdges.end());
+        std::string m = "graph LR\n  classDef cut stroke:#e11d48,stroke-width:3px,stroke-dasharray: 4 2;\n";
+        for (std::size_t v = 0; v < g.n; ++v) {
+            m += "  n" + std::to_string(v) + "[\"" + mermaidLabel(g.taskPtr[v]->id) + "\"]";
+            if (cutVSet.contains(v))
+                m += ":::cut";
+            m += "\n";
+        }
+        for (std::size_t u = 0; u < g.n; ++u) {
+            for (std::size_t v : g.succs[u]) {
+                bool isCutE = cutESet.contains({ u, v });
+                m += "  n" + std::to_string(u) + (isCutE ? " -. cut .-> " : " --> ") + "n" + std::to_string(v) + "\n";
+            }
+        }
+        say(out, m);
+        return exitCode;
+    }
+
+    if (flagText) {
+        std::ostringstream oss;
+        oss << "status: " << status << ", mode: " << (isEdgeCut ? "edge" : "vertex") << ", weight: " << weightKind;
+        if (status != "unseparable")
+            oss << ", cutWeight: " << cutWeight;
+        oss << "\n";
+        if (!cutVertices.empty()) {
+            oss << "cutVertices:";
+            for (std::size_t v : cutVertices)
+                oss << " " << g.taskPtr[v]->id;
+            oss << "\n";
+        }
+        if (!cutEdges.empty()) {
+            oss << "cutEdges:\n";
+            for (auto [u, v] : cutEdges)
+                oss << "  " << g.taskPtr[u]->id << " -> " << g.taskPtr[v]->id << "\n";
+        }
+        say(out, oss.str());
+        return exitCode;
+    }
+
+    JsonWriter jw;
+    jw.beginObject();
+    jw.key("status").string(status);
+    jw.key("mode").string(isEdgeCut ? "edge" : "vertex");
+    jw.key("weight").string(weightKind);
+    jw.key("includeEndpoints").boolean(includeEndpoints);
+    if (status == "unseparable")
+        jw.key("cutWeight").null();
+    else
+        jw.key("cutWeight").integer(cutWeight);
+
+    jw.key("from").beginArray();
+    for (std::size_t v = 0; v < g.n; ++v)
+        if (inFrom[v])
+            jw.string(g.taskPtr[v]->id);
+    jw.endArray();
+    jw.key("to").beginArray();
+    for (std::size_t v = 0; v < g.n; ++v)
+        if (inTo[v])
+            jw.string(g.taskPtr[v]->id);
+    jw.endArray();
+
+    if (!isEdgeCut) {
+        jw.key("cutVertices").beginArray();
+        for (std::size_t v : cutVertices)
+            jw.string(g.taskPtr[v]->id);
+        jw.endArray();
+    } else {
+        jw.key("cutEdges").beginArray();
+        for (auto [u, v] : cutEdges)
+            jw.beginObject().key("from").string(g.taskPtr[u]->id).key("to").string(g.taskPtr[v]->id).endObject();
+        jw.endArray();
+    }
+
+    jw.key("reachableFromStart").beginArray();
+    for (std::size_t v = 0; v < g.n; ++v)
+        if (reachFrom[v])
+            jw.string(g.taskPtr[v]->id);
+    jw.endArray();
+    jw.key("reachesEnd").beginArray();
+    for (std::size_t v = 0; v < g.n; ++v)
+        if (reachesTo[v])
+            jw.string(g.taskPtr[v]->id);
+    jw.endArray();
+    jw.key("outside").beginArray();
+    for (std::size_t v = 0; v < g.n; ++v)
+        if (!onPath[v])
+            jw.string(g.taskPtr[v]->id);
+    jw.endArray();
+
+    if (status == "cut") {
+        jw.key("sourceSide").beginArray();
+        for (std::size_t v : sourceSide)
+            jw.string(g.taskPtr[v]->id);
+        jw.endArray();
+        jw.key("sinkSide").beginArray();
+        for (std::size_t v : sinkSide)
+            jw.string(g.taskPtr[v]->id);
+        jw.endArray();
+    }
+    jw.endObject();
+    say(out, jw.text() + "\n");
+    return exitCode;
+}
+
+// --- 5.5 schedule (Event-based RCPSP: CPM, Serial SGS, bounded exact active-schedule BnB) ---
+
+struct UsageTimeline {
+    // Maps change-point time -> absolute usage on [time, next_time). Before first key usage is 0.
+    std::map<std::int64_t, std::int64_t> m;
+
+    std::expected<std::int64_t, std::string> earliestFeasible(std::int64_t est, std::int64_t dur, std::int64_t req,
+                                                              std::int64_t cap) const
+    {
+        std::int64_t t = est;
+        if (static_cast<i128>(t) + static_cast<i128>(dur) > kI64Max)
+            return std::unexpected("integer overflow computing task end time");
+        const std::int64_t maxAllow = cap - req;
+        auto it = m.upper_bound(t);
+        std::int64_t curUsage = (it == m.begin()) ? 0 : std::prev(it)->second;
+        if (curUsage > maxAllow) {
+            while (it != m.end() && it->second > maxAllow)
+                ++it;
+            if (it == m.end())
+                return std::unexpected("internal error: resource timeline never returned to feasible usage");
+            t = it->first;
+            ++it;
+            if (static_cast<i128>(t) + static_cast<i128>(dur) > kI64Max)
+                return std::unexpected("integer overflow computing task end time");
+        }
+        while (it != m.end() && static_cast<i128>(it->first) < static_cast<i128>(t) + static_cast<i128>(dur)) {
+            if (it->second > maxAllow) {
+                while (it != m.end() && it->second > maxAllow)
+                    ++it;
+                if (it == m.end())
+                    return std::unexpected("internal error: resource timeline never returned to feasible usage");
+                t = it->first;
+                ++it;
+                if (static_cast<i128>(t) + static_cast<i128>(dur) > kI64Max)
+                    return std::unexpected("integer overflow computing task end time");
+            } else {
+                ++it;
+            }
+        }
+        return t;
+    }
+
+    void addInterval(std::int64_t s, std::int64_t f, std::int64_t delta)
+    {
+        if (s >= f || delta == 0)
+            return;
+        auto ensureKey = [&](std::int64_t t) {
+            auto it = m.lower_bound(t);
+            if (it != m.end() && it->first == t)
+                return it;
+            std::int64_t prevVal = (it == m.begin()) ? 0 : std::prev(it)->second;
+            return m.emplace_hint(it, t, prevVal);
+        };
+        auto itF = ensureKey(f);
+        auto itS = ensureKey(s);
+        for (auto it = itS; it != itF; ++it)
+            it->second += delta;
+        auto tryCoalesce = [&](std::map<std::int64_t, std::int64_t>::iterator it) {
+            if (it == m.end())
+                return;
+            std::int64_t prevVal = (it == m.begin()) ? 0 : std::prev(it)->second;
+            if (it->second == prevVal)
+                m.erase(it);
+        };
+        tryCoalesce(itF);
+        tryCoalesce(itS);
+    }
+};
+
+struct ScheduleResource {
+    std::string name;
+    std::int64_t cap = 1;
+    bool isWorkers = false;
+};
+
+struct ScheduleInstance {
+    const PlanGraph* g = nullptr;
+    std::vector<std::int64_t> dur;
+    std::vector<ScheduleResource> resources;
+    std::vector<std::vector<std::pair<std::size_t, std::int64_t>>> taskRes;
+    bool constrained = false;
+};
+
+std::expected<std::int64_t, std::string> earliestFeasibleAll(const ScheduleInstance& inst,
+                                                             const std::vector<UsageTimeline>& timelines,
+                                                             std::size_t u, std::int64_t est)
+{
+    std::int64_t d = inst.dur[u];
+    if (d == 0)
+        return est;
+    const auto& reqs = inst.taskRes[u];
+    if (reqs.empty()) {
+        if (static_cast<i128>(est) + static_cast<i128>(d) > kI64Max)
+            return std::unexpected("integer overflow computing task end time");
+        return est;
+    }
+    std::int64_t t = est;
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (auto [r, req] : reqs) {
+            auto nextT = timelines[r].earliestFeasible(t, d, req, inst.resources[r].cap);
+            if (!nextT)
+                return std::unexpected(nextT.error());
+            if (*nextT > t) {
+                t = *nextT;
+                changed = true;
+            }
+        }
+    }
+    return t;
+}
+
+struct ScheduleSolution {
+    std::int64_t makespan = 0;
+    std::vector<std::int64_t> starts;
+    std::vector<std::int64_t> ends;
+};
+
+constexpr i128 kPinInf = (static_cast<i128>(1) << 110);
+
+struct PinContext {
+    bool hasPins = false;
+    std::vector<std::optional<std::int64_t>> pinStart; // canonIdx -> start
+    std::vector<i128> pinLf;                           // exact latest finish forced by pinned descendants (kPinInf if none)
+    std::vector<i128> pinLs;                           // exact latest start forced by pinned descendants (kPinInf if none)
+    std::vector<std::int64_t> pinnedEs;                // earliest start respecting pins (unconstrained)
+    std::vector<std::int64_t> pinnedEf;                // earliest finish respecting pins (unconstrained)
+    std::int64_t pinnedCpmMakespan = 0;
+    std::vector<UsageTimeline> pinTimelines;
+    std::optional<std::string> infeasibleReason;
+};
+
+std::expected<std::pair<std::string, std::int64_t>, std::string> parsePinSpec(std::string_view val)
+{
+    std::size_t colon = val.rfind(':');
+    if (colon == std::string_view::npos || colon == 0 || colon + 1 >= val.size())
+        return std::unexpected("invalid --pin '" + std::string(val) + "', expected <id>:<start>");
+    std::string_view idPart = val.substr(0, colon);
+    std::string_view startPart = val.substr(colon + 1);
+    auto st = parseCliInt64(startPart, "--pin start", 0);
+    if (!st)
+        return std::unexpected(st.error());
+    return std::make_pair(std::string(idPart), *st);
+}
+
+// Pre-validates pins against precedence (including transitive pinned pairs) and pinned-only resource
+// capacities, and computes exact pinLf/pinLs deadlines and pre-committed timelines.
+// Returns exit-code 2 errors via expected::unexpected(pair{2, msg}), overflow via {1, msg}, and
+// infeasibility via PinContext::infeasibleReason.
+std::expected<PinContext, std::pair<int, std::string>> buildPinContext(
+    const ScheduleInstance& inst, std::span<const std::pair<std::string, std::int64_t>> rawPins)
+{
+    const PlanGraph& g = *inst.g;
+    const std::size_t n = g.n;
+    const std::size_t R = inst.resources.size();
+
+    PinContext ctx;
+    ctx.hasPins = !rawPins.empty();
+    ctx.pinStart.resize(n);
+    ctx.pinLf.assign(n, kPinInf);
+    ctx.pinLs.assign(n, kPinInf);
+    ctx.pinnedEs.assign(n, 0);
+    ctx.pinnedEf.assign(n, 0);
+    ctx.pinTimelines.resize(R);
+
+    if (!ctx.hasPins)
+        return ctx;
+
+    for (const auto& [id, start] : rawPins) {
+        auto it = g.idToCanon.find(id);
+        if (it == g.idToCanon.end())
+            return std::unexpected(std::make_pair(2, "unknown task id for --pin: '" + id + "'"));
+        std::size_t v = it->second;
+        if (ctx.pinStart[v].has_value())
+            return std::unexpected(std::make_pair(2, "duplicate --pin for task '" + id + "'"));
+        std::int64_t endCheck = 0;
+        if (!checkedAdd(start, inst.dur[v], endCheck))
+            return std::unexpected(
+                std::make_pair(1, "integer overflow computing pinned end time for task '" + id + "'"));
+        ctx.pinStart[v] = start;
+    }
+
+    // Forward pass respecting pinned starts: validates cpm.es[v] <= pinStart[v] and all transitive
+    // pinned-to-pinned precedence distances.
+    for (std::size_t u : g.topoOrder) {
+        std::int64_t e = 0;
+        for (std::size_t p : g.preds[u])
+            e = std::max(e, ctx.pinnedEf[p]);
+        if (ctx.pinStart[u].has_value()) {
+            if (e > *ctx.pinStart[u]) {
+                ctx.infeasibleReason = "pinned task '" + g.taskPtr[u]->id + "' start " +
+                                       std::to_string(*ctx.pinStart[u]) +
+                                       " violates precedence (earliest allowed " + std::to_string(e) + ")";
+                return ctx;
+            }
+            ctx.pinnedEs[u] = *ctx.pinStart[u];
+        } else {
+            ctx.pinnedEs[u] = e;
+        }
+        if (!checkedAdd(ctx.pinnedEs[u], inst.dur[u], ctx.pinnedEf[u])) {
+            return std::unexpected(
+                std::make_pair(1, "integer overflow computing earliest finish for task '" + g.taskPtr[u]->id + "'"));
+        }
+        ctx.pinnedCpmMakespan = std::max(ctx.pinnedCpmMakespan, ctx.pinnedEf[u]);
+    }
+
+    // Backward pass from pinned tasks: exact latest finish pinLf[u] and latest start pinLs[u].
+    for (std::size_t i = n; i-- > 0;) {
+        std::size_t u = g.topoOrder[i];
+        i128 lf = kPinInf;
+        for (std::size_t w : g.succs[u]) {
+            if (ctx.pinLs[w] < lf)
+                lf = ctx.pinLs[w];
+        }
+        if (ctx.pinStart[u].has_value()) {
+            i128 pf = static_cast<i128>(ctx.pinnedEf[u]);
+            if (pf > lf) {
+                ctx.infeasibleReason = "pinned task '" + g.taskPtr[u]->id + "' end " +
+                                       std::to_string(ctx.pinnedEf[u]) + " exceeds pinned-successor deadline " +
+                                       std::to_string(static_cast<std::int64_t>(lf));
+                return ctx;
+            }
+            ctx.pinLf[u] = pf;
+            ctx.pinLs[u] = static_cast<i128>(*ctx.pinStart[u]);
+        } else if (lf < kPinInf) {
+            ctx.pinLf[u] = lf;
+            if (static_cast<i128>(ctx.pinnedEf[u]) > lf) {
+                ctx.infeasibleReason = "task '" + g.taskPtr[u]->id + "' earliest finish " +
+                                       std::to_string(ctx.pinnedEf[u]) + " exceeds pinned-successor deadline " +
+                                       std::to_string(static_cast<std::int64_t>(lf));
+                return ctx;
+            }
+            ctx.pinLs[u] = lf - static_cast<i128>(inst.dur[u]);
+        }
+    }
+
+    // Pre-commit positive-duration pinned tasks onto timelines and verify pinned-only capacities.
+    for (std::size_t u = 0; u < n; ++u) {
+        if (!ctx.pinStart[u].has_value() || inst.dur[u] == 0)
+            continue;
+        std::int64_t s = *ctx.pinStart[u];
+        std::int64_t f = ctx.pinnedEf[u];
+        for (auto [r, req] : inst.taskRes[u])
+            ctx.pinTimelines[r].addInterval(s, f, req);
+    }
+    for (std::size_t r = 0; r < R; ++r) {
+        for (const auto& [t, usage] : ctx.pinTimelines[r].m) {
+            if (usage > inst.resources[r].cap) {
+                ctx.infeasibleReason = "pinned tasks exceed capacity of '" + inst.resources[r].name + "' (" +
+                                       std::to_string(usage) + " > " + std::to_string(inst.resources[r].cap) +
+                                       ") at time " + std::to_string(t);
+                return ctx;
+            }
+        }
+    }
+
+    return ctx;
+}
+
+std::expected<void, std::string> verifyScheduleInvariants(const ScheduleInstance& inst, const PinContext& pins,
+                                                          const ScheduleSolution& sol)
+{
+    const PlanGraph& g = *inst.g;
+    const std::size_t n = g.n;
+    if (sol.starts.size() != n || sol.ends.size() != n)
+        return std::unexpected("internal error: schedule vector size mismatch");
+    std::int64_t maxEnd = 0;
+    std::vector<UsageTimeline> timelines(inst.resources.size());
+    for (std::size_t u = 0; u < n; ++u) {
+        if (sol.starts[u] < 0)
+            return std::unexpected("internal error: negative start time for task '" + g.taskPtr[u]->id + "'");
+        std::int64_t expectedEnd = 0;
+        if (!checkedAdd(sol.starts[u], inst.dur[u], expectedEnd) || sol.ends[u] != expectedEnd)
+            return std::unexpected("internal error: inconsistent end time for task '" + g.taskPtr[u]->id + "'");
+        if (pins.hasPins && pins.pinStart[u].has_value() && sol.starts[u] != *pins.pinStart[u])
+            return std::unexpected("internal error: pinned start violated for task '" + g.taskPtr[u]->id + "'");
+        for (std::size_t p : g.preds[u]) {
+            if (sol.ends[p] > sol.starts[u])
+                return std::unexpected("internal error: precedence violated between '" + g.taskPtr[p]->id +
+                                       "' and '" + g.taskPtr[u]->id + "'");
+        }
+        maxEnd = std::max(maxEnd, sol.ends[u]);
+        if (inst.dur[u] > 0) {
+            for (auto [r, req] : inst.taskRes[u])
+                timelines[r].addInterval(sol.starts[u], sol.ends[u], req);
+        }
+    }
+    if (sol.makespan != maxEnd)
+        return std::unexpected("internal error: makespan mismatch");
+    for (std::size_t r = 0; r < inst.resources.size(); ++r) {
+        for (const auto& [t, usage] : timelines[r].m) {
+            if (usage > inst.resources[r].cap)
+                return std::unexpected("internal error: resource '" + inst.resources[r].name +
+                                       "' overcommitted at time " + std::to_string(t));
+        }
+    }
+    return {};
+}
+
+// Returns std::optional<ScheduleSolution> (nullopt if this priority rule violated a pinLf deadline),
+// or unexpected on overflow/internal error.
+std::expected<std::optional<ScheduleSolution>, std::string> runSerialSgs(const ScheduleInstance& inst,
+                                                                         const PinContext& pins,
+                                                                         std::span<const std::int64_t> priorityKey,
+                                                                         bool ascendingKey)
+{
+    const PlanGraph& g = *inst.g;
+    const std::size_t n = g.n;
+    ScheduleSolution sol;
+    sol.starts.assign(n, 0);
+    sol.ends.assign(n, 0);
+
+    std::vector<UsageTimeline> timelines = pins.hasPins ? pins.pinTimelines : std::vector<UsageTimeline>(inst.resources.size());
+    std::vector<std::size_t> remPreds(n, 0);
+
+    for (std::size_t v = 0; v < n; ++v) {
+        if (pins.hasPins && pins.pinStart[v].has_value()) {
+            sol.starts[v] = *pins.pinStart[v];
+            sol.ends[v] = pins.pinnedEf[v];
+            sol.makespan = std::max(sol.makespan, sol.ends[v]);
+        }
+    }
+
+    auto cmp = [&](std::size_t a, std::size_t b) {
+        // Zero-duration milestones close immediately before positive-duration tasks.
+        bool za = (inst.dur[a] == 0);
+        bool zb = (inst.dur[b] == 0);
+        if (za != zb)
+            return !za;
+        if (priorityKey[a] != priorityKey[b])
+            return ascendingKey ? (priorityKey[a] > priorityKey[b]) : (priorityKey[a] < priorityKey[b]);
+        return a > b;
+    };
+    std::priority_queue<std::size_t, std::vector<std::size_t>, decltype(cmp)> pq(cmp);
+
+    for (std::size_t v = 0; v < n; ++v) {
+        if (pins.hasPins && pins.pinStart[v].has_value())
+            continue;
+        for (std::size_t p : g.preds[v]) {
+            if (!pins.hasPins || !pins.pinStart[p].has_value())
+                ++remPreds[v];
+        }
+        if (remPreds[v] == 0)
+            pq.push(v);
+    }
+
+    while (!pq.empty()) {
+        std::size_t u = pq.top();
+        pq.pop();
+        std::int64_t est = 0;
+        for (std::size_t p : g.preds[u])
+            est = std::max(est, sol.ends[p]);
+        auto sExp = earliestFeasibleAll(inst, timelines, u, est);
+        if (!sExp)
+            return std::unexpected(sExp.error());
+        std::int64_t s = *sExp;
+        std::int64_t f = 0;
+        if (!checkedAdd(s, inst.dur[u], f))
+            return std::unexpected("integer overflow computing finish time for task '" + g.taskPtr[u]->id + "'");
+        if (pins.hasPins && static_cast<i128>(f) > pins.pinLf[u])
+            return std::optional<ScheduleSolution>{ std::nullopt };
+        sol.starts[u] = s;
+        sol.ends[u] = f;
+        sol.makespan = std::max(sol.makespan, f);
+        if (inst.dur[u] > 0) {
+            for (auto [r, req] : inst.taskRes[u])
+                timelines[r].addInterval(s, f, req);
+        }
+        for (std::size_t w : g.succs[u]) {
+            if (pins.hasPins && pins.pinStart[w].has_value())
+                continue;
+            if (--remPreds[w] == 0)
+                pq.push(w);
+        }
+    }
+    return std::optional<ScheduleSolution>{ std::move(sol) };
+}
+
+std::expected<std::optional<ScheduleSolution>, std::string> runSgsBest(const ScheduleInstance& inst,
+                                                                       const CpmResult& cpm, const PinContext& pins)
+{
+    const PlanGraph& g = *inst.g;
+    const std::size_t n = g.n;
+
+    // Rule 3: MTS (total successors), Rule 4: GRPW (dur + sum of successor durations).
+    std::vector<std::int64_t> mts(n, 0);
+    std::vector<std::int64_t> grpw(n, 0);
+    if (n <= kAutoBitsetLimit) {
+        const std::size_t words = (n + 63) / 64;
+        std::vector<std::uint64_t> desc(n * words, 0);
+        for (std::size_t i = n; i-- > 0;) {
+            std::size_t u = g.topoOrder[i];
+            std::uint64_t* du = desc.data() + u * words;
+            for (std::size_t v : g.succs[u]) {
+                du[v >> 6] |= (1ULL << (v & 63));
+                const std::uint64_t* dv = desc.data() + v * words;
+                for (std::size_t w = 0; w < words; ++w)
+                    du[w] |= dv[w];
+            }
+            std::int64_t cnt = 0;
+            i128 rpw = inst.dur[u];
+            for (std::size_t w = 0; w < words; ++w) {
+                std::uint64_t bits = du[w];
+                cnt += static_cast<std::int64_t>(std::popcount(bits));
+                while (bits) {
+                    unsigned bit = static_cast<unsigned>(std::countr_zero(bits));
+                    std::size_t target = (w << 6) + bit;
+                    rpw += inst.dur[target];
+                    bits &= (bits - 1);
+                }
+            }
+            mts[u] = cnt;
+            grpw[u] = (rpw > kI64Max) ? kI64Max : static_cast<std::int64_t>(rpw);
+        }
+    } else {
+        for (std::size_t u = 0; u < n; ++u) {
+            mts[u] = static_cast<std::int64_t>(g.succs[u].size());
+            i128 rpw = inst.dur[u];
+            for (std::size_t v : g.succs[u])
+                rpw += inst.dur[v];
+            grpw[u] = (rpw > kI64Max) ? kI64Max : static_cast<std::int64_t>(rpw);
+        }
+    }
+
+    struct Rule {
+        std::span<const std::int64_t> key;
+        bool asc;
+    };
+    std::vector<Rule> rules = {
+        { cpm.lf, true },
+        { cpm.ls, true },
+        { mts, false },
+        { grpw, false },
+    };
+
+    // When pins exist, also prioritize by EDF (pinLf) and tightest pinned-deadline slack (pinLs - pinnedEs).
+    std::vector<std::int64_t> edfKey;
+    std::vector<std::int64_t> pinSlackKey;
+    if (pins.hasPins) {
+        edfKey.resize(n);
+        pinSlackKey.resize(n);
+        for (std::size_t u = 0; u < n; ++u) {
+            edfKey[u] = (pins.pinLf[u] >= kI64Max) ? kI64Max : static_cast<std::int64_t>(pins.pinLf[u]);
+            if (pins.pinLs[u] >= kI64Max) {
+                pinSlackKey[u] = kI64Max;
+            } else {
+                i128 sl = pins.pinLs[u] - static_cast<i128>(pins.pinnedEs[u]);
+                pinSlackKey[u] = (sl > kI64Max) ? kI64Max : (sl < kI64Min ? kI64Min : static_cast<std::int64_t>(sl));
+            }
+        }
+        rules.push_back({ edfKey, true });
+        rules.push_back({ pinSlackKey, true });
+    }
+
+    std::optional<ScheduleSolution> best;
+    for (const Rule& r : rules) {
+        auto cand = runSerialSgs(inst, pins, r.key, r.asc);
+        if (!cand)
+            return std::unexpected(cand.error());
+        if (cand->has_value() && (!best || (*cand)->makespan < best->makespan))
+            best = std::move(**cand);
+    }
+    return best;
+}
+
+struct ScheduleBnbOutcome {
+    std::optional<ScheduleSolution> best;
+    std::int64_t nodesVisited = 0;
+    bool budgetHit = false;
+    bool deadlineProvedInfeasible = false;
+};
+
+std::expected<ScheduleBnbOutcome, std::string> runExactScheduleBnb(const ScheduleInstance& inst, const CpmResult& cpm,
+                                                                   const PinContext& pins,
+                                                                   std::optional<ScheduleSolution> seed,
+                                                                   std::optional<std::int64_t> deadline,
+                                                                   std::int64_t maxNodes)
+{
+    const PlanGraph& g = *inst.g;
+    const std::size_t n = g.n;
+    const std::size_t R = inst.resources.size();
+
+    // Precompute tail[u] = longest path duration from u to any sink (including dur[u]).
+    std::vector<std::int64_t> tail(n, 0);
+    for (std::size_t i = n; i-- > 0;) {
+        std::size_t u = g.topoOrder[i];
+        std::int64_t maxSucc = 0;
+        for (std::size_t v : g.succs[u])
+            maxSucc = std::max(maxSucc, tail[v]);
+        if (!checkedAdd(inst.dur[u], maxSucc, tail[u]))
+            return std::unexpected("integer overflow computing critical tail for task '" + g.taskPtr[u]->id + "'");
+    }
+
+    ScheduleBnbOutcome out;
+    out.best = std::move(seed);
+
+    std::vector<UsageTimeline> timelines = pins.hasPins ? pins.pinTimelines : std::vector<UsageTimeline>(R);
+    std::vector<bool> scheduled(n, false);
+    std::vector<std::size_t> remPreds(n, 0);
+    std::vector<std::int64_t> curStart(n, 0);
+    std::vector<std::int64_t> curEnd(n, 0);
+    std::vector<std::int64_t> estBuf(n, 0);
+    std::vector<std::size_t> schedList;
+    schedList.reserve(n);
+
+    std::size_t initSchedCount = 0;
+    std::int64_t initMakespan = 0;
+    for (std::size_t v = 0; v < n; ++v) {
+        if (pins.hasPins && pins.pinStart[v].has_value()) {
+            scheduled[v] = true;
+            curStart[v] = *pins.pinStart[v];
+            curEnd[v] = pins.pinnedEf[v];
+            initMakespan = std::max(initMakespan, curEnd[v]);
+            schedList.push_back(v);
+            ++initSchedCount;
+        }
+    }
+    for (std::size_t v = 0; v < n; ++v) {
+        if (scheduled[v])
+            continue;
+        for (std::size_t p : g.preds[v]) {
+            if (!scheduled[p])
+                ++remPreds[v];
+        }
+    }
+
+    std::optional<std::string> fatalError;
+
+    // Admissible lower bound (precedence + pinLf feasibility + resource energy with occupied tail work).
+    auto computeLowerBound = [&](std::int64_t curMakespan) -> i128 {
+        i128 lb = curMakespan;
+        for (std::size_t u : g.topoOrder) {
+            if (scheduled[u])
+                continue;
+            std::int64_t e = 0;
+            for (std::size_t p : g.preds[u]) {
+                if (scheduled[p]) {
+                    e = std::max(e, curEnd[p]);
+                } else {
+                    i128 pe = static_cast<i128>(estBuf[p]) + static_cast<i128>(inst.dur[p]);
+                    if (pe > kI64Max)
+                        e = kI64Max;
+                    else
+                        e = std::max(e, static_cast<std::int64_t>(pe));
+                }
+            }
+            estBuf[u] = e;
+            if (pins.hasPins && static_cast<i128>(e) + static_cast<i128>(inst.dur[u]) > pins.pinLf[u])
+                return kPinInf;
+            i128 cand = static_cast<i128>(e) + static_cast<i128>(tail[u]);
+            if (cand > lb)
+                lb = cand;
+        }
+
+        for (std::size_t r = 0; r < R; ++r) {
+            std::int64_t tMin = kI64Max;
+            i128 wRem = 0;
+            for (std::size_t u = 0; u < n; ++u) {
+                if (scheduled[u] || inst.dur[u] == 0)
+                    continue;
+                for (auto [resIdx, req] : inst.taskRes[u]) {
+                    if (resIdx == r) {
+                        tMin = std::min(tMin, estBuf[u]);
+                        wRem += static_cast<i128>(inst.dur[u]) * static_cast<i128>(req);
+                        break;
+                    }
+                }
+            }
+            if (wRem == 0)
+                continue;
+            i128 wOcc = 0;
+            for (std::size_t v : schedList) {
+                if (inst.dur[v] == 0 || curEnd[v] <= tMin)
+                    continue;
+                for (auto [resIdx, req] : inst.taskRes[v]) {
+                    if (resIdx == r) {
+                        std::int64_t overlapStart = std::max(curStart[v], tMin);
+                        wOcc += static_cast<i128>(curEnd[v] - overlapStart) * static_cast<i128>(req);
+                        break;
+                    }
+                }
+            }
+            std::uint64_t cap = static_cast<std::uint64_t>(inst.resources[r].cap);
+            u128 num = static_cast<u128>(wRem) + static_cast<u128>(wOcc) + static_cast<u128>(cap - 1);
+            i128 lbRes = static_cast<i128>(tMin) + static_cast<i128>(u128DivU64(num, cap));
+            if (lbRes > lb)
+                lb = lbRes;
+        }
+        return lb;
+    };
+
+    // Active-schedule Serial SGS DFS with proved non-decreasing (start, task) symmetry breaking.
+    std::function<void(std::size_t, std::int64_t, std::int64_t, std::size_t)> dfs =
+        [&](std::size_t schedCount, std::int64_t curMakespan, std::int64_t lastStart, std::size_t lastTask) {
+            if (fatalError || out.budgetHit)
+                return;
+            if (out.nodesVisited >= maxNodes) {
+                out.budgetHit = true;
+                return;
+            }
+            ++out.nodesVisited;
+
+            // Deterministically close all ready zero-duration milestones in topological order.
+            std::vector<std::size_t> autoZeros;
+            bool zeroInfeasible = false;
+            bool progressed = true;
+            while (progressed && !zeroInfeasible) {
+                progressed = false;
+                for (std::size_t u : g.topoOrder) {
+                    if (!scheduled[u] && remPreds[u] == 0 && inst.dur[u] == 0) {
+                        std::int64_t est = 0;
+                        for (std::size_t p : g.preds[u])
+                            est = std::max(est, curEnd[p]);
+                        if (pins.hasPins && static_cast<i128>(est) > pins.pinLf[u]) {
+                            zeroInfeasible = true;
+                            break;
+                        }
+                        scheduled[u] = true;
+                        curStart[u] = est;
+                        curEnd[u] = est;
+                        curMakespan = std::max(curMakespan, est);
+                        ++schedCount;
+                        autoZeros.push_back(u);
+                        for (std::size_t w : g.succs[u]) {
+                            if (!scheduled[w])
+                                --remPreds[w];
+                        }
+                        progressed = true;
+                    }
+                }
+            }
+
+            auto undoZeros = [&]() {
+                for (std::size_t i = autoZeros.size(); i-- > 0;) {
+                    std::size_t u = autoZeros[i];
+                    scheduled[u] = false;
+                    for (std::size_t w : g.succs[u]) {
+                        if (!scheduled[w])
+                            ++remPreds[w];
+                    }
+                }
+            };
+
+            if (zeroInfeasible) {
+                undoZeros();
+                return;
+            }
+
+            if (schedCount == n) {
+                if (!out.best || curMakespan < out.best->makespan) {
+                    ScheduleSolution sol;
+                    sol.makespan = curMakespan;
+                    sol.starts = curStart;
+                    sol.ends = curEnd;
+                    out.best = std::move(sol);
+                }
+                undoZeros();
+                return;
+            }
+
+            i128 lb = computeLowerBound(curMakespan);
+            if (lb >= kPinInf) {
+                undoZeros();
+                return;
+            }
+            if (out.best && lb >= static_cast<i128>(out.best->makespan)) {
+                undoZeros();
+                return;
+            }
+            if (deadline && (!out.best || out.best->makespan > *deadline) && lb > static_cast<i128>(*deadline)) {
+                undoZeros();
+                return;
+            }
+
+            struct Cand {
+                std::size_t u;
+                std::int64_t s;
+                std::int64_t f;
+                std::int64_t pinLf;
+                std::int64_t lf;
+            };
+            std::vector<Cand> cands;
+            for (std::size_t u = 0; u < n; ++u) {
+                if (scheduled[u] || remPreds[u] != 0)
+                    continue;
+                std::int64_t est = 0;
+                for (std::size_t p : g.preds[u])
+                    est = std::max(est, curEnd[p]);
+                auto sExp = earliestFeasibleAll(inst, timelines, u, est);
+                if (!sExp) {
+                    fatalError = sExp.error();
+                    undoZeros();
+                    return;
+                }
+                std::int64_t s = *sExp;
+                // Proved active-schedule symmetry breaking: every active schedule of unpinned tasks
+                // against pre-committed pinned timelines is generated in non-decreasing (start, task) order.
+                if (s < lastStart || (s == lastStart && lastTask != n && u < lastTask))
+                    continue;
+                std::int64_t f = 0;
+                if (!checkedAdd(s, inst.dur[u], f)) {
+                    fatalError = "integer overflow computing finish time for task '" + g.taskPtr[u]->id + "'";
+                    undoZeros();
+                    return;
+                }
+                if (pins.hasPins && static_cast<i128>(f) > pins.pinLf[u])
+                    continue;
+                if (out.best && f >= out.best->makespan)
+                    continue;
+                if (deadline && (!out.best || out.best->makespan > *deadline) && f > *deadline)
+                    continue;
+                std::int64_t candPinLf =
+                    (pins.hasPins && pins.pinLf[u] < kI64Max) ? static_cast<std::int64_t>(pins.pinLf[u]) : kI64Max;
+                cands.push_back({ u, s, f, candPinLf, cpm.lf[u] });
+            }
+
+            std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+                return std::tie(a.s, a.pinLf, a.lf, a.u) < std::tie(b.s, b.pinLf, b.lf, b.u);
+            });
+
+            for (const Cand& c : cands) {
+                if (out.best && c.f >= out.best->makespan)
+                    continue;
+                scheduled[c.u] = true;
+                curStart[c.u] = c.s;
+                curEnd[c.u] = c.f;
+                schedList.push_back(c.u);
+                for (auto [r, req] : inst.taskRes[c.u])
+                    timelines[r].addInterval(c.s, c.f, req);
+                for (std::size_t w : g.succs[c.u]) {
+                    if (!scheduled[w])
+                        --remPreds[w];
+                }
+
+                dfs(schedCount + 1, std::max(curMakespan, c.f), c.s, c.u);
+
+                for (std::size_t w : g.succs[c.u]) {
+                    if (!scheduled[w])
+                        ++remPreds[w];
+                }
+                for (auto [r, req] : inst.taskRes[c.u])
+                    timelines[r].addInterval(c.s, c.f, -req);
+                schedList.pop_back();
+                scheduled[c.u] = false;
+
+                if (fatalError || out.budgetHit)
+                    break;
+            }
+
+            undoZeros();
+        };
+
+    dfs(initSchedCount, initMakespan, 0, n);
+    if (fatalError)
+        return std::unexpected(*fatalError);
+    if (!out.budgetHit && deadline && (!out.best || out.best->makespan > *deadline))
+        out.deadlineProvedInfeasible = true;
+    return out;
+}
+
+struct ScheduleCoreResult {
+    ScheduleInstance inst;
+    PinContext pins;
+    std::optional<std::int64_t> effWorkers;
+    std::int64_t totalWork = 0;
+    std::string status;
+    std::string method;
+    std::optional<std::string> infeasibleReason;
+    std::optional<ScheduleSolution> sol;
+    std::optional<std::int64_t> nodesVisited;
+    std::vector<std::optional<std::int64_t>> workerOf;
+    std::vector<std::size_t> order;
+    double utilization = 0.0;
+    std::optional<std::string> bottleneck;
+};
+
+std::expected<ScheduleCoreResult, std::pair<int, std::string>> solveScheduleCore(
+    const PlanDocument& doc, const PlanGraph& g, std::optional<std::int64_t> cliWorkers,
+    std::optional<std::int64_t> deadline, std::span<const std::pair<std::string, std::int64_t>> rawPins,
+    std::int64_t exactLimit, std::int64_t maxNodes)
+{
+    const std::size_t n = g.n;
+    ScheduleCoreResult res;
+    res.effWorkers = cliWorkers ? cliWorkers : doc.workers;
+
+    ScheduleInstance& inst = res.inst;
+    inst.g = &g;
+    inst.dur.resize(n);
+    inst.taskRes.resize(n);
+    std::set<std::string> usedResNames;
+    bool anyLocksOrUses = false;
+
+    for (std::size_t v = 0; v < n; ++v) {
+        inst.dur[v] = g.taskPtr[v]->baseDuration();
+        if (!checkedAdd(res.totalWork, inst.dur[v], res.totalWork))
+            return std::unexpected(std::make_pair(1, "integer overflow computing totalWork"));
+        for (const std::string& lk : g.taskPtr[v]->baseLocks()) {
+            usedResNames.insert(lk);
+            anyLocksOrUses = true;
+        }
+        for (const auto& [rName, amt] : g.taskPtr[v]->baseUses()) {
+            (void)amt;
+            usedResNames.insert(rName);
+            anyLocksOrUses = true;
+        }
+    }
+
+    if (res.effWorkers) {
+        inst.resources.push_back({ "workers", *res.effWorkers, true });
+        for (std::size_t v = 0; v < n; ++v) {
+            if (inst.dur[v] > 0)
+                inst.taskRes[v].emplace_back(0, 1);
+        }
+    }
+    std::unordered_map<std::string, std::size_t> resToIdx;
+    for (const std::string& rName : usedResNames) {
+        std::int64_t cap = 1;
+        auto it = doc.capacities.find(rName);
+        if (it != doc.capacities.end())
+            cap = it->second;
+        resToIdx.emplace(rName, inst.resources.size());
+        inst.resources.push_back({ rName, cap, false });
+    }
+    for (std::size_t v = 0; v < n; ++v) {
+        if (inst.dur[v] == 0)
+            continue;
+        for (const std::string& lk : g.taskPtr[v]->baseLocks())
+            inst.taskRes[v].emplace_back(resToIdx.at(lk), 1);
+        for (const auto& [rName, amt] : g.taskPtr[v]->baseUses())
+            inst.taskRes[v].emplace_back(resToIdx.at(rName), amt);
+    }
+    inst.constrained = res.effWorkers.has_value() || anyLocksOrUses;
+
+    auto cpmExp = computeCpm(g, inst.dur);
+    if (!cpmExp)
+        return std::unexpected(std::make_pair(1, cpmExp.error()));
+    const CpmResult& cpm = *cpmExp;
+
+    auto pinExp = buildPinContext(inst, rawPins);
+    if (!pinExp)
+        return std::unexpected(pinExp.error());
+    res.pins = std::move(*pinExp);
+
+    if (res.pins.infeasibleReason) {
+        res.method = "pin-check";
+        res.status = "infeasible";
+        res.infeasibleReason = *res.pins.infeasibleReason;
+        return res;
+    }
+
+    if (n == 0 || !inst.constrained) {
+        res.method = "cpm";
+        ScheduleSolution sol;
+        if (res.pins.hasPins) {
+            sol.makespan = res.pins.pinnedCpmMakespan;
+            sol.starts = res.pins.pinnedEs;
+            sol.ends = res.pins.pinnedEf;
+        } else {
+            sol.makespan = cpm.makespan;
+            sol.starts = cpm.es;
+            sol.ends = cpm.ef;
+        }
+        res.sol = std::move(sol);
+        if (deadline && res.sol->makespan > *deadline)
+            res.status = "infeasible";
+        else
+            res.status = "optimal";
+    } else {
+        auto sgsExp = runSgsBest(inst, cpm, res.pins);
+        if (!sgsExp)
+            return std::unexpected(std::make_pair(1, sgsExp.error()));
+
+        std::int64_t cpmLowerBound = res.pins.hasPins ? res.pins.pinnedCpmMakespan : cpm.makespan;
+
+        if (static_cast<std::int64_t>(n) <= exactLimit) {
+            auto bnbExp = runExactScheduleBnb(inst, cpm, res.pins, std::move(*sgsExp), deadline, maxNodes);
+            if (!bnbExp)
+                return std::unexpected(std::make_pair(1, bnbExp.error()));
+            res.method = "exact-bnb";
+            res.sol = std::move(bnbExp->best);
+            res.nodesVisited = bnbExp->nodesVisited;
+            if (!bnbExp->budgetHit) {
+                if (!res.sol) {
+                    res.status = "infeasible";
+                    res.infeasibleReason = "no feasible schedule satisfies all pinned tasks and resource constraints";
+                } else if (deadline && res.sol->makespan > *deadline) {
+                    res.status = "infeasible";
+                } else {
+                    res.status = "optimal";
+                }
+            } else {
+                if (!res.sol || (deadline && res.sol->makespan > *deadline))
+                    res.status = "unknown";
+                else
+                    res.status = "feasible";
+            }
+        } else {
+            res.method = "sgs-best";
+            res.sol = std::move(*sgsExp);
+            if (!res.sol) {
+                if (deadline && cpmLowerBound > *deadline)
+                    res.status = "infeasible";
+                else
+                    res.status = "unknown";
+            } else if (deadline && res.sol->makespan > *deadline) {
+                if (cpmLowerBound > *deadline)
+                    res.status = "infeasible";
+                else
+                    res.status = "unknown";
+            } else if (res.sol->makespan == cpmLowerBound) {
+                res.status = "optimal";
+            } else {
+                res.status = "feasible";
+            }
+        }
+    }
+
+    if (res.sol) {
+        auto inv = verifyScheduleInvariants(inst, res.pins, *res.sol);
+        if (!inv)
+            return std::unexpected(std::make_pair(1, inv.error()));
+
+        res.workerOf.resize(n);
+        res.order.resize(n);
+        std::iota(res.order.begin(), res.order.end(), 0);
+        std::sort(res.order.begin(), res.order.end(), [&](std::size_t a, std::size_t b) {
+            return std::tie(res.sol->starts[a], res.sol->ends[a], a) <
+                   std::tie(res.sol->starts[b], res.sol->ends[b], b);
+        });
+
+        if (res.effWorkers && *res.effWorkers > 0) {
+            using Slot = std::pair<std::int64_t, std::int64_t>;
+            std::priority_queue<Slot, std::vector<Slot>, std::greater<Slot>> busy;
+            std::priority_queue<std::int64_t, std::vector<std::int64_t>, std::greater<std::int64_t>> freeSlots;
+            std::int64_t nextNewSlot = 0;
+
+            for (std::size_t v : res.order) {
+                if (inst.dur[v] == 0)
+                    continue;
+                while (!busy.empty() && busy.top().first <= res.sol->starts[v]) {
+                    freeSlots.push(busy.top().second);
+                    busy.pop();
+                }
+                std::int64_t wIdx = 0;
+                if (!freeSlots.empty()) {
+                    wIdx = freeSlots.top();
+                    freeSlots.pop();
+                } else {
+                    wIdx = nextNewSlot++;
+                }
+                res.workerOf[v] = wIdx;
+                busy.emplace(res.sol->ends[v], wIdx);
+            }
+        }
+
+        if (res.sol->makespan > 0) {
+            double denom = static_cast<double>(res.sol->makespan) *
+                           (res.effWorkers ? static_cast<double>(*res.effWorkers) : 1.0);
+            res.utilization = static_cast<double>(res.totalWork) / denom;
+        }
+
+        if (inst.constrained && res.sol->makespan > 0 && !inst.resources.empty()) {
+            double bestUtil = -1.0;
+            for (std::size_t r = 0; r < inst.resources.size(); ++r) {
+                i128 work = 0;
+                for (std::size_t v = 0; v < n; ++v) {
+                    for (auto [resIdx, req] : inst.taskRes[v]) {
+                        if (resIdx == r) {
+                            work += static_cast<i128>(inst.dur[v]) * static_cast<i128>(req);
+                            break;
+                        }
+                    }
+                }
+                double u = i128ToDouble(work) /
+                           (static_cast<double>(res.sol->makespan) * static_cast<double>(inst.resources[r].cap));
+                if (u > bestUtil + 1e-12 || (std::abs(u - bestUtil) <= 1e-12 &&
+                                             (!res.bottleneck || inst.resources[r].name < *res.bottleneck))) {
+                    bestUtil = u;
+                    res.bottleneck = inst.resources[r].name;
+                }
+            }
+        }
+    }
+
+    return res;
+}
+
+int cmdSchedule(std::span<const std::string_view> args, Sink out, Sink err, const JsonIo& io)
+{
+    std::optional<std::int64_t> cliWorkers;
+    std::optional<std::int64_t> deadline;
+    std::vector<std::pair<std::string, std::int64_t>> rawPins;
+    std::int64_t exactLimit = 24;
+    std::int64_t maxNodes = 200000;
+    std::int64_t width = 60;
+    std::vector<std::string> reachIds;
+    std::optional<std::string> groupFilter;
+    bool flagText = false;
+    bool flagMermaid = false;
+    std::optional<std::string_view> fileArg;
+    bool endOfFlags = false;
+
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        std::string_view a = args[i];
+        if (!endOfFlags && (a == "--help" || a == "-h")) {
+            sayHelp(out,
+                    "usage: forge plan schedule [-j N] [--pin <id>:<start>...] [--deadline T] [--exact-limit N] [--max-nodes N] [--reach <id>...] [--group <name>] [--width N] [--text|--mermaid] [file|-]\n"
+                    "Schedule tasks subject to precedence, worker concurrency (-j), pinned starts (--pin), exclusive locks, and renewable capacities.\n");
+            return 0;
+        }
+        if (!endOfFlags && a == "--") {
+            endOfFlags = true;
+            continue;
+        }
+        if (!endOfFlags && a.starts_with("-") && a != "-") {
+            std::string_view val;
+            std::string ferr;
+            if (a == "-j") {
+                if (i + 1 >= args.size()) {
+                    say(err, "forge plan schedule: missing value for -j\n");
+                    return 2;
+                }
+                auto w = parseCliInt64(args[++i], "-j", 1);
+                if (!w) {
+                    say(err, "forge plan schedule: " + w.error() + "\n");
+                    return 2;
+                }
+                cliWorkers = *w;
+            } else if (a.size() > 2 && a.starts_with("-j")) {
+                auto w = parseCliInt64(a.substr(2), "-j", 1);
+                if (!w) {
+                    say(err, "forge plan schedule: " + w.error() + "\n");
+                    return 2;
+                }
+                cliWorkers = *w;
+            } else if (matchFlagValue(args, i, "--workers", val, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan schedule: " + ferr + "\n");
+                    return 2;
+                }
+                auto w = parseCliInt64(val, "--workers", 1);
+                if (!w) {
+                    say(err, "forge plan schedule: " + w.error() + "\n");
+                    return 2;
+                }
+                cliWorkers = *w;
+            } else if (matchFlagValue(args, i, "--pin", val, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan schedule: " + ferr + "\n");
+                    return 2;
+                }
+                auto p = parsePinSpec(val);
+                if (!p) {
+                    say(err, "forge plan schedule: " + p.error() + "\n");
+                    return 2;
+                }
+                rawPins.push_back(std::move(*p));
+            } else if (std::int64_t parsed = 0; matchIntFlag(args, i, "--deadline", 0, parsed, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan schedule: " + ferr + "\n");
+                    return 2;
+                }
+                deadline = parsed;
+            } else if (std::int64_t parsed = 0; matchIntFlag(args, i, "--exact-limit", 0, parsed, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan schedule: " + ferr + "\n");
+                    return 2;
+                }
+                exactLimit = parsed;
+            } else if (std::int64_t parsed = 0; matchIntFlag(args, i, "--max-nodes", 1, parsed, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan schedule: " + ferr + "\n");
+                    return 2;
+                }
+                maxNodes = parsed;
+            } else if (matchFlagValue(args, i, "--width", val, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan schedule: " + ferr + "\n");
+                    return 2;
+                }
+                auto w = parseCliInt64(val, "--width", 10);
+                if (!w || *w > 240) {
+                    say(err, "forge plan schedule: --width must be in 10..240\n");
+                    return 2;
+                }
+                width = *w;
+            } else if (matchFlagValue(args, i, "--reach", val, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan schedule: " + ferr + "\n");
+                    return 2;
+                }
+                reachIds.emplace_back(val);
+            } else if (matchFlagValue(args, i, "--group", val, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan schedule: " + ferr + "\n");
+                    return 2;
+                }
+                groupFilter = std::string(val);
+            } else if (a == "--text") {
+                flagText = true;
+            } else if (a == "--mermaid") {
+                flagMermaid = true;
+            } else {
+                say(err, "forge plan schedule: unknown option '" + std::string(a) + "'\n");
+                return 2;
+            }
+            continue;
+        }
+        if (fileArg) {
+            say(err, "forge plan schedule: unexpected extra argument '" + std::string(a) + "'\n");
+            return 2;
+        }
+        fileArg = a;
+    }
+
+    if (flagText && flagMermaid) {
+        say(err, "forge plan schedule: --text and --mermaid are mutually exclusive\n");
+        return 2;
+    }
+
+    auto loaded = loadValidatedPlan(fileArg, io, true, reachIds);
+    if (!loaded) {
+        say(err, loaded.error().second);
+        return loaded.error().first;
+    }
+    const PlanDocument& doc = loaded->doc;
+    const PlanGraph& g = loaded->graph;
+    const std::size_t n = g.n;
+
+    auto coreExp = solveScheduleCore(doc, g, cliWorkers, deadline, rawPins, exactLimit, maxNodes);
+    if (!coreExp) {
+        say(err, "forge plan schedule: " + coreExp.error().second + "\n");
+        return coreExp.error().first;
+    }
+    const ScheduleCoreResult& res = *coreExp;
+
+    auto matchesGroup = [&](std::size_t v) { return !groupFilter || g.taskPtr[v]->group == *groupFilter; };
+    std::vector<std::pair<std::size_t, std::size_t>> extIn, extOut;
+    if (groupFilter) {
+        for (std::size_t u = 0; u < n; ++u) {
+            for (std::size_t v : g.succs[u]) {
+                bool uIn = matchesGroup(u);
+                bool vIn = matchesGroup(v);
+                if (!uIn && vIn)
+                    extIn.emplace_back(u, v);
+                else if (uIn && !vIn)
+                    extOut.emplace_back(u, v);
+            }
+        }
+    }
+
+    int exitCode = (res.status == "optimal" || res.status == "feasible") ? 0 : 1;
+
+    if (flagMermaid) {
+        std::string m = "gantt\n  title Plan Schedule\n  dateFormat X\n  axisFormat %s\n";
+        if (res.sol) {
+            for (std::size_t v : res.order) {
+                if (!matchesGroup(v))
+                    continue;
+                m += "  " + mermaidLabel(g.taskPtr[v]->id) + " : ";
+                if (res.inst.dur[v] == 0)
+                    m += "milestone, ";
+                m += "t" + std::to_string(v) + ", " + std::to_string(res.sol->starts[v]) + ", " +
+                     std::to_string(res.inst.dur[v]) + "s\n";
+            }
+        }
+        say(out, m);
+        return exitCode;
+    }
+
+    if (flagText) {
+        std::ostringstream oss;
+        oss << "status: " << res.status << ", method: " << res.method;
+        if (res.sol)
+            oss << ", makespan: " << res.sol->makespan;
+        oss << ", totalWork: " << res.totalWork;
+        if (res.effWorkers)
+            oss << ", workers: " << *res.effWorkers;
+        if (res.bottleneck)
+            oss << ", bottleneck: " << *res.bottleneck;
+        oss << "\n";
+        if (res.infeasibleReason)
+            oss << "reason: " << *res.infeasibleReason << "\n";
+        if (res.sol) {
+            std::size_t maxIdLen = 4;
+            for (std::size_t v : res.order) {
+                if (matchesGroup(v))
+                    maxIdLen = std::max(maxIdLen, g.taskPtr[v]->id.size());
+            }
+            maxIdLen = std::min<std::size_t>(maxIdLen, 24);
+            for (std::size_t v : res.order) {
+                if (!matchesGroup(v))
+                    continue;
+                std::string id = g.taskPtr[v]->id;
+                if (id.size() > maxIdLen)
+                    id = id.substr(0, maxIdLen - 1) + "~";
+                oss << id << std::string(maxIdLen - id.size() + 1, ' ') << "|";
+                std::string bar(static_cast<std::size_t>(width), ' ');
+                if (res.sol->makespan > 0) {
+                    std::size_t c0 = static_cast<std::size_t>(
+                        u128DivU64(static_cast<u128>(res.sol->starts[v]) * static_cast<u128>(width),
+                                   static_cast<std::uint64_t>(res.sol->makespan)));
+                    std::size_t c1 = static_cast<std::size_t>(
+                        u128DivU64(static_cast<u128>(res.sol->ends[v]) * static_cast<u128>(width),
+                                   static_cast<std::uint64_t>(res.sol->makespan)));
+                    if (c0 >= static_cast<std::size_t>(width))
+                        c0 = static_cast<std::size_t>(width - 1);
+                    if (res.inst.dur[v] == 0) {
+                        bar[c0] = '*';
+                    } else {
+                        if (c1 <= c0)
+                            c1 = std::min<std::size_t>(c0 + 1, static_cast<std::size_t>(width));
+                        for (std::size_t c = c0; c < c1; ++c)
+                            bar[c] = '#';
+                    }
+                } else {
+                    bar[0] = '*';
+                }
+                oss << bar << "| [" << res.sol->starts[v] << ", " << res.sol->ends[v] << ")";
+                if (res.workerOf[v])
+                    oss << " w" << *res.workerOf[v];
+                if (res.pins.hasPins && res.pins.pinStart[v].has_value())
+                    oss << " [pinned]";
+                oss << "\n";
+            }
+        }
+        say(out, oss.str());
+        return exitCode;
+    }
+
+    JsonWriter jw;
+    jw.beginObject();
+    jw.key("objectiveScope").string("resource-constrained");
+    jw.key("status").string(res.status);
+    jw.key("method").string(res.method);
+    if (res.sol)
+        jw.key("makespan").integer(res.sol->makespan);
+    else
+        jw.key("makespan").null();
+    jw.key("totalWork").integer(res.totalWork);
+    if (res.effWorkers)
+        jw.key("workers").integer(*res.effWorkers);
+    else
+        jw.key("workers").null();
+    jw.key("utilization").number(res.utilization, 4);
+    if (res.bottleneck)
+        jw.key("bottleneckResource").string(*res.bottleneck);
+    else
+        jw.key("bottleneckResource").null();
+    if (deadline)
+        jw.key("deadline").integer(*deadline);
+    if (res.nodesVisited)
+        jw.key("nodesVisited").integer(*res.nodesVisited);
+    if (res.infeasibleReason)
+        jw.key("infeasibleReason").string(*res.infeasibleReason);
+    if (res.pins.hasPins) {
+        jw.key("pinned").beginArray();
+        for (std::size_t v = 0; v < n; ++v) {
+            if (res.pins.pinStart[v].has_value()) {
+                std::int64_t s = *res.pins.pinStart[v];
+                std::int64_t f = s + res.inst.dur[v];
+                jw.beginObject()
+                    .key("id")
+                    .string(g.taskPtr[v]->id)
+                    .key("start")
+                    .integer(s)
+                    .key("end")
+                    .integer(f)
+                    .endObject();
+            }
+        }
+        jw.endArray();
+    }
+    jw.key("entries").beginArray();
+    if (res.sol) {
+        for (std::size_t v : res.order) {
+            if (!matchesGroup(v))
+                continue;
+            jw.beginObject();
+            jw.key("id").string(g.taskPtr[v]->id);
+            jw.key("start").integer(res.sol->starts[v]);
+            jw.key("end").integer(res.sol->ends[v]);
+            jw.key("duration").integer(res.inst.dur[v]);
+            if (!g.taskPtr[v]->group.empty())
+                jw.key("group").string(g.taskPtr[v]->group);
+            if (res.workerOf[v])
+                jw.key("worker").integer(*res.workerOf[v]);
+            jw.endObject();
+        }
+    }
+    jw.endArray();
+    if (groupFilter)
+        writeGroupExternalEdges(jw, g, *groupFilter, extIn, extOut);
+    jw.endObject();
+    say(out, jw.text() + "\n");
+    return exitCode;
+}
+
+// --- 5.7 diff (Structural diff, CPM impact diff, and optional scheduled diff) ---
+
+bool modesEqual(const std::vector<PlanMode>& a, const std::vector<PlanMode>& b)
+{
+    if (a.size() != b.size())
+        return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (a[i].name != b[i].name || a[i].duration != b[i].duration || a[i].cost != b[i].cost ||
+            a[i].uses != b[i].uses)
+            return false;
+        std::set<std::string> la(a[i].locks.begin(), a[i].locks.end());
+        std::set<std::string> lb(b[i].locks.begin(), b[i].locks.end());
+        if (la != lb)
+            return false;
+    }
+    return true;
+}
+
+int cmdDiff(std::span<const std::string_view> args, Sink out, Sink err, const JsonIo& io)
+{
+    std::optional<std::int64_t> cliWorkers;
+    std::vector<std::pair<std::string, std::int64_t>> rawPins;
+    bool flagSchedule = false;
+    std::int64_t exactLimit = 24;
+    std::int64_t maxNodes = 200000;
+    bool flagText = false;
+    std::vector<std::string_view> posArgs;
+    bool endOfFlags = false;
+
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        std::string_view a = args[i];
+        if (!endOfFlags && (a == "--help" || a == "-h")) {
+            sayHelp(out,
+                    "usage: forge plan diff [-j N] [--pin <id>:<start>...] [--schedule] [--exact-limit N] [--max-nodes N] [--text] <old-file|-> <new-file|->\n"
+                    "Compare two plan files: structural diff, CPM impact, and optional constrained schedule diff.\n");
+            return 0;
+        }
+        if (!endOfFlags && a == "--") {
+            endOfFlags = true;
+            continue;
+        }
+        if (!endOfFlags && a.starts_with("-") && a != "-") {
+            std::string_view val;
+            std::string ferr;
+            if (a == "-j") {
+                if (i + 1 >= args.size()) {
+                    say(err, "forge plan diff: missing value for -j\n");
+                    return 2;
+                }
+                auto w = parseCliInt64(args[++i], "-j", 1);
+                if (!w) {
+                    say(err, "forge plan diff: " + w.error() + "\n");
+                    return 2;
+                }
+                cliWorkers = *w;
+            } else if (a.size() > 2 && a.starts_with("-j")) {
+                auto w = parseCliInt64(a.substr(2), "-j", 1);
+                if (!w) {
+                    say(err, "forge plan diff: " + w.error() + "\n");
+                    return 2;
+                }
+                cliWorkers = *w;
+            } else if (matchFlagValue(args, i, "--workers", val, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan diff: " + ferr + "\n");
+                    return 2;
+                }
+                auto w = parseCliInt64(val, "--workers", 1);
+                if (!w) {
+                    say(err, "forge plan diff: " + w.error() + "\n");
+                    return 2;
+                }
+                cliWorkers = *w;
+            } else if (matchFlagValue(args, i, "--pin", val, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan diff: " + ferr + "\n");
+                    return 2;
+                }
+                auto p = parsePinSpec(val);
+                if (!p) {
+                    say(err, "forge plan diff: " + p.error() + "\n");
+                    return 2;
+                }
+                rawPins.push_back(std::move(*p));
+            } else if (a == "--schedule") {
+                flagSchedule = true;
+            } else if (matchFlagValue(args, i, "--exact-limit", val, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan diff: " + ferr + "\n");
+                    return 2;
+                }
+                auto lim = parseCliInt64(val, "--exact-limit", 0);
+                if (!lim) {
+                    say(err, "forge plan diff: " + lim.error() + "\n");
+                    return 2;
+                }
+                exactLimit = *lim;
+            } else if (matchFlagValue(args, i, "--max-nodes", val, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan diff: " + ferr + "\n");
+                    return 2;
+                }
+                auto lim = parseCliInt64(val, "--max-nodes", 1);
+                if (!lim) {
+                    say(err, "forge plan diff: " + lim.error() + "\n");
+                    return 2;
+                }
+                maxNodes = *lim;
+            } else if (a == "--text") {
+                flagText = true;
+            } else {
+                say(err, "forge plan diff: unknown option '" + std::string(a) + "'\n");
+                return 2;
+            }
+            continue;
+        }
+        posArgs.push_back(a);
+    }
+
+    if (posArgs.size() != 2) {
+        say(err, "forge plan diff: expected two arguments <old-file|-> <new-file|->\n");
+        return 2;
+    }
+    std::string_view oldArg = posArgs[0];
+    std::string_view newArg = posArgs[1];
+    if (oldArg == "-" && newArg == "-") {
+        say(err, "forge plan diff: at most one input may be '-' (stdin)\n");
+        return 2;
+    }
+    if ((oldArg == "-" || newArg == "-") && io.stdinIsTty && io.stdinIsTty()) {
+        say(err, "forge plan diff: '-' requested stdin, but stdin is a terminal\n");
+        return 2;
+    }
+
+    auto oldLoaded = loadValidatedPlan(oldArg, io, false);
+    if (!oldLoaded) {
+        say(err, oldLoaded.error().second);
+        return oldLoaded.error().first;
+    }
+    auto newLoaded = loadValidatedPlan(newArg, io, false);
+    if (!newLoaded) {
+        say(err, newLoaded.error().second);
+        return newLoaded.error().first;
+    }
+
+    const PlanDocument& oldDoc = oldLoaded->doc;
+    const PlanGraph& oldG = oldLoaded->graph;
+    const PlanDocument& newDoc = newLoaded->doc;
+    const PlanGraph& newG = newLoaded->graph;
+    const bool oldValid = oldG.isValidDag();
+    const bool newValid = newG.isValidDag();
+
+    const bool wantSchedule = flagSchedule || cliWorkers.has_value() || !rawPins.empty();
+    if (wantSchedule && (!oldValid || !newValid)) {
+        say(err, "forge plan diff: scheduled diff requires both plans to be valid acyclic graphs\n");
+        return 1;
+    }
+
+    // --- Structural diff ---
+    std::map<std::string, const PlanTask*> oldTasks, newTasks;
+    for (const PlanTask& t : oldDoc.tasks)
+        oldTasks.try_emplace(t.id, &t);
+    for (const PlanTask& t : newDoc.tasks)
+        newTasks.try_emplace(t.id, &t);
+
+    std::vector<std::string> addedTasks, removedTasks;
+    for (const auto& [id, ptr] : newTasks) {
+        (void)ptr;
+        if (!oldTasks.contains(id))
+            addedTasks.push_back(id);
+    }
+    for (const auto& [id, ptr] : oldTasks) {
+        (void)ptr;
+        if (!newTasks.contains(id))
+            removedTasks.push_back(id);
+    }
+
+    struct ModifiedTask {
+        std::string id;
+        std::vector<std::string> changes;
+        std::optional<std::int64_t> oldDuration, newDuration;
+        std::optional<std::int64_t> oldCost, newCost;
+        std::optional<std::string> oldGroup, newGroup;
+        std::vector<std::string> addedAfter, removedAfter;
+        std::vector<std::string> addedLocks, removedLocks;
+        bool modesChanged = false;
+    };
+    std::vector<ModifiedTask> modifiedTasks;
+
+    for (const auto& [id, ot] : oldTasks) {
+        auto nit = newTasks.find(id);
+        if (nit == newTasks.end())
+            continue;
+        const PlanTask* nt = nit->second;
+        ModifiedTask mt;
+        mt.id = id;
+
+        if (ot->hasModes != nt->hasModes || (ot->hasModes && !modesEqual(ot->modes, nt->modes))) {
+            mt.modesChanged = true;
+            mt.changes.push_back("modes");
+        }
+        if (!ot->hasModes && !nt->hasModes) {
+            if (ot->duration != nt->duration) {
+                mt.changes.push_back("duration");
+                mt.oldDuration = ot->duration;
+                mt.newDuration = nt->duration;
+            }
+            if (ot->cost != nt->cost) {
+                mt.changes.push_back("cost");
+                mt.oldCost = ot->cost;
+                mt.newCost = nt->cost;
+            }
+            if (ot->hasMinDuration != nt->hasMinDuration ||
+                (ot->hasMinDuration &&
+                 (ot->minDuration != nt->minDuration || ot->crashCostPerUnit != nt->crashCostPerUnit))) {
+                mt.changes.push_back("crashing");
+            }
+            std::set<std::string> oldL(ot->locks.begin(), ot->locks.end());
+            std::set<std::string> newL(nt->locks.begin(), nt->locks.end());
+            for (const std::string& lk : newL)
+                if (!oldL.contains(lk))
+                    mt.addedLocks.push_back(lk);
+            for (const std::string& lk : oldL)
+                if (!newL.contains(lk))
+                    mt.removedLocks.push_back(lk);
+            if (!mt.addedLocks.empty() || !mt.removedLocks.empty())
+                mt.changes.push_back("locks");
+            if (ot->uses != nt->uses)
+                mt.changes.push_back("uses");
+        }
+        if (ot->group != nt->group) {
+            mt.changes.push_back("group");
+            mt.oldGroup = ot->group;
+            mt.newGroup = nt->group;
+        }
+        std::set<std::string> oldA(ot->after.begin(), ot->after.end());
+        std::set<std::string> newA(nt->after.begin(), nt->after.end());
+        for (const std::string& a : newA)
+            if (!oldA.contains(a))
+                mt.addedAfter.push_back(a);
+        for (const std::string& a : oldA)
+            if (!newA.contains(a))
+                mt.removedAfter.push_back(a);
+        if (!mt.addedAfter.empty() || !mt.removedAfter.empty())
+            mt.changes.push_back("after");
+
+        if (!mt.changes.empty())
+            modifiedTasks.push_back(std::move(mt));
+    }
+
+    std::set<std::pair<std::string, std::string>> oldEdgeSet, newEdgeSet;
+    for (const PlanTask& t : oldDoc.tasks)
+        for (const std::string& a : t.after)
+            oldEdgeSet.emplace(a, t.id);
+    for (const PlanTask& t : newDoc.tasks)
+        for (const std::string& a : t.after)
+            newEdgeSet.emplace(a, t.id);
+
+    std::vector<EdgePair> addedEdges, removedEdges;
+    for (const auto& [u, v] : newEdgeSet)
+        if (!oldEdgeSet.contains({ u, v }))
+            addedEdges.push_back({ u, v });
+    for (const auto& [u, v] : oldEdgeSet)
+        if (!newEdgeSet.contains({ u, v }))
+            removedEdges.push_back({ u, v });
+
+    // --- CPM impact diff (when both graphs are valid DAGs) ---
+    struct StartShift {
+        std::string id;
+        std::int64_t oldEs = 0;
+        std::int64_t newEs = 0;
+        std::int64_t delta = 0;
+    };
+    struct SlackChange {
+        std::string id;
+        std::int64_t oldSlack = 0;
+        std::int64_t newSlack = 0;
+        std::int64_t delta = 0;
+    };
+    struct CpmDiff {
+        std::int64_t oldMakespan = 0;
+        std::int64_t newMakespan = 0;
+        std::int64_t makespanDelta = 0;
+        std::int64_t oldTotalCost = 0;
+        std::int64_t newTotalCost = 0;
+        std::int64_t costDelta = 0;
+        std::vector<std::string> newlyCritical;
+        std::vector<std::string> noLongerCritical;
+        std::vector<StartShift> startShifts;
+        std::vector<SlackChange> slackChanges;
+        std::size_t churnCount = 0;
+    };
+    std::optional<CpmDiff> cpmDiff;
+
+    if (oldValid && newValid) {
+        std::vector<std::int64_t> oldDurs(oldG.n, 0), newDurs(newG.n, 0);
+        CpmDiff cd;
+        for (std::size_t v = 0; v < oldG.n; ++v) {
+            oldDurs[v] = oldG.taskPtr[v]->baseDuration();
+            if (!checkedAdd(cd.oldTotalCost, oldG.taskPtr[v]->baseCost(), cd.oldTotalCost)) {
+                say(err, "forge plan diff: integer overflow summing old total cost\n");
+                return 1;
+            }
+        }
+        for (std::size_t v = 0; v < newG.n; ++v) {
+            newDurs[v] = newG.taskPtr[v]->baseDuration();
+            if (!checkedAdd(cd.newTotalCost, newG.taskPtr[v]->baseCost(), cd.newTotalCost)) {
+                say(err, "forge plan diff: integer overflow summing new total cost\n");
+                return 1;
+            }
+        }
+        auto oldCpm = computeCpm(oldG, oldDurs);
+        if (!oldCpm) {
+            say(err, "forge plan diff: old plan: " + oldCpm.error() + "\n");
+            return 1;
+        }
+        auto newCpm = computeCpm(newG, newDurs);
+        if (!newCpm) {
+            say(err, "forge plan diff: new plan: " + newCpm.error() + "\n");
+            return 1;
+        }
+        cd.oldMakespan = oldCpm->makespan;
+        cd.newMakespan = newCpm->makespan;
+        if (!checkedSub(cd.newMakespan, cd.oldMakespan, cd.makespanDelta)) {
+            say(err, "forge plan diff: integer overflow computing makespanDelta\n");
+            return 1;
+        }
+        if (!checkedSub(cd.newTotalCost, cd.oldTotalCost, cd.costDelta)) {
+            say(err, "forge plan diff: integer overflow computing costDelta\n");
+            return 1;
+        }
+
+        for (std::size_t v = 0; v < newG.n; ++v) {
+            if (!newCpm->critical[v])
+                continue;
+            const std::string& id = newG.taskPtr[v]->id;
+            auto oit = oldG.idToCanon.find(id);
+            if (oit == oldG.idToCanon.end() || !oldCpm->critical[oit->second])
+                cd.newlyCritical.push_back(id);
+        }
+        for (std::size_t u = 0; u < oldG.n; ++u) {
+            if (!oldCpm->critical[u])
+                continue;
+            const std::string& id = oldG.taskPtr[u]->id;
+            auto nit = newG.idToCanon.find(id);
+            if (nit == newG.idToCanon.end() || !newCpm->critical[nit->second])
+                cd.noLongerCritical.push_back(id);
+        }
+        for (std::size_t u = 0; u < oldG.n; ++u) {
+            const std::string& id = oldG.taskPtr[u]->id;
+            auto nit = newG.idToCanon.find(id);
+            if (nit == newG.idToCanon.end())
+                continue;
+            std::size_t v = nit->second;
+            if (oldCpm->es[u] != newCpm->es[v]) {
+                std::int64_t delta = 0;
+                if (!checkedSub(newCpm->es[v], oldCpm->es[u], delta)) {
+                    say(err, "forge plan diff: integer overflow computing start shift for '" + id + "'\n");
+                    return 1;
+                }
+                cd.startShifts.push_back({ id, oldCpm->es[u], newCpm->es[v], delta });
+            }
+            if (oldCpm->slack[u] != newCpm->slack[v]) {
+                std::int64_t delta = 0;
+                if (!checkedSub(newCpm->slack[v], oldCpm->slack[u], delta)) {
+                    say(err, "forge plan diff: integer overflow computing slack delta for '" + id + "'\n");
+                    return 1;
+                }
+                cd.slackChanges.push_back({ id, oldCpm->slack[u], newCpm->slack[v], delta });
+            }
+        }
+        cd.churnCount = addedTasks.size() + removedTasks.size() + cd.startShifts.size();
+        cpmDiff = std::move(cd);
+    }
+
+    // --- Optional scheduled diff ---
+    struct MovedTask {
+        std::string id;
+        std::int64_t oldStart = 0;
+        std::int64_t newStart = 0;
+        std::int64_t startDelta = 0;
+        std::int64_t oldEnd = 0;
+        std::int64_t newEnd = 0;
+    };
+    struct ScheduleDiff {
+        std::string oldStatus;
+        std::string newStatus;
+        std::string oldMethod;
+        std::string newMethod;
+        std::optional<std::int64_t> oldMakespan;
+        std::optional<std::int64_t> newMakespan;
+        std::optional<std::int64_t> makespanDelta;
+        std::optional<std::string> newInfeasibleReason;
+        std::vector<MovedTask> movedTasks;
+        std::size_t churnCount = 0;
+        std::vector<std::tuple<std::string, std::int64_t, std::int64_t>> pinned;
+    };
+    std::optional<ScheduleDiff> schedDiff;
+
+    if (wantSchedule) {
+        std::vector<std::pair<std::string, std::int64_t>> noPins;
+        auto oldSched = solveScheduleCore(oldDoc, oldG, cliWorkers, std::nullopt, noPins, exactLimit, maxNodes);
+        if (!oldSched) {
+            say(err, "forge plan diff: old schedule: " + oldSched.error().second + "\n");
+            return oldSched.error().first;
+        }
+        auto newSched = solveScheduleCore(newDoc, newG, cliWorkers, std::nullopt, rawPins, exactLimit, maxNodes);
+        if (!newSched) {
+            say(err, "forge plan diff: new schedule: " + newSched.error().second + "\n");
+            return newSched.error().first;
+        }
+        ScheduleDiff sd;
+        sd.oldStatus = oldSched->status;
+        sd.newStatus = newSched->status;
+        sd.oldMethod = oldSched->method;
+        sd.newMethod = newSched->method;
+        if (oldSched->sol)
+            sd.oldMakespan = oldSched->sol->makespan;
+        if (newSched->sol)
+            sd.newMakespan = newSched->sol->makespan;
+        if (sd.oldMakespan && sd.newMakespan) {
+            std::int64_t d = 0;
+            if (!checkedSub(*sd.newMakespan, *sd.oldMakespan, d)) {
+                say(err, "forge plan diff: integer overflow computing scheduled makespanDelta\n");
+                return 1;
+            }
+            sd.makespanDelta = d;
+        }
+        sd.newInfeasibleReason = newSched->infeasibleReason;
+        if (newSched->pins.hasPins) {
+            for (std::size_t v = 0; v < newG.n; ++v) {
+                if (newSched->pins.pinStart[v].has_value()) {
+                    std::int64_t s = *newSched->pins.pinStart[v];
+                    sd.pinned.emplace_back(newG.taskPtr[v]->id, s, s + newSched->inst.dur[v]);
+                }
+            }
+        }
+        if (oldSched->sol && newSched->sol) {
+            for (std::size_t u = 0; u < oldG.n; ++u) {
+                const std::string& id = oldG.taskPtr[u]->id;
+                auto nit = newG.idToCanon.find(id);
+                if (nit == newG.idToCanon.end())
+                    continue;
+                std::size_t v = nit->second;
+                std::int64_t os = oldSched->sol->starts[u];
+                std::int64_t oe = oldSched->sol->ends[u];
+                std::int64_t ns = newSched->sol->starts[v];
+                std::int64_t ne = newSched->sol->ends[v];
+                if (os != ns || oe != ne) {
+                    std::int64_t d = 0;
+                    if (!checkedSub(ns, os, d)) {
+                        say(err, "forge plan diff: integer overflow computing scheduled startDelta for '" + id + "'\n");
+                        return 1;
+                    }
+                    sd.movedTasks.push_back({ id, os, ns, d, oe, ne });
+                }
+            }
+        }
+        sd.churnCount = addedTasks.size() + removedTasks.size() + sd.movedTasks.size();
+        schedDiff = std::move(sd);
+    }
+
+    if (flagText) {
+        std::ostringstream oss;
+        oss << "oldValid: " << (oldValid ? "true" : "false") << ", newValid: " << (newValid ? "true" : "false")
+            << "\n";
+        oss << "tasks: +" << addedTasks.size() << " -" << removedTasks.size() << " ~" << modifiedTasks.size()
+            << ", edges: +" << addedEdges.size() << " -" << removedEdges.size() << "\n";
+        if (cpmDiff) {
+            oss << "cpm: makespan " << cpmDiff->oldMakespan << " -> " << cpmDiff->newMakespan << " ("
+                << (cpmDiff->makespanDelta >= 0 ? "+" : "") << cpmDiff->makespanDelta << "), cost "
+                << cpmDiff->oldTotalCost << " -> " << cpmDiff->newTotalCost << " ("
+                << (cpmDiff->costDelta >= 0 ? "+" : "") << cpmDiff->costDelta << "), churn " << cpmDiff->churnCount
+                << "\n";
+            if (!cpmDiff->newlyCritical.empty()) {
+                oss << "newlyCritical:";
+                for (const auto& id : cpmDiff->newlyCritical)
+                    oss << " " << id;
+                oss << "\n";
+            }
+            if (!cpmDiff->noLongerCritical.empty()) {
+                oss << "noLongerCritical:";
+                for (const auto& id : cpmDiff->noLongerCritical)
+                    oss << " " << id;
+                oss << "\n";
+            }
+        }
+        if (schedDiff) {
+            oss << "schedule: " << schedDiff->oldStatus << " -> " << schedDiff->newStatus;
+            if (schedDiff->oldMakespan && schedDiff->newMakespan) {
+                oss << ", makespan " << *schedDiff->oldMakespan << " -> " << *schedDiff->newMakespan << " ("
+                    << (*schedDiff->makespanDelta >= 0 ? "+" : "") << *schedDiff->makespanDelta << ")";
+            }
+            oss << ", moved " << schedDiff->movedTasks.size() << ", churn " << schedDiff->churnCount << "\n";
+        }
+        say(out, oss.str());
+        return 0;
+    }
+
+    JsonWriter jw;
+    jw.beginObject();
+    jw.key("oldValid").boolean(oldValid);
+    jw.key("newValid").boolean(newValid);
+
+    jw.key("addedTasks").beginArray();
+    for (const auto& id : addedTasks)
+        jw.string(id);
+    jw.endArray();
+
+    jw.key("removedTasks").beginArray();
+    for (const auto& id : removedTasks)
+        jw.string(id);
+    jw.endArray();
+
+    jw.key("modifiedTasks").beginArray();
+    for (const auto& mt : modifiedTasks) {
+        jw.beginObject();
+        jw.key("id").string(mt.id);
+        jw.key("changes").beginArray();
+        for (const auto& ch : mt.changes)
+            jw.string(ch);
+        jw.endArray();
+        if (mt.oldDuration) {
+            jw.key("oldDuration").integer(*mt.oldDuration);
+            jw.key("newDuration").integer(*mt.newDuration);
+        }
+        if (mt.oldCost) {
+            jw.key("oldCost").integer(*mt.oldCost);
+            jw.key("newCost").integer(*mt.newCost);
+        }
+        if (mt.oldGroup) {
+            jw.key("oldGroup").string(*mt.oldGroup);
+            jw.key("newGroup").string(*mt.newGroup);
+        }
+        if (!mt.addedAfter.empty()) {
+            jw.key("addedAfter").beginArray();
+            for (const auto& a : mt.addedAfter)
+                jw.string(a);
+            jw.endArray();
+        }
+        if (!mt.removedAfter.empty()) {
+            jw.key("removedAfter").beginArray();
+            for (const auto& a : mt.removedAfter)
+                jw.string(a);
+            jw.endArray();
+        }
+        if (!mt.addedLocks.empty()) {
+            jw.key("addedLocks").beginArray();
+            for (const auto& lk : mt.addedLocks)
+                jw.string(lk);
+            jw.endArray();
+        }
+        if (!mt.removedLocks.empty()) {
+            jw.key("removedLocks").beginArray();
+            for (const auto& lk : mt.removedLocks)
+                jw.string(lk);
+            jw.endArray();
+        }
+        if (mt.modesChanged)
+            jw.key("modesChanged").boolean(true);
+        jw.endObject();
+    }
+    jw.endArray();
+
+    jw.key("addedEdges").beginArray();
+    for (const auto& e : addedEdges)
+        jw.beginObject().key("from").string(e.from).key("to").string(e.to).endObject();
+    jw.endArray();
+
+    jw.key("removedEdges").beginArray();
+    for (const auto& e : removedEdges)
+        jw.beginObject().key("from").string(e.from).key("to").string(e.to).endObject();
+    jw.endArray();
+
+    if (cpmDiff) {
+        jw.key("oldMakespan").integer(cpmDiff->oldMakespan);
+        jw.key("newMakespan").integer(cpmDiff->newMakespan);
+        jw.key("makespanDelta").integer(cpmDiff->makespanDelta);
+        jw.key("oldTotalCost").integer(cpmDiff->oldTotalCost);
+        jw.key("newTotalCost").integer(cpmDiff->newTotalCost);
+        jw.key("costDelta").integer(cpmDiff->costDelta);
+
+        jw.key("newlyCritical").beginArray();
+        for (const auto& id : cpmDiff->newlyCritical)
+            jw.string(id);
+        jw.endArray();
+
+        jw.key("noLongerCritical").beginArray();
+        for (const auto& id : cpmDiff->noLongerCritical)
+            jw.string(id);
+        jw.endArray();
+
+        jw.key("startShifts").beginArray();
+        for (const auto& sh : cpmDiff->startShifts) {
+            jw.beginObject()
+                .key("id")
+                .string(sh.id)
+                .key("oldEs")
+                .integer(sh.oldEs)
+                .key("newEs")
+                .integer(sh.newEs)
+                .key("delta")
+                .integer(sh.delta)
+                .endObject();
+        }
+        jw.endArray();
+
+        jw.key("slackChanges").beginArray();
+        for (const auto& sc : cpmDiff->slackChanges) {
+            jw.beginObject()
+                .key("id")
+                .string(sc.id)
+                .key("oldSlack")
+                .integer(sc.oldSlack)
+                .key("newSlack")
+                .integer(sc.newSlack)
+                .key("delta")
+                .integer(sc.delta)
+                .endObject();
+        }
+        jw.endArray();
+
+        jw.key("churnCount").integer(cpmDiff->churnCount);
+    }
+
+    if (schedDiff) {
+        jw.key("scheduleDiff").beginObject();
+        jw.key("oldStatus").string(schedDiff->oldStatus);
+        jw.key("newStatus").string(schedDiff->newStatus);
+        jw.key("oldMethod").string(schedDiff->oldMethod);
+        jw.key("newMethod").string(schedDiff->newMethod);
+        if (schedDiff->oldMakespan)
+            jw.key("oldMakespan").integer(*schedDiff->oldMakespan);
+        else
+            jw.key("oldMakespan").null();
+        if (schedDiff->newMakespan)
+            jw.key("newMakespan").integer(*schedDiff->newMakespan);
+        else
+            jw.key("newMakespan").null();
+        if (schedDiff->makespanDelta)
+            jw.key("makespanDelta").integer(*schedDiff->makespanDelta);
+        else
+            jw.key("makespanDelta").null();
+        if (schedDiff->newInfeasibleReason)
+            jw.key("newInfeasibleReason").string(*schedDiff->newInfeasibleReason);
+        if (!schedDiff->pinned.empty()) {
+            jw.key("pinned").beginArray();
+            for (const auto& [id, s, f] : schedDiff->pinned)
+                jw.beginObject().key("id").string(id).key("start").integer(s).key("end").integer(f).endObject();
+            jw.endArray();
+        }
+        jw.key("movedTasks").beginArray();
+        for (const auto& mv : schedDiff->movedTasks) {
+            jw.beginObject()
+                .key("id")
+                .string(mv.id)
+                .key("oldStart")
+                .integer(mv.oldStart)
+                .key("newStart")
+                .integer(mv.newStart)
+                .key("startDelta")
+                .integer(mv.startDelta)
+                .key("oldEnd")
+                .integer(mv.oldEnd)
+                .key("newEnd")
+                .integer(mv.newEnd)
+                .endObject();
+        }
+        jw.endArray();
+        jw.key("churnCount").integer(schedDiff->churnCount);
+        jw.endObject();
+    }
+
+    jw.endObject();
+    say(out, jw.text() + "\n");
+    return 0;
+}
+
+// --- 5.6 optimize (Precedence-only discrete mode optimization: SP-Poset DP + DTCTP BnB) ---
+
+struct OptMode {
+    std::size_t origModeIdx = 0; // index into PlanTask::modes (0 if task has no modes)
+    std::string name;
+    std::int64_t duration = 0;
+    std::int64_t cost = 0;
+    std::optional<std::int64_t> crashedBy; // set when expanded from crashable task in mixed plans
+};
+
+struct DiscreteParetoPoint {
+    std::int64_t makespan = 0;
+    std::int64_t totalCost = 0;
+    std::vector<std::size_t> chosenMode; // index into non-dominated modes[v]
+};
+
+struct SpNode {
+    enum class Kind { Leaf,
+                      Series,
+                      Parallel };
+    Kind kind = Kind::Leaf;
+    std::size_t taskIdx = 0;
+    std::size_t left = 0;
+    std::size_t right = 0;
+};
+
+// Exact activity-on-node twin-and-chain Series-Parallel poset recognition on the Hasse diagram.
+std::optional<std::pair<std::vector<SpNode>, std::size_t>> recognizeSpPoset(const PlanGraph& g)
+{
+    const std::size_t n = g.n;
+    if (n == 0)
+        return std::nullopt;
+    if (n == 1) {
+        std::vector<SpNode> nodes(1);
+        nodes[0] = { SpNode::Kind::Leaf, 0, 0, 0 };
+        return std::make_pair(std::move(nodes), std::size_t{ 0 });
+    }
+
+    // Build Hasse diagram by dropping redundant transitive edges.
+    auto redundant = computeRedundantEdges(g);
+    std::set<std::pair<std::size_t, std::size_t>> redSet(redundant.begin(), redundant.end());
+
+    std::vector<SpNode> tree;
+    tree.reserve(2 * n);
+    std::vector<bool> active;
+    active.reserve(2 * n);
+    std::vector<std::vector<std::size_t>> preds;
+    std::vector<std::vector<std::size_t>> succs;
+    preds.reserve(2 * n);
+    succs.reserve(2 * n);
+
+    for (std::size_t v = 0; v < n; ++v) {
+        tree.push_back({ SpNode::Kind::Leaf, v, 0, 0 });
+        active.push_back(true);
+        preds.emplace_back();
+        succs.emplace_back();
+    }
+    for (std::size_t u = 0; u < n; ++u) {
+        for (std::size_t v : g.succs[u]) {
+            if (!redSet.contains({ u, v })) {
+                succs[u].push_back(v);
+                preds[v].push_back(u);
+            }
+        }
+    }
+    for (std::size_t v = 0; v < n; ++v) {
+        std::sort(preds[v].begin(), preds[v].end());
+        std::sort(succs[v].begin(), succs[v].end());
+    }
+
+    auto replaceInVec = [](std::vector<std::size_t>& vec, std::size_t oldId, std::size_t newId) {
+        for (std::size_t& x : vec) {
+            if (x == oldId)
+                x = newId;
+        }
+        std::sort(vec.begin(), vec.end());
+        vec.erase(std::unique(vec.begin(), vec.end()), vec.end());
+    };
+    auto eraseFromVec = [](std::vector<std::size_t>& vec, std::size_t oldId) {
+        vec.erase(std::remove(vec.begin(), vec.end(), oldId), vec.end());
+    };
+
+    std::size_t activeCount = n;
+    while (activeCount > 1) {
+        bool merged = false;
+
+        // 1. Series chain merge: edge (u -> v) with succs[u] == {v} and preds[v] == {u}.
+        for (std::size_t u = 0; u < tree.size(); ++u) {
+            if (!active[u] || succs[u].size() != 1)
+                continue;
+            std::size_t v = succs[u][0];
+            if (!active[v] || preds[v].size() != 1 || preds[v][0] != u)
+                continue;
+
+            std::size_t w = tree.size();
+            tree.push_back({ SpNode::Kind::Series, 0, u, v });
+            active.push_back(true);
+            preds.push_back(preds[u]);
+            succs.push_back(succs[v]);
+
+            for (std::size_t p : preds[w])
+                replaceInVec(succs[p], u, w);
+            for (std::size_t s : succs[w])
+                replaceInVec(preds[s], v, w);
+
+            active[u] = false;
+            active[v] = false;
+            --activeCount;
+            merged = true;
+            break;
+        }
+        if (merged)
+            continue;
+
+        // 2. Parallel twin merge: group active nodes with identical (preds, succs).
+        std::map<std::pair<std::vector<std::size_t>, std::vector<std::size_t>>, std::vector<std::size_t>> groups;
+        for (std::size_t x = 0; x < tree.size(); ++x) {
+            if (active[x])
+                groups[{ preds[x], succs[x] }].push_back(x);
+        }
+        for (auto& [sig, members] : groups) {
+            if (members.size() < 2)
+                continue;
+            std::size_t cur = members[0];
+            for (std::size_t k = 1; k < members.size(); ++k) {
+                std::size_t rhs = members[k];
+                std::size_t w = tree.size();
+                tree.push_back({ SpNode::Kind::Parallel, 0, cur, rhs });
+                active.push_back(false);
+                preds.emplace_back();
+                succs.emplace_back();
+                cur = w;
+            }
+            std::size_t w = cur;
+            active[w] = true;
+            preds[w] = sig.first;
+            succs[w] = sig.second;
+            for (std::size_t p : preds[w]) {
+                for (std::size_t k = 1; k < members.size(); ++k)
+                    eraseFromVec(succs[p], members[k]);
+                replaceInVec(succs[p], members[0], w);
+            }
+            for (std::size_t s : succs[w]) {
+                for (std::size_t k = 1; k < members.size(); ++k)
+                    eraseFromVec(preds[s], members[k]);
+                replaceInVec(preds[s], members[0], w);
+            }
+            for (std::size_t m : members)
+                active[m] = false;
+            activeCount -= (members.size() - 1);
+            merged = true;
+            break;
+        }
+        if (!merged)
+            return std::nullopt;
+    }
+
+    for (std::size_t i = 0; i < tree.size(); ++i) {
+        if (active[i])
+            return std::make_pair(std::move(tree), i);
+    }
+    return std::nullopt;
+}
+
+struct SpDpResult {
+    bool hitMaxStates = false;
+    bool infeasible = false;
+    bool overflow = false;
+    std::int64_t makespan = 0;
+    std::int64_t totalCost = 0;
+    std::vector<std::size_t> chosenMode; // index into non-dominated modes[v]
+    std::size_t totalPoints = 0;
+    std::vector<DiscreteParetoPoint> paretoPoints;
+};
+
+SpDpResult solveSpDp(const std::vector<SpNode>& tree, std::size_t root,
+                     const std::vector<std::vector<OptMode>>& modes, std::optional<std::int64_t> deadline,
+                     std::optional<std::int64_t> budget, std::int64_t maxStates, bool paretoMode = false,
+                     std::int64_t maxPoints = 100)
+{
+    struct State {
+        i128 dur = 0;
+        i128 cost = 0;
+        std::size_t leftIdx = 0;
+        std::size_t rightIdx = 0;
+    };
+
+    std::vector<std::vector<State>> dp(tree.size());
+    SpDpResult res;
+
+    for (std::size_t id = 0; id < tree.size(); ++id) {
+        const SpNode& nd = tree[id];
+        auto& out = dp[id];
+
+        if (nd.kind == SpNode::Kind::Leaf) {
+            const auto& ms = modes[nd.taskIdx];
+            for (std::size_t k = 0; k < ms.size(); ++k) {
+                if (deadline && ms[k].duration > *deadline)
+                    continue;
+                if (budget && ms[k].cost > *budget)
+                    continue;
+                out.push_back({ static_cast<i128>(ms[k].duration), static_cast<i128>(ms[k].cost), k, 0 });
+            }
+            if (out.empty()) {
+                res.infeasible = true;
+                return res;
+            }
+            if (static_cast<std::int64_t>(out.size()) > maxStates) {
+                res.hitMaxStates = true;
+                return res;
+            }
+        } else if (nd.kind == SpNode::Kind::Parallel) {
+            const auto& A = dp[nd.left];
+            const auto& B = dp[nd.right];
+            if (A.empty() || B.empty()) {
+                res.infeasible = true;
+                return res;
+            }
+            std::size_t i = 0, j = 0;
+            i128 dMin = std::max(A[0].dur, B[0].dur);
+            while (i + 1 < A.size() && A[i + 1].dur <= dMin)
+                ++i;
+            while (j + 1 < B.size() && B[j + 1].dur <= dMin)
+                ++j;
+            auto emit = [&](const i128& d, std::size_t ii, std::size_t jj) -> bool {
+                if (deadline && d > static_cast<i128>(*deadline))
+                    return false;
+                i128 c = A[ii].cost + B[jj].cost;
+                if (budget && c > static_cast<i128>(*budget))
+                    return true;
+                if (out.empty() || c < out.back().cost) {
+                    if (!out.empty() && out.back().dur == d)
+                        out.back() = { d, c, ii, jj };
+                    else
+                        out.push_back({ d, c, ii, jj });
+                }
+                return true;
+            };
+            if (emit(dMin, i, j)) {
+                while (i + 1 < A.size() || j + 1 < B.size()) {
+                    bool hasA = (i + 1 < A.size());
+                    bool hasB = (j + 1 < B.size());
+                    i128 nextD = 0;
+                    if (hasA && hasB)
+                        nextD = std::min(A[i + 1].dur, B[j + 1].dur);
+                    else if (hasA)
+                        nextD = A[i + 1].dur;
+                    else
+                        nextD = B[j + 1].dur;
+                    if (hasA && A[i + 1].dur == nextD)
+                        ++i;
+                    if (hasB && B[j + 1].dur == nextD)
+                        ++j;
+                    if (!emit(nextD, i, j))
+                        break;
+                    if (static_cast<std::int64_t>(out.size()) > maxStates) {
+                        res.hitMaxStates = true;
+                        return res;
+                    }
+                }
+            }
+            if (out.empty()) {
+                res.infeasible = true;
+                return res;
+            }
+            if (static_cast<std::int64_t>(out.size()) > maxStates) {
+                res.hitMaxStates = true;
+                return res;
+            }
+        } else {
+            // Series: Minkowski sum + Pareto prune
+            const auto& A = dp[nd.left];
+            const auto& B = dp[nd.right];
+            if (A.empty() || B.empty()) {
+                res.infeasible = true;
+                return res;
+            }
+            std::uint64_t rawCap = static_cast<std::uint64_t>(maxStates) * 16ULL + 64ULL;
+            std::vector<State> cands;
+            std::uint64_t estSize = static_cast<std::uint64_t>(A.size()) * static_cast<std::uint64_t>(B.size());
+            if (estSize <= rawCap)
+                cands.reserve(static_cast<std::size_t>(estSize));
+            for (std::size_t i = 0; i < A.size(); ++i) {
+                for (std::size_t j = 0; j < B.size(); ++j) {
+                    i128 d = A[i].dur + B[j].dur;
+                    if (deadline && d > static_cast<i128>(*deadline))
+                        break; // B is sorted by ascending dur
+                    i128 c = A[i].cost + B[j].cost;
+                    if (budget && c > static_cast<i128>(*budget))
+                        continue;
+                    cands.push_back({ d, c, i, j });
+                    if (cands.size() > rawCap) {
+                        res.hitMaxStates = true;
+                        return res;
+                    }
+                }
+            }
+            std::sort(cands.begin(), cands.end(), [](const State& x, const State& y) {
+                return std::tie(x.dur, x.cost, x.leftIdx, x.rightIdx) < std::tie(y.dur, y.cost, y.leftIdx, y.rightIdx);
+            });
+            for (const State& st : cands) {
+                if (out.empty() || st.cost < out.back().cost) {
+                    out.push_back(st);
+                    if (static_cast<std::int64_t>(out.size()) > maxStates) {
+                        res.hitMaxStates = true;
+                        return res;
+                    }
+                }
+            }
+            if (out.empty()) {
+                res.infeasible = true;
+                return res;
+            }
+        }
+    }
+
+    const auto& rootStates = dp[root];
+    if (rootStates.empty()) {
+        res.infeasible = true;
+        return res;
+    }
+
+    auto backtrack = [&](std::size_t winIdx) -> std::vector<std::size_t> {
+        std::vector<std::size_t> chosen(modes.size(), 0);
+        std::vector<std::pair<std::size_t, std::size_t>> btStack;
+        btStack.emplace_back(root, winIdx);
+        while (!btStack.empty()) {
+            auto [nodeId, stateIdx] = btStack.back();
+            btStack.pop_back();
+            const SpNode& nd = tree[nodeId];
+            const State& st = dp[nodeId][stateIdx];
+            if (nd.kind == SpNode::Kind::Leaf) {
+                chosen[nd.taskIdx] = st.leftIdx;
+            } else {
+                btStack.emplace_back(nd.right, st.rightIdx);
+                btStack.emplace_back(nd.left, st.leftIdx);
+            }
+        }
+        return chosen;
+    };
+
+    if (paretoMode) {
+        res.totalPoints = rootStates.size();
+        std::size_t limitPts = std::min<std::size_t>(rootStates.size(), static_cast<std::size_t>(maxPoints));
+        res.paretoPoints.reserve(limitPts);
+        for (std::size_t idx = 0; idx < limitPts; ++idx) {
+            const State& st = rootStates[idx];
+            if (st.dur > kI64Max || st.cost > kI64Max) {
+                res.overflow = true;
+                return res;
+            }
+            res.paretoPoints.push_back(
+                { static_cast<std::int64_t>(st.dur), static_cast<std::int64_t>(st.cost), backtrack(idx) });
+        }
+        return res;
+    }
+
+    // Deadline mode: last state has min cost (all have dur <= T). Budget mode: first state has min
+    // makespan (all have cost <= B).
+    std::size_t winIdx = deadline ? (rootStates.size() - 1) : 0;
+    const State& win = rootStates[winIdx];
+    if (win.dur > kI64Max || win.cost > kI64Max) {
+        res.overflow = true;
+        return res;
+    }
+    res.makespan = static_cast<std::int64_t>(win.dur);
+    res.totalCost = static_cast<std::int64_t>(win.cost);
+    res.chosenMode = backtrack(winIdx);
+    return res;
+}
+
+struct DtcBnbResult {
+    std::int64_t makespan = 0;
+    std::int64_t totalCost = 0;
+    std::vector<std::size_t> chosenMode;
+    std::int64_t nodesVisited = 0;
+    bool budgetHit = false;
+    bool overflow = false;
+};
+
+DtcBnbResult solveDtcBnb(const PlanGraph& g, const std::vector<std::vector<OptMode>>& modes,
+                         std::optional<std::int64_t> deadline, std::optional<std::int64_t> budget,
+                         std::int64_t maxNodes)
+{
+    const std::size_t n = g.n;
+    DtcBnbResult res;
+
+    auto evalCpmMs = [&](const std::vector<std::int64_t>& durs, std::vector<i128>& esOut) -> i128 {
+        esOut.assign(n, 0);
+        i128 ms = 0;
+        for (std::size_t u : g.topoOrder) {
+            i128 e = 0;
+            for (std::size_t p : g.preds[u]) {
+                i128 pf = esOut[p] + static_cast<i128>(durs[p]);
+                if (pf > e)
+                    e = pf;
+            }
+            esOut[u] = e;
+            i128 ef = e + static_cast<i128>(durs[u]);
+            if (ef > ms)
+                ms = ef;
+        }
+        return ms;
+    };
+
+    // Seed feasible incumbent (refined greedily while preserving feasibility, using i128 makespan).
+    std::vector<std::size_t> bestMode(n, 0);
+    std::vector<std::int64_t> seedDurs(n, 0);
+    i128 bestCost128 = 0;
+    std::vector<i128> esTmp(n, 0), lfTmp(n, 0);
+    if (deadline) {
+        for (std::size_t v = 0; v < n; ++v) {
+            bestMode[v] = 0; // fastest
+            seedDurs[v] = modes[v][0].duration;
+            bestCost128 += modes[v][0].cost;
+        }
+        // Greedy relaxation: slow down tasks that save the most cost while keeping makespan <= T.
+        std::vector<std::size_t> order(n);
+        std::iota(order.begin(), order.end(), 0);
+        std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+            std::int64_t saveA = modes[a][0].cost - modes[a].back().cost;
+            std::int64_t saveB = modes[b][0].cost - modes[b].back().cost;
+            return std::tie(saveB, a) < std::tie(saveA, b);
+        });
+        for (std::size_t v : order) {
+            for (std::size_t m = modes[v].size(); m-- > 1;) {
+                std::int64_t savedDur = seedDurs[v];
+                seedDurs[v] = modes[v][m].duration;
+                i128 ms = evalCpmMs(seedDurs, esTmp);
+                if (ms <= static_cast<i128>(*deadline)) {
+                    bestCost128 -= modes[v][bestMode[v]].cost;
+                    bestCost128 += modes[v][m].cost;
+                    bestMode[v] = m;
+                    break;
+                }
+                seedDurs[v] = savedDur;
+            }
+        }
+    } else {
+        for (std::size_t v = 0; v < n; ++v) {
+            bestMode[v] = modes[v].size() - 1; // cheapest
+            seedDurs[v] = modes[v].back().duration;
+            bestCost128 += modes[v].back().cost;
+        }
+        // Greedy critical-task speedup within budget (i128 CPM so overflowing seeds still optimize
+        // cleanly).
+        bool improved = true;
+        while (improved) {
+            improved = false;
+            i128 curMs = evalCpmMs(seedDurs, esTmp);
+            for (std::size_t i = n; i-- > 0;) {
+                std::size_t u = g.topoOrder[i];
+                i128 bestLf = curMs;
+                for (std::size_t w : g.succs[u]) {
+                    i128 lsW = lfTmp[w] - static_cast<i128>(seedDurs[w]);
+                    if (lsW < bestLf)
+                        bestLf = lsW;
+                }
+                lfTmp[u] = bestLf;
+            }
+            std::size_t bestV = n;
+            std::size_t bestM = 0;
+            i128 bestNewMs = curMs;
+            i128 bestNewCost = bestCost128;
+            for (std::size_t v = 0; v < n; ++v) {
+                bool isCrit = (lfTmp[v] - static_cast<i128>(seedDurs[v]) == esTmp[v]);
+                if (!isCrit || bestMode[v] == 0)
+                    continue;
+                for (std::size_t m = 0; m < bestMode[v]; ++m) {
+                    i128 candCost = bestCost128 - modes[v][bestMode[v]].cost + modes[v][m].cost;
+                    if (candCost > static_cast<i128>(*budget))
+                        continue;
+                    std::int64_t savedDur = seedDurs[v];
+                    seedDurs[v] = modes[v][m].duration;
+                    std::vector<i128> esCand;
+                    i128 candMs = evalCpmMs(seedDurs, esCand);
+                    seedDurs[v] = savedDur;
+                    if (candMs < bestNewMs || (candMs == bestNewMs && candCost < bestNewCost)) {
+                        bestNewMs = candMs;
+                        bestNewCost = candCost;
+                        bestV = v;
+                        bestM = m;
+                    }
+                }
+            }
+            if (bestV != n && bestNewMs < curMs) {
+                bestCost128 = bestNewCost;
+                bestMode[bestV] = bestM;
+                seedDurs[bestV] = modes[bestV][bestM].duration;
+                improved = true;
+            }
+        }
+    }
+
+    i128 bestMs = evalCpmMs(seedDurs, esTmp);
+
+    std::vector<std::size_t> multiTasks;
+    for (std::size_t v = 0; v < n; ++v) {
+        if (modes[v].size() > 1)
+            multiTasks.push_back(v);
+    }
+    // Branch on highest cost-spread tasks first for stronger pruning near root.
+    std::sort(multiTasks.begin(), multiTasks.end(), [&](std::size_t a, std::size_t b) {
+        std::int64_t spA = modes[a][0].cost - modes[a].back().cost;
+        std::int64_t spB = modes[b][0].cost - modes[b].back().cost;
+        return std::tie(spB, a) < std::tie(spA, b);
+    });
+
+    std::vector<bool> assigned(n, false);
+    std::vector<std::size_t> curMode(n, 0);
+    std::vector<std::int64_t> effDur(n, 0);
+    i128 fixedCost = 0;
+    for (std::size_t v = 0; v < n; ++v) {
+        if (modes[v].size() == 1) {
+            assigned[v] = true;
+            curMode[v] = 0;
+            effDur[v] = modes[v][0].duration;
+            fixedCost += modes[v][0].cost;
+        } else {
+            effDur[v] = modes[v][0].duration;
+        }
+    }
+
+    std::vector<i128> suffixMinCost(multiTasks.size() + 1, 0);
+    for (std::size_t i = multiTasks.size(); i-- > 0;)
+        suffixMinCost[i] = suffixMinCost[i + 1] + static_cast<i128>(modes[multiTasks[i]].back().cost);
+
+    std::vector<i128> es(n, 0), lf(n, 0);
+    std::vector<std::int64_t> lbDurs(n, 0);
+
+    // Iterative branch-and-bound stack (avoids call-stack overflow when V > 4096).
+    struct BnbFrame {
+        std::size_t depth = 0;
+        i128 committedCost = 0;
+        std::vector<std::size_t> candModes;
+        std::size_t nextCand = 0;
+        bool initialized = false;
+        bool assignedHere = false;
+    };
+    std::vector<BnbFrame> frames;
+    frames.reserve(multiTasks.size() + 1);
+    frames.push_back({ 0, fixedCost, {}, 0, false, false });
+
+    while (!frames.empty()) {
+        BnbFrame& f = frames.back();
+        if (!f.initialized) {
+            f.initialized = true;
+            if (res.nodesVisited >= maxNodes) {
+                res.budgetHit = true;
+                break;
+            }
+            ++res.nodesVisited;
+
+            if (f.depth == multiTasks.size()) {
+                i128 ms = evalCpmMs(effDur, es);
+                if (deadline) {
+                    if (ms <= static_cast<i128>(*deadline) &&
+                        (f.committedCost < bestCost128 || (f.committedCost == bestCost128 && ms < bestMs))) {
+                        bestCost128 = f.committedCost;
+                        bestMs = ms;
+                        bestMode = curMode;
+                    }
+                } else {
+                    if (f.committedCost <= static_cast<i128>(*budget) &&
+                        (ms < bestMs || (ms == bestMs && f.committedCost < bestCost128))) {
+                        bestMs = ms;
+                        bestCost128 = f.committedCost;
+                        bestMode = curMode;
+                    }
+                }
+                frames.pop_back();
+                continue;
+            }
+
+            if (deadline) {
+                if (f.committedCost + suffixMinCost[f.depth] >= bestCost128) {
+                    frames.pop_back();
+                    continue;
+                }
+                i128 minMs = evalCpmMs(effDur, es);
+                if (minMs > static_cast<i128>(*deadline)) {
+                    frames.pop_back();
+                    continue;
+                }
+                for (std::size_t i = n; i-- > 0;) {
+                    std::size_t u = g.topoOrder[i];
+                    i128 bestLf = static_cast<i128>(*deadline);
+                    for (std::size_t w : g.succs[u]) {
+                        i128 lsW = lf[w] - static_cast<i128>(effDur[w]);
+                        if (lsW < bestLf)
+                            bestLf = lsW;
+                    }
+                    lf[u] = bestLf;
+                }
+                i128 lbCost = f.committedCost;
+                bool pruned = false;
+                for (std::size_t k = f.depth; k < multiTasks.size(); ++k) {
+                    std::size_t v = multiTasks[k];
+                    i128 maxDur = lf[v] - es[v];
+                    std::size_t cheapestSurv = 0;
+                    for (std::size_t m = modes[v].size(); m-- > 0;) {
+                        if (static_cast<i128>(modes[v][m].duration) <= maxDur) {
+                            cheapestSurv = m;
+                            break;
+                        }
+                    }
+                    lbCost += modes[v][cheapestSurv].cost;
+                    if (lbCost >= bestCost128) {
+                        pruned = true;
+                        break;
+                    }
+                }
+                if (pruned) {
+                    frames.pop_back();
+                    continue;
+                }
+                std::size_t u = multiTasks[f.depth];
+                i128 maxDurU = lf[u] - es[u];
+                for (std::size_t m = modes[u].size(); m-- > 0;) {
+                    if (static_cast<i128>(modes[u][m].duration) <= maxDurU)
+                        f.candModes.push_back(m);
+                }
+            } else {
+                i128 minTotalCost = f.committedCost + suffixMinCost[f.depth];
+                if (minTotalCost > static_cast<i128>(*budget)) {
+                    frames.pop_back();
+                    continue;
+                }
+                i128 remBudget = static_cast<i128>(*budget) - minTotalCost;
+                for (std::size_t v = 0; v < n; ++v) {
+                    if (assigned[v]) {
+                        lbDurs[v] = effDur[v];
+                    } else {
+                        i128 maxAllowCost = static_cast<i128>(modes[v].back().cost) + remBudget;
+                        std::int64_t dBest = modes[v].back().duration;
+                        for (const OptMode& om : modes[v]) {
+                            if (static_cast<i128>(om.cost) <= maxAllowCost) {
+                                dBest = om.duration;
+                                break;
+                            }
+                        }
+                        lbDurs[v] = dBest;
+                    }
+                }
+                i128 lbMs = evalCpmMs(lbDurs, es);
+                if (lbMs >= bestMs) {
+                    frames.pop_back();
+                    continue;
+                }
+                std::size_t u = multiTasks[f.depth];
+                i128 maxCostU = static_cast<i128>(modes[u].back().cost) + remBudget;
+                for (std::size_t m = 0; m < modes[u].size(); ++m) {
+                    if (static_cast<i128>(modes[u][m].cost) <= maxCostU)
+                        f.candModes.push_back(m);
+                }
+            }
+        }
+
+        std::size_t u = multiTasks[f.depth];
+        if (f.nextCand < f.candModes.size()) {
+            std::size_t m = f.candModes[f.nextCand++];
+            assigned[u] = true;
+            curMode[u] = m;
+            effDur[u] = modes[u][m].duration;
+            f.assignedHere = true;
+            std::size_t nextDepth = f.depth + 1;
+            i128 nextCost = f.committedCost + modes[u][m].cost;
+            frames.push_back({ nextDepth, nextCost, {}, 0, false, false });
+        } else {
+            if (f.assignedHere) {
+                assigned[u] = false;
+                effDur[u] = modes[u][0].duration;
+            }
+            frames.pop_back();
+        }
+    }
+
+    if (bestCost128 > kI64Max || bestMs > kI64Max) {
+        res.overflow = true;
+        return res;
+    }
+    res.makespan = static_cast<std::int64_t>(bestMs);
+    res.totalCost = static_cast<std::int64_t>(bestCost128);
+    res.chosenMode = std::move(bestMode);
+    return res;
+}
+
+struct DtcParetoBnbResult {
+    std::vector<DiscreteParetoPoint> points;
+    std::size_t totalPoints = 0;
+    std::int64_t nodesVisited = 0;
+    bool budgetHit = false;
+    bool overflow = false;
+};
+
+DtcParetoBnbResult solveDtcBnbPareto(const PlanGraph& g, const std::vector<std::vector<OptMode>>& modes,
+                                     std::optional<std::int64_t> deadline, std::optional<std::int64_t> budget,
+                                     std::int64_t maxNodes, std::int64_t maxPoints)
+{
+    const std::size_t n = g.n;
+    DtcParetoBnbResult res;
+
+    auto evalCpmMs = [&](const std::vector<std::int64_t>& durs, std::vector<i128>& esOut) -> i128 {
+        esOut.assign(n, 0);
+        i128 ms = 0;
+        for (std::size_t u : g.topoOrder) {
+            i128 e = 0;
+            for (std::size_t p : g.preds[u]) {
+                i128 pf = esOut[p] + static_cast<i128>(durs[p]);
+                if (pf > e)
+                    e = pf;
+            }
+            esOut[u] = e;
+            i128 ef = e + static_cast<i128>(durs[u]);
+            if (ef > ms)
+                ms = ef;
+        }
+        return ms;
+    };
+
+    struct ArchiveEntry {
+        i128 makespan = 0;
+        i128 cost = 0;
+        std::vector<std::size_t> chosenMode;
+    };
+    std::vector<ArchiveEntry> archive;
+
+    auto isDominated = [&](const i128& ms, const i128& cost) -> bool {
+        if (deadline && ms > static_cast<i128>(*deadline))
+            return true;
+        if (budget && cost > static_cast<i128>(*budget))
+            return true;
+        // archive is sorted by strictly increasing makespan, strictly decreasing cost.
+        auto it = std::upper_bound(archive.begin(), archive.end(), ms,
+                                   [](const i128& val, const ArchiveEntry& e) { return val < e.makespan; });
+        if (it != archive.begin()) {
+            const ArchiveEntry& prev = *std::prev(it);
+            if (prev.cost <= cost)
+                return true;
+        }
+        return false;
+    };
+
+    auto insertArchive = [&](const i128& ms, const i128& cost, const std::vector<std::size_t>& assign) {
+        if (isDominated(ms, cost))
+            return;
+        auto it = std::lower_bound(archive.begin(), archive.end(), ms,
+                                   [](const ArchiveEntry& e, const i128& val) { return e.makespan < val; });
+        auto eraseEnd = it;
+        while (eraseEnd != archive.end() && eraseEnd->cost >= cost)
+            ++eraseEnd;
+        it = archive.erase(it, eraseEnd);
+        archive.insert(it, ArchiveEntry{ ms, cost, assign });
+    };
+
+    // Seed archive with all-fastest and all-cheapest (when feasible under optional filters).
+    {
+        std::vector<std::size_t> fastM(n, 0), cheapM(n, 0);
+        std::vector<std::int64_t> fastD(n, 0), cheapD(n, 0);
+        i128 fastC = 0, cheapC = 0;
+        for (std::size_t v = 0; v < n; ++v) {
+            fastM[v] = 0;
+            fastD[v] = modes[v][0].duration;
+            fastC += modes[v][0].cost;
+            cheapM[v] = modes[v].size() - 1;
+            cheapD[v] = modes[v].back().duration;
+            cheapC += modes[v].back().cost;
+        }
+        std::vector<i128> esTmp;
+        insertArchive(evalCpmMs(fastD, esTmp), fastC, fastM);
+        insertArchive(evalCpmMs(cheapD, esTmp), cheapC, cheapM);
+    }
+
+    std::vector<std::size_t> multiTasks;
+    for (std::size_t v = 0; v < n; ++v) {
+        if (modes[v].size() > 1)
+            multiTasks.push_back(v);
+    }
+    std::sort(multiTasks.begin(), multiTasks.end(), [&](std::size_t a, std::size_t b) {
+        std::int64_t spA = modes[a][0].cost - modes[a].back().cost;
+        std::int64_t spB = modes[b][0].cost - modes[b].back().cost;
+        return std::tie(spB, a) < std::tie(spA, b);
+    });
+
+    std::vector<bool> assigned(n, false);
+    std::vector<std::size_t> curMode(n, 0);
+    std::vector<std::int64_t> effDur(n, 0);
+    i128 fixedCost = 0;
+    for (std::size_t v = 0; v < n; ++v) {
+        if (modes[v].size() == 1) {
+            assigned[v] = true;
+            curMode[v] = 0;
+            effDur[v] = modes[v][0].duration;
+            fixedCost += modes[v][0].cost;
+        } else {
+            effDur[v] = modes[v][0].duration;
+        }
+    }
+
+    std::vector<i128> suffixMinCost(multiTasks.size() + 1, 0);
+    for (std::size_t i = multiTasks.size(); i-- > 0;)
+        suffixMinCost[i] = suffixMinCost[i + 1] + static_cast<i128>(modes[multiTasks[i]].back().cost);
+
+    std::vector<i128> es(n, 0), lf(n, 0);
+    std::vector<std::int64_t> lbDurs(n, 0);
+
+    struct BnbFrame {
+        std::size_t depth = 0;
+        i128 committedCost = 0;
+        std::vector<std::size_t> candModes;
+        std::size_t nextCand = 0;
+        bool initialized = false;
+        bool assignedHere = false;
+    };
+    std::vector<BnbFrame> frames;
+    frames.reserve(multiTasks.size() + 1);
+    frames.push_back({ 0, fixedCost, {}, 0, false, false });
+
+    while (!frames.empty()) {
+        BnbFrame& f = frames.back();
+        if (!f.initialized) {
+            f.initialized = true;
+            if (res.nodesVisited >= maxNodes) {
+                res.budgetHit = true;
+                break;
+            }
+            ++res.nodesVisited;
+
+            if (f.depth == multiTasks.size()) {
+                i128 ms = evalCpmMs(effDur, es);
+                insertArchive(ms, f.committedCost, curMode);
+                frames.pop_back();
+                continue;
+            }
+
+            i128 lbCost = f.committedCost + suffixMinCost[f.depth];
+            if (budget && lbCost > static_cast<i128>(*budget)) {
+                frames.pop_back();
+                continue;
+            }
+
+            i128 lbMs = 0;
+            if (budget) {
+                i128 remBudget = static_cast<i128>(*budget) - lbCost;
+                for (std::size_t v = 0; v < n; ++v) {
+                    if (assigned[v]) {
+                        lbDurs[v] = effDur[v];
+                    } else {
+                        i128 maxAllowCost = static_cast<i128>(modes[v].back().cost) + remBudget;
+                        std::int64_t dBest = modes[v].back().duration;
+                        for (const OptMode& om : modes[v]) {
+                            if (static_cast<i128>(om.cost) <= maxAllowCost) {
+                                dBest = om.duration;
+                                break;
+                            }
+                        }
+                        lbDurs[v] = dBest;
+                    }
+                }
+                lbMs = evalCpmMs(lbDurs, es);
+            } else {
+                lbMs = evalCpmMs(effDur, es);
+            }
+
+            if (deadline && lbMs > static_cast<i128>(*deadline)) {
+                frames.pop_back();
+                continue;
+            }
+
+            if (deadline) {
+                for (std::size_t i = n; i-- > 0;) {
+                    std::size_t u = g.topoOrder[i];
+                    i128 bestLf = static_cast<i128>(*deadline);
+                    for (std::size_t w : g.succs[u]) {
+                        i128 lsW = lf[w] - static_cast<i128>(budget ? lbDurs[w] : effDur[w]);
+                        if (lsW < bestLf)
+                            bestLf = lsW;
+                    }
+                    lf[u] = bestLf;
+                }
+                i128 tightLbCost = f.committedCost;
+                bool impossible = false;
+                for (std::size_t k = f.depth; k < multiTasks.size(); ++k) {
+                    std::size_t v = multiTasks[k];
+                    i128 maxDur = lf[v] - es[v];
+                    bool foundSurv = false;
+                    std::size_t cheapestSurv = 0;
+                    for (std::size_t m = modes[v].size(); m-- > 0;) {
+                        if (static_cast<i128>(modes[v][m].duration) <= maxDur) {
+                            cheapestSurv = m;
+                            foundSurv = true;
+                            break;
+                        }
+                    }
+                    if (!foundSurv) {
+                        impossible = true;
+                        break;
+                    }
+                    tightLbCost += modes[v][cheapestSurv].cost;
+                }
+                if (impossible) {
+                    frames.pop_back();
+                    continue;
+                }
+                if (tightLbCost > lbCost)
+                    lbCost = tightLbCost;
+            }
+
+            if (isDominated(lbMs, lbCost)) {
+                frames.pop_back();
+                continue;
+            }
+
+            std::size_t u = multiTasks[f.depth];
+            i128 maxCostU = budget ? (static_cast<i128>(modes[u].back().cost) +
+                                      (static_cast<i128>(*budget) - (f.committedCost + suffixMinCost[f.depth])))
+                                   : kPinInf;
+            i128 maxDurU = deadline ? (lf[u] - es[u]) : kPinInf;
+            for (std::size_t m = 0; m < modes[u].size(); ++m) {
+                if (static_cast<i128>(modes[u][m].cost) <= maxCostU &&
+                    static_cast<i128>(modes[u][m].duration) <= maxDurU) {
+                    f.candModes.push_back(m);
+                }
+            }
+        }
+
+        std::size_t u = multiTasks[f.depth];
+        if (f.nextCand < f.candModes.size()) {
+            std::size_t m = f.candModes[f.nextCand++];
+            assigned[u] = true;
+            curMode[u] = m;
+            effDur[u] = modes[u][m].duration;
+            f.assignedHere = true;
+            std::size_t nextDepth = f.depth + 1;
+            i128 nextCost = f.committedCost + modes[u][m].cost;
+            frames.push_back({ nextDepth, nextCost, {}, 0, false, false });
+        } else {
+            if (f.assignedHere) {
+                assigned[u] = false;
+                effDur[u] = modes[u][0].duration;
+            }
+            frames.pop_back();
+        }
+    }
+
+    res.totalPoints = archive.size();
+    std::size_t limitPts = std::min<std::size_t>(archive.size(), static_cast<std::size_t>(maxPoints));
+    res.points.reserve(limitPts);
+    for (std::size_t idx = 0; idx < limitPts; ++idx) {
+        if (archive[idx].makespan > kI64Max || archive[idx].cost > kI64Max) {
+            res.overflow = true;
+            return res;
+        }
+        res.points.push_back({ static_cast<std::int64_t>(archive[idx].makespan),
+                               static_cast<std::int64_t>(archive[idx].cost), std::move(archive[idx].chosenMode) });
+    }
+    return res;
+}
+
+// --- Exact Unit-Step Crashing via Primal-Dual Residual Min-Cost Flow (mcf-crash) ---
+
+struct McfCrashPoint {
+    std::int64_t makespan = 0;
+    std::int64_t totalCost = 0;
+    std::int64_t slope = 0;
+    std::vector<std::int64_t> dur;
+    std::vector<std::int64_t> cost;
+    std::vector<std::int64_t> crashedBy;
+};
+
+struct McfCrashResult {
+    bool infeasible = false;
+    bool overflow = false;
+    std::string errorMsg;
+    std::vector<McfCrashPoint> points;
+};
+
+McfCrashResult solveMcfCrash(const PlanGraph& g, std::optional<std::int64_t> deadline,
+                             std::optional<std::int64_t> budget, bool paretoMode)
+{
+    McfCrashResult res;
+    const std::size_t n = g.n;
+    const std::size_t S = 2 * n;
+    const std::size_t T = 2 * n + 1;
+    const std::size_t numNodes = 2 * n + 2;
+
+    std::vector<std::int64_t> initDur(n, 0);
+    i128 baseCostSum = 0;
+    for (std::size_t v = 0; v < n; ++v) {
+        initDur[v] = g.taskPtr[v]->duration;
+        baseCostSum += static_cast<i128>(g.taskPtr[v]->cost);
+        if (baseCostSum > kI64Max) {
+            res.overflow = true;
+            res.errorMsg = "integer overflow summing base costs";
+            return res;
+        }
+    }
+
+    auto initCpmExp = computeCpm(g, initDur);
+    if (!initCpmExp) {
+        res.overflow = true;
+        res.errorMsg = initCpmExp.error();
+        return res;
+    }
+    const CpmResult& initCpm = *initCpmExp;
+
+    struct McfArc {
+        std::size_t to;
+        std::size_t rev;
+        i128 cap;
+        std::int64_t len;
+        bool unlimited;
+    };
+    std::vector<std::vector<McfArc>> adj(numNodes);
+    auto addArc = [&](std::size_t u, std::size_t v, std::int64_t len, std::int64_t cap, bool unlimited) {
+        std::size_t a = adj[u].size();
+        std::size_t b = adj[v].size();
+        adj[u].push_back({ v, b, unlimited ? i128{ 0 } : static_cast<i128>(cap), len, unlimited });
+        adj[v].push_back({ u, a, 0, -len, false });
+    };
+
+    for (std::size_t v = 0; v < n; ++v) {
+        const PlanTask& task = *g.taskPtr[v];
+        std::size_t inV = 2 * v;
+        std::size_t outV = 2 * v + 1;
+        if (g.preds[v].empty())
+            addArc(S, inV, 0, 0, true);
+        if (g.succs[v].empty())
+            addArc(outV, T, 0, 0, true);
+        for (std::size_t w : g.succs[v])
+            addArc(outV, 2 * w, 0, 0, true);
+        if (task.isCrashable() && task.minDuration < task.duration) {
+            addArc(inV, outV, task.duration, task.crashCostPerUnit, false);
+            addArc(inV, outV, task.minDuration, 0, true);
+        } else {
+            addArc(inV, outV, task.duration, 0, true);
+        }
+    }
+
+    std::vector<std::int64_t> pot(numNodes, 0);
+    pot[S] = 0;
+    pot[T] = initCpm.makespan;
+    for (std::size_t v = 0; v < n; ++v) {
+        pot[2 * v] = initCpm.es[v];
+        pot[2 * v + 1] = initCpm.ef[v];
+    }
+
+    auto reducedCost = [&](std::size_t u, const McfArc& e) -> i128 {
+        return static_cast<i128>(pot[e.to]) - static_cast<i128>(pot[u]) - static_cast<i128>(e.len);
+    };
+
+    auto hasUnlimitedTightPath = [&]() -> bool {
+        std::vector<bool> vis(numNodes, false);
+        std::queue<std::size_t> q;
+        vis[S] = true;
+        q.push(S);
+        while (!q.empty()) {
+            std::size_t u = q.front();
+            q.pop();
+            if (u == T)
+                return true;
+            for (const McfArc& e : adj[u]) {
+                if (e.unlimited && !vis[e.to] && reducedCost(u, e) == 0) {
+                    vis[e.to] = true;
+                    q.push(e.to);
+                }
+            }
+        }
+        return false;
+    };
+
+    std::vector<int> level(numNodes, -1);
+    std::vector<std::size_t> ptr(numNodes, 0);
+
+    auto tightBfs = [&]() -> bool {
+        std::fill(level.begin(), level.end(), -1);
+        std::queue<std::size_t> q;
+        level[S] = 0;
+        q.push(S);
+        while (!q.empty()) {
+            std::size_t u = q.front();
+            q.pop();
+            for (const McfArc& e : adj[u]) {
+                if ((e.unlimited || e.cap > 0) && level[e.to] == -1 && reducedCost(u, e) == 0) {
+                    level[e.to] = level[u] + 1;
+                    q.push(e.to);
+                }
+            }
+        }
+        return level[T] != -1;
+    };
+
+    auto tightPushFlow = [&]() -> i128 {
+        struct Frame {
+            std::size_t u;
+            std::size_t edgeIdx;
+            i128 pushed;
+            bool pushedUnlimited;
+        };
+        std::vector<Frame> st;
+        st.push_back({ S, 0, 0, true });
+        while (!st.empty()) {
+            std::size_t u = st.back().u;
+            if (u == T) {
+                i128 tr = st.back().pushed;
+                for (std::size_t k = 1; k < st.size(); ++k) {
+                    std::size_t p = st[k - 1].u;
+                    McfArc& e = adj[p][st[k].edgeIdx];
+                    if (!e.unlimited)
+                        e.cap -= tr;
+                    McfArc& rev = adj[e.to][e.rev];
+                    if (!rev.unlimited)
+                        rev.cap += tr;
+                }
+                return tr;
+            }
+            bool advanced = false;
+            while (ptr[u] < adj[u].size()) {
+                std::size_t cid = ptr[u];
+                const McfArc& e = adj[u][cid];
+                if (level[e.to] != level[u] + 1 || (!e.unlimited && e.cap <= 0) || reducedCost(u, e) != 0) {
+                    ++ptr[u];
+                    continue;
+                }
+                bool nextUnlimited = st.back().pushedUnlimited && e.unlimited;
+                i128 nextCap = st.back().pushed;
+                if (!e.unlimited)
+                    nextCap = st.back().pushedUnlimited ? e.cap : std::min(st.back().pushed, e.cap);
+                st.push_back({ e.to, cid, nextCap, nextUnlimited });
+                advanced = true;
+                break;
+            }
+            if (!advanced) {
+                st.pop_back();
+                if (!st.empty())
+                    ++ptr[st.back().u];
+            }
+        }
+        return 0;
+    };
+
+    auto runTightDinic = [&]() -> i128 {
+        i128 pushedTotal = 0;
+        while (tightBfs()) {
+            std::fill(ptr.begin(), ptr.end(), 0);
+            while (true) {
+                i128 pushed = tightPushFlow();
+                if (pushed == 0)
+                    break;
+                pushedTotal += pushed;
+            }
+        }
+        return pushedTotal;
+    };
+
+    constexpr std::uint64_t kInf64 = std::numeric_limits<std::uint64_t>::max();
+    std::vector<std::uint64_t> dist(numNodes, kInf64);
+
+    // Every finite shortest path to T has length <= pot[T] <= INT64_MAX < kInf64, and for any node
+    // x with dist[x] >= kInf64, min(dist[x], step) == step since step <= dist[T] <= INT64_MAX.
+    // Using uint64_t in the heap also keeps PqItem 8-byte aligned on Win64 clang-cl.
+    auto runDijkstra = [&]() -> std::uint64_t {
+        std::fill(dist.begin(), dist.end(), kInf64);
+        using PqItem = std::pair<std::uint64_t, std::size_t>;
+        std::priority_queue<PqItem, std::vector<PqItem>, std::greater<PqItem>> pq;
+        dist[S] = 0;
+        pq.emplace(0ULL, S);
+        while (!pq.empty()) {
+            auto [d, u] = pq.top();
+            pq.pop();
+            if (d != dist[u])
+                continue;
+            for (const McfArc& e : adj[u]) {
+                if (!e.unlimited && e.cap <= 0)
+                    continue;
+                i128 w = reducedCost(u, e);
+                i128 nd = static_cast<i128>(d) + w;
+                if (nd >= static_cast<i128>(kInf64))
+                    continue;
+                std::uint64_t nd64 = static_cast<std::uint64_t>(nd);
+                if (nd64 < dist[e.to]) {
+                    dist[e.to] = nd64;
+                    pq.emplace(nd64, e.to);
+                }
+            }
+        }
+        return dist[T];
+    };
+
+    auto extractPoint = [&](const i128& expectedT,
+                            const i128& expectedCost) -> std::expected<McfCrashPoint, std::pair<bool, std::string>> {
+        if (expectedT > kI64Max || expectedCost > kI64Max)
+            return std::unexpected(std::make_pair(true, std::string("integer overflow computing crashed solution")));
+        McfCrashPoint pt;
+        pt.makespan = static_cast<std::int64_t>(expectedT);
+        pt.totalCost = static_cast<std::int64_t>(expectedCost);
+        pt.dur.resize(n);
+        pt.cost.resize(n);
+        pt.crashedBy.resize(n);
+        i128 costSum = 0;
+        for (std::size_t v = 0; v < n; ++v) {
+            const PlanTask& task = *g.taskPtr[v];
+            i128 span = static_cast<i128>(pot[2 * v + 1]) - static_cast<i128>(pot[2 * v]);
+            i128 d128 = std::min<i128>(static_cast<i128>(task.duration), span);
+            if (d128 < static_cast<i128>(task.minDuration) || d128 > static_cast<i128>(task.duration)) {
+                return std::unexpected(
+                    std::make_pair(false, std::string("internal error: mcf-crash duration out of bounds")));
+            }
+            pt.dur[v] = static_cast<std::int64_t>(d128);
+            pt.crashedBy[v] = task.duration - pt.dur[v];
+            i128 c128 = static_cast<i128>(task.cost) +
+                        static_cast<i128>(pt.crashedBy[v]) * static_cast<i128>(task.crashCostPerUnit);
+            if (c128 > kI64Max)
+                return std::unexpected(std::make_pair(true, std::string("integer overflow computing crashed task cost")));
+            pt.cost[v] = static_cast<std::int64_t>(c128);
+            costSum += c128;
+        }
+        // Self-verification: CPM makespan and summed cost must match primal-dual objective exactly.
+        auto verifyCpm = computeCpm(g, pt.dur);
+        if (!verifyCpm || verifyCpm->makespan != pt.makespan || costSum != expectedCost) {
+            return std::unexpected(
+                std::make_pair(false, std::string("internal error: mcf-crash self-verification failed")));
+        }
+        return pt;
+    };
+
+    auto wouldOverflowCostAdd = [&](const i128& curCost, const i128& flow, const i128& step) -> bool {
+        if (flow <= 0 || step <= 0)
+            return false;
+        if (curCost > kI64Max || flow > kI64Max)
+            return true;
+        std::uint64_t rem = static_cast<std::uint64_t>(kI64Max) - static_cast<std::uint64_t>(curCost);
+        std::uint64_t maxStep = rem / static_cast<std::uint64_t>(flow);
+        return step > static_cast<i128>(maxStep);
+    };
+
+    i128 curCost = baseCostSum;
+    i128 totalFlow = 0;
+    bool hasPrevSlope = false;
+    i128 prevRecordedSlope = 0;
+
+    auto recordParetoIfValid = [&](bool forceRecord) -> bool {
+        i128 curT = static_cast<i128>(pot[T]) - static_cast<i128>(pot[S]);
+        if (deadline && curT > static_cast<i128>(*deadline))
+            return true;
+        if (budget && curCost > static_cast<i128>(*budget))
+            return true;
+        if (!forceRecord && !res.points.empty() && hasPrevSlope && prevRecordedSlope == totalFlow)
+            return true;
+        if (!res.points.empty() && static_cast<i128>(res.points.back().makespan) == curT)
+            return true;
+        auto ptExp = extractPoint(curT, curCost);
+        if (!ptExp) {
+            res.overflow = ptExp.error().first;
+            res.errorMsg = ptExp.error().second;
+            return false;
+        }
+        // If new point has strictly smaller makespan at the exact same cost, replace dominated right point.
+        if (!res.points.empty() && res.points.back().totalCost == ptExp->totalCost)
+            res.points.back() = std::move(*ptExp);
+        else
+            res.points.push_back(std::move(*ptExp));
+        hasPrevSlope = true;
+        prevRecordedSlope = totalFlow;
+        return true;
+    };
+
+    while (true) {
+        i128 curT = static_cast<i128>(pot[T]) - static_cast<i128>(pot[S]);
+        if (!paretoMode && deadline && curT <= static_cast<i128>(*deadline)) {
+            auto ptExp = extractPoint(curT, curCost);
+            if (!ptExp) {
+                res.overflow = ptExp.error().first;
+                res.errorMsg = ptExp.error().second;
+                return res;
+            }
+            res.points.push_back(std::move(*ptExp));
+            return res;
+        }
+
+        if (hasUnlimitedTightPath()) {
+            if (paretoMode) {
+                if (!recordParetoIfValid(true))
+                    return res;
+            } else {
+                auto ptExp = extractPoint(curT, curCost);
+                if (!ptExp) {
+                    res.overflow = ptExp.error().first;
+                    res.errorMsg = ptExp.error().second;
+                    return res;
+                }
+                res.points.push_back(std::move(*ptExp));
+            }
+            break;
+        }
+
+        totalFlow += runTightDinic();
+        std::uint64_t delta64 = runDijkstra();
+        if (delta64 >= kInf64) {
+            if (paretoMode) {
+                if (!recordParetoIfValid(true))
+                    return res;
+            } else {
+                auto ptExp = extractPoint(curT, curCost);
+                if (!ptExp) {
+                    res.overflow = ptExp.error().first;
+                    res.errorMsg = ptExp.error().second;
+                    return res;
+                }
+                res.points.push_back(std::move(*ptExp));
+            }
+            break;
+        }
+        i128 delta = static_cast<i128>(delta64);
+
+        if (paretoMode) {
+            if (totalFlow == 0) {
+                for (std::size_t x = 0; x < numNodes; ++x)
+                    pot[x] -= static_cast<std::int64_t>(std::min<i128>(static_cast<i128>(dist[x]), delta));
+                continue;
+            }
+            if (budget && curCost > static_cast<i128>(*budget))
+                break;
+            if (!recordParetoIfValid(false))
+                return res;
+
+            i128 step = delta;
+            if (deadline && curT > static_cast<i128>(*deadline) && curT - step < static_cast<i128>(*deadline))
+                step = curT - static_cast<i128>(*deadline);
+
+            bool stopAfterStep = false;
+            if (budget) {
+                i128 remB = static_cast<i128>(*budget) - curCost;
+                i128 maxBStep = (totalFlow > remB)
+                                    ? i128{ 0 }
+                                    : static_cast<i128>(static_cast<std::uint64_t>(remB) /
+                                                        static_cast<std::uint64_t>(totalFlow));
+                if (maxBStep == 0)
+                    break;
+                if (maxBStep < step) {
+                    step = maxBStep;
+                    stopAfterStep = true;
+                }
+            }
+            if (wouldOverflowCostAdd(curCost, totalFlow, step)) {
+                res.overflow = true;
+                res.errorMsg = "integer overflow computing crashed cost";
+                return res;
+            }
+            for (std::size_t x = 0; x < numNodes; ++x)
+                pot[x] -= static_cast<std::int64_t>(std::min<i128>(static_cast<i128>(dist[x]), step));
+            curCost += totalFlow * step;
+            if (stopAfterStep) {
+                if (!recordParetoIfValid(true))
+                    return res;
+                break;
+            }
+        } else {
+            i128 step = delta;
+            if (deadline) {
+                step = std::min(step, curT - static_cast<i128>(*deadline));
+            } else if (budget && totalFlow > 0) {
+                i128 remB = static_cast<i128>(*budget) - curCost;
+                i128 maxBStep = (totalFlow > remB)
+                                    ? i128{ 0 }
+                                    : static_cast<i128>(static_cast<std::uint64_t>(remB) /
+                                                        static_cast<std::uint64_t>(totalFlow));
+                if (maxBStep == 0) {
+                    auto ptExp = extractPoint(curT, curCost);
+                    if (!ptExp) {
+                        res.overflow = ptExp.error().first;
+                        res.errorMsg = ptExp.error().second;
+                        return res;
+                    }
+                    res.points.push_back(std::move(*ptExp));
+                    return res;
+                }
+                step = std::min(step, maxBStep);
+            }
+            if (wouldOverflowCostAdd(curCost, totalFlow, step)) {
+                res.overflow = true;
+                res.errorMsg = "integer overflow computing crashed cost";
+                return res;
+            }
+            for (std::size_t x = 0; x < numNodes; ++x)
+                pot[x] -= static_cast<std::int64_t>(std::min<i128>(static_cast<i128>(dist[x]), step));
+            curCost += totalFlow * step;
+        }
+    }
+
+    if (paretoMode) {
+        if (res.points.empty()) {
+            res.infeasible = true;
+            return res;
+        }
+        std::reverse(res.points.begin(), res.points.end());
+        for (std::size_t i = 0; i + 1 < res.points.size(); ++i) {
+            std::int64_t dCost = res.points[i].totalCost - res.points[i + 1].totalCost;
+            std::int64_t dTime = res.points[i + 1].makespan - res.points[i].makespan;
+            res.points[i].slope = (dTime > 0) ? (dCost / dTime) : 0;
+        }
+        res.points.back().slope = 0;
+    }
+
+    return res;
+}
+
+int cmdOptimize(std::span<const std::string_view> args, Sink out, Sink err, const JsonIo& io)
+{
+    std::optional<std::int64_t> deadline;
+    std::optional<std::int64_t> budget;
+    bool flagPareto = false;
+    std::int64_t maxPoints = 100;
+    std::int64_t maxStates = 100000;
+    std::int64_t maxNodes = 200000;
+    std::vector<std::string> reachIds;
+    bool flagEmitPlan = false;
+    bool flagText = false;
+    std::optional<std::string_view> fileArg;
+    bool endOfFlags = false;
+
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        std::string_view a = args[i];
+        if (!endOfFlags && (a == "--help" || a == "-h")) {
+            sayHelp(out,
+                    "usage: forge plan optimize (--deadline T | --budget B | --pareto) [--max-points N] [--max-states N] [--max-nodes N] [--reach <id>...] [--emit-plan|--text] [file|-]\n"
+                    "Precedence-only time-cost optimization: discrete modes (SP-poset DP + DTCTP BnB), exact unit-step crashing (mcf-crash), and --pareto frontier.\n");
+            return 0;
+        }
+        if (!endOfFlags && a == "--") {
+            endOfFlags = true;
+            continue;
+        }
+        if (!endOfFlags && a.starts_with("-") && a != "-") {
+            std::string_view val;
+            std::string ferr;
+            if (matchFlagValue(args, i, "--deadline", val, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan optimize: " + ferr + "\n");
+                    return 2;
+                }
+                auto d = parseCliInt64(val, "--deadline", 0);
+                if (!d) {
+                    say(err, "forge plan optimize: " + d.error() + "\n");
+                    return 2;
+                }
+                deadline = *d;
+            } else if (matchFlagValue(args, i, "--budget", val, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan optimize: " + ferr + "\n");
+                    return 2;
+                }
+                auto b = parseCliInt64(val, "--budget", 0);
+                if (!b) {
+                    say(err, "forge plan optimize: " + b.error() + "\n");
+                    return 2;
+                }
+                budget = *b;
+            } else if (a == "--pareto") {
+                flagPareto = true;
+            } else if (std::int64_t parsed = 0; matchIntFlag(args, i, "--max-points", 1, parsed, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan optimize: " + ferr + "\n");
+                    return 2;
+                }
+                maxPoints = parsed;
+            } else if (std::int64_t parsed = 0; matchIntFlag(args, i, "--max-states", 1, parsed, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan optimize: " + ferr + "\n");
+                    return 2;
+                }
+                maxStates = parsed;
+            } else if (std::int64_t parsed = 0; matchIntFlag(args, i, "--max-nodes", 1, parsed, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan optimize: " + ferr + "\n");
+                    return 2;
+                }
+                maxNodes = parsed;
+            } else if (matchFlagValue(args, i, "--reach", val, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan optimize: " + ferr + "\n");
+                    return 2;
+                }
+                reachIds.emplace_back(val);
+            } else if (a == "--emit-plan") {
+                flagEmitPlan = true;
+            } else if (a == "--text") {
+                flagText = true;
+            } else {
+                say(err, "forge plan optimize: unknown option '" + std::string(a) + "'\n");
+                return 2;
+            }
+            continue;
+        }
+        if (fileArg) {
+            say(err, "forge plan optimize: unexpected extra argument '" + std::string(a) + "'\n");
+            return 2;
+        }
+        fileArg = a;
+    }
+
+    if (flagPareto && flagEmitPlan) {
+        say(err, "forge plan optimize: --pareto cannot be combined with --emit-plan\n");
+        return 2;
+    }
+    if (!flagPareto && (deadline.has_value() == budget.has_value())) {
+        say(err, "forge plan optimize: specify exactly one of --deadline T or --budget B (or use --pareto)\n");
+        return 2;
+    }
+    if (flagEmitPlan && flagText) {
+        say(err, "forge plan optimize: --emit-plan cannot be combined with --text\n");
+        return 2;
+    }
+
+    auto loaded = loadValidatedPlan(fileArg, io, true, reachIds);
+    if (!loaded) {
+        say(err, loaded.error().second);
+        return loaded.error().first;
+    }
+    const PlanDocument& doc = loaded->doc;
+    const PlanGraph& g = loaded->graph;
+    const std::size_t n = g.n;
+
+    bool anyModes = false;
+    bool anyCrash = false;
+    for (std::size_t v = 0; v < n; ++v) {
+        if (g.taskPtr[v]->hasModes)
+            anyModes = true;
+        if (g.taskPtr[v]->isCrashable())
+            anyCrash = true;
+    }
+
+    // --- Pure unit-step crashing path: exact primal-dual residual min-cost flow (mcf-crash) ---
+    if (anyCrash && !anyModes) {
+        std::vector<std::int64_t> minDurs(n, 0);
+        std::int64_t minCost = 0;
+        for (std::size_t v = 0; v < n; ++v) {
+            const PlanTask& t = *g.taskPtr[v];
+            minDurs[v] = t.isCrashable() ? t.minDuration : t.duration;
+            if (!checkedAdd(minCost, t.cost, minCost)) {
+                say(err, "forge plan optimize: integer overflow computing minimum achievable cost\n");
+                return 1;
+            }
+        }
+        auto minCpmExp = computeCpm(g, minDurs);
+        if (!minCpmExp) {
+            say(err, "forge plan optimize: " + minCpmExp.error() + "\n");
+            return 1;
+        }
+        std::int64_t minMakespan = minCpmExp->makespan;
+
+        bool preInfeasible = (deadline && *deadline < minMakespan) || (budget && *budget < minCost);
+        if (preInfeasible) {
+            if (flagEmitPlan)
+                return 1;
+            if (flagText) {
+                std::ostringstream oss;
+                oss << "status: infeasible, method: feasibility-check, minMakespan: " << minMakespan
+                    << ", minCost: " << minCost << "\n";
+                say(out, oss.str());
+                return 1;
+            }
+            JsonWriter jw;
+            jw.beginObject();
+            jw.key("objectiveScope").string("precedence-only");
+            jw.key("status").string("infeasible");
+            jw.key("method").string("feasibility-check");
+            if (flagPareto) {
+                jw.key("frontierKind").string("breakpoints");
+                jw.key("complete").boolean(true);
+                jw.key("totalPoints").integer(0);
+                jw.key("truncated").boolean(false);
+            }
+            if (deadline)
+                jw.key("deadline").integer(*deadline);
+            if (budget)
+                jw.key("budget").integer(*budget);
+            jw.key("minMakespan").integer(minMakespan);
+            jw.key("minCost").integer(minCost);
+            if (flagPareto)
+                jw.key("points").beginArray().endArray();
+            jw.endObject();
+            say(out, jw.text() + "\n");
+            return 1;
+        }
+
+        auto mcf = solveMcfCrash(g, deadline, budget, flagPareto);
+        if (mcf.overflow || !mcf.errorMsg.empty()) {
+            say(err, "forge plan optimize: " + mcf.errorMsg + "\n");
+            return 1;
+        }
+
+        if (flagPareto) {
+            if (mcf.infeasible || mcf.points.empty()) {
+                if (flagText) {
+                    say(out, "status: infeasible, method: mcf-crash, points: 0\n");
+                    return 1;
+                }
+                JsonWriter jw;
+                jw.beginObject();
+                jw.key("objectiveScope").string("precedence-only");
+                jw.key("status").string("infeasible");
+                jw.key("method").string("mcf-crash");
+                jw.key("frontierKind").string("breakpoints");
+                jw.key("complete").boolean(true);
+                jw.key("totalPoints").integer(0);
+                jw.key("truncated").boolean(false);
+                if (deadline)
+                    jw.key("deadline").integer(*deadline);
+                if (budget)
+                    jw.key("budget").integer(*budget);
+                jw.key("minMakespan").integer(minMakespan);
+                jw.key("minCost").integer(minCost);
+                jw.key("points").beginArray().endArray();
+                jw.endObject();
+                say(out, jw.text() + "\n");
+                return 1;
+            }
+            std::size_t totalPts = mcf.points.size();
+            std::size_t emitPts = std::min<std::size_t>(totalPts, static_cast<std::size_t>(maxPoints));
+            bool truncated = totalPts > emitPts;
+
+            if (flagText) {
+                std::ostringstream oss;
+                oss << "status: optimal, method: mcf-crash, frontierKind: breakpoints, points: " << emitPts << "/"
+                    << totalPts << "\n";
+                oss << "MAKESPAN\tCOST\tSLOPE\n";
+                for (std::size_t i = 0; i < emitPts; ++i)
+                    oss << mcf.points[i].makespan << "\t" << mcf.points[i].totalCost << "\t" << mcf.points[i].slope
+                        << "\n";
+                say(out, oss.str());
+                return 0;
+            }
+
+            JsonWriter jw;
+            jw.beginObject();
+            jw.key("objectiveScope").string("precedence-only");
+            jw.key("status").string("optimal");
+            jw.key("method").string("mcf-crash");
+            jw.key("frontierKind").string("breakpoints");
+            jw.key("complete").boolean(true);
+            jw.key("totalPoints").integer(totalPts);
+            jw.key("truncated").boolean(truncated);
+            if (deadline)
+                jw.key("deadline").integer(*deadline);
+            if (budget)
+                jw.key("budget").integer(*budget);
+            jw.key("minMakespan").integer(minMakespan);
+            jw.key("minCost").integer(minCost);
+            jw.key("points").beginArray();
+            for (std::size_t i = 0; i < emitPts; ++i) {
+                const McfCrashPoint& pt = mcf.points[i];
+                jw.beginObject();
+                jw.key("makespan").integer(pt.makespan);
+                jw.key("totalCost").integer(pt.totalCost);
+                jw.key("slope").integer(pt.slope);
+                jw.key("assignments").beginArray();
+                for (std::size_t v = 0; v < n; ++v) {
+                    jw.beginObject();
+                    jw.key("id").string(g.taskPtr[v]->id);
+                    jw.key("duration").integer(pt.dur[v]);
+                    jw.key("cost").integer(pt.cost[v]);
+                    if (g.taskPtr[v]->isCrashable())
+                        jw.key("crashedBy").integer(pt.crashedBy[v]);
+                    jw.endObject();
+                }
+                jw.endArray();
+                jw.endObject();
+            }
+            jw.endArray();
+            jw.endObject();
+            say(out, jw.text() + "\n");
+            return 0;
+        }
+
+        const McfCrashPoint& pt = mcf.points[0];
+        if (flagEmitPlan) {
+            JsonValue concrete = buildPlanJson(
+                doc, [](const PlanTask& t) { return t.after; },
+                [&](const PlanTask& t) -> std::optional<ConcreteTaskOverride> {
+                    std::size_t v = g.idToCanon.at(t.id);
+                    ConcreteTaskOverride ov;
+                    ov.durCost = std::make_pair(pt.dur[v], pt.cost[v]);
+                    return ov;
+                });
+            say(out, formatJsonValue(concrete, 0) + "\n");
+            return 0;
+        }
+
+        if (flagText) {
+            std::ostringstream oss;
+            oss << "status: optimal, method: mcf-crash, makespan: " << pt.makespan << ", totalCost: " << pt.totalCost
+                << "\n";
+            oss << "ID\tDUR\tCRASHED\tCOST\n";
+            for (std::size_t v = 0; v < n; ++v) {
+                oss << g.taskPtr[v]->id << "\t" << pt.dur[v] << "\t" << pt.crashedBy[v] << "\t" << pt.cost[v] << "\n";
+            }
+            say(out, oss.str());
+            return 0;
+        }
+
+        JsonWriter jw;
+        jw.beginObject();
+        jw.key("objectiveScope").string("precedence-only");
+        jw.key("status").string("optimal");
+        jw.key("method").string("mcf-crash");
+        if (deadline)
+            jw.key("deadline").integer(*deadline);
+        if (budget)
+            jw.key("budget").integer(*budget);
+        jw.key("minMakespan").integer(minMakespan);
+        jw.key("minCost").integer(minCost);
+        jw.key("makespan").integer(pt.makespan);
+        jw.key("totalCost").integer(pt.totalCost);
+        jw.key("assignments").beginArray();
+        for (std::size_t v = 0; v < n; ++v) {
+            jw.beginObject();
+            jw.key("id").string(g.taskPtr[v]->id);
+            jw.key("duration").integer(pt.dur[v]);
+            jw.key("cost").integer(pt.cost[v]);
+            if (g.taskPtr[v]->isCrashable())
+                jw.key("crashedBy").integer(pt.crashedBy[v]);
+            jw.endObject();
+        }
+        jw.endArray();
+        jw.endObject();
+        say(out, jw.text() + "\n");
+        return 0;
+    }
+
+    // --- Discrete modes (and mixed modes + small-range crashing <= 64 units) ---
+    std::vector<std::vector<OptMode>> modes(n);
+    std::vector<std::int64_t> minDurs(n, 0);
+    std::int64_t minCost = 0;
+
+    for (std::size_t v = 0; v < n; ++v) {
+        const PlanTask& t = *g.taskPtr[v];
+        std::vector<OptMode> raw;
+        if (t.hasModes) {
+            raw.reserve(t.modes.size());
+            for (std::size_t m = 0; m < t.modes.size(); ++m)
+                raw.push_back({ m, t.modes[m].name, t.modes[m].duration, t.modes[m].cost, std::nullopt });
+        } else if (t.isCrashable()) {
+            std::int64_t span = t.duration - t.minDuration;
+            if (span > 64) {
+                say(err, "forge plan optimize: mixed 'modes' and large-range crashing (> 64 units) on task '" + t.id +
+                             "' is unsupported\n");
+                return 2;
+            }
+            raw.reserve(static_cast<std::size_t>(span + 1));
+            for (std::int64_t d = t.minDuration; d <= t.duration; ++d) {
+                std::int64_t crashed = t.duration - d;
+                i128 c128 = static_cast<i128>(t.cost) +
+                            static_cast<i128>(crashed) * static_cast<i128>(t.crashCostPerUnit);
+                if (c128 > kI64Max) {
+                    say(err, "forge plan optimize: integer overflow expanding crash cost for task '" + t.id + "'\n");
+                    return 1;
+                }
+                raw.push_back(
+                    { 0, "crash-" + std::to_string(crashed), d, static_cast<std::int64_t>(c128), crashed });
+            }
+        } else {
+            raw.push_back({ 0, "default", t.duration, t.cost, std::nullopt });
+        }
+        std::sort(raw.begin(), raw.end(), [](const OptMode& a, const OptMode& b) {
+            return std::tie(a.duration, a.cost, a.origModeIdx) < std::tie(b.duration, b.cost, b.origModeIdx);
+        });
+        auto& kept = modes[v];
+        for (const OptMode& m : raw) {
+            if (kept.empty() || m.cost < kept.back().cost)
+                kept.push_back(m);
+        }
+        minDurs[v] = kept[0].duration;
+        if (!checkedAdd(minCost, kept.back().cost, minCost)) {
+            say(err, "forge plan optimize: integer overflow computing minimum achievable cost\n");
+            return 1;
+        }
+    }
+
+    auto minCpmExp = computeCpm(g, minDurs);
+    if (!minCpmExp) {
+        say(err, "forge plan optimize: " + minCpmExp.error() + "\n");
+        return 1;
+    }
+    std::int64_t minMakespan = minCpmExp->makespan;
+
+    // Exact feasibility pre-check
+    bool infeasible = (deadline && *deadline < minMakespan) || (budget && *budget < minCost);
+    if (infeasible) {
+        if (flagEmitPlan)
+            return 1;
+        if (flagText) {
+            std::ostringstream oss;
+            oss << "status: infeasible, method: feasibility-check, minMakespan: " << minMakespan
+                << ", minCost: " << minCost << "\n";
+            say(out, oss.str());
+            return 1;
+        }
+        JsonWriter jw;
+        jw.beginObject();
+        jw.key("objectiveScope").string("precedence-only");
+        jw.key("status").string("infeasible");
+        jw.key("method").string("feasibility-check");
+        if (flagPareto) {
+            jw.key("frontierKind").string("discrete");
+            jw.key("complete").boolean(true);
+            jw.key("totalPoints").integer(0);
+            jw.key("truncated").boolean(false);
+        }
+        if (deadline)
+            jw.key("deadline").integer(*deadline);
+        if (budget)
+            jw.key("budget").integer(*budget);
+        jw.key("minMakespan").integer(minMakespan);
+        jw.key("minCost").integer(minCost);
+        if (flagPareto)
+            jw.key("points").beginArray().endArray();
+        jw.endObject();
+        say(out, jw.text() + "\n");
+        return 1;
+    }
+
+    // --- Discrete --pareto frontier ---
+    if (flagPareto) {
+        std::string status;
+        std::string method;
+        bool complete = true;
+        std::size_t totalPts = 0;
+        std::vector<DiscreteParetoPoint> pts;
+        std::optional<std::int64_t> nodesVisited;
+
+        if (n == 0) {
+            status = "optimal";
+            method = "sp-dp";
+            complete = true;
+            totalPts = 1;
+            pts.push_back({ 0, 0, {} });
+        } else {
+            bool solvedBySp = false;
+            if (n <= kAutoBitsetLimit) {
+                if (auto sp = recognizeSpPoset(g)) {
+                    auto dpRes = solveSpDp(sp->first, sp->second, modes, deadline, budget, maxStates, true, maxPoints);
+                    if (dpRes.overflow) {
+                        say(err, "forge plan optimize: integer overflow computing Pareto frontier\n");
+                        return 1;
+                    }
+                    if (!dpRes.hitMaxStates) {
+                        solvedBySp = true;
+                        method = "sp-dp";
+                        complete = true;
+                        if (dpRes.infeasible || dpRes.paretoPoints.empty()) {
+                            status = "infeasible";
+                            totalPts = 0;
+                        } else {
+                            status = "optimal";
+                            totalPts = dpRes.totalPoints;
+                            pts = std::move(dpRes.paretoPoints);
+                        }
+                    }
+                }
+            }
+            if (!solvedBySp) {
+                auto bnbRes = solveDtcBnbPareto(g, modes, deadline, budget, maxNodes, maxPoints);
+                if (bnbRes.overflow) {
+                    say(err, "forge plan optimize: integer overflow computing Pareto frontier\n");
+                    return 1;
+                }
+                method = "dtctp-bnb";
+                nodesVisited = bnbRes.nodesVisited;
+                complete = !bnbRes.budgetHit;
+                totalPts = bnbRes.totalPoints;
+                pts = std::move(bnbRes.points);
+                if (pts.empty())
+                    status = complete ? "infeasible" : "unknown";
+                else
+                    status = complete ? "optimal" : "feasible";
+            }
+        }
+
+        int exitCode = (status == "optimal" || status == "feasible") ? 0 : 1;
+        bool truncated = totalPts > pts.size();
+
+        if (flagText) {
+            std::ostringstream oss;
+            oss << "status: " << status << ", method: " << method << ", frontierKind: discrete, complete: "
+                << (complete ? "true" : "false") << ", points: " << pts.size() << "/" << totalPts << "\n";
+            oss << "MAKESPAN\tCOST\n";
+            for (const auto& pt : pts)
+                oss << pt.makespan << "\t" << pt.totalCost << "\n";
+            say(out, oss.str());
+            return exitCode;
+        }
+
+        JsonWriter jw;
+        jw.beginObject();
+        jw.key("objectiveScope").string("precedence-only");
+        jw.key("status").string(status);
+        jw.key("method").string(method);
+        jw.key("frontierKind").string("discrete");
+        jw.key("complete").boolean(complete);
+        jw.key("totalPoints").integer(totalPts);
+        jw.key("truncated").boolean(truncated);
+        if (deadline)
+            jw.key("deadline").integer(*deadline);
+        if (budget)
+            jw.key("budget").integer(*budget);
+        jw.key("minMakespan").integer(minMakespan);
+        jw.key("minCost").integer(minCost);
+        if (nodesVisited)
+            jw.key("nodesVisited").integer(*nodesVisited);
+        jw.key("points").beginArray();
+        for (const auto& pt : pts) {
+            jw.beginObject();
+            jw.key("makespan").integer(pt.makespan);
+            jw.key("totalCost").integer(pt.totalCost);
+            jw.key("assignments").beginArray();
+            for (std::size_t v = 0; v < n; ++v) {
+                const OptMode& m = modes[v][pt.chosenMode[v]];
+                jw.beginObject();
+                jw.key("id").string(g.taskPtr[v]->id);
+                if (!m.crashedBy)
+                    jw.key("mode").string(m.name);
+                jw.key("duration").integer(m.duration);
+                jw.key("cost").integer(m.cost);
+                if (m.crashedBy)
+                    jw.key("crashedBy").integer(*m.crashedBy);
+                jw.endObject();
+            }
+            jw.endArray();
+            jw.endObject();
+        }
+        jw.endArray();
+        jw.endObject();
+        say(out, jw.text() + "\n");
+        return exitCode;
+    }
+
+    // --- Single-point discrete optimization (--deadline or --budget) ---
+    std::string status;
+    std::string method;
+    std::int64_t optMakespan = 0;
+    std::int64_t optCost = 0;
+    std::vector<std::size_t> chosenMode(n, 0);
+    std::optional<std::int64_t> nodesVisited;
+
+    if (n == 0) {
+        status = "optimal";
+        method = "sp-dp";
+    } else {
+        bool solvedBySp = false;
+        if (n <= kAutoBitsetLimit) {
+            if (auto sp = recognizeSpPoset(g)) {
+                auto dpRes = solveSpDp(sp->first, sp->second, modes, deadline, budget, maxStates, false, maxPoints);
+                if (dpRes.overflow) {
+                    say(err, "forge plan optimize: integer overflow computing optimal objective\n");
+                    return 1;
+                }
+                if (!dpRes.hitMaxStates) {
+                    solvedBySp = true;
+                    status = "optimal";
+                    method = "sp-dp";
+                    optMakespan = dpRes.makespan;
+                    optCost = dpRes.totalCost;
+                    chosenMode = std::move(dpRes.chosenMode);
+                }
+            }
+        }
+        if (!solvedBySp) {
+            auto bnbRes = solveDtcBnb(g, modes, deadline, budget, maxNodes);
+            if (bnbRes.overflow) {
+                say(err, "forge plan optimize: integer overflow computing optimal objective\n");
+                return 1;
+            }
+            method = "dtctp-bnb";
+            status = bnbRes.budgetHit ? "feasible" : "optimal";
+            optMakespan = bnbRes.makespan;
+            optCost = bnbRes.totalCost;
+            chosenMode = std::move(bnbRes.chosenMode);
+            nodesVisited = bnbRes.nodesVisited;
+        }
+    }
+
+    if (flagEmitPlan) {
+        JsonValue concrete = buildPlanJson(
+            doc, [](const PlanTask& t) { return t.after; },
+            [&](const PlanTask& t) -> std::optional<ConcreteTaskOverride> {
+                std::size_t v = g.idToCanon.at(t.id);
+                const OptMode& m = modes[v][chosenMode[v]];
+                ConcreteTaskOverride ov;
+                if (t.hasModes)
+                    ov.modeIdx = m.origModeIdx;
+                else
+                    ov.durCost = std::make_pair(m.duration, m.cost);
+                return ov;
+            });
+        say(out, formatJsonValue(concrete, 0) + "\n");
+        return 0;
+    }
+
+    if (flagText) {
+        std::ostringstream oss;
+        oss << "status: " << status << ", method: " << method << ", makespan: " << optMakespan
+            << ", totalCost: " << optCost << "\n";
+        oss << "ID\tMODE\tDUR\tCOST\n";
+        for (std::size_t v = 0; v < n; ++v) {
+            const OptMode& m = modes[v][chosenMode[v]];
+            oss << g.taskPtr[v]->id << "\t" << m.name << "\t" << m.duration << "\t" << m.cost << "\n";
+        }
+        say(out, oss.str());
+        return 0;
+    }
+
+    JsonWriter jw;
+    jw.beginObject();
+    jw.key("objectiveScope").string("precedence-only");
+    jw.key("status").string(status);
+    jw.key("method").string(method);
+    if (deadline)
+        jw.key("deadline").integer(*deadline);
+    if (budget)
+        jw.key("budget").integer(*budget);
+    jw.key("minMakespan").integer(minMakespan);
+    jw.key("minCost").integer(minCost);
+    jw.key("makespan").integer(optMakespan);
+    jw.key("totalCost").integer(optCost);
+    if (nodesVisited)
+        jw.key("nodesVisited").integer(*nodesVisited);
+    jw.key("assignments").beginArray();
+    for (std::size_t v = 0; v < n; ++v) {
+        const OptMode& m = modes[v][chosenMode[v]];
+        jw.beginObject();
+        jw.key("id").string(g.taskPtr[v]->id);
+        if (!m.crashedBy)
+            jw.key("mode").string(m.name);
+        jw.key("duration").integer(m.duration);
+        jw.key("cost").integer(m.cost);
+        if (m.crashedBy)
+            jw.key("crashedBy").integer(*m.crashedBy);
+        jw.endObject();
+    }
+    jw.endArray();
+    jw.endObject();
+    say(out, jw.text() + "\n");
+    return 0;
+}
+
+} // namespace
+
+int runPlanWithIo(std::span<const std::string_view> args, Sink out, Sink err, const JsonIo& io)
+{
+    if (args.empty()) {
+        sayHelp(err, planUsage());
+        return 2;
+    }
+    std::string_view sub = args[0];
+    if (sub == "--help" || sub == "-h" || sub == "help") {
+        sayHelp(out, planUsage());
+        return 0;
+    }
+    auto rest = args.subspan(1);
+    if (sub == "check")
+        return cmdCheck(rest, out, err, io);
+    if (sub == "waves")
+        return cmdWaves(rest, out, err, io);
+    if (sub == "critical")
+        return cmdCritical(rest, out, err, io);
+    if (sub == "cut")
+        return cmdCut(rest, out, err, io);
+    if (sub == "schedule")
+        return cmdSchedule(rest, out, err, io);
+    if (sub == "optimize")
+        return cmdOptimize(rest, out, err, io);
+    if (sub == "diff")
+        return cmdDiff(rest, out, err, io);
+    say(err, "forge plan: unknown subcommand '" + std::string(sub) + "'\n");
+    sayHelp(err, planUsage());
+    return 2;
+}
+
+int planCommand(std::span<const std::string_view> args, Sink out, Sink err)
+{
+    JsonIo io{ readRealStdin, realStdinIsTty };
+    return runPlanWithIo(args, out, err, io);
+}

@@ -1,0 +1,2126 @@
+// Declarations shared by forge's sources.
+#pragma once
+
+#include <charconv>
+#include <concepts>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <expected>
+#include <filesystem>
+#include <functional>
+#include <limits>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+// Where text goes: stdout or stderr in forge.exe, a string in tests.
+struct Sink
+{
+    void* context;
+    void (*write)(void* context, std::string_view text);
+    bool colorHelp = false;
+};
+
+// Writes text to a sink. sink: where the text goes. text: what to write.
+void say(Sink sink, std::string_view text);
+
+// Help-only styling. Data/progress sinks and captured help remain byte-for-byte plain.
+bool terminalHelpColor(FILE* stream);
+void sayHelp(Sink sink, std::string_view text);
+
+// Runs one forge command line and returns its exit code.
+// args: the arguments after the program name. out: normal output. err: progress and errors.
+int run(std::span<const std::string_view> args, Sink out, Sink err);
+
+// --- forge hardware: fast unelevated Windows hardware investigation ---
+
+enum HardwareSection : std::uint32_t {
+    HARDWARE_SECTION_SYSTEM = 1u << 0,
+    HARDWARE_SECTION_CPU = 1u << 1,
+    HARDWARE_SECTION_MEMORY = 1u << 2,
+    HARDWARE_SECTION_GPU = 1u << 3,
+    HARDWARE_SECTION_DISPLAYS = 1u << 4,
+    HARDWARE_SECTION_STORAGE = 1u << 5,
+    HARDWARE_SECTION_NETWORK = 1u << 6,
+    HARDWARE_SECTION_PCI = 1u << 7,
+    HARDWARE_SECTION_USB = 1u << 8,
+    HARDWARE_SECTION_POWER = 1u << 9,
+    HARDWARE_SECTION_PROBLEMS = 1u << 10,
+    HARDWARE_SECTION_THERMALS = 1u << 11,
+    HARDWARE_SECTION_FAST_DEFAULT = HARDWARE_SECTION_SYSTEM | HARDWARE_SECTION_CPU | HARDWARE_SECTION_MEMORY |
+                                    HARDWARE_SECTION_GPU | HARDWARE_SECTION_DISPLAYS | HARDWARE_SECTION_STORAGE |
+                                    HARDWARE_SECTION_NETWORK | HARDWARE_SECTION_PCI | HARDWARE_SECTION_USB |
+                                    HARDWARE_SECTION_POWER | HARDWARE_SECTION_PROBLEMS,
+    HARDWARE_SECTION_ALL = HARDWARE_SECTION_FAST_DEFAULT | HARDWARE_SECTION_THERMALS
+};
+
+struct HardwareOptions {
+    bool help = false;
+    std::uint32_t sections = HARDWARE_SECTION_FAST_DEFAULT;
+    bool explicitSections = false;
+};
+
+struct SmbiosBios {
+    std::string vendor;
+    std::string version;
+    std::string releaseDate;
+};
+
+struct SmbiosBoard {
+    std::string manufacturer;
+    std::string product;
+    std::string version;
+};
+
+struct SmbiosChassis {
+    std::string manufacturer;
+    std::string type;
+};
+
+struct SmbiosMemoryArray {
+    bool present = false;
+    std::uint32_t slots = 0;
+    std::uint64_t maxCapacityBytes = 0;
+    std::string ecc;
+};
+
+struct SmbiosDimm {
+    std::string locator;
+    std::string bank;
+    bool populated = false;
+    std::optional<std::uint64_t> sizeBytes;
+    std::string type;
+    std::string formFactor;
+    std::optional<std::uint32_t> speedMtps;
+    std::optional<std::uint32_t> configuredSpeedMtps;
+    std::string manufacturer;
+    std::string partNumber;
+};
+
+struct SmbiosData {
+    std::string version;
+    std::string manufacturer;
+    std::string product;
+    std::string systemVersion;
+    std::string sku;
+    std::string family;
+    std::string processorSocket;
+    SmbiosBios bios;
+    SmbiosBoard board;
+    SmbiosChassis chassis;
+    SmbiosMemoryArray memoryArray;
+    std::vector<SmbiosDimm> dimms;
+};
+
+struct NvmeHealthLog {
+    std::uint8_t criticalWarning = 0;
+    std::optional<int> temperatureCelsius;
+    std::uint8_t availableSparePercent = 0;
+    std::uint8_t availableSpareThresholdPercent = 0;
+    std::uint8_t percentageUsed = 0;
+    std::optional<std::uint64_t> dataReadBytes;
+    std::optional<std::uint64_t> dataWrittenBytes;
+    std::uint64_t powerCycles = 0;
+    std::uint64_t powerOnHours = 0;
+    std::uint64_t unsafeShutdowns = 0;
+    std::uint64_t mediaErrors = 0;
+    std::uint64_t errorLogEntries = 0;
+};
+
+struct PciHardwareId {
+    std::string vendorId;
+    std::string deviceId;
+    std::string subsystemId;
+    std::string revision;
+};
+
+struct UsbHardwareId {
+    std::string vendorId;
+    std::string productId;
+    std::string revision;
+};
+
+struct HardwareThermalZone {
+    std::string name;
+    double celsius = 0.0;
+    std::optional<std::uint32_t> passiveLimitPercent;
+    std::optional<std::uint32_t> throttleReasons;
+};
+
+// Parses `forge hardware` CLI arguments after "hardware". Returns options or a named error.
+std::expected<HardwareOptions, std::string> parseHardwareArgs(std::span<const std::string_view> args);
+// Usage text for `forge hardware --help`.
+std::string_view hardwareUsage();
+// Parses a Windows RawSMBIOSData buffer (GetSystemFirmwareTable('RSMB', 0, ...)) safely.
+std::expected<SmbiosData, std::string> parseSmbiosTable(std::span<const std::uint8_t> raw);
+// Parses a 512-byte NVMe SMART / Health Information Log (Log Page 0x02).
+std::expected<NvmeHealthLog, std::string> parseNvmeHealthLog(std::span<const std::uint8_t> raw);
+// Expands indirect INF registry strings ("@inf,%tok%;%1 ...;(arg1,...)") without hitting DriverStore.
+std::string expandIndirectInfString(std::string_view raw);
+// Extracts lowercase 0x-prefixed PCI vendor, device, subsystem, and revision IDs from a PnP ID.
+PciHardwareId parsePciHardwareId(std::string_view id);
+// Extracts lowercase 0x-prefixed USB vendor, product, and revision IDs from a PnP ID.
+UsbHardwareId parseUsbHardwareId(std::string_view id);
+// Decodes a big-endian EDID 3-letter PNP manufacturer code stored in Windows uint16_t format.
+std::string decodeEdidManufacturer(std::uint16_t raw);
+// Classifies a 16-byte little-endian Windows GUID into a canonical GPT partition type name or UUID.
+std::string classifyPartitionGuid(std::span<const std::uint8_t, 16> rawGuid);
+// Computes battery health percentage (full / design * 100), or nullopt when design is 0.
+std::optional<double> batteryHealthPercent(std::uint64_t fullChargedMwh, std::uint64_t designMwh);
+// Parses a Windows PerfLib v2 PERF_DATA_HEADER buffer for Thermal Zone Information (counterset).
+std::expected<std::vector<HardwareThermalZone>, std::string> parseThermalPerfData(std::span<const std::uint8_t> raw);
+// Implements `forge hardware`. args: arguments after "hardware".
+int hardwareCommand(std::span<const std::string_view> args, Sink out, Sink err);
+
+int seekCommand(std::span<const std::string_view> args, Sink out, Sink err);
+
+// One name in a seek snapshot. id is the NTFS file reference number, the only identity the
+// unprivileged USN journal reports; hard links are several names with one id.
+struct SeekName {
+    std::string path;
+    std::uint64_t id;
+    bool operator==(const SeekName&) const = default;
+};
+
+// The journal state a snapshot is complete up to on one volume. drive is 'A'..'Z'; journal is the
+// USN journal's ID; every change with a USN below checkpoint is already in the snapshot.
+struct SeekVolume {
+    char drive;
+    std::uint64_t journal;
+    std::int64_t checkpoint;
+    bool operator==(const SeekVolume&) const = default;
+};
+
+struct SeekSnapshot {
+    std::uint64_t timestamp;
+    std::vector<SeekVolume> volumes;
+    std::vector<SeekName> names; // sorted by path
+};
+
+// Immutable seek snapshots (format 2); search results own their paths and do not borrow the mapped
+// bytes. names may be in any order and repeat a path; every name's drive must be one of volumes.
+// timestamp is seconds since the Unix epoch.
+std::expected<std::string, std::string> makeSeekIndex(std::span<const SeekName> names, std::span<const SeekVolume> volumes,
+                                                      std::uint64_t timestamp);
+// Validates bytes completely and returns what makeSeekIndex was given, names sorted by path. With
+// an overlay (see advanceSeekOverlay), returns the snapshot as the overlay leaves it: its names
+// without the dropped ones and with the added ones, at the overlay's checkpoints and timestamp.
+std::expected<SeekSnapshot, std::string> readSeekIndex(std::string_view bytes, std::string_view overlay = {});
+
+// One file ID the journal reported since a snapshot's checkpoint. rewalk: the journal says a
+// directory's permissions or reparse state changed, so what is listable below it may have changed
+// with no record for any of it.
+struct SeekChange {
+    std::uint64_t id;
+    bool rewalk;
+};
+
+// What a file ID is now: every name it has (one for a directory, one per hard link for a file).
+struct SeekResolved {
+    std::vector<std::string> paths;
+    bool directory;
+};
+
+// Catch-up for one volume in two passes over the old names, so a caller holding a million names in
+// a mapped snapshot copies only the ones a change affects. Construct (every touched ID is resolved
+// once, here); note() every old name; seal(); then affects() says which old names must be handed to
+// replace(), whose result takes their place. The old names not affected stay as they are.
+// drive: the volume's letter, since a file ID means nothing outside its volume. changes: the IDs
+// touched since the old names were listed, in any order and with repeats. resolve: an ID's current
+// names, or nothing when it is gone or not visible.
+class SeekCatchUp
+{
+public:
+    SeekCatchUp(char drive, std::span<const SeekChange> changes,
+                const std::function<std::optional<SeekResolved>(std::uint64_t)>& resolve);
+    // Whether id is one of the touched IDs. An old name whose ID is not touched needs no note(), so a
+    // caller can skip it without reading its path.
+    bool touches(std::uint64_t id) const;
+    // First pass: one old name and its ID.
+    void note(std::string_view path, std::uint64_t id);
+    // Ends the first pass; affects() and replace() are meaningful only after it.
+    void seal();
+    // Second pass: whether this old name is touched, lies below a directory that moved or went, or
+    // lies below a directory that must be walked again.
+    bool affects(std::string_view path, std::uint64_t id) const;
+    // After seal(): the paths that affect what is below them: where a touched name used to be, and
+    // each directory to be walked. An affected old name is touched or below one of these, so a
+    // caller holding its names in path order need look only there.
+    std::vector<std::string> reached() const;
+    // What stands in place of the affected old names: the touched IDs' current names, the names that
+    // followed a moved directory, and what walk finds below each directory that needs one. walk
+    // returns every visible name below a directory path. Unsorted.
+    std::vector<SeekName> replace(std::span<const SeekName> affected,
+                                  const std::function<std::vector<SeekName>(std::string_view)>& walk) const;
+
+private:
+    bool onDrive(std::string_view path) const;
+    bool belowWalked(std::string_view path) const;
+
+    char drive;
+    std::unordered_map<std::uint64_t, bool> rewalk; // every touched ID, and whether any record asked for a walk
+    std::unordered_map<std::uint64_t, std::optional<SeekResolved>> now;
+    // Where each touched name used to be, and what became of it: its new path, or null when it is
+    // gone. An old name below one of these did not get a record of its own.
+    std::map<std::string, const std::string*, std::less<>> moved;
+    std::unordered_set<std::uint64_t> known; // touched IDs the old names already held
+    std::set<std::string, std::less<>> walked;
+};
+
+// One volume's part of a catch-up: the journal state reached, and the IDs touched on the way there.
+struct SeekVolumeChanges {
+    SeekVolume reached;
+    std::vector<SeekChange> changes;
+};
+
+// A snapshot is too large to rewrite for every query, so what catch-ups changed is kept beside it as
+// an overlay: which snapshot entries no longer hold, the names added, and the checkpoints reached.
+// base: the snapshot. overlay: empty, or the result of an earlier call for this base. volumes: one
+// entry for each of the snapshot's volumes, on the same journal and at or after the checkpoint held
+// so far. resolve: a file ID's current names on the given drive, or nothing when it is gone or not
+// visible. walk: every visible name below a directory path. timestamp: seconds since the Unix epoch,
+// stored as the overlay's. Returns the next overlay; base is never modified.
+std::expected<std::string, std::string>
+advanceSeekOverlay(std::string_view base, std::string_view overlay, std::span<const SeekVolumeChanges> volumes,
+                   const std::function<std::optional<SeekResolved>(char, std::uint64_t)>& resolve,
+                   const std::function<std::vector<SeekName>(std::string_view)>& walk, std::uint64_t timestamp);
+
+// Brings names up to date on one volume. drive: the volume's letter; names on other drives pass
+// through, since a file ID means nothing outside its volume. changes: the IDs touched since names was
+// listed, in any order and with repeats. resolve: an ID's current names, or nothing when it is gone
+// or not visible. walk: every visible name below a directory path. The result is what listing the
+// volume now would give, provided resolve and walk agree with that listing about what is visible;
+// it is sorted by path. The order of changes does not matter because only current state is asked for.
+std::vector<SeekName> applySeekChanges(char drive, std::span<const SeekName> names, std::span<const SeekChange> changes,
+                                       const std::function<std::optional<SeekResolved>(std::uint64_t)>& resolve,
+                                       const std::function<std::vector<SeekName>(std::string_view)>& walk);
+// overlay: empty, or what advanceSeekOverlay returned for this snapshot; the search then covers the
+// snapshot as the overlay leaves it, ranked as one list.
+std::expected<std::vector<std::string>, std::string> searchSeekIndex(std::string_view bytes, std::string_view query,
+                                                                     std::size_t limit, unsigned workers,
+                                                                     std::string_view overlay = {});
+#if defined(FORGE_TESTS) && defined(_WIN32)
+int seekNativeTests(Sink err);
+#endif
+
+// Sink-based memory help and syntax validation; valid runtime modes return a named error directing
+// callers to the native CLI entry, whose streaming JSON and fixture protocol use OS handles.
+int memoryCommand(std::span<const std::string_view> args, Sink out, Sink err);
+int cpuCommand(std::span<const std::string_view> args, Sink out, Sink err);
+int retroCommand(std::span<const std::string_view> args, Sink out, Sink err);
+int boundsCommand(std::span<const std::string_view> args, Sink out, Sink err);
+
+struct BoundsValue {
+    std::string name;
+    std::string precision;
+    double magnitude = 0;
+    double absoluteError = 0;
+};
+
+struct BoundsStep {
+    BoundsValue value;
+    std::string opcode;
+    int irLine = 0;
+};
+
+struct BoundsReport {
+    std::string function;
+    std::vector<BoundsValue> inputs;
+    std::vector<BoundsStep> steps;
+    BoundsValue result;
+    unsigned roundingOperations = 0;
+};
+
+// Validates/canonicalizes IR with clang's LLVM reader (no optimization passes), then bounds a
+// single-block scalar function relative to the same graph over the reals. Input magnitudes bound
+// exact, finite floating-point arguments. Unsupported semantics and possible overflow are errors.
+std::expected<BoundsReport, std::string> boundIr(std::string_view clang, std::string_view ir,
+                                                 std::string_view function, std::span<const double> magnitudes);
+
+#ifdef _WIN32
+// Native CLI only, not concurrent: argv[0] is "memory". Uses actual stdin/stdout/stderr handles.
+int runMemory(int argc, const wchar_t* const* argv);
+std::expected<std::wstring, std::string> localProfilePath(std::wstring path);
+std::expected<void, std::string> verifyLocalProfilePdb(std::wstring_view executable);
+
+// Converts UTF-16 text, the form Windows gives arguments and paths in, to UTF-8. text: the UTF-16.
+std::string utf16ToUtf8(std::wstring_view text);
+// Like utf16ToUtf8, but rejects unpaired surrogates and leaves the Win32 error available.
+std::optional<std::string> utf16ToUtf8Strict(std::wstring_view text);
+
+struct _GUID;
+std::string formatGuidLower(const _GUID& guid);
+
+// Converts UTF-8 text to UTF-16, for the Win32 calls that need it. text: the UTF-8.
+std::wstring utf8ToUtf16(std::string_view text);
+
+// Closes a Windows HANDLE (CloseHandle), so this header needs no windows.h. handle: an open handle.
+void closeNativeHandle(void* handle);
+
+// An owned Windows HANDLE (a void*), closed when the owner goes. Empty means nullptr or
+// INVALID_HANDLE_VALUE: CreateFileW fails with the second, OpenProcess and CreateEventW with the
+// first, and closing either is an error. An empty one holds nullptr.
+struct Handle {
+    void* value = nullptr;
+
+    Handle() = default;
+    explicit Handle(void* handle) : value(handle) {}
+    Handle(const Handle&) = delete;
+    Handle& operator=(const Handle&) = delete;
+    Handle(Handle&& other) noexcept : value(std::exchange(other.value, nullptr)) {}
+    Handle& operator=(Handle&& other) noexcept
+    {
+        if (this != &other)
+            reset(std::exchange(other.value, nullptr));
+        return *this;
+    }
+    ~Handle() { reset(); }
+    explicit operator bool() const { return value != nullptr && value != reinterpret_cast<void*>(std::intptr_t{ -1 }); }
+
+    // Closes what is owned and takes handle (default: nothing).
+    void reset(void* handle = nullptr)
+    {
+        if (*this)
+            closeNativeHandle(value);
+        value = handle;
+    }
+};
+#endif
+
+// What a finished child process wrote and how it exited. exitCode: the process's own exit code on
+// Windows; on POSIX, that same value when the process exited normally, or 128 + the signal number
+// when a signal killed it (the shell's convention, since there is no separate field for that case).
+struct ProcessResult
+{
+    int exitCode;
+    std::string out;
+    std::string err;
+};
+
+// Runs program with arguments, writes input to its stdin and closes it, and captures stdout and
+// stderr. program: path of the executable, UTF-8. arguments: those after the program name.
+// input: the bytes for stdin. workingDirectory: optional UTF-8 working directory for the child
+// (empty inherits the caller's working directory). Returns the result, or a named error if the
+// process cannot start.
+std::expected<ProcessResult, std::string> runProcess(std::string_view program, std::span<const std::string> arguments,
+                                                     std::string_view input, std::string_view workingDirectory = {});
+
+// Appends Unicode code point cp encoded as UTF-8 to out (ignores values above U+10FFFF).
+void appendUtf8(std::string& out, std::uint32_t cp);
+
+// Parses an unsigned base-10 integer (ASCII digits only, no sign or whitespace).
+std::optional<std::uint64_t> parseUnsignedInt64(std::string_view text);
+
+// Returns path in generic UTF-8 form ('/' separators).
+std::string pathToUtf8(const std::filesystem::path& path);
+
+#ifdef _WIN32
+// Wraps argument in double quotes escaped per MSVC argv splitting rules.
+std::wstring quoteWindowsArg(std::wstring_view argument);
+#endif
+
+// A parsed JSON value (RFC 8259): a tagged union with typed accessors. Numbers are stored as both
+// a finite double and, when representable, int64 (fractions truncate toward zero).
+// Duplicate object keys are kept and get() finds the first.
+struct JsonValue {
+    enum class Kind {
+        nullValue,
+        boolean,
+        number,
+        string,
+        array,
+        object
+    };
+    Kind kind = Kind::nullValue;
+    bool boolVal = false;
+    double numVal = 0.0;
+    std::optional<std::int64_t> intVal;
+    std::string numRaw; // exact validated RFC 8259 numeric lexeme (empty if built programmatically)
+    std::string strVal;
+    std::vector<JsonValue> arrVal;
+    std::vector<std::string> objKeys;
+    std::vector<JsonValue> objVals;
+
+    bool isNull() const { return kind == Kind::nullValue; }
+    bool isBool() const { return kind == Kind::boolean; }
+    bool isNumber() const { return kind == Kind::number; }
+    bool isString() const { return kind == Kind::string; }
+    bool isArray() const { return kind == Kind::array; }
+    bool isObject() const { return kind == Kind::object; }
+
+    const JsonValue* get(std::string_view key) const
+    {
+        if (kind != Kind::object)
+            return nullptr;
+        for (std::size_t i = 0; i < objKeys.size(); ++i)
+            if (objKeys[i] == key)
+                return &objVals[i];
+        return nullptr;
+    }
+
+    JsonValue* getMut(std::string_view key)
+    {
+        if (kind != Kind::object)
+            return nullptr;
+        for (std::size_t i = 0; i < objKeys.size(); ++i)
+            if (objKeys[i] == key)
+                return &objVals[i];
+        return nullptr;
+    }
+
+    void setKey(std::string key, JsonValue val)
+    {
+        if (kind != Kind::object) {
+            kind = Kind::object;
+            objKeys.clear();
+            objVals.clear();
+        }
+        for (std::size_t i = 0; i < objKeys.size(); ++i) {
+            if (objKeys[i] == key) {
+                objVals[i] = std::move(val);
+                return;
+            }
+        }
+        objKeys.push_back(std::move(key));
+        objVals.push_back(std::move(val));
+    }
+
+    std::string_view strOr(std::string_view fallback = "") const
+    {
+        return kind == Kind::string ? std::string_view(strVal) : fallback;
+    }
+
+    std::int64_t intOr(std::int64_t fallback = 0) const
+    {
+        if (kind == Kind::number)
+            return intVal.value_or(fallback);
+        if (kind == Kind::string) {
+            std::int64_t v = fallback;
+            std::from_chars(strVal.data(), strVal.data() + strVal.size(), v);
+            return v;
+        }
+        return fallback;
+    }
+
+    double doubleOr(double fallback = 0.0) const
+    {
+        return kind == Kind::number ? numVal : fallback;
+    }
+
+    bool boolOr(bool fallback = false) const
+    {
+        return kind == Kind::boolean ? boolVal : fallback;
+    }
+};
+
+// Location and message for a JSON syntax or range error. line and column are 1-based byte offsets
+// within their line; offset is the 0-based byte offset in the input.
+struct JsonParseError {
+    std::size_t line = 1;
+    std::size_t column = 1;
+    std::size_t offset = 0;
+    std::string message;
+};
+
+// Parses one JSON document with line/column diagnostics. text: the whole document in UTF-8.
+// Rejects malformed RFC 8259 syntax, nesting deeper than 128 levels, and numbers outside the finite
+// double range (including nonzero values that underflow to zero).
+std::expected<JsonValue, JsonParseError> parseJsonDetailed(std::string_view text);
+
+// Parses one JSON document. text: the whole document in UTF-8. Delegates to parseJsonDetailed.
+std::optional<JsonValue> parseJson(std::string_view text);
+
+// --- forge json: cross-platform JSON query, shape, format, diff, check, set, and del ---
+
+struct JsonIo {
+    std::function<std::expected<std::string, std::string>()> readStdin;
+    std::function<bool()> stdinIsTty;
+};
+
+// Formats a parsed JsonValue as compact (indent == 0) or indented (indent 1..8) JSON.
+// Preserves exact numeric lexemes via numRaw when present. sortKeys sorts object keys recursively.
+std::string formatJsonValue(const JsonValue& value, int indent = 0, bool sortKeys = false);
+
+// Summarizes the structure of a JSON document (types, object keys capped at maxKeys, array lengths
+// and merged element schemas, stopping expansion at maxDepth).
+JsonValue jsonShape(const JsonValue& value, std::size_t maxDepth = 4, std::size_t maxKeys = 32);
+
+struct JsonDiffEntry {
+    std::string op; // "add", "remove", or "replace"
+    std::string path;
+    std::optional<JsonValue> oldVal;
+    std::optional<JsonValue> newVal;
+};
+
+struct JsonDiffResult {
+    bool equal = true;
+    std::size_t totalChanges = 0;
+    bool truncated = false;
+    std::vector<JsonDiffEntry> changes;
+};
+
+// Structural semantic diff between a and b, ignoring formatting and object key order. Duplicate
+// object keys use last-write semantics. limit caps entries in changes while still counting totalChanges.
+JsonDiffResult jsonDiff(const JsonValue& a, const JsonValue& b, std::optional<std::size_t> limit = std::nullopt);
+
+struct JsonQueryResult {
+    bool isMulti = false;
+    std::vector<const JsonValue*> values;
+};
+
+// Evaluates a forge json path expression against root. Returns non-owning pointers into root,
+// or a named error for invalid path syntax or a missing concrete target.
+std::expected<JsonQueryResult, std::string> jsonQuery(const JsonValue& root, std::string_view pathExpr);
+
+// Sets an object key (creating if absent) or replaces/appends (`[-]`) an array element at pathExpr.
+// Rejects wildcards, slices, filters, and missing parent containers with a named error.
+std::expected<void, std::string> jsonSet(JsonValue& root, std::string_view pathExpr, JsonValue newValue);
+
+// Deletes an object key or array element at concrete pathExpr. Rejects root `.`, `[-]`, wildcards,
+// slices, filters, and missing targets with a named error.
+std::expected<void, std::string> jsonDel(JsonValue& root, std::string_view pathExpr);
+
+// Runs `forge json` with injectable stdin I/O (used by tests and jsonCommand).
+int runJsonWithIo(std::span<const std::string_view> args, Sink out, Sink err, const JsonIo& io);
+
+// Implements `forge json`. args: arguments after "json".
+int jsonCommand(std::span<const std::string_view> args, Sink out, Sink err);
+
+// The process's real stdin, read to the end (json, sort and grep); wmain puts stdin in binary mode for each.
+std::expected<std::string, std::string> readRealStdin();
+
+// Whether the process's stdin is an interactive terminal.
+bool realStdinIsTty();
+
+// --- forge du: fast parallel disk-usage and space-hog analyzer (Windows scan; the core is cross-platform) ---
+
+// A file's identity on its volume, as the file system reports it (NTFS: the 64-bit file ID in lo, hi
+// 0; ReFS: all 128 bits). Hard links of one file share it. lo and hi both 0: unknown, never deduplicated.
+struct DuId {
+    std::uint64_t lo = 0;
+    std::uint64_t hi = 0;
+};
+
+// One directory entry as a DuSource lists it.
+struct DuEntry {
+    std::string name;                     // UTF-8
+    bool isDir = false;
+    bool isLink = false;                  // a symlink, junction or other reparse directory: reported, never followed or counted
+    std::uint32_t reparseTag = 0;         // the reparse tag when the entry is a reparse point, else 0
+    std::uint64_t logicalBytes = 0;       // end of file; 0 for directories and links
+    std::uint64_t allocatedBytes = 0;     // bytes the file system allocated; 0 for directories and links
+    std::int64_t mtime = 0;               // last write, Unix seconds
+    DuId id;
+};
+
+// One directory's contents. status Denied: access refused (entries empty); Failed: any other error,
+// named in message (entries hold what was read before it).
+struct DuListing {
+    enum class Status { Ok, Denied, Failed };
+    Status status = Status::Ok;
+    std::string message;
+    std::vector<DuEntry> entries;
+};
+
+// A scan root resolved by a DuSource: the path list() takes, and the volume its file IDs belong to.
+struct DuRoot {
+    std::string path;
+    std::uint64_t volume = 0;
+};
+
+// Where `forge du` reads directories from, so the aggregation runs on a synthetic tree in tests.
+// list: the entries of the directory at a path (UTF-8, '/'-joined below a root's path); may be called
+// from several threads at once. openRoot: resolves a path the user typed, or names why it is not a
+// readable directory. Both empty: the platform has no scanner (`forge du: Windows only`).
+struct DuSource {
+    std::function<DuListing(const std::string& path)> list;
+    std::function<std::expected<DuRoot, std::string>(const std::string& typed)> openRoot;
+};
+
+// Formats bytes with a binary unit and one truncated decimal ("1.5 MiB", "512 B").
+std::string formatDuSize(std::uint64_t bytes);
+
+// The cutoff Unix time of an --older-than value: "N" + s, m, h, d or w (that long before
+// nowUnixSeconds), or a UTC date YYYY-MM-DD. Files last written strictly before it match. Returns a
+// named error for anything else.
+std::expected<std::int64_t, std::string> parseDuCutoff(std::string_view text, std::int64_t nowUnixSeconds);
+
+// Runs `forge du` on source. args: the arguments after "du". nowUnixSeconds: the clock for relative
+// --older-than values. Exit codes: 0 scanned, 1 a path cannot be opened or no scanner, 2 invalid arguments.
+int runDuWithSource(std::span<const std::string_view> args, Sink out, Sink err, const DuSource& source, std::int64_t nowUnixSeconds);
+
+// Implements `forge du` on the real file system (Windows only). args: the arguments after "du".
+int duCommand(std::span<const std::string_view> args, Sink out, Sink err);
+
+// --- forge sort: fast sort, unique and frequency count over UTF-8 lines (sort design) ---
+
+// -1, 0 or 1 ordering the leading numbers of a and b exactly (no floating point): blanks, optional '-',
+// digits, optional '.' and digits; anything else ends the number and no digits reads as zero. human: also
+// a suffix K/k M G T P E Z Y after the number, ordered by suffix first (GNU's rule).
+int sortCompareNumbers(std::string_view a, std::string_view b, bool human);
+
+// -1, 0 or 1 ordering a and b as version strings: digit runs compare by value (leading zeros ignored, any
+// length), every other byte bytewise, first difference decides, a prefix sorts first. fold: ASCII case ignored.
+int sortCompareVersions(std::string_view a, std::string_view b, bool fold);
+
+// Runs `forge sort` with injectable stdin (JsonIo, shared with json). args: the
+// arguments after "sort".
+int runSortWithIo(std::span<const std::string_view> args, Sink out, Sink err, const JsonIo& io);
+
+// Implements `forge sort`. args: arguments after "sort".
+int sortCommand(std::span<const std::string_view> args, Sink out, Sink err);
+
+// --- forge grep: fast recursive text search ---
+
+// How a pattern is read. fixed: a literal string, not a regex. ignoreCase: ASCII letters and the
+// simple case pairs of Latin-1, Latin Extended-A, Greek and Cyrillic match each other (design
+// "Case folding"). wholeWord: a match must not touch a word character on either side (as git grep -w).
+struct GrepPatternOptions
+{
+    bool fixed = false;
+    bool ignoreCase = false;
+    bool wholeWord = false;
+};
+
+// One line that matched. start: offset of the line's first byte. end: offset of its '\n' (or the
+// buffer's end). column: 1-based byte column of the match start, or 0 when no column was asked for.
+struct GrepLineRange
+{
+    std::size_t start;
+    std::size_t end;
+    std::size_t column;
+};
+
+// A compiled pattern: a linear-time Pike-style NFA over UTF-8 code points, with a literal prefilter
+// when every match must contain a fixed string. Immutable after compileGrepPattern, so one matcher is
+// shared by all search threads.
+class GrepMatcher
+{
+public:
+    // Whether line (no '\n'; a trailing '\r' is the caller's to strip) contains a match. column: if not
+    // null, receives the 0-based byte offset of the leftmost match start.
+    bool matchLine(std::string_view line, std::size_t* column = nullptr) const;
+
+    // The first matching line that starts at or after from (a line start) in bytes, or nothing.
+    // needColumn: fill GrepLineRange::column (costs a full leftmost-match scan of that line).
+    std::optional<GrepLineRange> nextMatchingLine(std::string_view bytes, std::size_t from, bool needColumn) const;
+
+    // The literal every match must contain (lower-case ASCII under ignoreCase), or empty: tests read it.
+    std::string_view requiredLiteral() const;
+
+    // Whether finding requiredLiteral() already proves the line matches (no NFA run needed).
+    bool isPureLiteral() const;
+
+private:
+    struct Impl;
+    std::shared_ptr<const Impl> impl_;
+    friend std::expected<GrepMatcher, std::string> compileGrepPattern(std::string_view pattern, GrepPatternOptions options);
+};
+
+// Compiles pattern (UTF-8, no line break). Regex syntax: literals, '.', [classes] with ranges,
+// negation and [:alpha:]-style names, \d \w \s \D \W \S \b \B \t, ^ $, (..) and (?:..), '|',
+// * + ? {m} {m,} {m,n} (counts up to 1000, a trailing '?' accepted and ignored). Backreferences,
+// lookaround, named groups, inline flags, possessive/nested quantifiers and unknown escapes are
+// rejected with a named error, never approximated. Returns the matcher or "invalid pattern: ...".
+std::expected<GrepMatcher, std::string> compileGrepPattern(std::string_view pattern, GrepPatternOptions options);
+
+// The offset of the first occurrence of needle in haystack, or std::string::npos. ignoreCase folds
+// ASCII letters only (needle's non-ASCII bytes compare exactly). useSimd: false forces the portable
+// path, so tests can check that both agree.
+std::size_t grepFindLiteral(std::string_view haystack, std::string_view needle, bool ignoreCase = false, bool useSimd = true);
+
+// What to collect from one buffer.
+struct GrepSearchOptions
+{
+    bool invert = false;                // select the lines that do not match
+    std::size_t before = 0;             // context lines before each stored selected line
+    std::size_t after = 0;              // context lines after each stored selected line
+    std::size_t maxStored = SIZE_MAX;   // store at most this many selected lines (all are still counted)
+    bool collect = true;                // false: count only
+    bool needColumn = false;            // fill GrepLine::column
+    std::size_t maxSelected = SIZE_MAX; // stop after this many selected lines (total is then capped at it)
+};
+
+// One stored line. ordinal: index among the stored selected lines of the selected line this line is
+// (or is the context of). text: GrepFileHits::text[textOffset, textOffset + textLength), without '\n' or a trailing '\r'.
+struct GrepLine
+{
+    std::uint64_t line;
+    std::size_t column;
+    std::size_t ordinal;
+    bool context;
+    std::size_t textOffset;
+    std::size_t textLength;
+};
+
+// The result of searching one buffer. total: exact number of selected lines, stored or not.
+// lines: stored selected and context lines in file order, each line once.
+struct GrepFileHits
+{
+    std::uint64_t total = 0;
+    std::vector<GrepLine> lines;
+    std::string text;
+};
+
+// Searches bytes line by line (lines end at '\n'; a final line needs no '\n'; an empty buffer has no lines).
+GrepFileHits searchGrepBuffer(std::string_view bytes, const GrepMatcher& matcher, const GrepSearchOptions& options);
+
+// One .gitignore line, parsed. segments: the pattern split at '/', a "**" segment meaning any number
+// of directories. anchored: the pattern held a '/' (other than a trailing one), so it matches from
+// the .gitignore's own directory; otherwise it matches a name at any depth.
+struct GrepIgnoreRule
+{
+    std::vector<std::string> segments;
+    bool negate = false;
+    bool dirOnly = false;
+    bool anchored = false;
+};
+
+// Parses one .gitignore line, or nothing for a blank line or comment.
+std::optional<GrepIgnoreRule> parseGrepIgnoreLine(std::string_view line);
+
+// Parses a whole .gitignore (UTF-8 BOM and CRLF accepted) into its rules, in file order.
+std::vector<GrepIgnoreRule> parseGrepIgnoreFile(std::string_view text);
+
+// What rules (one .gitignore's, in file order) decide for relPath ('/'-separated, relative to that
+// file's directory): true = ignored, false = re-included by a '!' rule, nothing = no rule matches.
+// The last matching rule wins. isDirectory: whether the path is a directory (dirOnly rules need it).
+std::optional<bool> grepIgnoreDecision(std::span<const GrepIgnoreRule> rules, std::string_view relPath, bool isDirectory);
+
+// Runs `forge grep` with injectable stdin (JsonIo, shared with json); used by tests and grepCommand.
+int runGrepWithIo(std::span<const std::string_view> args, Sink out, Sink err, const JsonIo& io);
+
+// Implements `forge grep`. args: arguments after "grep". Exit 0: a match; 1: none; 2: bad arguments.
+int grepCommand(std::span<const std::string_view> args, Sink out, Sink err);
+
+// --- forge plan: DAG validation, critical path, graph cuts, scheduling, and cost optimization ---
+
+// Runs `forge plan` with injectable stdin I/O (used by tests and planCommand).
+int runPlanWithIo(std::span<const std::string_view> args, Sink out, Sink err, const JsonIo& io);
+
+// Implements `forge plan`. args: arguments after "plan".
+int planCommand(std::span<const std::string_view> args, Sink out, Sink err);
+
+// --- forge deps & forge impact: polyglot dependency graph and blast-radius analyzer ---
+
+// Runs `forge deps` with injectable stdin I/O (used by tests and depsCommand).
+int runDepsWithIo(std::span<const std::string_view> args, Sink out, Sink err, const JsonIo& io);
+
+// Implements `forge deps`. args: arguments after "deps".
+int depsCommand(std::span<const std::string_view> args, Sink out, Sink err);
+
+// Runs `forge impact` with injectable stdin I/O (used by tests and impactCommand).
+int runImpactWithIo(std::span<const std::string_view> args, Sink out, Sink err, const JsonIo& io);
+
+// Implements `forge impact`. args: arguments after "impact".
+int impactCommand(std::span<const std::string_view> args, Sink out, Sink err);
+
+// Writes one compact JSON document as it is called ({"a":1,"b":[2]}: no spaces, no newlines).
+// Every method throws std::logic_error naming the misuse: a value in an object without a key, a key
+// outside an object or twice in a row, an end that does not match what is open or that leaves a key
+// without a value, a second top-level value, a non-finite number, or text() with the document
+// unfinished. The methods return the writer so calls chain.
+class JsonWriter
+{
+public:
+    JsonWriter& beginObject();
+    JsonWriter& endObject();
+    JsonWriter& beginArray();
+    JsonWriter& endArray();
+
+    // The next member's name; the next call must write its value. name: UTF-8, escaped as a string.
+    JsonWriter& key(std::string_view name);
+
+    // text as a string value: '"' and '\' escaped; U+0000-U+001F as \b \f \n \r \t or \u00xx
+    // (lower-case hex); '/', U+007F and every other byte as is, so valid UTF-8 stays UTF-8 and
+    // invalid bytes are neither checked nor changed. text: UTF-8.
+    JsonWriter& string(std::string_view text);
+    JsonWriter& boolean(bool value);
+    JsonWriter& null();
+
+    // value as an integer written with its own signedness, so a 64-bit unsigned value is not
+    // wrapped; any integer type but bool.
+    template <std::integral T>
+        requires(!std::same_as<T, bool>)
+    JsonWriter& integer(T value)
+    {
+        char digits[std::numeric_limits<T>::digits10 + 3];
+        auto [end, error] = std::to_chars(digits, digits + sizeof(digits), value);
+        if (error != std::errc())
+            throw std::logic_error("JsonWriter: integer conversion failed");
+        return numberText(std::string_view(digits, end));
+    }
+
+    // value in locale-independent fixed notation with decimals digits after the point.
+    // Negative decimals means six, as printf("%.*f"). value: finite.
+    JsonWriter& number(double value, int decimals);
+    // A finite number in shortest round-trip notation, including scientific notation.
+    JsonWriter& number(double value);
+
+    // The finished document. Throws std::logic_error unless exactly one value is complete.
+    const std::string& text() const;
+
+    // Pre-allocates output storage when writing large documents.
+    void reserve(std::size_t bytes) { text_.reserve(bytes); }
+
+private:
+    // Checks that a value may start here and writes the separator before it.
+    void beginValue();
+    // Marks the value just written as complete.
+    void endValue();
+    // Closes the innermost object or array. isObject: which one the caller ends.
+    void end(bool isObject);
+    // Opens an object or array. isObject: which.
+    void begin(bool isObject);
+    void appendString(std::string_view text);
+    // Writes digits, an already formatted number, as the next value.
+    JsonWriter& numberText(std::string_view digits);
+
+    struct Frame {
+        bool isObject;
+        bool hasItems;
+        bool keyPending;
+    };
+    std::string text_;
+    std::vector<Frame> open_;
+    bool done_ = false;
+};
+
+// Trims ASCII whitespace (space, tab, CR, LF) from both ends of text.
+std::string_view trim(std::string_view text);
+
+// Splits text into lines at LF; a final LF does not start another line ("a\nb\n" and "a\nb" both
+// give the lines "a", "b"; design "Changed-lines mode"). A CR stays in its line. The views borrow
+// text.
+std::vector<std::string_view> splitLines(std::string_view text);
+
+// path with every backslash turned into '/', the separator forge reports paths with.
+std::string slashes(std::string path);
+
+// Whether path ends in a supported C/C++ extension: .c .h .cc .cpp .hpp .cu.
+bool hasFormatExtension(std::string_view path);
+
+// The clang-format version forge formats with; a formatter upgrade changes this in the same commit
+// as any golden-file changes it causes (design, "Style").
+inline constexpr std::string_view clangFormatVersion = "23.1.1";
+
+// The owner's style; this flow-style string gives byte-identical output to the same
+// style written as a .clang-format file, on all 124 files of the four repos (design, "Style";
+// checked again with clang-format 23.1.1). clang-format 23.1.1 reads "ReflowComments: false" as
+// Never, which moves a block comment's first line without its continuation lines (8 misaligned block
+// comments on those files, against 2 in the inputs and under 17.0.3); IndentOnly moves them together
+// (2), and SpacesInLineCommentPrefix keeps "//x" as written, which IndentOnly alone rewrites. With that
+// prefix minimum at 0, 23.1.1 writes the namespace end comments it adds as "//namespace", so
+// FixNamespaceComments is off and clang-format adds no comment text of its own.
+// Shared with the tests, which run the real clang-format CLI with this same string to check
+// formatText's output against it, so it lives here rather than duplicated in format.cpp and tests.cpp.
+inline constexpr std::string_view formatStyle =
+    "{BasedOnStyle: LLVM, IndentWidth: 4, AccessModifierOffset: -4, ColumnLimit: 0, PointerAlignment: "
+    "Left, BreakBeforeBraces: Custom, BraceWrapping: {AfterFunction: true, AfterClass: true, "
+    "AfterControlStatement: MultiLine}, AllowShortIfStatementsOnASingleLine: AllIfsAndElse, "
+    "AllowShortLoopsOnASingleLine: true, AllowShortCaseLabelsOnASingleLine: true, "
+    "AlignConsecutiveShortCaseStatements: {Enabled: true}, AlignTrailingComments: {Kind: Leave}, "
+    "Cpp11BracedListStyle: false, ReflowComments: IndentOnly, SpacesInLineCommentPrefix: {Minimum: 0, Maximum: -1}, "
+    "FixNamespaceComments: false, SortIncludes: Never, MaxEmptyLinesToKeep: 2}";
+
+// A clang-format executable and the version it reports ("23.1.1"; empty if unreadable).
+struct ToolCandidate
+{
+    std::string path;
+    std::string version;
+};
+
+// The X.Y.Z after the first "version " in a tool's --version output, or empty if there is none.
+std::string parseToolVersion(std::string_view output);
+
+// The bin directory of the pinned LLVM in the per-user toolchain cache (inspect design, "LLVM
+// 23.1.1"): <cacheRoot>\toolchains\llvm-<clangFormatVersion>\bin on Windows,
+// <cacheRoot>/toolchains/llvm-<clangFormatVersion>/bin on POSIX, or empty when cacheRoot is empty.
+// cacheRoot: %LOCALAPPDATA% on Windows; $XDG_CACHE_HOME or else $HOME/.cache on POSIX; UTF-8.
+std::string toolchainDirectory(std::string_view cacheRoot);
+
+// Every executable named tool found, in the design's search order, each with the version it
+// reports. tool: the name without extension ("clang-format", "clang-cl", "clang++"). The order is
+// the per-user toolchain cache, PATH, then on Windows C:\Program Files\LLVM and Visual Studio's
+// LLVM.
+std::vector<ToolCandidate> findToolCandidates(std::string_view tool);
+
+// The path of the first candidate whose version equals clangFormatVersion, or a named error. tool:
+// the name findToolCandidates searched for, used in the error. candidates: in search order, as
+// findToolCandidates returns them.
+std::expected<std::string, std::string> selectTool(std::string_view tool, std::span<const ToolCandidate> candidates);
+
+// The whole contents of the file at path, or a named error. path: UTF-8.
+std::expected<std::string, std::string> readFile(std::string_view path);
+
+// Replaces the file at path with bytes atomically: writes a temporary file in the same directory,
+// then replaces the target with it (ReplaceFileW on Windows, which keeps the original's attributes;
+// fchmod to the original's mode then rename on POSIX, which keeps the temporary file's mode
+// otherwise). path: an existing file, UTF-8. bytes: the new contents. Returns nothing, or a named
+// error with the file untouched.
+std::expected<void, std::string> replaceFileContents(std::string_view path, std::string_view bytes);
+
+// How a file ended its lines when read.
+enum class LineEndings
+{
+    lf,
+    crlf,
+    mixed
+};
+
+// A source file's text ready for formatting, and what is needed to write it back.
+struct DecodedSource
+{
+    std::string text;        // UTF-8 with LF line endings and no byte-order mark
+    LineEndings lineEndings; // as read
+    bool byteOrderMark;      // whether the file started with EF BB BF
+};
+
+// Checks that bytes are valid UTF-8, removes a leading byte-order mark and converts line endings
+// to LF. bytes: the file's contents. Returns the decoded source or a named error.
+std::expected<DecodedSource, std::string> decodeSource(std::string_view bytes);
+
+// The bytes to write for text: its LF line endings restored to CRLF when the file used CRLF
+// (mixed files are written as LF), and the byte-order mark put back if the file had one.
+// text: formatted UTF-8 with LF line endings. lineEndings, byteOrderMark: from decodeSource.
+std::string encodeSource(std::string_view text, LineEndings lineEndings, bool byteOrderMark);
+
+// A run of lines, 1-based and inclusive: first <= last.
+struct LineRange
+{
+    int first;
+    int last;
+};
+
+// The lines of current that a longest common subsequence of base's and current's lines leaves
+// unmatched (design "Changed-lines mode"), as maximal ascending runs of consecutive 1-based line
+// numbers; a line only in base (a deletion) gives no range. Lines are split at LF, and a final LF
+// does not start another line ("a\nb\n" and "a\nb" both have the lines "a", "b"). Uses Myers'
+// linear-space refinement (E. Myers, "An O(ND) Difference Algorithm and Its Variations", 1986,
+// section 4b: find the middle snake, recurse on both halves); design "Linear-space diff" says why.
+// base: the HEAD version, or empty for a whole file. current: the text now.
+std::vector<LineRange> changedLines(std::string_view base, std::string_view current);
+
+// Which lexical form a comment took: `//` to end of line, or `/* */`.
+enum class CommentKind
+{
+    line,
+    block
+};
+
+// A comment's bytes in the source: [begin, end). A block comment includes its /* and */;
+// a line comment starts at // and ends before the newline that finishes it.
+struct Comment
+{
+    std::size_t begin;
+    std::size_t end;
+    CommentKind kind;
+};
+
+// Finds every comment in C or C++ source, in order. source: UTF-8 text with LF line endings.
+// Returns a named error for input that cannot be lexed.
+std::expected<std::vector<Comment>, std::string> findComments(std::string_view source);
+
+// Why a comment paragraph is left as written. none: the reflow may fill it.
+enum class Protection
+{
+    none,
+    directive,
+    mixedPrefix,
+    indented,
+    table,
+    banner,
+    code,
+    numbered,
+    doxygen,
+    intro,
+    bullet,
+    label,
+    url
+};
+
+// One physical line of a comment unit.
+struct UnitLine
+{
+    std::size_t begin;     // offset of the line's first byte in the source
+    std::size_t end;       // offset of the '\n' that ends it, or the source size
+    std::string_view text; // comment text after the prefix, without trailing spaces or */; empty if none
+    int textColumn;        // column where text starts
+};
+
+// Consecutive text lines of a unit, between lines with no text.
+struct Paragraph
+{
+    std::vector<UnitLine> lines;
+    Protection protection = Protection::none;
+    std::vector<bool> breakAfter; // breakAfter[i]: a hard break follows lines[i]; same size as lines
+};
+
+// A comment-only // run or /* */ block, the unit the reflow works on.
+struct CommentUnit
+{
+    CommentKind kind;
+    std::string_view opener;   // "/*" or "/**" for a block; empty for a line run
+    std::string_view prefix;   // "//", "///" or "//!" for a line run; "*" or "" for a block's continuation lines
+    std::vector<Paragraph> paragraphs;
+};
+
+// Groups source's comments into reflow units and classifies their paragraphs.
+// source: UTF-8 C or C++ text with LF line endings. Returns the units in order, or findComments' error.
+std::expected<std::vector<CommentUnit>, std::string> findCommentUnits(std::string_view source);
+
+// Reflows every comment paragraph whose protection is none and at least one of whose lines (a
+// 1-based line number in source) lies in one of ranges, to lines of at most 100 columns (design
+// rule 6, "Changed-lines mode"). source: UTF-8 C or C++ text with LF line endings. ranges:
+// ascending and non-overlapping; whole-file callers pass a range covering every line. Returns the
+// new text, which differs from source only inside those paragraphs, or findCommentUnits' error.
+std::expected<std::string, std::string> reflowComments(std::string_view source, std::span<const LineRange> ranges);
+
+// Formats text: on each pass, the lines that differ from base get clang-format with one
+// "--lines=<first>:<last>" per range (no line differing means clang-format is not run: without
+// "--lines" it would format the whole file), then the comment reflow runs on the lines that then
+// differ from base in its output (ranges are recomputed because clang-format and the reflow both
+// move line numbers), repeated until a pass leaves its input unchanged, at most 3 passes (design
+// "Per file", "Changed-lines mode"). clangFormat: path of the pinned clang-format. style: the
+// --style= value, as in FormatTarget. fileName: the name clang-format uses to pick the language, and
+// the name a clang-format failure is prefixed with. text: LF text from decodeSource. base: the HEAD
+// version, LF text from decodeSource, or empty for a whole file. Returns the formatted text, or a
+// named error.
+std::expected<std::string, std::string> formatText(std::string_view clangFormat, std::string_view style,
+                                                    std::string_view fileName, std::string_view text,
+                                                    std::string_view base);
+
+// One file for `forge format`: its path, the HEAD version to diff against (design "Changed-lines
+// mode"), and clang-format's --style= value: "file:<top level>/.clang-format" when the file's
+// repository has one, else forge's formatStyle (inspect design, "A repository's .clang-format").
+struct FormatTarget
+{
+    std::string path;                             // UTF-8
+    std::string base;                             // the HEAD version's raw bytes, undecoded; empty for a whole file
+    std::string style = std::string(formatStyle); // clang-format's --style= value
+};
+
+// The --style= value for files in the repository whose top level is root: "file:<root>/.clang-format"
+// when that file exists, else forge's formatStyle. root: the top level as git gives it, UTF-8.
+std::string styleForRoot(std::string_view root);
+
+// The --style= value for a file in directory: styleForRoot of directory's repository, or forge's
+// formatStyle when directory is in no repository. directory: UTF-8. Returns the style, or a named
+// error if git cannot start.
+std::expected<std::string, std::string> styleForDirectory(std::string_view directory);
+
+// Every C/C++ file (design "Command line"'s six extensions) git tracks in the repository
+// containing directory, as whole-file targets with absolute UTF-8 paths in git's order and the
+// repository's style. directory: a directory inside the repository, UTF-8. Returns the targets, or a
+// named error.
+std::expected<std::vector<FormatTarget>, std::string> listTrackedFiles(std::string_view directory);
+
+// Formats the file at target.path in place: decode the file and target.base with decodeSource (a
+// base that does not decode is a named error saying it is the HEAD version), formatText, encode,
+// and write only if the bytes changed (design "Per file", "Changed-lines mode"). clangFormat: path
+// of the pinned clang-format. target: the file and its HEAD version.
+// Returns whether the file changed, or a named error; on error the file is left untouched.
+std::expected<bool, std::string> formatFile(std::string_view clangFormat, const FormatTarget& target);
+
+// Formats every target in targets with formatFile, on workers threads, and writes the results in
+// the order of targets: each changed file's path on out, one per line; each error on err as
+// "forge format: <error>"; then "forge format: <C> changed, <U> unchanged, <E> errors" on err.
+// clangFormat: path of the pinned clang-format. targets: the files. workers: how many are
+// formatted at once, at least 1. Returns 0 if every file formatted, 1 if any failed.
+int formatFiles(std::string_view clangFormat, std::span<const FormatTarget> targets, int workers, Sink out, Sink err);
+
+// The files that differ from HEAD (staged or unstaged), plus every untracked C/C++ file, each with
+// the HEAD version to diff against (design "Changed-lines mode", "Files and HEAD versions"): a
+// deleted file is skipped; a renamed file targets its new path with the old path's HEAD version;
+// an added or untracked file has no HEAD version; an unmerged file is a named error saying to
+// resolve the conflict first; every target has the repository's style. directory: a directory
+// inside the repository, UTF-8. Returns the targets in git's order (changed files first, then
+// untracked files), or a named error.
+std::expected<std::vector<FormatTarget>, std::string> listChangedFiles(std::string_view directory);
+
+// The word lists compiled into forge, one word per line: english.txt, SCOWL's English Speller
+// Database at size 85 with US, GB, CA and AU spellings (its header holds the licence), and
+// words.txt, forge's own words. build.sh generates their definitions.
+extern const char englishWordsText[];
+extern const std::size_t englishWordsSize;
+extern const char addedWordsText[];
+extern const std::size_t addedWordsSize;
+
+// Hashes std::string and std::string_view alike, so a set of strings can be searched with a view.
+struct TextHash
+{
+    using is_transparent = void;
+    std::size_t operator()(std::string_view text) const { return std::hash<std::string_view>{}(text); }
+};
+
+// A set of lower-case words.
+using WordSet = std::unordered_set<std::string, TextHash, std::equal_to<>>;
+
+// The words `forge spell` knows.
+struct Dictionary
+{
+    WordSet listed; // SCOWL's words; each has exactly the forms the list gives it
+    WordSet added;  // forge's words and the code's identifiers; the English rules inflect those not also listed
+};
+
+// Adds a one-word-per-line list to set, lower-cased and trimmed, skipping empty lines, lines starting
+// with '#', and a SCOWL header (everything up to a line "---"). text: the list. set: the words.
+void addWordList(std::string_view text, WordSet& set);
+
+// Adds every identifier in source's code (the text outside comments) to set, lower-cased: whole, for
+// comments that write it in another case (colmax for colMax), and as its runs of 3 or more letters
+// between digits, underscores and camelCase boundaries. source: UTF-8 C or C++ with LF line endings.
+// set: the words. Returns nothing, or findComments' error.
+std::expected<void, std::string> addIdentifiers(std::string_view source, WordSet& set);
+
+// Whether word is spelled right: listed or added; a possessive ('s, s') or 'd of a known word; a
+// regular inflection (-s -es -ies, -ed, -er, -est, -ing, -ers, -ings, -ly) of an added word that is
+// not listed, spelled by the English rules for e, y, ie, o and a doubled consonant. dictionary: the
+// words. word: lower case.
+bool isKnownWord(const Dictionary& dictionary, std::string_view word);
+
+// A comment word the dictionary does not know.
+struct Misspelling
+{
+    int line;         // 1-based
+    int column;       // 1-based, in code points
+    std::string word; // as written
+};
+
+// What checking comments looked at.
+struct SpellCounts
+{
+    int checked = 0; // words of 3 or more letters looked up
+    int skipped = 0; // chunks left unchecked because they hold code: digits, _ . / \ ` @ and the like
+};
+
+// Checks the words in source's comments against dictionary and returns the unknown ones in order.
+// Chunks between spaces lose surrounding punctuation; a chunk holding anything but letters,
+// apostrophes and hyphens is code and skipped; a camelCase word not known whole is checked by part.
+// dictionary: the words. source: UTF-8 C or C++ with LF line endings. counts: incremented.
+// Returns the unknown words, or findComments' error.
+std::expected<std::vector<Misspelling>, std::string> spellCheckSource(const Dictionary& dictionary, std::string_view source,
+                                                                      SpellCounts& counts);
+
+// Checks the comments of every target: SCOWL's list and forge's words, plus the identifiers of all
+// targets, then each file's unknown words on the lines that differ from its base (all lines when the
+// base is empty), written to out as "<path>:<line>:<column>: <word>"; errors and a summary go to err.
+// targets: the files. Returns 0 if every word is known and every file was read, 1 otherwise.
+int spellFiles(std::span<const FormatTarget> targets, Sink out, Sink err);
+
+enum class ClaimStatus
+{
+    recognized,
+    ambiguous,
+    unsupported
+};
+
+// An opaque proposition; negation is explicit, not inferred from the meaning of its words.
+struct ClaimProposition
+{
+    std::string text;
+    bool negated = false;
+};
+
+struct ClaimImplication
+{
+    ClaimProposition antecedent;
+    ClaimProposition consequent;
+};
+
+struct ClaimFinding
+{
+    int line = 1;
+    int column = 1;
+    std::string sentence;
+    ClaimStatus status = ClaimStatus::unsupported;
+    std::string reason;
+    std::string pattern;
+    std::vector<ClaimImplication> implications;
+};
+
+// Input is decoded UTF-8 with LF endings. Locations are 1-based code-point columns.
+// Recognizes bounded conditional syntax, not grammatical correctness or code behavior.
+std::vector<ClaimFinding> inspectClaims(std::string_view text);
+std::expected<std::vector<ClaimFinding>, std::string> inspectCommentClaims(std::string_view source);
+int claimsCommand(std::span<const std::string_view> args, Sink out, Sink err);
+
+enum class GrammarNumber
+{
+    singular,
+    plural
+};
+
+struct GrammarNoun
+{
+    std::string text;
+    GrammarNumber number;
+};
+
+struct GrammarParse
+{
+    GrammarNoun subject;
+    std::optional<GrammarNoun> ofObject;
+    std::string finiteVerb;
+    GrammarNumber verbNumber;
+    std::string predicate;
+    bool negated = false;
+};
+
+struct GrammarDiagnostic
+{
+    std::string rule;
+    std::string message;
+};
+
+// Shares the recognized/ambiguous/unsupported vocabulary with conditional analysis.
+// Recognition means only that the sentence fits the bounded grammar, not that it is correct.
+struct GrammarAnalysis
+{
+    ClaimStatus status = ClaimStatus::unsupported;
+    std::string reason;
+    std::optional<GrammarParse> parse;
+    std::vector<GrammarDiagnostic> diagnostics;
+};
+
+// One declarative sentence: determiner + known noun [+ of noun phrase] + be [+ not] + adjective.
+// Fixed local vocabulary, no model or network. Unknown constructions produce no diagnostics.
+GrammarAnalysis inspectGrammarSentence(std::string_view sentence);
+
+// --- forge inspect: reading PE (and, later, ELF) binaries (inspect design, "5. forge inspect"). ---
+
+// A read-only mapping of a whole file's bytes, unmapped in the destructor (why: a vendor library can
+// be 500 MB, and inspect touches only its headers and tables). Move-only, so the mapping is released
+// exactly once.
+class MappedFile
+{
+public:
+    MappedFile() = default;
+    MappedFile(MappedFile&& other) noexcept;
+    MappedFile& operator=(MappedFile&& other) noexcept;
+    MappedFile(const MappedFile&) = delete;
+    MappedFile& operator=(const MappedFile&) = delete;
+    ~MappedFile();
+
+    // The mapped file's bytes: empty for an empty file, otherwise valid until this object is destroyed.
+    std::string_view bytes() const
+    {
+        return data_ == nullptr ? std::string_view() : std::string_view(static_cast<const char*>(data_), size_);
+    }
+
+private:
+    void* data_ = nullptr;
+    std::size_t size_ = 0;
+
+    // Releases data_ (UnmapViewOfFile on Windows, munmap on POSIX) if it holds a mapping; shared by
+    // the destructor and move assignment so neither repeats the platform call.
+    void unmap() noexcept;
+
+    friend std::expected<MappedFile, std::string> mapFile(std::string_view path);
+};
+
+// Maps the whole file at path read-only: CreateFileW/CreateFileMappingW/MapViewOfFile on Windows,
+// open/mmap on POSIX; an empty file maps to an empty view without calling the mapping functions
+// (Windows refuses a zero-length mapping). path: UTF-8. Returns the mapping, or a named error worded
+// as readFile's.
+std::expected<MappedFile, std::string> mapFile(std::string_view path);
+
+// File or stdin bytes loaded by a CLI command (json, plan).
+struct LoadedCliInput {
+    std::string sourceName;
+    std::optional<MappedFile> mapped;
+    std::string owned;
+    bool fromStdin = false;
+    std::string_view bytes() const { return mapped ? mapped->bytes() : std::string_view(owned); }
+};
+
+// Loads a file (mapped) or stdin (rejecting an interactive terminal when no file was given).
+// toolPrefix: e.g. "forge json" or "forge plan". Returns LoadedCliInput or (exitCode, message).
+std::expected<LoadedCliInput, std::pair<int, std::string>> loadCliInput(std::string_view toolPrefix,
+                                                                        std::optional<std::string_view> fileArg,
+                                                                        const JsonIo& io);
+
+// Validates bytes as UTF-8 (RFC 3629): rejects a continuation byte where a lead byte is expected,
+// a lead byte C0, C1 or F5-FF, a sequence cut short by a non-continuation byte or the end, an
+// overlong 3- or 4-byte encoding, a surrogate, and a code point above U+10FFFF.
+// bytes: text with any byte-order mark already removed. Returns nothing on success, or the error
+// naming the offending sequence's own lead byte (or, for a stray continuation byte, that byte
+// itself) at its 1-based line and in-line byte position.
+std::expected<void, std::string> validateUtf8(std::string_view bytes);
+
+// One library a binary needs (inspect design, "Output").
+struct NeededLibrary
+{
+    std::string name;
+    bool delayLoad = false;              // listed in the PE delay-load import directory
+    bool apiSet = false;                 // name starts "api-ms-" or "ext-ms-", ASCII case ignored
+    std::optional<std::string> resolved; // report path of the inspected file it loads, if any
+    bool operator==(const NeededLibrary&) const = default;
+};
+
+// One symbol a binary defines for others.
+struct ExportedSymbol
+{
+    std::string name;                     // "#<ordinal>" for a PE export that has no name
+    std::optional<std::string> kind;      // "function" or "data"; none for a PE forwarder
+    std::optional<std::string> forwarder; // a PE forwarder's target as written, "kernel32.HeapAlloc"
+    std::optional<std::string> version;   // ELF symbol version; none for PE
+    bool operator==(const ExportedSymbol&) const = default;
+};
+
+// One symbol a binary takes from others.
+struct ImportedSymbol
+{
+    std::optional<std::string> library; // the PE DLL it comes from
+    std::string name;                   // "#<ordinal>" for a PE import by ordinal
+    std::optional<std::string> version; // ELF only
+    bool operator==(const ImportedSymbol&) const = default;
+};
+
+// One ELF version requirement (.gnu.version_r); unused for PE.
+struct RequiredVersion
+{
+    std::string library;
+    std::string version;
+    bool operator==(const RequiredVersion&) const = default;
+};
+
+// What forge inspect reports for one file; the JSON fields in the same order.
+struct BinaryReport
+{
+    std::string path;                // the report path: see "Command" below
+    std::string format;              // "pe"
+    std::string machine;             // "x86-64" or "aarch64"
+    std::string kind;                // "executable" or "library"
+    std::optional<std::string> name; // the PE export directory's DLL name
+    std::vector<NeededLibrary> needed;
+    std::vector<std::string> runpath; // ELF only
+    std::vector<std::string> rpath;   // ELF only
+    std::vector<ExportedSymbol> exports;
+    std::vector<ImportedSymbol> imports;
+    std::vector<RequiredVersion> requiredVersions;
+    bool operator==(const BinaryReport&) const = default;
+};
+
+// Reads bytes as a PE32+ file for x86-64 or AArch64 (inspect design, "5. forge inspect", "Reading a
+// PE file"): the DOS and COFF headers, the optional header's data directories, the section table,
+// exports, imports and delay-load imports. path: the report path stored in the result and named in
+// every error; not read from bytes. bytes: the whole file (from mapFile, or a fixture in tests).
+// Returns the report, or a named error naming path.
+std::expected<BinaryReport, std::string> readPe(std::string_view path, std::string_view bytes);
+
+// Reads bytes as a little-endian ELF64 file for x86-64 or AArch64 (inspect design, "5. forge
+// inspect", ELF instructions): e_ident, the header, the section headers, and, when a SHT_DYNAMIC
+// section is present, the dynamic section's needed libraries, soname, runpath/rpath and DT_FLAGS_1,
+// and .dynsym's exports and imports with their .gnu.version/.gnu.version_d/.gnu.version_r versions.
+// A file with no SHT_DYNAMIC section is statically linked: its report has no needed libraries,
+// imports, exports, required versions or name. path: the report path stored in the result and named
+// in every error; not read from bytes. bytes: the whole file (from mapFile, or a fixture in tests).
+// Returns the report, or a named error naming path.
+std::expected<BinaryReport, std::string> readElf(std::string_view path, std::string_view bytes);
+
+// Fills in every report's needed[].resolved (inspect design, "Resolution"): for PE, the first
+// report, in report order, that is a PE file in the needed entry's importer's own directory (its
+// path up to the last "/", or empty) whose file name matches the needed name ignoring ASCII case; an
+// API set is left unresolved, since Windows maps those names itself. For ELF, the importer's
+// runpath if not empty else its rpath, each directory's $ORIGIN/${ORIGIN} expanded to the importer's
+// own directory and normalised lexically, matched against every ELF report's path exactly; a needed
+// name holding "/" is never searched. No file system access, and never PATH, LD_LIBRARY_PATH or a
+// system directory. reports: every file read, updated in place.
+void resolveNeeded(std::span<BinaryReport> reports);
+
+// The JSON document for reports: {"files":[...]}, compact, one object per file with the
+// BinaryReport fields in order and a trailing newline. reports: in the order to print them.
+std::string inspectJson(std::span<const BinaryReport> reports);
+
+// Implements `forge inspect <path>...` ("Command"): each path is read as a PE file (a file starting
+// with the ELF magic is a named error; anything else is skipped when found by walking a directory,
+// or a named error when named directly), or walked recursively if it names a directory, its regular
+// files (including links to files, not links to directories) inspected in sorted report-path order;
+// then every report is resolved and printed as one JSON document. paths: the arguments after
+// "inspect", already checked for --help and non-emptiness by the caller. out: the JSON. err: each
+// error as it is met, then "<R> read, <S> skipped, <E> errors". Returns 0 with no errors, else 2.
+int inspectPaths(std::span<const std::string> paths, Sink out, Sink err);
+
+// One translation unit from compile_commands.json.
+struct CompileCommand {
+    std::string directory;
+    std::string file;
+    std::vector<std::string> arguments;
+};
+
+// Whether the database's compiler takes cl-style flags: the file name of the command's first
+// argument is cl, cl.exe, clang-cl or clang-cl.exe (case-insensitive).
+bool isClStyle(const CompileCommand& command);
+
+// directory and name joined with exactly one separator, or name alone when directory is empty.
+std::string joinPath(std::string_view directory, std::string_view name);
+
+// Whether path starts with a separator or has a drive letter.
+bool isAbsolutePath(std::string_view path);
+
+// The hash behind forge similar's and forge keys' cache keys: FNV-1a over 64 bits. A cache key is
+// not a security boundary and nobody forges inputs against it: a collision (two different input
+// states with one key, chance about 2^-64 for each pair of states one unit passes through) only
+// reuses a stale result for one unit until its next edit, so a cryptographic hash would cost code for
+// no gain.
+struct Hasher {
+    std::uint64_t value = 14695981039346656037ull;
+
+    void add(std::string_view bytes)
+    {
+        for (unsigned char c : bytes) {
+            value ^= c;
+            value *= 1099511628211ull;
+        }
+        // The length keeps ("ab", "c") apart from ("a", "bc").
+        add(static_cast<std::uint64_t>(bytes.size()));
+    }
+
+    void add(std::uint64_t number)
+    {
+        for (int shift = 0; shift < 64; shift += 8) {
+            value ^= (number >> shift) & 0xff;
+            value *= 1099511628211ull;
+        }
+    }
+
+    std::string hex() const
+    {
+        char buffer[17];
+        std::snprintf(buffer, sizeof buffer, "%016llx", static_cast<unsigned long long>(value));
+        return buffer;
+    }
+};
+
+// text with its ASCII capitals in lower case.
+std::string lowered(std::string_view text);
+
+// A path from UTF-8 text, correct on Windows where char paths are in the ANSI code page.
+std::filesystem::path pathFromUtf8(std::string_view text);
+
+// Adds a file to a cache key: its path, whether it could be read, and its contents. A file that
+// appears or disappears therefore changes the key. hasher: the key being built. path: UTF-8.
+// Returns the read error for a file that cannot be read, after hashing that fact.
+std::expected<void, std::string> hashFile(Hasher& hasher, std::string_view path);
+
+// Adds to a cache key the sorted entry names of every include directory the command names (keys
+// design, "The cache"), so that a new header that would shadow the one a unit read changes the key.
+// The directories are the arguments of -I, -isystem, -iquote, -idirafter, /I, /imsvc, /external:I and
+// -external:I, joined or as the next argument. hasher: the key being built. command: the database
+// entry. relativeTo: what a relative directory is relative to: the command's directory for forge
+// keys, whose libclang is told it; empty (forge's working directory) for forge similar, whose clang
+// runs there. A directory that cannot be listed is hashed as such.
+void hashIncludeDirectories(Hasher& hasher, const CompileCommand& command, std::string_view relativeTo);
+
+// Adds to a cache key the entry names of the directory of each of files (the files a unit read) that
+// equal, case aside, a component of one of their paths. A quoted include is looked up beside the
+// including file before any include directory, so a header that appears there and shadows the one read
+// changes the key though the command names no new directory. hasher: the key being built. files: UTF-8 paths.
+void hashDirectoriesOf(Hasher& hasher, const std::vector<std::string>& files);
+
+// Entries of a compile database (similar design, "Input"). Supports both the "arguments" array
+// form and quote-aware splitting of the "command" string form. Missing required fields or empty
+// commands return a named error. json: the whole file.
+std::expected<std::vector<CompileCommand>, std::string> parseCompileCommands(std::string_view json);
+
+// Splits a shell-style compile command string into arguments, handling single/double quotes and
+// backslash escapes.
+std::vector<std::string> splitShellCommand(std::string_view cmd);
+
+// Where the working directory is in its git repository. root: the top level, '/' separators. prefix:
+// the working directory's path below it, "" at the top and otherwise ending in '/'.
+struct RepositoryPosition {
+    std::string root;
+    std::string prefix;
+};
+
+// The position of the working directory, or a named error (git missing, not in a repository).
+std::expected<RepositoryPosition, std::string> repositoryPosition();
+
+// path relative to root with '/' separators, or nothing when path is not under root. Windows
+// compares case-insensitively.
+std::optional<std::string> underRoot(const std::string& path, std::string_view root);
+
+// A compile database entry with its paths settled. absolute: the path the compiler is given, which
+// the IR's DIFile records. file: relative to the repository root, '/' separators.
+struct DatabaseUnit {
+    CompileCommand command;
+    std::string absolute;
+    std::string file;
+};
+
+// The entries of root's compile_commands.json, or a named error for a file that cannot be read or
+// parsed.
+std::expected<std::vector<DatabaseUnit>, std::string> readDatabaseUnits(std::string_view root);
+
+// The unit whose root-relative path is file (compared as paths are on this platform), or nullptr.
+const DatabaseUnit* findUnit(std::span<const DatabaseUnit> units, const std::string& file);
+
+// The unit for path as a user typed it: relative to the working directory, whose position in the
+// repository is root and prefix (see RepositoryPosition), or absolute. A named error for a path
+// outside the repository and for one the database lacks.
+std::expected<const DatabaseUnit*, std::string> unitForPath(std::span<const DatabaseUnit> units, std::string_view root, std::string_view prefix, const std::string& path);
+
+// The arguments, after the compiler itself, that compile one unit to LLVM IR text for forge similar.
+// command: the database entry; its first argument is the compiler. inlined: false adds the
+// -fno-inline pass of the design's "Input". irPath: where the IR goes. depPath: where clang writes
+// the make-style dependency file. Removes the compile-only flag (/c, -c) and output flags (/Fo<x>,
+// /Fe<x>, -o <x>, -o<x>); keeps every other flag in order; then appends, cl-style:
+//   /O2 /clang:-S /clang:-emit-llvm /clang:-gline-tables-only /clang:-MD /clang:-MF<depPath>
+//   [/clang:-fno-inline when !inlined] /Fo<irPath>
+// gcc-style: -O2 -S -emit-llvm -gline-tables-only -MD -MF <depPath> [-fno-inline] -o <irPath>
+// cl-style is decided from the database compiler's file name (cl, cl.exe, clang-cl, clang-cl.exe;
+// case-insensitive).
+std::vector<std::string> irArguments(const CompileCommand& command, bool inlined, std::string_view irPath, std::string_view depPath);
+
+// The pinned clang driver that compiles command: clang-cl when the database's compiler is cl-style,
+// else clang for a .c file and clang++ for the rest, found by the same search as clang-format and
+// required to report clangFormatVersion. Returns its path, or a named error.
+std::expected<std::string, std::string> findPinnedClang(const CompileCommand& command);
+
+// A compiled unit's IR. fromCache: true when no compiler ran.
+struct UnitIr {
+    std::string ir;
+    bool fromCache;
+};
+
+// Compiles command to IR with the pinned clang, or reuses build/similar/ under cacheRoot. The cache
+// key is a hash of the IR arguments (output paths excluded), of the contents of every file the
+// previous compile's dependency file lists and of the file names in each include directory and in the
+// directory of each listed file; any change to any of them is a miss. A unit that does not compile is a named error carrying clang's first error line. clang: the driver to run,
+// from findPinnedClang. command: the database entry; a relative file argument is resolved against
+// its directory, and other relative paths in its flags against forge's working directory. inlined:
+// as for irArguments. cacheRoot: the repository root, UTF-8.
+std::expected<UnitIr, std::string> compileUnitIr(std::string_view clang, const CompileCommand& command, bool inlined, std::string_view cacheRoot);
+
+// One canonical token: the computation of one instruction (or one inlined foreign call), and the
+// source line it came from in the unit (0 when it carries no location).
+struct IrToken {
+    std::string text;
+    int line;
+};
+
+// One function of the unit, in canonical form. name: its linkage name.
+struct IrFunction {
+    std::string name;
+    std::vector<IrToken> tokens;
+};
+
+// The unit's own functions in canonical form (similar design, "Canonical form", rules 1-5). ir:
+// LLVM IR text from compileUnitIr. unitPath: the unit's source path as the IR's DIFile records it
+// resolved against its directory; compared with / separators, and on Windows case-insensitively.
+// Malformed IR, or a unitPath that no DIFile in it names, is a named error.
+std::expected<std::vector<IrFunction>, std::string> readIrFunctions(std::string_view ir, std::string_view unitPath);
+
+// The shortest repeat, in tokens, that is a finding (similar design, "Matching"). The probe chose 4
+// and did not tune it ("Limits of this evidence"): the labelled fixtures pass with it, which shows
+// that it works for them and not that it is the best value.
+inline constexpr std::size_t similarMinTokens = 4;
+
+// A string of tokens that occurs at least twice, cannot be extended left or right and keep all of
+// its occurrences, and is at least the asked length. length: its tokens. positions: where each
+// occurrence starts in the sequence, ascending.
+struct TokenRepeat {
+    std::size_t length;
+    std::vector<std::size_t> positions;
+};
+
+// Every left-maximal repeat of at least minLength tokens, found with a suffix array and its LCP
+// array (similar design, "Matching"): the LCP intervals of value >= minLength whose occurrences are
+// not all preceded by the same token. A repeat is right-maximal by being an interval. The start of
+// the sequence counts as a token no element equals. Ordered by length, then by first position.
+// sequence: integer tokens; a value that occurs once can never be in a repeat, so a separator
+// unique to each gap keeps repeats from crossing it. minLength: at least 1.
+std::vector<TokenRepeat> leftMaximalRepeats(std::span<const int> sequence, std::size_t minLength);
+
+// Where one occurrence of a group is. first, last: the smallest and largest source line of its
+// tokens. lines: every distinct line its tokens carry, ascending.
+struct SimilarOccurrence {
+    std::string file;
+    int first;
+    int last;
+    std::vector<int> lines;
+};
+
+// Code that occurs at least twice in different places (similar design, "Matching"). bits: the
+// information in the repeated tokens. tokens: how many. occurrences: ascending by file, then first.
+struct SimilarGroup {
+    double bits;
+    int tokens;
+    std::vector<SimilarOccurrence> occurrences;
+};
+
+// One unit's own functions in one compile pass. file: the unit's path relative to the repository
+// root, '/' separators.
+struct SimilarUnit {
+    std::string file;
+    std::vector<IrFunction> functions;
+};
+
+// The groups of the repository: each pass's corpus is matched on its own (a token weighs -log2 of
+// its share of that corpus), and groups with equal occurrence sets are one, keeping the higher
+// bits. Ordered by bits descending. inlined, separate: the units of the pass compiled as built and
+// of the pass compiled with -fno-inline.
+std::vector<SimilarGroup> findSimilarGroups(std::span<const SimilarUnit> inlined, std::span<const SimilarUnit> separate);
+
+// groups without any group all of whose occurrences lie inside occurrences of a group with more
+// bits (same file, line range within), ordered by bits descending.
+std::vector<SimilarGroup> dropNestedGroups(std::vector<SimilarGroup> groups);
+
+// A group that covers a query range: here, its occurrences that cover the range (so a reader of a
+// whole new file sees where in it the match is), and others, its occurrences that do not. Both
+// keep the order of the group's occurrences.
+struct SimilarMatch {
+    double bits;
+    int tokens;
+    std::vector<SimilarOccurrence> here;
+    std::vector<SimilarOccurrence> others;
+};
+
+// The groups with an occurrence in file that has one of its lines in [first, last] (the line set,
+// not first..last), ordered by bits descending; each lists the occurrences that cover and those
+// that do not. A group with none that do not cover is left out.
+std::vector<SimilarMatch> coveringGroups(std::span<const SimilarGroup> groups, std::string_view file, int first, int last);
+
+// A compiled unit's parsed canonical functions. fromCache: true when no compiler ran.
+struct UnitTokens {
+    std::vector<IrFunction> functions;
+    bool fromCache;
+};
+
+// Compiles command to IR and parses its canonical tokens, or reuses the compact binary token cache
+// build/similar/<slot>.tok under cacheRoot (removing the intermediate .ll after caching).
+std::expected<UnitTokens, std::string> compileUnitTokens(std::string_view clang, const CompileCommand& command, bool inlined,
+                                                         std::string_view cacheRoot, std::string_view unitPath);
+
+// Deterministic BPE idiom model over integer IR token IDs (adapted from noema's pair-merge loop).
+// Merges only pairs occurring at least minFreq times across the corpus so ubiquitous boilerplate
+// collapses to low-weight idiom tokens while rare 2-3 copy clones stay intact.
+struct IrBpeModel {
+    int baseVocab = 0;
+    std::vector<std::pair<int, int>> merges;
+    std::vector<double> weight; // -log2(freq / total) per token ID (base + merged)
+};
+
+// Trains a deterministic IR-BPE merge table over sequence (negative values are function barriers).
+IrBpeModel trainIrBpe(std::span<const int> sequence, int baseVocab, std::size_t minFreq = 8, std::size_t maxMerges = 1024);
+
+// Applies model's merge rules greedily to tokens and returns compressed (tokenId, hasLine) pairs.
+std::vector<std::pair<int, bool>> applyIrBpe(const IrBpeModel& model, std::span<const int> tokens, std::span<const int> lines);
+
+// One function/method/type extracted for proactive intent search (--find).
+struct IndexedFunction {
+    std::string file;
+    int first = 0;
+    int last = 0;
+    std::string lang;
+    std::string name;
+    std::string signature;
+    std::string comment;
+    std::vector<std::string> calls;
+};
+
+// One ranked result from proactive intent search (--find).
+struct SimilarFindHit {
+    double score = 0.0;
+    IndexedFunction fn;
+};
+
+// Extracts function/method definitions with adjacent doc comments and called identifiers from one
+// source file (C/C++ sources & headers, JS/TS, Python).
+std::vector<IndexedFunction> extractFileFunctions(std::string_view relPath, std::string_view text);
+
+// Ranks functions by BM25 relevance to natural-language / symbol intent query.
+std::vector<SimilarFindHit> searchFunctionsByIntent(std::span<const IndexedFunction> functions, std::string_view query,
+                                                    std::size_t limit = 10);
+
+// One function-level weighted IR-shingle similarity match (--like).
+struct SimilarFunctionHit {
+    double similarity = 0.0;
+    int sharedShingles = 0;
+    std::string hereFunction;
+    int hereFirst = 0;
+    int hereLast = 0;
+    std::string file;
+    std::string function;
+    int first = 0;
+    int last = 0;
+};
+
+// Ranks functions in units by IDF-weighted IR k-shingle set-overlap similarity against the
+// function(s) in file overlapping [first, last].
+std::vector<SimilarFunctionHit> findLikeFunctions(std::span<const SimilarUnit> units, std::string_view file, int first, int last,
+                                                  std::size_t limit = 10);
+
+struct SimilarQuery {
+    std::string file;
+    int first;
+    int last;
+};
+
+std::expected<SimilarQuery, std::string> parseQuery(std::string_view argument);
+int similarExplainCommand(std::span<const std::string_view> ranges, Sink out, Sink err);
+
+// Implements `forge similar` (similar design, "Commands"). args: the arguments after "similar".
+int similarCommand(std::span<const std::string_view> args, Sink out, Sink err);
+
+// --- forge keys: schema references, key paths, libclang and parsing a unit (keys design, "The
+// contract" and "Command") ---
+
+// A `forge.keys:<file>#<pointer>` annotation: file is relative to the declaration's directory.
+struct KeysReference {
+    std::string file;
+    std::string pointer;
+};
+
+// One annotation forge reads (keys design, "The contract" and "Objects and handles"): `forge.keys:` and
+// `forge.keys.object:` carry a reference, `forge.keys.parameterOf:` the number of an argument.
+struct KeysAnnotation {
+    enum class Kind {
+        keys,
+        object,
+        parameterOf
+    };
+    Kind kind;
+    KeysReference reference; // keys and object
+    std::size_t index = 0;   // parameterOf
+};
+
+// The annotation in an annotation attribute's text. text: the attribute as libclang gives it. Returns
+// nothing when text starts with none of the three prefixes (another tool's annotation, ignored), or a
+// named error for a reference with no '#', an empty file or an empty pointer, and for an index that is
+// empty, not decimal digits or longer than nine of them.
+std::expected<std::optional<KeysAnnotation>, std::string> parseKeysAnnotation(std::string_view text);
+
+// What a JSON Pointer (RFC 6901 string form) reaches in document, with an object holding a local
+// `$ref` (a value starting with '#') replaced by what that pointer reaches, at the target and at every
+// token. The result points into document. pointer: "" is the whole document; otherwise it starts
+// with '/', and '~1' is decoded to '/' and then '~0' to '~'. A named error for a malformed pointer,
+// a token that reaches nothing, a `$ref` cycle, and a `$ref` to another file.
+std::expected<const JsonValue*, std::string> resolveJsonPointer(const JsonValue& document, std::string_view pointer);
+
+// The names a key may take: key paths through nested `properties`, or whole values.
+struct KeySet {
+    bool paths = false;
+    std::shared_ptr<const JsonValue> document;
+    const JsonValue* properties = nullptr;
+    std::vector<std::string> values;
+};
+
+// The key set reference reaches in document (keys design, "The contract"): a `properties` object
+// (every member an object or boolean schema) gives key paths; an array of strings gives whole values.
+// Named errors for everything else, for a property name containing '.' anywhere under a properties
+// object (through nested `properties` and local `$ref`s), and for what resolveJsonPointer rejects.
+// The messages begin with file#pointer.
+std::expected<KeySet, std::string> keySetFromDocument(std::shared_ptr<const JsonValue> document, const KeysReference& reference);
+
+// keySetFromDocument for the file reference names, read through readFile and parsed with parseJson.
+// baseDirectory: what reference.file is relative to, UTF-8.
+std::expected<KeySet, std::string> loadKeySet(const KeysReference& reference, std::string_view baseDirectory);
+
+// How a key stands against a key set. detail: for notValid the first segment that did not resolve
+// (the whole key for a set of values); for unchecked the construct the walk reached. member: for
+// valid in a set of paths, the schema the last segment names, inside the set's document and before
+// its `$ref` is followed; null for a set of values.
+struct KeyVerdict {
+    enum class Kind {
+        valid,
+        notValid,
+        unchecked
+    };
+    Kind kind;
+    std::string detail;
+    const JsonValue* member = nullptr;
+};
+
+// Checks key against set (keys design, "The contract", "Key paths").
+KeyVerdict checkKey(const KeySet& set, std::string_view key);
+
+// libclang, loaded at run time so that forge itself does not link it (keys design, "Decisions").
+struct LibClang;
+struct LibClangDeleter {
+    void operator()(LibClang* library) const;
+};
+using LibClangHandle = std::unique_ptr<LibClang, LibClangDeleter>;
+
+// Where the pinned LLVM keeps libclang under cacheRoot (as toolchainDirectory's): libclang.dll beside
+// clang-cl on Windows, lib/libclang.so.<clangFormatVersion> on POSIX; empty when cacheRoot is empty.
+std::string libClangPath(std::string_view cacheRoot);
+
+// The per-user toolchain cache's root: %LOCALAPPDATA% on Windows; $XDG_CACHE_HOME or else
+// $HOME/.cache on POSIX; UTF-8, empty when unset.
+std::string toolchainCacheRoot();
+
+// A named error unless reported, clang_getClangVersion's text ("clang version 23.1.1 (...)"), names
+// the version expected.
+std::expected<void, std::string> checkLibClangVersion(std::string_view reported, std::string_view expected);
+
+// Loads the library at path, resolves every function forge uses, and checks it reports version.
+// Named errors: the library missing (saying to run fetchLlvm.sh), a function missing (naming it),
+// a different version.
+std::expected<LibClangHandle, std::string> loadLibClang(std::string_view path, std::string_view version);
+
+// What clang_getClangVersion reports.
+std::string libClangVersion(const LibClang& library);
+
+// libclang's arguments for command (keys design, "Command"): its arguments without the compiler, the
+// one naming the unit's source file and those that make warnings errors, with --driver-mode=cl first
+// when the compiler is cl-style, then -DFORGE_KEYS and `-working-directory <directory>`
+// (`/clang:-working-directory=<directory>` in cl mode, which ignores the bare form) so that relative
+// paths resolve against the database's directory, not forge's.
+std::vector<std::string> libClangArguments(const CompileCommand& command);
+
+// One parsed translation unit, released on destruction; it must not outlive its library.
+struct ParsedUnit;
+struct ParsedUnitDeleter {
+    void operator()(ParsedUnit* unit) const;
+};
+using ParsedUnitHandle = std::unique_ptr<ParsedUnit, ParsedUnitDeleter>;
+
+// Parses command's unit with library. A unit with an error or fatal diagnostic is a named error: one
+// line `<file>:<line>:<column>: error: <text>` for each, joined with newlines.
+std::expected<ParsedUnitHandle, std::string> parseUnit(const LibClang& library, const CompileCommand& command);
+
+// A place in a source file, as libclang reports it.
+struct KeysLocation {
+    std::string file;
+    unsigned line = 0;
+    unsigned column = 0;
+
+    bool operator==(const KeysLocation&) const = default;
+};
+
+// One result of checking a unit (keys design, "Command"). location: the expansion location, which
+// is the call and not a `#define`. message: what the output line says after "error: " or
+// "unchecked: ". spelling: where the key is written, when that differs from location (the key is
+// inside a macro).
+struct KeysFinding {
+    enum class Kind {
+        notValid,
+        unchecked,
+        error
+    };
+    Kind kind;
+    KeysLocation location;
+    std::string message;
+    std::optional<KeysLocation> spelling;
+};
+
+// What checkUnit found. annotatedParameters: the identity of each parameter carrying a well-formed
+// `forge.keys` annotation, once however many declarations repeat it: its function's USR (after
+// override grouping: the smallest USR of the annotated declarations of the group) and the parameter's
+// index, so that a header read by several units names the same parameter in each. callsChecked: the
+// expansion file, line and column of each call with at least one key that was compared with its set.
+// schemaFiles: the path of every schema file the annotations reached, whether it loaded or not. The
+// run counts the distinct identities (keys design, "Command").
+struct KeysUnitResult {
+    std::vector<KeysFinding> findings;
+    std::set<std::string> annotatedParameters;
+    std::set<std::string> callsChecked;
+    std::set<std::string> schemaFiles;
+};
+
+// The schema files and key sets read so far in a run, keyed by absolute path (and pointer), so that
+// a file named by many annotations is read once. A failed read is kept too, and reported by each
+// annotation that reaches it. Owned by the caller; map nodes are stable, so a KeySet pointer lives
+// as long as the cache.
+struct KeysSchemaCache {
+    std::map<std::string, std::expected<std::shared_ptr<const JsonValue>, std::string>> documents;
+    std::map<std::string, std::expected<KeySet, std::string>> sets;
+};
+
+// Checks one parsed unit (keys design, "The check"): pass 1 reads the rules, pass 2 the calls.
+// Findings are ordered by file, line and column. Schema files are resolved relative to the
+// directory of the file holding the annotated declaration and read through cache.
+KeysUnitResult checkUnit(const ParsedUnit& unit, KeysSchemaCache& cache);
+
+// The path of every file the parse of unit read (clang_getInclusions, the unit's own file among
+// them), sorted and without repeats: the files whose contents the unit's cache key covers.
+std::vector<std::string> unitInclusions(const ParsedUnit& unit);
+
+// The cache key of a unit (keys design, "The cache"): a hash of the libclang version, libClangArguments
+// of command, the path and contents of each file in inclusions (the files the parse read) and in
+// schemaFiles (the schema files the annotations reached; one that cannot be read is hashed as
+// missing), and the file names in each include directory of command, a relative one taken relative to
+// the command's directory, and in the directory of each file in inclusions. version: what
+// libClangVersion reports.
+std::string unitKey(std::string_view version, const CompileCommand& command, const std::vector<std::string>& inclusions,
+                    const std::set<std::string>& schemaFiles);
+
+// A finding as forge keys prints it (keys design, "Command"):`<path>:<line>:<column>: error: <message>`
+// for a key outside its set and for an error, `<path>:<line>:<column>: unchecked: <message>` for a place
+// that could not be checked, and for a key written inside a macro a second line
+// `<path>:<line>:<column>: note: the key is written here` at its spelling. Each line ends with '\n'.
+// root: the repository root; a path under it is printed relative to it, with '/' separators.
+std::string formatKeysFinding(const KeysFinding& finding, std::string_view root);
+
+// Implements `forge keys` (keys design, "Command"). args: the arguments after "keys".
+int keysCommand(std::span<const std::string_view> args, Sink out, Sink err);
+
+// One TCP listening or UDP bound socket owned by a process.
+struct PsPort {
+    std::string proto; // "tcp4", "tcp6", "udp4", "udp6"
+    std::string state; // "listen", "bound"
+    std::string localAddr;
+    std::uint16_t localPort = 0;
+    bool operator==(const PsPort&) const = default;
+};
+
+// One process in a `forge ps` snapshot. Handle-only fields are std::nullopt when accessDenied is
+// true, --fast is set, or (for cwd) --cwd is not requested or the target is WOW64.
+struct PsProcess {
+    std::uint32_t pid = 0;
+    std::uint32_t ppid = 0;
+    std::string name;
+    std::string state = "running"; // "running" or "suspended"
+    bool accessDenied = false;
+    std::uint64_t createTime = 0; // Windows FILETIME 100-ns ticks since 1601-01-01
+    std::int64_t startUnixMs = 0;
+    std::uint32_t sessionId = 0;
+    std::int32_t basePriority = 0;
+    std::optional<std::string> priorityClass;
+    std::uint32_t threads = 0;
+    std::uint32_t handles = 0;
+    std::uint64_t cpuKernelNs = 0;
+    std::uint64_t cpuUserNs = 0;
+    std::optional<double> cpuPercent;
+    std::uint64_t cycleTime = 0;
+    std::uint64_t workingSetBytes = 0;
+    std::uint64_t privateWorkingSetBytes = 0;
+    std::uint64_t commitBytes = 0;
+    std::uint64_t virtualBytes = 0;
+    std::uint64_t pageFaults = 0;
+    std::uint64_t ioReadOps = 0;
+    std::uint64_t ioWriteOps = 0;
+    std::uint64_t ioReadBytes = 0;
+    std::uint64_t ioWriteBytes = 0;
+    std::optional<double> ioReadBytesPerSec;
+    std::optional<double> ioWriteBytesPerSec;
+    std::optional<std::string> exe;
+    std::optional<std::string> commandLine;
+    std::optional<std::string> cwd;
+    std::optional<std::string> user;
+    std::optional<bool> elevated;
+    std::optional<std::string> integrity;
+    std::vector<PsPort> ports;
+    std::uint32_t establishedTcpCount = 0;
+    std::uint32_t treeDepth = 0;
+    std::vector<std::uint32_t> children;
+};
+
+// One system-wide process snapshot.
+struct PsSnapshot {
+    std::int64_t capturedAtUnixMs = 0;
+    std::uint64_t sampleMs = 0;
+    std::uint32_t logicalProcessors = 1;
+    std::uint64_t systemMemoryBytes = 0;
+    std::uint64_t availableMemoryBytes = 0;
+    std::optional<double> systemCpuPercent;
+    std::optional<double> systemCpuUserPercent;
+    std::optional<double> systemCpuKernelPercent;
+    // Monotonic system counters in nanoseconds; systemKernelNs includes systemIdleNs (Windows
+    // GetSystemTimes convention).
+    std::uint64_t systemIdleNs = 0;
+    std::uint64_t systemKernelNs = 0;
+    std::uint64_t systemUserNs = 0;
+    std::vector<PsProcess> processes;
+};
+
+struct PsSnapshotRequest {
+    bool fast = false;
+    bool includeCwd = false;
+};
+
+// Outcome of one action on one target process.
+struct PsActionResult {
+    std::uint32_t pid = 0;
+    std::uint32_t ppid = 0;
+    std::string name;
+    std::uint64_t createTime = 0;
+    std::string status; // ok, would_act, confirmation_required, already_exited, not_found,
+                        // access_denied, pid_reused, timed_out, no_window, refused, error
+    std::string detail;
+};
+
+// Outcome of waiting on one target process.
+struct PsWaitResult {
+    std::uint32_t pid = 0;
+    std::uint64_t createTime = 0;
+    std::string status; // exited, already_exited, timed_out, pid_reused, access_denied, error
+    std::optional<std::uint32_t> exitCode;
+    std::uint64_t elapsedMs = 0;
+    std::string detail;
+};
+
+// OS boundary for `forge ps` so the pure CLI, filter, tree, delta, action safety, wait, and `top`
+// rendering logic run under deterministic tests on every platform.
+struct PsBackend {
+    std::function<std::uint32_t()> selfPid;
+    std::function<std::expected<PsSnapshot, std::string>(const PsSnapshotRequest&)> snapshot;
+    std::function<void(std::uint64_t ms)> sleepMs;
+    std::function<PsActionResult(const PsProcess& target, bool graceful, bool force, std::uint64_t timeoutMs,
+                                 std::optional<std::uint64_t> expectedCreateTime)>
+        kill;
+    std::function<PsActionResult(const PsProcess& target, std::optional<std::uint64_t> expectedCreateTime)> suspend;
+    std::function<PsActionResult(const PsProcess& target, std::optional<std::uint64_t> expectedCreateTime)> resume;
+    std::function<PsActionResult(const PsProcess& target, std::string_view priorityClass,
+                                 std::optional<std::uint64_t> expectedCreateTime)>
+        setPriority;
+    std::function<PsWaitResult(std::uint32_t pid, std::optional<std::uint64_t> timeoutMs,
+                               std::optional<std::uint64_t> expectedCreateTime)>
+        wait;
+};
+
+// Computes per-process cpuPercent and I/O byte rates, and system CPU percentages, on `after`
+// relative to `before` over `elapsedWallNs`. Processes are matched by (pid, createTime) so a
+// recycled PID gets null rates instead of a spurious delta.
+void applyPsDelta(PsSnapshot& after, const PsSnapshot& before, std::uint64_t elapsedWallNs);
+
+// Pure interactive state for `forge ps top`, exposed so tests can drive key actions directly.
+struct PsTopState {
+    std::string sortField = "cpu";
+    bool ascending = false;
+    bool treeMode = false;
+    std::string filter;
+    bool filterEditing = false;
+    std::optional<std::uint16_t> portFilter;
+    std::uint64_t intervalMs = 1000;
+    bool paused = false;
+    bool showDetail = false;
+    std::uint32_t selectedPid = 0;
+    std::size_t scrollOffset = 0;
+    std::string promptMode; // "", "kill", "suspend", "priority"
+    std::string statusMessage;
+};
+
+// Renders one `forge ps top` frame for `snapshot` and `state` into a width x height viewport.
+// ansi: true emits VT escape sequences; false emits plain text for tests or non-color sinks.
+std::string renderPsTopFrame(const PsSnapshot& snapshot, PsTopState& state, int width, int height, bool ansi);
+
+// Applies one key event (e.g. "q", "j", "k", "Up", "Down", "PgUp", "PgDn", "Home", "End",
+// "Enter", "Esc", "Backspace", "/", "c", "m", "i", "p", "n", "r", "t", "Space", "+", "-",
+// "K", "S", "P", or typed characters) to `state`. Returns false when the user requests exit.
+bool handlePsTopKey(PsTopState& state, const PsSnapshot& snapshot, std::string_view key, const PsBackend& backend,
+                    int pageRows = 20, bool* triggerRefresh = nullptr);
+
+// Runs `forge ps` using the supplied backend. args: the arguments after "ps".
+int runPsWithBackend(std::span<const std::string_view> args, Sink out, Sink err, const PsBackend& backend);
+
+// Implements `forge ps` using the native OS backend. args: the arguments after "ps".
+int psCommand(std::span<const std::string_view> args, Sink out, Sink err);
+
+#if defined(FORGE_TESTS) && defined(_WIN32)
+int psNativeTests(Sink err);
+#endif
+

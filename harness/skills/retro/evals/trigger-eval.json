@@ -1,0 +1,23 @@
+[
+  {"query": "give me a retro of what I got done in the forge repo this week", "should_trigger": true},
+  {"query": "how did the sprint go? I want a look back at the last 7 days of work here", "should_trigger": true},
+  {"query": "recap how building the feat/auth branch went start to finish", "should_trigger": true},
+  {"query": "i spent like 3 days on the parser rewrite — how much effort did that actually take vs what shipped?", "should_trigger": true},
+  {"query": "can you look back over yesterday's session and tell me how it went, churn, rework, that kind of thing", "should_trigger": true},
+  {"query": "what did we ship in june in this repo and where did the churn concentrate", "should_trigger": true},
+  {"query": "retrospective of the conversation-capture work please", "should_trigger": true},
+  {"query": "summarize how the last couple coding sessions went — effort, hotspots, whether tests kept up", "should_trigger": true},
+  {"query": "i want to mine my recent work for patterns — pull together a retro of the past few days so I can see effort vs output", "should_trigger": true},
+  {"query": "post-mortem on the release we cut last friday: commits, rework, time spent", "should_trigger": true},
+
+  {"query": "write release notes for v2.3 from the merged PRs since the last tag", "should_trigger": false},
+  {"query": "show me the git log for the last week with --stat", "should_trigger": false},
+  {"query": "summarize what this pull request changes so I can review it", "should_trigger": false},
+  {"query": "run a code review on my current branch and flag bugs", "should_trigger": false},
+  {"query": "explain what commit a1b2c3 actually did and why", "should_trigger": false},
+  {"query": "build me a dashboard that visualizes our weekly commit metrics", "should_trigger": false},
+  {"query": "how many tests do we have and what's the coverage percentage right now", "should_trigger": false},
+  {"query": "set up a hook so my Claude Code sessions get captured to markdown automatically", "should_trigger": false},
+  {"query": "what files changed in the last commit and can you revert one of them", "should_trigger": false},
+  {"query": "schedule a recurring agent to check our CI every morning", "should_trigger": false}
+]

@@ -1,0 +1,34 @@
+{
+    "$defs": {
+        "linear": {
+            "type": "object",
+            "properties": {
+                "restart": { "type": "integer" },
+                "preconditioner": { "enum": ["none", "ilu"] }
+            }
+        }
+    },
+    "properties": {
+        "solver": {
+            "type": "object",
+            "properties": {
+                "tolerance": { "type": "number" },
+                "flag": { "type": ["number", "null"] },
+                "mixed": { "type": ["object", "number"], "properties": { "level": { "type": "integer" } } },
+                "wide": { "type": "object", "allOf": [{ "properties": { "extra": { "type": "integer" } } }], "properties": { "size": { "type": "integer" } } },
+                "free": { "type": "object" },
+                "far": { "$ref": "other.json#/far" },
+                "linear": { "$ref": "#/$defs/linear" },
+                "gmres": {
+                    "type": "object",
+                    "properties": {
+                        "restart": { "type": "integer" },
+                        "basis": { "type": "object", "properties": { "size": { "type": "integer" } } }
+                    }
+                }
+            }
+        },
+        "mesh": { "properties": { "cells": { "type": "integer" } } },
+        "logLevel": { "type": "string" }
+    }
+}

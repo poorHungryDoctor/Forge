@@ -1,0 +1,4808 @@
+// forge similar: compiling a unit to LLVM IR and reading its functions as canonical tokens (similar
+// design, "Mechanism": "Input" and "Canonical form"), matching the repeats among them with a suffix
+// array ("Matching"), and the command ("Commands").
+#include "forge.h"
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
+
+#include <algorithm>
+#include <atomic>
+#include <bit>
+#include <cctype>
+#include <chrono>
+#include <climits>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <mutex>
+#include <queue>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+
+// --- Compile database paths and compiler style, shared with forge keys ---
+
+bool isClStyle(const CompileCommand& command)
+{
+    if (command.arguments.empty())
+        return false;
+    std::string_view compiler = command.arguments.front();
+    std::size_t slash = compiler.find_last_of("/\\");
+    std::string name(slash == std::string_view::npos ? compiler : compiler.substr(slash + 1));
+    for (char& c : name)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return name == "cl" || name == "cl.exe" || name == "clang-cl" || name == "clang-cl.exe";
+}
+
+// joined with exactly one separator between directory and name.
+std::string joinPath(std::string_view directory, std::string_view name)
+{
+    if (directory.empty())
+        return std::string(name);
+    std::string joined(directory);
+    if (joined.back() != '/' && joined.back() != '\\')
+        joined += '/';
+    return joined + std::string(name);
+}
+
+bool isAbsolutePath(std::string_view path)
+{
+    return !path.empty() && (path[0] == '/' || path[0] == '\\' || (path.size() > 1 && path[1] == ':'));
+}
+
+// --- Cache keys, shared with forge keys ---
+
+std::filesystem::path pathFromUtf8(std::string_view text)
+{
+    return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(text.data()), text.size()));
+}
+
+std::expected<void, std::string> hashFile(Hasher& hasher, std::string_view path)
+{
+    hasher.add(path);
+    auto contents = readFile(path);
+    hasher.add(static_cast<std::uint64_t>(contents.has_value()));
+    if (!contents)
+        return std::unexpected(contents.error());
+    hasher.add(*contents);
+    return {};
+}
+
+namespace {
+
+struct FileStatMeta {
+    bool exists = false;
+    std::uint64_t size = 0;
+    std::int64_t mtimeTicks = 0;
+};
+
+FileStatMeta statFileMeta(std::string_view path)
+{
+    FileStatMeta meta;
+#ifdef _WIN32
+    std::filesystem::path fsPath = pathFromUtf8(path);
+    WIN32_FILE_ATTRIBUTE_DATA attr{};
+    if (!GetFileAttributesExW(fsPath.c_str(), GetFileExInfoStandard, &attr) ||
+        (attr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+        return meta;
+    meta.exists = true;
+    meta.size = (static_cast<std::uint64_t>(attr.nFileSizeHigh) << 32) | attr.nFileSizeLow;
+    meta.mtimeTicks = static_cast<std::int64_t>(
+        (static_cast<std::uint64_t>(attr.ftLastWriteTime.dwHighDateTime) << 32) | attr.ftLastWriteTime.dwLowDateTime);
+    return meta;
+#else
+    std::error_code ec;
+    std::filesystem::path fsPath = pathFromUtf8(path);
+    if (!std::filesystem::is_regular_file(fsPath, ec) || ec)
+        return meta;
+    auto sz = std::filesystem::file_size(fsPath, ec);
+    if (ec)
+        return meta;
+    auto mt = std::filesystem::last_write_time(fsPath, ec);
+    if (ec)
+        return meta;
+    meta.exists = true;
+    meta.size = sz;
+    meta.mtimeTicks = static_cast<std::int64_t>(mt.time_since_epoch().count());
+    return meta;
+#endif
+}
+
+std::int64_t currentFileTimeTicks()
+{
+#ifdef _WIN32
+    FILETIME ft{};
+    GetSystemTimeAsFileTime(&ft);
+    return static_cast<std::int64_t>((static_cast<std::uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime);
+#else
+    return static_cast<std::int64_t>(std::filesystem::file_time_type::clock::now().time_since_epoch().count());
+#endif
+}
+
+std::int64_t racyGuardWindowTicks()
+{
+#ifdef _WIN32
+    return 2LL * 10'000'000LL; // 2 seconds in 100 ns FILETIME ticks
+#else
+    return static_cast<std::int64_t>(
+        std::chrono::duration_cast<std::filesystem::file_time_type::duration>(std::chrono::seconds(2)).count());
+#endif
+}
+
+struct CachedDirListing {
+    bool ok = false;
+    std::vector<std::string> names; // sorted original entry names
+};
+
+CachedDirListing readDirectoryListing(const std::string& path)
+{
+    CachedDirListing listing;
+    std::error_code error;
+    std::filesystem::directory_iterator entries(pathFromUtf8(path), error);
+    for (; !error && entries != std::filesystem::directory_iterator(); entries.increment(error))
+        listing.names.push_back(pathToUtf8(entries->path().filename()));
+    listing.ok = !error;
+    std::sort(listing.names.begin(), listing.names.end());
+    return listing;
+}
+
+void hashCachedDirectoryListing(Hasher& hasher, const std::string& path, const CachedDirListing& listing,
+                                const std::set<std::string>* only = nullptr)
+{
+    hasher.add(path);
+    std::vector<std::string_view> kept;
+    kept.reserve(listing.names.size());
+    for (const std::string& name : listing.names)
+        if (only == nullptr || only->contains(lowered(name)))
+            kept.push_back(name);
+    hasher.add(static_cast<std::uint64_t>(listing.ok ? 1 : 0));
+    hasher.add(static_cast<std::uint64_t>(kept.size()));
+    for (std::string_view name : kept)
+        hasher.add(name);
+}
+
+// Per-invocation thread-safe cache so validating N passes reads each unique header and lists each
+// unique directory once instead of 2*N times.
+struct ValidationCache {
+    struct FileEntry {
+        bool ok = false;
+        std::string contentsOrError;
+        FileStatMeta meta;
+        std::uint64_t contentHash = 0;
+    };
+
+    std::mutex mutex;
+    std::unordered_map<std::string, std::shared_ptr<FileEntry>> files;
+    std::unordered_map<std::string, std::shared_ptr<CachedDirListing>> dirs;
+
+    std::shared_ptr<FileEntry> getFile(const std::string& path)
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (auto it = files.find(path); it != files.end())
+                return it->second;
+        }
+        auto entry = std::make_shared<FileEntry>();
+        entry->meta = statFileMeta(path);
+        auto bytes = readFile(path);
+        if (bytes) {
+            entry->ok = true;
+            Hasher h;
+            h.add(*bytes);
+            entry->contentHash = h.value;
+            entry->contentsOrError = std::move(*bytes);
+        } else {
+            entry->ok = false;
+            entry->contentsOrError = bytes.error();
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        auto [it, inserted] = files.try_emplace(path, std::move(entry));
+        return it->second;
+    }
+
+    std::shared_ptr<CachedDirListing> getDir(const std::string& path)
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (auto it = dirs.find(path); it != dirs.end())
+                return it->second;
+        }
+        auto listing = std::make_shared<CachedDirListing>(readDirectoryListing(path));
+        std::lock_guard<std::mutex> lock(mutex);
+        auto [it, inserted] = dirs.try_emplace(path, std::move(listing));
+        return it->second;
+    }
+};
+
+std::vector<std::string> extractIncludeDirectories(const CompileCommand& command, std::string_view relativeTo)
+{
+    // Longest first, so that no option hides a longer one it is a prefix of.
+    constexpr std::string_view options[] = { "/external:I", "-external:I", "-idirafter", "-isystem", "-iquote", "/imsvc", "-I", "/I" };
+    std::vector<std::string> directories;
+    for (std::size_t i = 1; i < command.arguments.size(); ++i) {
+        const std::string& argument = command.arguments[i];
+        for (std::string_view option : options) {
+            if (!argument.starts_with(option))
+                continue;
+            std::string raw;
+            if (argument.size() > option.size())
+                raw = argument.substr(option.size());
+            else if (i + 1 < command.arguments.size())
+                raw = command.arguments[++i];
+            else
+                break;
+            directories.push_back(isAbsolutePath(raw) ? raw : joinPath(relativeTo, raw));
+            break;
+        }
+    }
+    return directories;
+}
+
+// Adds a directory's path and its sorted entry names to hasher. only: when given, the entries kept,
+// by name with ASCII capitals lowered; every entry otherwise.
+void hashDirectoryListing(Hasher& hasher, const std::string& path, const std::set<std::string>* only = nullptr,
+                          ValidationCache* cache = nullptr)
+{
+    if (cache != nullptr) {
+        auto listing = cache->getDir(path);
+        hashCachedDirectoryListing(hasher, path, *listing, only);
+        return;
+    }
+    CachedDirListing listing = readDirectoryListing(path);
+    hashCachedDirectoryListing(hasher, path, listing, only);
+}
+
+// The directories holding a set of files and the lowered components of their paths. A header that
+// shadows `#include "x/mode.h"` or `"mode.h"` beside an including file is named by the spelling's
+// first component, which is a component of the path of the file the include reached. Only entries
+// with such a name can shadow, so a build output or an editor's file appearing beside a source
+// changes nothing. Lowered, because Windows matches names regardless of case.
+struct ShadowScope {
+    std::set<std::string> directories;
+    std::set<std::string> components;
+
+    // Adds file's directory and the components of its path.
+    void add(const std::string& file)
+    {
+        std::filesystem::path path = pathFromUtf8(file);
+        directories.insert(pathToUtf8(path.parent_path()));
+        for (const std::filesystem::path& component : path.relative_path())
+            components.insert(lowered(pathToUtf8(component)));
+    }
+};
+
+// Adds the listing of each directory holding one of files, kept to the entries that can shadow
+// (ShadowScope). cache: the run's shared listings, or null to read each directory.
+void hashDirectoriesOf(Hasher& hasher, const std::vector<std::string>& files, ValidationCache* cache)
+{
+    ShadowScope scope;
+    for (const std::string& file : files)
+        scope.add(file);
+    hasher.add(static_cast<std::uint64_t>(scope.directories.size()));
+    for (const std::string& directory : scope.directories)
+        hashDirectoryListing(hasher, directory, &scope.components, cache);
+}
+
+// Adds the full listing of each include directory command names, relative ones resolved against
+// relativeTo. cache: the run's shared listings, or null to read each directory.
+void hashIncludeDirectories(Hasher& hasher, const CompileCommand& command, std::string_view relativeTo,
+                            ValidationCache* cache)
+{
+    std::vector<std::string> directories = extractIncludeDirectories(command, relativeTo);
+    hasher.add(static_cast<std::uint64_t>(directories.size()));
+    for (const std::string& directory : directories)
+        hashDirectoryListing(hasher, directory, nullptr, cache);
+}
+
+} // namespace
+
+void hashDirectoriesOf(Hasher& hasher, const std::vector<std::string>& files)
+{
+    hashDirectoriesOf(hasher, files, nullptr);
+}
+
+void hashIncludeDirectories(Hasher& hasher, const CompileCommand& command, std::string_view relativeTo)
+{
+    hashIncludeDirectories(hasher, command, relativeTo, nullptr);
+}
+
+namespace {
+
+// --- Cache ---
+
+// The files listed as prerequisites in a make-style dependency file: "target: \" then one path per
+// line, a space inside a path escaped as "\ ", a backslash before a newline continuing the line.
+// The target (every token up to the first one ending in ':') is not returned.
+std::vector<std::string> dependencyPaths(std::string_view text)
+{
+    std::vector<std::string> tokens;
+    std::string current;
+    bool inToken = false;
+    auto flush = [&]() {
+        if (inToken)
+            tokens.push_back(std::move(current));
+        current.clear();
+        inToken = false;
+    };
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        char c = text[i];
+        if (c == '\\' && i + 1 < text.size() && text[i + 1] == ' ') {
+            current += ' ';
+            inToken = true;
+            ++i;
+        } else if (c == '\\' && i + 1 < text.size() && (text[i + 1] == '\n' || text[i + 1] == '\r')) {
+            flush();
+            if (text[i + 1] == '\r' && i + 2 < text.size() && text[i + 2] == '\n')
+                ++i;
+            ++i;
+        } else if (c == ' ' || c == '\t' || c == '\n' || c == '\r')
+            flush();
+        else {
+            current += c;
+            inToken = true;
+        }
+    }
+    flush();
+    std::size_t target = 0;
+    while (target < tokens.size() && !tokens[target].ends_with(':'))
+        ++target;
+    if (target == tokens.size())
+        return {};
+    return std::vector<std::string>(tokens.begin() + static_cast<std::ptrdiff_t>(target) + 1, tokens.end());
+}
+
+// Version of the canonicalizer + binary token cache format. Bumping this invalidates stale
+// build/similar/ entries automatically (analogous to noema's bpe_fingerprint contract).
+constexpr std::uint32_t similarTokenFormatVersion = 2;
+
+// The cache key of a unit: its format version, IR arguments (output paths left out), the contents
+// of each file in the dependency list (resolved against command.directory when relative), the
+// entries of each include directory and of each dependency's directory, or a named error when a
+// listed file cannot be read.
+std::expected<std::string, std::string> cacheKey(const CompileCommand& command, bool inlined,
+                                                 const std::vector<std::string>& dependencies,
+                                                 ValidationCache* cache = nullptr,
+                                                 std::vector<std::string>* outResolvedDeps = nullptr)
+{
+    Hasher hasher;
+    hasher.add(static_cast<std::uint64_t>(similarTokenFormatVersion));
+    hasher.add(command.directory);
+    for (const std::string& argument : irArguments(command, inlined, "", ""))
+        hasher.add(argument);
+    std::vector<std::string> resolvedDeps;
+    resolvedDeps.reserve(dependencies.size());
+    for (const std::string& dependency : dependencies) {
+        std::string full = isAbsolutePath(dependency) ? dependency : joinPath(command.directory, dependency);
+        if (cache != nullptr) {
+            auto entry = cache->getFile(full);
+            hasher.add(full);
+            hasher.add(static_cast<std::uint64_t>(entry->ok));
+            if (!entry->ok)
+                return std::unexpected(entry->contentsOrError);
+            hasher.add(entry->contentsOrError);
+        } else {
+            if (auto hashed = hashFile(hasher, full); !hashed)
+                return std::unexpected(hashed.error());
+        }
+        resolvedDeps.push_back(std::move(full));
+    }
+    hashIncludeDirectories(hasher, command, command.directory, cache);
+    hashDirectoriesOf(hasher, resolvedDeps, cache);
+    if (outResolvedDeps != nullptr)
+        *outResolvedDeps = std::move(resolvedDeps);
+    return hasher.hex();
+}
+
+// The first line of clang's stderr that holds an error, else its first non-empty line.
+std::string firstErrorLine(std::string_view stderrText)
+{
+    std::string firstLine;
+    for (std::string_view raw : splitLines(stderrText)) {
+        std::string_view line = trim(raw);
+        if (line.find("error") != std::string_view::npos)
+            return std::string(line);
+        if (firstLine.empty())
+            firstLine = std::string(line);
+    }
+    return firstLine;
+}
+
+// --- Canonical form ---
+
+// What the text of one metadata record `!N = ...` leaves after the `!N = ` and an optional
+// `distinct `, by N; empty where the IR defines none.
+using MetadataTable = std::vector<std::string_view>;
+
+bool isDigit(char c)
+{
+    return c >= '0' && c <= '9';
+}
+
+bool isWordChar(char c)
+{
+    return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+}
+
+// A name inside an identifier: word characters plus the '.', '$' and '-' LLVM allows unquoted.
+bool isNameChar(char c)
+{
+    return isWordChar(c) || c == '.' || c == '$' || c == '-';
+}
+
+// The end of the quoted string that starts at text[start] == '"': the index after its closing
+// quote, or text.size() when unterminated. A backslash escapes the next character.
+std::size_t skipQuoted(std::string_view text, std::size_t start)
+{
+    std::size_t i = start + 1;
+    while (i < text.size() && text[i] != '"')
+        i += text[i] == '\\' ? 2 : 1;
+    return std::min(i + 1, text.size());
+}
+
+// The value of key in the field list of a record such as `!DILocation(line: 7, scope: !10)`, as
+// written (a string keeps its quotes), or empty when absent. Fields are read in order, so a quoted
+// string holding ", scope: " is not mistaken for a field.
+std::string_view metadataField(std::string_view record, std::string_view key)
+{
+    std::size_t i = record.find('(');
+    if (i == std::string_view::npos)
+        return {};
+    ++i;
+    while (i < record.size()) {
+        while (i < record.size() && (record[i] == ' ' || record[i] == ','))
+            ++i;
+        std::size_t colon = record.find(':', i);
+        if (colon == std::string_view::npos || i >= record.size() || record[i] == ')')
+            return {};
+        std::string_view name = record.substr(i, colon - i);
+        i = colon + 1;
+        while (i < record.size() && record[i] == ' ')
+            ++i;
+        std::size_t start = i;
+        if (i < record.size() && record[i] == '"')
+            i = skipQuoted(record, i);
+        else {
+            int depth = 0;
+            for (; i < record.size(); ++i) {
+                char c = record[i];
+                if (c == '(' || c == '{')
+                    ++depth;
+                else if (c == ')' || c == '}') {
+                    if (depth == 0)
+                        break;
+                    --depth;
+                } else if (c == ',' && depth == 0)
+                    break;
+            }
+        }
+        if (name == key)
+            return record.substr(start, i - start);
+    }
+    return {};
+}
+
+// N of `!N`, or -1 when text is not a metadata reference.
+long parseReference(std::string_view text)
+{
+    if (text.size() < 2 || text[0] != '!' || !isDigit(text[1]))
+        return -1;
+    long id = 0;
+    for (std::size_t i = 1; i < text.size() && isDigit(text[i]); ++i)
+        id = id * 10 + (text[i] - '0');
+    return id;
+}
+
+// A quoted metadata string without its quotes, with \\ and \XX (two hex digits) escapes decoded.
+std::string unquote(std::string_view text)
+{
+    if (text.size() < 2 || text.front() != '"')
+        return std::string(text);
+    text = text.substr(1, text.size() - 2);
+    auto hexValue = [](char c) { return isDigit(c) ? c - '0' : (std::tolower(static_cast<unsigned char>(c)) - 'a' + 10); };
+    std::string out;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '\\' && i + 1 < text.size() && text[i + 1] == '\\') {
+            out += '\\';
+            ++i;
+        } else if (text[i] == '\\' && i + 2 < text.size() && std::isxdigit(static_cast<unsigned char>(text[i + 1])) &&
+                   std::isxdigit(static_cast<unsigned char>(text[i + 2]))) {
+            out += static_cast<char>(hexValue(text[i + 1]) * 16 + hexValue(text[i + 2]));
+            i += 2;
+        } else
+            out += text[i];
+    }
+    return out;
+}
+
+// A path in the form two spellings of one file compare equal in: / separators, and on Windows lower
+// case.
+std::string normalizedPath(std::string path)
+{
+    path = slashes(std::move(path));
+#ifdef _WIN32
+    for (char& c : path)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+#endif
+    return path;
+}
+
+// What the IR's debug metadata says about the unit: its records, which DIFile is the unit itself,
+// and (memoised) what each location resolves to.
+class UnitMetadata
+{
+public:
+    // Reads every `!N = ...` record of ir. unitPath: the unit's source path.
+    static std::expected<UnitMetadata, std::string> read(std::string_view ir, std::string_view unitPath);
+
+    // The record !id, or a named error when the IR defines none.
+    std::expected<std::string_view, std::string> record(long id) const
+    {
+        if (id < 0 || static_cast<std::size_t>(id) >= records.size() || records[static_cast<std::size_t>(id)].empty())
+            return std::unexpected("!" + std::to_string(id) + " refers to metadata that does not exist");
+        return records[static_cast<std::size_t>(id)];
+    }
+
+    // Whether the function whose !dbg is the DISubprogram !id is defined in the unit itself.
+    std::expected<bool, std::string> isOwnFunction(long id) const
+    {
+        auto subprogram = subprogramInfo(id);
+        if (!subprogram)
+            return std::unexpected(subprogram.error());
+        return (*subprogram)->own;
+    }
+
+    // Where one instruction's location !id comes from (design "Canonical form" rule 5). line: the
+    // line of the innermost frame in the unit itself, so an own function inlined whole keeps its
+    // own lines. callee: the name of the outermost foreign frame inlined directly into the unit's
+    // code, null when the instruction is the unit's own code. site: that call site's identity.
+    struct Origin {
+        int line = 0;
+        const std::string* callee = nullptr;
+        long site = -1;
+    };
+    std::expected<Origin, std::string> origin(long id) const;
+
+    bool foundUnit = false;
+
+private:
+    struct Subprogram {
+        std::string name;
+        bool own;
+    };
+
+    std::expected<const Subprogram*, std::string> subprogramInfo(long id) const;
+    // The id of the DISubprogram that scope belongs to.
+    std::expected<long, std::string> enclosingSubprogram(long scope) const;
+
+    MetadataTable records;
+    std::unordered_map<long, bool> ownFiles;
+    mutable std::unordered_map<long, Subprogram> subprograms;
+    mutable std::unordered_map<long, Origin> origins;
+};
+
+std::expected<UnitMetadata, std::string> UnitMetadata::read(std::string_view ir, std::string_view unitPath)
+{
+    UnitMetadata metadata;
+    std::string unit = normalizedPath(std::string(unitPath));
+    for (std::string_view line : splitLines(ir)) {
+        long id = parseReference(line);
+        if (id < 0)
+            continue;
+        std::size_t equals = line.find(" = ");
+        if (equals == std::string_view::npos)
+            continue;
+        // Records live in a table indexed by id, so a corrupt id must not size it. retro.cpp's IR,
+        // the largest unit's, has 75,200 records, highest id 75,195; 2^26 is about 890 times that.
+        if (id > (1 << 26))
+            return std::unexpected("metadata id !" + std::to_string(id) + " is implausibly large");
+        std::string_view body = line.substr(equals + 3);
+        if (body.starts_with("distinct "))
+            body.remove_prefix(9);
+        while (!body.empty() && (body.back() == '\r' || body.back() == ' '))
+            body.remove_suffix(1);
+        if (metadata.records.size() <= static_cast<std::size_t>(id))
+            metadata.records.resize(static_cast<std::size_t>(id) + 1);
+        metadata.records[static_cast<std::size_t>(id)] = body;
+        if (body.starts_with("!DIFile(")) {
+            // A DIFile's filename is relative to its directory unless it is absolute.
+            std::string filename = unquote(metadataField(body, "filename"));
+            std::string directory = unquote(metadataField(body, "directory"));
+            std::string full = isAbsolutePath(filename) ? filename : joinPath(directory, filename);
+            bool own = normalizedPath(full) == unit;
+            metadata.ownFiles[id] = own;
+            metadata.foundUnit = metadata.foundUnit || own;
+        }
+    }
+    return metadata;
+}
+
+std::expected<long, std::string> UnitMetadata::enclosingSubprogram(long scope) const
+{
+    // Scopes nest a few levels (lexical blocks inside a function); the bound stops a cycle.
+    for (int depth = 0; depth < 4096; ++depth) {
+        auto body = record(scope);
+        if (!body)
+            return std::unexpected(body.error());
+        if (body->starts_with("!DISubprogram("))
+            return scope;
+        long parent = parseReference(metadataField(*body, "scope"));
+        if (parent < 0)
+            return std::unexpected("!" + std::to_string(scope) + " has no scope that leads to a DISubprogram");
+        scope = parent;
+    }
+    return std::unexpected("scope chain of !" + std::to_string(scope) + " is cyclic");
+}
+
+std::expected<const UnitMetadata::Subprogram*, std::string> UnitMetadata::subprogramInfo(long id) const
+{
+    if (auto found = subprograms.find(id); found != subprograms.end())
+        return &found->second;
+    auto body = record(id);
+    if (!body)
+        return std::unexpected(body.error());
+    if (!body->starts_with("!DISubprogram("))
+        return std::unexpected("!" + std::to_string(id) + " is not a DISubprogram");
+    long file = parseReference(metadataField(*body, "file"));
+    auto own = ownFiles.find(file);
+    Subprogram subprogram{ unquote(metadataField(*body, "name")), own != ownFiles.end() && own->second };
+    return &subprograms.emplace(id, std::move(subprogram)).first->second;
+}
+
+std::expected<UnitMetadata::Origin, std::string> UnitMetadata::origin(long id) const
+{
+    if (auto found = origins.find(id); found != origins.end())
+        return found->second;
+
+    // Frames run from the innermost (the instruction's own location) outwards through inlinedAt.
+    struct Frame {
+        int line;
+        const Subprogram* subprogram;
+        long inlinedAt;
+    };
+    std::vector<Frame> frames;
+    for (long current = id; current >= 0;) {
+        // Inlining nests a few calls deep; the bound stops a cycle.
+        if (frames.size() > 4096)
+            return std::unexpected("inlinedAt chain of !" + std::to_string(id) + " is cyclic");
+        auto body = record(current);
+        if (!body)
+            return std::unexpected(body.error());
+        if (!body->starts_with("!DILocation("))
+            return std::unexpected("!" + std::to_string(current) + " is not a DILocation");
+        long scope = parseReference(metadataField(*body, "scope"));
+        if (scope < 0)
+            return std::unexpected("!" + std::to_string(current) + " has no scope");
+        auto subprogramId = enclosingSubprogram(scope);
+        if (!subprogramId)
+            return std::unexpected(subprogramId.error());
+        auto subprogram = subprogramInfo(*subprogramId);
+        if (!subprogram)
+            return std::unexpected(subprogram.error());
+        std::string_view line = metadataField(*body, "line");
+        int lineNumber = 0;
+        for (char c : line)
+            if (isDigit(c))
+                lineNumber = lineNumber * 10 + (c - '0');
+        long next = parseReference(metadataField(*body, "inlinedAt"));
+        frames.push_back(Frame{ lineNumber, *subprogram, next });
+        current = next;
+    }
+
+    Origin result;
+    result.line = frames.back().line;
+    for (std::size_t k = 0; k < frames.size(); ++k) {
+        if (!frames[k].subprogram->own)
+            continue;
+        result.line = frames[k].line;
+        if (k > 0) {
+            result.callee = &frames[k - 1].subprogram->name;
+            result.site = frames[k - 1].inlinedAt;
+        }
+        break;
+    }
+    origins.emplace(id, result);
+    return result;
+}
+
+// One basic block: its label (empty for an unlabelled entry) and its instructions, each one line of
+// text (a switch's cases are joined onto its line).
+struct Block {
+    std::string label;
+    std::vector<std::string> instructions;
+};
+
+// The text with a trailing `; comment` removed. A semicolon inside a quoted string is not one.
+std::string_view withoutComment(std::string_view text)
+{
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '"')
+            i = skipQuoted(text, i) - 1;
+        else if (text[i] == ';')
+            return text.substr(0, i);
+    }
+    return text;
+}
+
+// The label a block header line names: `7: ; preds = %2`, `entry:`, or `"quoted name":`.
+std::string blockLabel(std::string_view line)
+{
+    if (line[0] == '"')
+        return std::string(line.substr(1, skipQuoted(line, 0) - 2));
+    return std::string(line.substr(0, line.find(':')));
+}
+
+// How many more '[' than ']' the text has outside quotes: positive while a switch's case list is
+// still open.
+int openBrackets(std::string_view text)
+{
+    int open = 0;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '"')
+            i = skipQuoted(text, i) - 1;
+        else if (text[i] == '[')
+            ++open;
+        else if (text[i] == ']')
+            --open;
+    }
+    return open;
+}
+
+// The blocks a terminator passes control to in normal execution, in operand order (`label %7`,
+// `label %"name"`); an `unwind label` target is left out, since only an exception reaches it.
+std::vector<std::string> branchTargets(std::string_view terminator)
+{
+    std::vector<std::string> targets;
+    for (std::size_t at = terminator.find("label %"); at != std::string_view::npos; at = terminator.find("label %", at)) {
+        bool unwind = at >= 7 && terminator.substr(at - 7, 7) == "unwind ";
+        at += 7;
+        if (unwind)
+            continue;
+        if (at < terminator.size() && terminator[at] == '"') {
+            targets.push_back(std::string(terminator.substr(at + 1, skipQuoted(terminator, at) - at - 2)));
+            continue;
+        }
+        std::size_t end = at;
+        while (end < terminator.size() && isNameChar(terminator[end]))
+            ++end;
+        targets.push_back(std::string(terminator.substr(at, end - at)));
+    }
+    return targets;
+}
+
+// Block indexes in the order of design "Canonical form" rule 2: a depth-first walk from the entry
+// following branch targets in operand order. The layout is the compiler's choice, not the
+// computation. A block the walk does not reach runs only while unwinding (the destructors of a
+// cleanup pad), which is code the compiler wrote: such cleanups on `for` lines, 59 to 136 tokens
+// each, outranked a real copy of a 5-line loop in a query on this repository (2026-10-21).
+std::vector<std::size_t> canonicalBlockOrder(const std::vector<Block>& blocks)
+{
+    std::unordered_map<std::string, std::size_t> byLabel;
+    for (std::size_t i = 0; i < blocks.size(); ++i)
+        byLabel.emplace(blocks[i].label, i);
+    std::vector<char> seen(blocks.size(), 0);
+    std::vector<std::size_t> order;
+    std::vector<std::size_t> stack;
+    if (!blocks.empty())
+        stack.push_back(0);
+    while (!stack.empty()) {
+        std::size_t block = stack.back();
+        stack.pop_back();
+        if (seen[block])
+            continue;
+        seen[block] = 1;
+        order.push_back(block);
+        if (blocks[block].instructions.empty())
+            continue;
+        std::vector<std::string> targets = branchTargets(blocks[block].instructions.back());
+        for (auto target = targets.rbegin(); target != targets.rend(); ++target)
+            if (auto found = byLabel.find(*target); found != byLabel.end())
+                stack.push_back(found->second);
+    }
+    return order;
+}
+
+// The name after the '@' or '%' at text[at], without quotes, and the index after it.
+std::string_view sigilName(std::string_view text, std::size_t at, std::size_t& after)
+{
+    std::size_t start = at + 1;
+    if (start < text.size() && text[start] == '"') {
+        after = skipQuoted(text, start);
+        return text.substr(start + 1, after - start - 2);
+    }
+    after = start;
+    while (after < text.size() && isNameChar(text[after]))
+        ++after;
+    return text.substr(start, after - start);
+}
+
+// Whether the '%' at text[at] starts a named type (`%"class.X"`, `%struct.X`) rather than a value.
+bool isTypeName(std::string_view text, std::size_t at)
+{
+    std::string_view rest = text.substr(at + 1);
+    return rest.starts_with('"') || rest.starts_with("struct.") || rest.starts_with("class.") || rest.starts_with("union.");
+}
+
+// The token of a call or invoke ("call <linkage name>", "call indirect") or empty when text is
+// another instruction. The callee is the first '@' or value '%' outside parentheses after the call
+// keyword; parentheses hold the function type and the arguments.
+std::string callToken(std::string_view text)
+{
+    std::size_t at = 0;
+    if (text.starts_with('%')) {
+        std::size_t after;
+        sigilName(text, 0, after);
+        std::size_t equals = text.find(" = ", after);
+        if (equals == std::string_view::npos)
+            return {};
+        at = equals + 3;
+    }
+    for (std::string_view prefix : { "tail ", "musttail ", "notail " })
+        if (text.substr(at).starts_with(prefix))
+            at += prefix.size();
+    std::string_view rest = text.substr(at);
+    if (rest.starts_with("call "))
+        at += 5;
+    else if (rest.starts_with("invoke "))
+        at += 7;
+    else
+        return {};
+
+    int depth = 0;
+    for (std::size_t i = at; i < text.size(); ++i) {
+        char c = text[i];
+        if (c == '"')
+            i = skipQuoted(text, i) - 1;
+        else if (c == '(' || c == '{')
+            ++depth;
+        else if (c == ')' || c == '}')
+            --depth;
+        else if (depth == 0 && c == '@') {
+            std::size_t after;
+            return "call " + std::string(sigilName(text, i, after));
+        } else if (depth == 0 && c == '%') {
+            std::size_t after;
+            sigilName(text, i, after);
+            if (!isTypeName(text, i))
+                return "call indirect";
+            i = after - 1;
+        }
+    }
+    return "call indirect";
+}
+
+// The index after a metadata attachment `!name !12` that starts at text[at], or at when there is
+// none.
+std::size_t attachmentEnd(std::string_view text, std::size_t at)
+{
+    std::size_t i = at;
+    if (i >= text.size() || text[i] != '!')
+        return at;
+    ++i;
+    std::size_t nameStart = i;
+    while (i < text.size() && isNameChar(text[i]))
+        ++i;
+    if (i == nameStart || i + 2 >= text.size() || text[i] != ' ' || text[i + 1] != '!' || !isDigit(text[i + 2]))
+        return at;
+    i += 2;
+    while (i < text.size() && isDigit(text[i]))
+        ++i;
+    return i;
+}
+
+// The computation one instruction performs (design "Canonical form" rule 4): opcode, flags,
+// predicate and types as written; value names, labels, global names, integer constants, attribute
+// groups and metadata attachments removed; a direct call keeps its callee's linkage name, which is
+// an identity.
+std::string instructionToken(std::string_view text)
+{
+    if (std::string call = callToken(text); !call.empty())
+        return call;
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        char c = text[i];
+        if (c == '"') {
+            std::size_t end = skipQuoted(text, i);
+            out.append(text.substr(i, end - i));
+            i = end - 1;
+        } else if (c == ',') {
+            // `, !dbg !12`: an attachment, not part of the computation.
+            std::size_t j = i + 1;
+            while (j < text.size() && text[j] == ' ')
+                ++j;
+            std::size_t end = attachmentEnd(text, j);
+            if (end > j)
+                i = end - 1;
+            else
+                out += c;
+        } else if (c == '#' && i + 1 < text.size() && isDigit(text[i + 1])) {
+            while (i + 1 < text.size() && isDigit(text[i + 1]))
+                ++i;
+        } else if (c == '%') {
+            std::size_t after;
+            bool type = isTypeName(text, i);
+            sigilName(text, i, after);
+            out += type ? "%T" : "%v";
+            i = after - 1;
+        } else if (c == '@') {
+            std::size_t after;
+            sigilName(text, i, after);
+            out += "@g";
+            i = after - 1;
+        } else if (isWordChar(c)) {
+            std::size_t end = i;
+            bool digits = true;
+            for (; end < text.size() && isWordChar(text[end]); ++end)
+                digits = digits && isDigit(text[end]);
+            // Hex float / integer literals (`0x3FF8000000000000`, `0xH...`, `0xK...`).
+            bool hexLiteral = false;
+            if (!digits && end - i >= 3 && text[i] == '0' && (text[i + 1] == 'x' || text[i + 1] == 'X')) {
+                std::size_t h = i + 2;
+                if (h < end && (text[h] == 'H' || text[h] == 'K' || text[h] == 'L' || text[h] == 'M' || text[h] == 'R'))
+                    ++h;
+                hexLiteral = (h < end);
+                for (; h < end; ++h)
+                    if (!std::isxdigit(static_cast<unsigned char>(text[h])))
+                        hexLiteral = false;
+            }
+            // Decimal / scientific floating-point literals (`1.500000e+00`, `3.14`).
+            if (digits && end + 1 < text.size() && text[end] == '.' && isDigit(text[end + 1])) {
+                end += 2;
+                while (end < text.size() && isDigit(text[end]))
+                    ++end;
+                if (end < text.size() && (text[end] == 'e' || text[end] == 'E')) {
+                    std::size_t exp = end + 1;
+                    if (exp < text.size() && (text[exp] == '+' || text[exp] == '-'))
+                        ++exp;
+                    if (exp < text.size() && isDigit(text[exp])) {
+                        end = exp + 1;
+                        while (end < text.size() && isDigit(text[end]))
+                            ++end;
+                    }
+                }
+            }
+            if (digits || hexLiteral) {
+                if (!out.empty() && out.back() == '-')
+                    out.pop_back();
+                out += 'N';
+            } else
+                out.append(text.substr(i, end - i));
+            i = end - 1;
+        } else if (c == ' ' || c == '\t') {
+            if (!out.empty() && out.back() != ' ')
+                out += ' ';
+        } else
+            out += c;
+    }
+    while (!out.empty() && out.back() == ' ')
+        out.pop_back();
+    return out;
+}
+
+// N of the last `!dbg !N` in an instruction, -1 when it has none.
+long debugLocation(std::string_view instruction)
+{
+    std::size_t at = instruction.rfind("!dbg !");
+    return at == std::string_view::npos ? -1 : parseReference(instruction.substr(at + 5));
+}
+
+// The canonical tokens of one function body (rules 2 to 5).
+std::expected<std::vector<IrToken>, std::string> canonicalTokens(const UnitMetadata& metadata, const std::vector<Block>& blocks)
+{
+    std::vector<IrToken> tokens;
+    long lastSite = -1;
+    for (std::size_t index : canonicalBlockOrder(blocks)) {
+        for (const std::string& instruction : blocks[index].instructions) {
+            // Rule 3: stack-slot liveness markers are layout, not computation.
+            if (instruction.find("@llvm.lifetime.") != std::string::npos)
+                continue;
+            long location = debugLocation(instruction);
+            if (location < 0) {
+                lastSite = -1;
+                tokens.push_back(IrToken{ instructionToken(instruction), 0 });
+                continue;
+            }
+            auto origin = metadata.origin(location);
+            if (!origin)
+                return std::unexpected(origin.error());
+            // Rule 5: code inlined from another file is one token per call site.
+            if (origin->callee != nullptr) {
+                if (origin->site != lastSite)
+                    tokens.push_back(IrToken{ "inl " + *origin->callee, origin->line });
+                lastSite = origin->site;
+                continue;
+            }
+            lastSite = -1;
+            tokens.push_back(IrToken{ instructionToken(instruction), origin->line });
+        }
+    }
+    return tokens;
+}
+
+} // namespace
+
+std::vector<std::string> splitShellCommand(std::string_view cmd)
+{
+    std::vector<std::string> out;
+    std::string cur;
+    bool inToken = false;
+    bool inSingle = false;
+    bool inDouble = false;
+
+    for (std::size_t i = 0; i < cmd.size(); ++i) {
+        char c = cmd[i];
+        if (inSingle) {
+            if (c == '\'')
+                inSingle = false;
+            else
+                cur.push_back(c);
+            continue;
+        }
+        if (inDouble) {
+            if (c == '\\' && i + 1 < cmd.size() && (cmd[i + 1] == '"' || cmd[i + 1] == '\\')) {
+                cur.push_back(cmd[++i]);
+            } else if (c == '"') {
+                inDouble = false;
+            } else {
+                cur.push_back(c);
+            }
+            continue;
+        }
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            if (inToken) {
+                out.push_back(std::move(cur));
+                cur.clear();
+                inToken = false;
+            }
+            continue;
+        }
+        inToken = true;
+        if (c == '\'') {
+            inSingle = true;
+        } else if (c == '"') {
+            inDouble = true;
+        } else if (c == '\\' && i + 1 < cmd.size() &&
+                   (cmd[i + 1] == ' ' || cmd[i + 1] == '\t' || cmd[i + 1] == '"' || cmd[i + 1] == '\'')) {
+            cur.push_back(cmd[++i]);
+        } else {
+            cur.push_back(c);
+        }
+    }
+    if (inToken)
+        out.push_back(std::move(cur));
+    return out;
+}
+
+std::expected<std::vector<CompileCommand>, std::string> parseCompileCommands(std::string_view json)
+{
+    auto root = parseJson(json);
+    if (!root)
+        return std::unexpected("compile_commands.json is not valid JSON");
+    if (!root->isArray())
+        return std::unexpected("compile_commands.json is not a JSON array");
+    std::vector<CompileCommand> commands;
+    for (std::size_t i = 0; i < root->arrVal.size(); ++i) {
+        const JsonValue& entry = root->arrVal[i];
+        std::string where = "compile_commands.json entry " + std::to_string(i);
+        if (!entry.isObject())
+            return std::unexpected(where + " is not an object");
+        const JsonValue* file = entry.get("file");
+        if (file == nullptr || !file->isString())
+            return std::unexpected(where + " has no \"file\" string");
+        where += " (" + file->strVal + ")";
+        const JsonValue* directory = entry.get("directory");
+        if (directory == nullptr || !directory->isString())
+            return std::unexpected(where + " has no \"directory\" string");
+        CompileCommand command{ directory->strVal, file->strVal, {} };
+        const JsonValue* arguments = entry.get("arguments");
+        if (arguments != nullptr) {
+            if (!arguments->isArray() || arguments->arrVal.empty())
+                return std::unexpected(where + " has \"arguments\" that is not a non-empty array");
+            for (const JsonValue& argument : arguments->arrVal) {
+                if (!argument.isString())
+                    return std::unexpected(where + " has an \"arguments\" element that is not a string");
+                command.arguments.push_back(argument.strVal);
+            }
+        } else if (const JsonValue* cmd = entry.get("command"); cmd != nullptr) {
+            if (!cmd->isString())
+                return std::unexpected(where + " has \"command\" that is not a string");
+            command.arguments = splitShellCommand(cmd->strVal);
+            if (command.arguments.empty())
+                return std::unexpected(where + " has an empty \"command\" string");
+        } else {
+            return std::unexpected(where + " has neither \"arguments\" nor \"command\"");
+        }
+        commands.push_back(std::move(command));
+    }
+    return commands;
+}
+
+std::vector<std::string> irArguments(const CompileCommand& command, bool inlined, std::string_view irPath, std::string_view depPath)
+{
+    std::vector<std::string> result;
+    for (std::size_t i = 1; i < command.arguments.size(); ++i) {
+        const std::string& argument = command.arguments[i];
+        if (argument == "/c" || argument == "-c" || argument.starts_with("/Fo") || argument.starts_with("/Fe") || argument.starts_with("-o")) {
+            if (argument == "-o")
+                ++i;
+            continue;
+        }
+        result.push_back(argument);
+    }
+    // Vectorisation and unrolling copy one loop into several (a vector body, a scalar remainder,
+    // unrolled bodies): the optimiser's choice of code size, not the computation. With them on, a
+    // 3-line loop that turns '\\' into '/' was 270 tokens and the top group of this repository; the
+    // vector and remainder copies of one loop also matched each other (2026-10-21).
+    if (isClStyle(command)) {
+        for (const char* flag : { "/O2", "/clang:-fno-vectorize", "/clang:-fno-slp-vectorize", "/clang:-fno-unroll-loops", "/clang:-S",
+                                  "/clang:-emit-llvm", "/clang:-gline-tables-only", "/clang:-MD" })
+            result.push_back(flag);
+        result.push_back("/clang:-MF" + std::string(depPath));
+        if (!inlined)
+            result.push_back("/clang:-fno-inline");
+        result.push_back("/Fo" + std::string(irPath));
+    } else {
+        for (const char* flag : { "-O2", "-fno-vectorize", "-fno-slp-vectorize", "-fno-unroll-loops", "-S", "-emit-llvm", "-gline-tables-only",
+                                  "-MD", "-MF" })
+            result.push_back(flag);
+        result.push_back(std::string(depPath));
+        if (!inlined)
+            result.push_back("-fno-inline");
+        result.push_back("-o");
+        result.push_back(std::string(irPath));
+    }
+    return result;
+}
+
+std::expected<std::string, std::string> findPinnedClang(const CompileCommand& command)
+{
+    std::string tool = isClStyle(command) ? "clang-cl" : command.file.ends_with(".c") ? "clang"
+                                                                                      : "clang++";
+    auto driver = selectTool(tool, findToolCandidates(tool));
+#ifdef _WIN32
+    // The pinned Windows archive ships clang.exe but not the clang++.exe alias.
+    // With -S and no link step, clang selects C++ from the input extension or the database's -x flag.
+    if (!driver && tool == "clang++")
+        return selectTool("clang", findToolCandidates("clang"));
+#endif
+    return driver;
+}
+
+namespace {
+
+std::string cacheSlotPrefix(const CompileCommand& command, bool inlined, std::string_view cacheRoot)
+{
+    std::error_code ec;
+    std::filesystem::path dir = pathFromUtf8(joinPath(cacheRoot, "build/similar"));
+    std::filesystem::path absDir = std::filesystem::absolute(dir, ec);
+    std::string base = ec ? pathToUtf8(dir) : pathToUtf8(absDir);
+    Hasher hasher;
+    hasher.add(command.directory);
+    hasher.add(command.file);
+    hasher.add(std::string_view(inlined ? "inlined" : "separate"));
+    return joinPath(base, hasher.hex());
+}
+
+void appendU32(std::string& out, std::uint32_t v)
+{
+    char buf[4];
+    buf[0] = static_cast<char>(v & 0xffu);
+    buf[1] = static_cast<char>((v >> 8) & 0xffu);
+    buf[2] = static_cast<char>((v >> 16) & 0xffu);
+    buf[3] = static_cast<char>((v >> 24) & 0xffu);
+    out.append(buf, 4);
+}
+
+bool readU32(std::string_view data, std::size_t& pos, std::uint32_t& out)
+{
+    if (pos + 4 > data.size())
+        return false;
+    auto b = [&](std::size_t k) { return static_cast<std::uint32_t>(static_cast<unsigned char>(data[pos + k])); };
+    out = b(0) | (b(1) << 8) | (b(2) << 16) | (b(3) << 24);
+    pos += 4;
+    return true;
+}
+
+bool writeTokenCache(std::string_view tokPath, const std::vector<IrFunction>& functions)
+{
+    std::unordered_map<std::string_view, std::uint32_t> stringIds;
+    std::vector<std::string_view> strings;
+    for (const IrFunction& fn : functions) {
+        for (const IrToken& tok : fn.tokens) {
+            if (auto [it, inserted] = stringIds.try_emplace(tok.text, static_cast<std::uint32_t>(strings.size())); inserted)
+                strings.push_back(tok.text);
+        }
+    }
+    std::string bytes;
+    bytes.reserve(strings.size() * 24 + functions.size() * 64);
+    bytes.append("FSTK", 4);
+    appendU32(bytes, similarTokenFormatVersion);
+    appendU32(bytes, static_cast<std::uint32_t>(strings.size()));
+    appendU32(bytes, static_cast<std::uint32_t>(functions.size()));
+    for (std::string_view s : strings) {
+        appendU32(bytes, static_cast<std::uint32_t>(s.size()));
+        bytes.append(s);
+    }
+    for (const IrFunction& fn : functions) {
+        appendU32(bytes, static_cast<std::uint32_t>(fn.name.size()));
+        bytes.append(fn.name);
+        appendU32(bytes, static_cast<std::uint32_t>(fn.tokens.size()));
+        for (const IrToken& tok : fn.tokens) {
+            appendU32(bytes, stringIds.at(tok.text));
+            appendU32(bytes, static_cast<std::uint32_t>(static_cast<std::int32_t>(tok.line)));
+        }
+    }
+    std::ofstream file(pathFromUtf8(tokPath), std::ios::binary);
+    file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    file.close();
+    return static_cast<bool>(file);
+}
+
+std::optional<std::vector<IrFunction>> readTokenCache(std::string_view tokPath)
+{
+    auto raw = readFile(tokPath);
+    if (!raw || raw->size() < 16 || std::string_view(*raw).substr(0, 4) != "FSTK")
+        return std::nullopt;
+    std::size_t pos = 4;
+    std::uint32_t version = 0, stringCount = 0, funcCount = 0;
+    if (!readU32(*raw, pos, version) || version != similarTokenFormatVersion ||
+        !readU32(*raw, pos, stringCount) || !readU32(*raw, pos, funcCount))
+        return std::nullopt;
+    if (stringCount > (1u << 24) || funcCount > (1u << 22))
+        return std::nullopt;
+    std::vector<std::string> strings;
+    strings.reserve(stringCount);
+    for (std::uint32_t i = 0; i < stringCount; ++i) {
+        std::uint32_t len = 0;
+        if (!readU32(*raw, pos, len) || pos + len > raw->size())
+            return std::nullopt;
+        strings.emplace_back(raw->data() + pos, len);
+        pos += len;
+    }
+    std::vector<IrFunction> functions;
+    functions.reserve(funcCount);
+    for (std::uint32_t i = 0; i < funcCount; ++i) {
+        std::uint32_t nameLen = 0, tokCount = 0;
+        if (!readU32(*raw, pos, nameLen) || pos + nameLen > raw->size())
+            return std::nullopt;
+        IrFunction fn;
+        fn.name.assign(raw->data() + pos, nameLen);
+        pos += nameLen;
+        if (!readU32(*raw, pos, tokCount) || tokCount > (1u << 24) || pos + static_cast<std::size_t>(tokCount) * 8 > raw->size())
+            return std::nullopt;
+        fn.tokens.reserve(tokCount);
+        for (std::uint32_t t = 0; t < tokCount; ++t) {
+            std::uint32_t id = 0, lineBits = 0;
+            if (!readU32(*raw, pos, id) || !readU32(*raw, pos, lineBits) || id >= strings.size())
+                return std::nullopt;
+            fn.tokens.push_back(IrToken{ strings[id], static_cast<int>(static_cast<std::int32_t>(lineBits)) });
+        }
+        functions.push_back(std::move(fn));
+    }
+    if (pos != raw->size())
+        return std::nullopt;
+    return functions;
+}
+
+} // namespace
+
+std::expected<UnitIr, std::string> compileUnitIr(std::string_view clang, const CompileCommand& unit, bool inlined, std::string_view cacheRoot)
+{
+    std::string slot = cacheSlotPrefix(unit, inlined, cacheRoot);
+    std::string irPath = slot + ".ll";
+    std::string depPath = slot + ".d";
+    std::string keyPath = slot + ".key";
+
+    auto cachedKey = readFile(keyPath);
+    auto cachedIr = readFile(irPath);
+    auto cachedDeps = readFile(depPath);
+    if (cachedKey && cachedIr && cachedDeps) {
+        auto key = cacheKey(unit, inlined, dependencyPaths(*cachedDeps));
+        if (key && *key == *cachedKey)
+            return UnitIr{ std::move(*cachedIr), true };
+    }
+
+    std::error_code ec;
+    std::filesystem::create_directories(pathFromUtf8(joinPath(cacheRoot, "build/similar")), ec);
+    if (ec)
+        return std::unexpected("cannot create " + joinPath(cacheRoot, "build/similar") + ": " + ec.message());
+    // A compile that fails part-way must not leave a key that matches the files it left.
+    std::filesystem::remove(pathFromUtf8(keyPath), ec);
+
+    auto compiled = runProcess(clang, irArguments(unit, inlined, irPath, depPath), "", unit.directory);
+    if (!compiled)
+        return std::unexpected(compiled.error());
+    if (compiled->exitCode != 0) {
+        std::string line = firstErrorLine(compiled->err);
+        return std::unexpected(unit.file + ": " + (line.empty() ? "clang exited with code " + std::to_string(compiled->exitCode) : line));
+    }
+    auto ir = readFile(irPath);
+    if (!ir)
+        return std::unexpected(unit.file + ": clang wrote no IR: " + ir.error());
+    auto deps = readFile(depPath);
+    if (!deps)
+        return std::unexpected(unit.file + ": clang wrote no dependency file: " + deps.error());
+    auto key = cacheKey(unit, inlined, dependencyPaths(*deps));
+    if (!key)
+        return std::unexpected(unit.file + ": " + key.error());
+    std::ofstream keyFile(pathFromUtf8(keyPath), std::ios::binary);
+    keyFile << *key;
+    keyFile.close();
+    if (!keyFile)
+        return std::unexpected("cannot write " + keyPath);
+    return UnitIr{ std::move(*ir), false };
+}
+
+std::expected<UnitTokens, std::string> compileUnitTokensCached(std::string_view clang, const CompileCommand& unit, bool inlined,
+                                                               std::string_view cacheRoot, std::string_view unitPath,
+                                                               ValidationCache* cache, std::vector<std::string>* outResolvedDeps)
+{
+    std::string slot = cacheSlotPrefix(unit, inlined, cacheRoot);
+    std::string tokPath = slot + ".tok";
+    std::string irPath = slot + ".ll";
+    std::string depPath = slot + ".d";
+    std::string keyPath = slot + ".key";
+
+    auto cachedKey = readFile(keyPath);
+    auto cachedDeps = readFile(depPath);
+    if (cachedKey && cachedDeps) {
+        std::vector<std::string> resolvedDeps;
+        auto key = cacheKey(unit, inlined, dependencyPaths(*cachedDeps), cache, outResolvedDeps ? &resolvedDeps : nullptr);
+        if (key && *key == *cachedKey) {
+            if (auto cachedTokens = readTokenCache(tokPath)) {
+                if (outResolvedDeps != nullptr)
+                    *outResolvedDeps = std::move(resolvedDeps);
+                return UnitTokens{ std::move(*cachedTokens), true };
+            }
+        }
+    }
+
+    std::error_code ec;
+    std::filesystem::create_directories(pathFromUtf8(joinPath(cacheRoot, "build/similar")), ec);
+    if (ec)
+        return std::unexpected("cannot create " + joinPath(cacheRoot, "build/similar") + ": " + ec.message());
+    std::filesystem::remove(pathFromUtf8(keyPath), ec);
+    std::filesystem::remove(pathFromUtf8(tokPath), ec);
+
+    auto compiled = runProcess(clang, irArguments(unit, inlined, irPath, depPath), "", unit.directory);
+    if (!compiled)
+        return std::unexpected(compiled.error());
+    if (compiled->exitCode != 0) {
+        std::filesystem::remove(pathFromUtf8(irPath), ec);
+        std::string line = firstErrorLine(compiled->err);
+        return std::unexpected(unit.file + ": " + (line.empty() ? "clang exited with code " + std::to_string(compiled->exitCode) : line));
+    }
+    auto ir = readFile(irPath);
+    std::filesystem::remove(pathFromUtf8(irPath), ec);
+    if (!ir)
+        return std::unexpected(unit.file + ": clang wrote no IR: " + ir.error());
+    auto deps = readFile(depPath);
+    if (!deps)
+        return std::unexpected(unit.file + ": clang wrote no dependency file: " + deps.error());
+    auto functions = readIrFunctions(*ir, unitPath);
+    if (!functions)
+        return std::unexpected(functions.error());
+    auto key = cacheKey(unit, inlined, dependencyPaths(*deps), cache, outResolvedDeps);
+    if (!key)
+        return std::unexpected(unit.file + ": " + key.error());
+    if (!writeTokenCache(tokPath, *functions))
+        return std::unexpected("cannot write " + tokPath);
+    std::ofstream keyFile(pathFromUtf8(keyPath), std::ios::binary);
+    keyFile << *key;
+    keyFile.close();
+    if (!keyFile)
+        return std::unexpected("cannot write " + keyPath);
+    return UnitTokens{ std::move(*functions), false };
+}
+
+std::expected<UnitTokens, std::string> compileUnitTokens(std::string_view clang, const CompileCommand& unit, bool inlined,
+                                                         std::string_view cacheRoot, std::string_view unitPath)
+{
+    return compileUnitTokensCached(clang, unit, inlined, cacheRoot, unitPath, nullptr, nullptr);
+}
+
+std::expected<std::vector<IrFunction>, std::string> readIrFunctions(std::string_view ir, std::string_view unitPath)
+{
+    auto metadata = UnitMetadata::read(ir, unitPath);
+    if (!metadata)
+        return std::unexpected(metadata.error());
+    if (!metadata->foundUnit)
+        return std::unexpected("the IR has no DIFile for " + std::string(unitPath));
+
+    std::vector<IrFunction> functions;
+    for (std::size_t start = 0; start < ir.size();) {
+        std::size_t end = ir.find('\n', start);
+        if (end == std::string_view::npos)
+            end = ir.size();
+        std::string_view line = ir.substr(start, end - start);
+        start = end + 1;
+        if (!line.starts_with("define "))
+            continue;
+
+        std::size_t sigil = line.find('@');
+        if (sigil == std::string_view::npos)
+            return std::unexpected("a define line names no function: " + std::string(line));
+        std::size_t after;
+        std::string name(sigilName(line, sigil, after));
+
+        // The body runs to the closing brace in the first column.
+        std::vector<std::string_view> body;
+        bool closed = false;
+        while (start < ir.size()) {
+            end = ir.find('\n', start);
+            if (end == std::string_view::npos)
+                end = ir.size();
+            std::string_view bodyLine = ir.substr(start, end - start);
+            start = end + 1;
+            if (!bodyLine.empty() && bodyLine.back() == '\r')
+                bodyLine.remove_suffix(1);
+            if (bodyLine == "}") {
+                closed = true;
+                break;
+            }
+            body.push_back(bodyLine);
+        }
+        if (!closed)
+            return std::unexpected("unterminated function @" + name);
+
+        // Rule 1: only functions whose DISubprogram is in the unit itself.
+        std::size_t dbg = line.rfind(" !dbg !");
+        if (dbg == std::string_view::npos)
+            continue;
+        long subprogram = parseReference(line.substr(dbg + 6));
+        auto own = metadata->isOwnFunction(subprogram);
+        if (!own)
+            return std::unexpected("function @" + name + ": " + own.error());
+        if (!*own)
+            continue;
+
+        std::vector<Block> blocks;
+        for (std::size_t i = 0; i < body.size(); ++i) {
+            std::string_view text = withoutComment(body[i]);
+            if (trim(text).empty())
+                continue;
+            if (text[0] != ' ' && text[0] != '\t') {
+                blocks.push_back(Block{ blockLabel(text), {} });
+                continue;
+            }
+            if (blocks.empty())
+                blocks.push_back(Block{ std::string(), {} });
+            std::string instruction(trim(text));
+            while (openBrackets(instruction) > 0 && i + 1 < body.size())
+                instruction += " " + std::string(trim(withoutComment(body[++i])));
+            blocks.back().instructions.push_back(std::move(instruction));
+        }
+        auto tokens = canonicalTokens(*metadata, blocks);
+        if (!tokens)
+            return std::unexpected("function @" + name + ": " + tokens.error());
+        functions.push_back(IrFunction{ std::move(name), std::move(*tokens) });
+    }
+    return functions;
+}
+
+// --- Matching (similar design, "Matching") ---
+
+namespace {
+
+// The suffix array of s: the starting positions of its suffixes in sorted order. Prefix doubling,
+// O(n log^2 n): each round sorts by the ranks of the first k and the next k tokens, so the ranks
+// after a round order the suffixes by their first 2k tokens. It is deterministic and short; the
+// design asks for any O(n log n) or O(n log^2 n) construction.
+std::vector<int> suffixArray(std::span<const int> s)
+{
+    const std::size_t n = s.size();
+    std::vector<int> order(n);
+    std::vector<int> rank(n);
+    std::vector<int> next(n);
+    std::vector<int> values(s.begin(), s.end());
+    std::sort(values.begin(), values.end());
+    values.erase(std::unique(values.begin(), values.end()), values.end());
+    for (std::size_t i = 0; i < n; ++i) {
+        order[i] = static_cast<int>(i);
+        rank[i] = static_cast<int>(std::lower_bound(values.begin(), values.end(), s[i]) - values.begin());
+    }
+    for (std::size_t k = 1; n > 1; k *= 2) {
+        auto key = [&](int at) {
+            std::size_t later = static_cast<std::size_t>(at) + k;
+            return std::pair<int, int>(rank[static_cast<std::size_t>(at)], later < n ? rank[later] : -1);
+        };
+        std::sort(order.begin(), order.end(), [&](int a, int b) { return key(a) < key(b); });
+        next[static_cast<std::size_t>(order[0])] = 0;
+        for (std::size_t i = 1; i < n; ++i)
+            next[static_cast<std::size_t>(order[i])] = next[static_cast<std::size_t>(order[i - 1])] + (key(order[i - 1]) < key(order[i]) ? 1 : 0);
+        rank.swap(next);
+        if (static_cast<std::size_t>(rank[static_cast<std::size_t>(order[n - 1])]) == n - 1)
+            break;
+    }
+    return order;
+}
+
+// lcp[i]: how many leading tokens the suffixes sa[i - 1] and sa[i] share (0 for i = 0). The
+// linear-time algorithm of Kasai et al. (2001): moving to the next-longer suffix lowers the
+// previous answer by at most one, so h rises at most 2n times in total.
+std::vector<int> lcpArray(std::span<const int> s, const std::vector<int>& sa)
+{
+    const std::size_t n = s.size();
+    std::vector<int> rank(n);
+    for (std::size_t i = 0; i < n; ++i)
+        rank[static_cast<std::size_t>(sa[i])] = static_cast<int>(i);
+    std::vector<int> lcp(n, 0);
+    std::size_t h = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        std::size_t r = static_cast<std::size_t>(rank[i]);
+        if (r == 0) {
+            h = 0;
+            continue;
+        }
+        std::size_t j = static_cast<std::size_t>(sa[r - 1]);
+        while (i + h < n && j + h < n && s[i + h] == s[j + h])
+            ++h;
+        lcp[r] = static_cast<int>(h);
+        if (h > 0)
+            --h;
+    }
+    return lcp;
+}
+
+// The order groups are listed in: more bits first, then more tokens, then by occurrences, so equal
+// input gives equal output.
+bool groupBefore(const SimilarGroup& a, const SimilarGroup& b)
+{
+    if (a.bits != b.bits)
+        return a.bits > b.bits;
+    if (a.tokens != b.tokens)
+        return a.tokens > b.tokens;
+    return std::lexicographical_compare(a.occurrences.begin(), a.occurrences.end(), b.occurrences.begin(), b.occurrences.end(),
+                                        [](const SimilarOccurrence& x, const SimilarOccurrence& y) {
+                                            return std::tie(x.file, x.first, x.last) < std::tie(y.file, y.first, y.last);
+                                        });
+}
+
+std::uint64_t packPair(int a, int b)
+{
+    return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(a)) << 32) | static_cast<std::uint32_t>(b);
+}
+
+// Each of model's merges keyed by its packed pair, valued by its rank (earlier merges apply first).
+std::unordered_map<std::uint64_t, int> irBpePairRanks(const IrBpeModel& model)
+{
+    std::unordered_map<std::uint64_t, int> pairRanks;
+    pairRanks.reserve(model.merges.size() * 2 + 1);
+    for (std::size_t r = 0; r < model.merges.size(); ++r)
+        pairRanks.emplace(packPair(model.merges[r].first, model.merges[r].second), static_cast<int>(r));
+    return pairRanks;
+}
+
+std::vector<std::pair<int, bool>> applyIrBpeWithRanks(const std::unordered_map<std::uint64_t, int>& pairRanks,
+                                                      int baseVocab, std::span<const int> tokens, std::span<const int> lines)
+{
+    std::vector<std::pair<int, bool>> cur;
+    cur.reserve(tokens.size());
+    for (std::size_t i = 0; i < tokens.size(); ++i)
+        cur.emplace_back(tokens[i], i < lines.size() && lines[i] != 0);
+    if (pairRanks.empty() || cur.size() < 2)
+        return cur;
+    std::vector<std::pair<int, bool>> next;
+    next.reserve(cur.size());
+    while (cur.size() >= 2) {
+        int bestRank = std::numeric_limits<int>::max();
+        std::uint64_t bestKey = 0;
+        for (std::size_t i = 0; i + 1 < cur.size(); ++i) {
+            std::uint64_t key = packPair(cur[i].first, cur[i + 1].first);
+            auto it = pairRanks.find(key);
+            if (it != pairRanks.end() && it->second < bestRank) {
+                bestRank = it->second;
+                bestKey = key;
+            }
+        }
+        if (bestRank == std::numeric_limits<int>::max())
+            break;
+        int mergedSym = baseVocab + bestRank;
+        next.clear();
+        for (std::size_t i = 0; i < cur.size();) {
+            if (i + 1 < cur.size() && packPair(cur[i].first, cur[i + 1].first) == bestKey) {
+                next.emplace_back(mergedSym, cur[i].second || cur[i + 1].second);
+                i += 2;
+            } else {
+                next.push_back(cur[i]);
+                ++i;
+            }
+        }
+        cur.swap(next);
+    }
+    return cur;
+}
+
+// Maximum line gap inside a single contiguous occurrence before treating distant lines as an
+// own-file inlined callee/caller boundary (fixes 600-1200 line bounding boxes like
+// hardware.cpp:2255-2944 while preserving intra-class inlining like Handle::operator=/reset).
+constexpr int similarMaxLineClusterGap = 50;
+
+// Splits weighted (line, weight) pairs into clusters separated by gaps > similarMaxLineClusterGap
+// and keeps the cluster carrying the highest weight (ties: more lines, then lower first line).
+std::vector<int> dominantLineCluster(std::vector<std::pair<int, double>>& weightedLines)
+{
+    std::sort(weightedLines.begin(), weightedLines.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::vector<std::pair<int, double>> uniqueLines;
+    uniqueLines.reserve(weightedLines.size());
+    for (const auto& [line, w] : weightedLines) {
+        if (!uniqueLines.empty() && uniqueLines.back().first == line)
+            uniqueLines.back().second += w;
+        else
+            uniqueLines.emplace_back(line, w);
+    }
+    std::size_t bestStart = 0, bestEnd = uniqueLines.size();
+    double bestWeight = -1.0;
+    std::size_t start = 0;
+    for (std::size_t i = 0; i <= uniqueLines.size(); ++i) {
+        bool split = (i == uniqueLines.size()) || (i > start && uniqueLines[i].first - uniqueLines[i - 1].first > similarMaxLineClusterGap);
+        if (!split)
+            continue;
+        double sum = 0.0;
+        for (std::size_t k = start; k < i; ++k)
+            sum += uniqueLines[k].second;
+        std::size_t count = i - start;
+        std::size_t bestCount = bestEnd - bestStart;
+        if (sum > bestWeight + 1e-12 || (std::fabs(sum - bestWeight) <= 1e-12 && count > bestCount)) {
+            bestWeight = sum;
+            bestStart = start;
+            bestEnd = i;
+        }
+        start = i;
+    }
+    std::vector<int> result;
+    result.reserve(bestEnd - bestStart);
+    for (std::size_t k = bestStart; k < bestEnd; ++k)
+        result.push_back(uniqueLines[k].first);
+    return result;
+}
+
+// The groups of one pass's units.
+std::vector<SimilarGroup> passGroups(std::span<const SimilarUnit> units)
+{
+    // One id per distinct token text; the tokens of every function in order, each function preceded
+    // by a separator no other position has (so no repeat crosses a gap), and one at the end.
+    std::unordered_map<std::string_view, int> ids;
+    std::vector<std::size_t> counts;
+    std::vector<int> sequence;
+    std::vector<int> lines;
+    std::vector<std::size_t> unitOf;
+    int gaps = 0;
+    for (std::size_t u = 0; u < units.size(); ++u) {
+        for (const IrFunction& function : units[u].functions) {
+            sequence.push_back(-(++gaps));
+            lines.push_back(0);
+            unitOf.push_back(u);
+            for (const IrToken& token : function.tokens) {
+                auto [found, fresh] = ids.try_emplace(token.text, static_cast<int>(ids.size()));
+                if (fresh)
+                    counts.push_back(0);
+                ++counts[static_cast<std::size_t>(found->second)];
+                sequence.push_back(found->second);
+                lines.push_back(token.line);
+                unitOf.push_back(u);
+            }
+        }
+    }
+    sequence.push_back(-(++gaps));
+    lines.push_back(0);
+    unitOf.push_back(0);
+
+    // Base token weights: -log2 of its share of this pass's tokens.
+    std::size_t total = 0;
+    for (std::size_t count : counts)
+        total += count;
+    std::vector<double> baseWeight(counts.size());
+    for (std::size_t id = 0; id < counts.size(); ++id)
+        baseWeight[id] = -std::log2(static_cast<double>(counts[id]) / static_cast<double>(total));
+
+    // Deterministic corpus-wide IR-BPE idiom model (minFreq = 8, maxMerges = 1024): collapses
+    // ubiquitous boilerplate (e.g. JsonWriter chains, error-return idioms) into low-weight single
+    // idiom tokens while leaving 2-7 copy clones and small tests completely untouched.
+    IrBpeModel bpe = trainIrBpe(sequence, static_cast<int>(counts.size()), 8, 1024);
+    std::unordered_map<std::uint64_t, int> pairRanks = irBpePairRanks(bpe);
+
+    std::vector<SimilarGroup> groups;
+    for (const TokenRepeat& repeat : leftMaximalRepeats(sequence, similarMinTokens)) {
+        // Bits count only located tokens after IR-BPE idiom compression, with a gentle diminishing
+        // weight for repeated bigrams inside the same slice (prevents periodic fluent chains from
+        // inflating linearly even when seen in only two files). A group carries the least any
+        // occurrence has, the evidence they all share.
+        SimilarGroup group{ std::numeric_limits<double>::infinity(), static_cast<int>(repeat.length), {} };
+        std::vector<std::pair<int, double>> weightedLines;
+        for (std::size_t at : repeat.positions) {
+            weightedLines.clear();
+            for (std::size_t k = 0; k < repeat.length; ++k) {
+                if (lines[at + k] != 0)
+                    weightedLines.emplace_back(lines[at + k], baseWeight[static_cast<std::size_t>(sequence[at + k])]);
+            }
+            if (weightedLines.empty())
+                continue;
+            double located = 0.0;
+            if (bpe.merges.empty()) {
+                // No corpus idioms learned: keep exact base weights, discounting only repeated
+                // bigrams inside this slice.
+                std::unordered_map<std::uint64_t, int> bigramSeen;
+                for (std::size_t k = 0; k < repeat.length; ++k) {
+                    if (lines[at + k] == 0)
+                        continue;
+                    double w = baseWeight[static_cast<std::size_t>(sequence[at + k])];
+                    if (k > 0) {
+                        int seen = ++bigramSeen[packPair(sequence[at + k - 1], sequence[at + k])];
+                        if (seen > 1)
+                            w /= std::sqrt(static_cast<double>(seen));
+                    }
+                    located += w;
+                }
+            } else {
+                auto compressed = applyIrBpeWithRanks(pairRanks, bpe.baseVocab,
+                                                      std::span<const int>(sequence.data() + at, repeat.length),
+                                                      std::span<const int>(lines.data() + at, repeat.length));
+                std::unordered_map<std::uint64_t, int> bigramSeen;
+                for (std::size_t k = 0; k < compressed.size(); ++k) {
+                    if (!compressed[k].second)
+                        continue;
+                    double w = bpe.weight[static_cast<std::size_t>(compressed[k].first)];
+                    if (k > 0) {
+                        int seen = ++bigramSeen[packPair(compressed[k - 1].first, compressed[k].first)];
+                        if (seen > 1)
+                            w /= std::sqrt(static_cast<double>(seen));
+                    }
+                    located += w;
+                }
+            }
+            SimilarOccurrence occurrence{ units[unitOf[at]].file, 0, 0, dominantLineCluster(weightedLines) };
+            // Many instructions can come from one inlined expression. Keep that evidence, but
+            // don't let the number of lowered instructions stand in for repeated source.
+            if (occurrence.lines.size() == 1)
+                located /= std::sqrt(static_cast<double>(weightedLines.size()));
+            group.bits = std::min(group.bits, located);
+            occurrence.first = occurrence.lines.front();
+            occurrence.last = occurrence.lines.back();
+            group.occurrences.push_back(std::move(occurrence));
+        }
+        // Occurrences in one file that share a source line are one place compiled more than once (a
+        // template instantiated twice, an own-file function inlined at two call sites), so they
+        // merge into one; a group needs two places. Merging only equal line sets left a generic
+        // lambda's three instantiations (retro.cpp 1947-1967 and 1947-1968) as this repository's
+        // top group (2026-10-21).
+        std::sort(group.occurrences.begin(), group.occurrences.end(), [](const SimilarOccurrence& a, const SimilarOccurrence& b) {
+            return std::tie(a.file, a.first, a.last) < std::tie(b.file, b.first, b.last);
+        });
+        auto shareALine = [](const SimilarOccurrence& a, const SimilarOccurrence& b) {
+            if (a.file != b.file)
+                return false;
+            std::vector<int> common;
+            std::set_intersection(a.lines.begin(), a.lines.end(), b.lines.begin(), b.lines.end(), std::back_inserter(common));
+            return !common.empty();
+        };
+        std::vector<SimilarOccurrence> places;
+        for (SimilarOccurrence& occurrence : group.occurrences) {
+            // Absorb every place this one shares a line with, so a later occurrence that bridges
+            // two places makes them one.
+            for (std::size_t p = 0; p < places.size();) {
+                if (!shareALine(places[p], occurrence)) {
+                    ++p;
+                    continue;
+                }
+                std::vector<int> mergedLines;
+                std::set_union(places[p].lines.begin(), places[p].lines.end(), occurrence.lines.begin(), occurrence.lines.end(),
+                               std::back_inserter(mergedLines));
+                occurrence.lines = std::move(mergedLines);
+                places.erase(places.begin() + static_cast<std::ptrdiff_t>(p));
+            }
+            occurrence.first = occurrence.lines.front();
+            occurrence.last = occurrence.lines.back();
+            places.push_back(std::move(occurrence));
+        }
+        std::sort(places.begin(), places.end(), [](const SimilarOccurrence& a, const SimilarOccurrence& b) {
+            return std::tie(a.file, a.first) < std::tie(b.file, b.first);
+        });
+        group.occurrences = std::move(places);
+        if (group.occurrences.size() >= 2)
+            groups.push_back(std::move(group));
+    }
+    return groups;
+}
+
+} // namespace
+
+IrBpeModel trainIrBpe(std::span<const int> sequence, int baseVocab, std::size_t minFreq, std::size_t maxMerges)
+{
+    IrBpeModel model;
+    model.baseVocab = baseVocab;
+    const std::size_t n = sequence.size();
+    if (n == 0 || baseVocab <= 0)
+        return model;
+
+    std::vector<int> sym(sequence.begin(), sequence.end());
+    std::vector<int> prev(n, -1);
+    std::vector<int> next(n, -1);
+    for (std::size_t i = 0; i < n; ++i) {
+        if (i > 0)
+            prev[i] = static_cast<int>(i - 1);
+        if (i + 1 < n)
+            next[i] = static_cast<int>(i + 1);
+    }
+
+    std::unordered_map<std::uint64_t, std::int64_t> counts;
+    std::unordered_map<std::uint64_t, std::vector<int>> where;
+    counts.reserve(std::min<std::size_t>(n, 65536));
+    where.reserve(std::min<std::size_t>(n, 65536));
+
+    for (std::size_t i = 0; i + 1 < n; ++i) {
+        if (sym[i] >= 0 && sym[i + 1] >= 0) {
+            std::uint64_t k = packPair(sym[i], sym[i + 1]);
+            ++counts[k];
+            where[k].push_back(static_cast<int>(i));
+        }
+    }
+
+    struct HeapEntry {
+        std::int64_t count;
+        std::uint64_t key;
+    };
+    struct HeapLess {
+        bool operator()(const HeapEntry& a, const HeapEntry& b) const
+        {
+            if (a.count != b.count)
+                return a.count < b.count;
+            return a.key > b.key; // deterministic tie-break: lower (a,b) key first
+        }
+    };
+    std::priority_queue<HeapEntry, std::vector<HeapEntry>, HeapLess> heap;
+    for (const auto& [k, c] : counts) {
+        if (c >= static_cast<std::int64_t>(minFreq))
+            heap.push(HeapEntry{ c, k });
+    }
+
+    auto adjust = [&](int leftIdx, int rightIdx, std::int64_t delta) {
+        if (leftIdx < 0 || rightIdx < 0)
+            return;
+        int a = sym[static_cast<std::size_t>(leftIdx)];
+        int b = sym[static_cast<std::size_t>(rightIdx)];
+        if (a < 0 || b < 0)
+            return;
+        std::uint64_t k = packPair(a, b);
+        std::int64_t& c = counts[k];
+        c += delta;
+        if (delta > 0) {
+            auto& vec = where[k];
+            if (vec.empty() || vec.back() != leftIdx)
+                vec.push_back(leftIdx);
+            if (c >= static_cast<std::int64_t>(minFreq))
+                heap.push(HeapEntry{ c, k });
+        }
+    };
+
+    while (model.merges.size() < maxMerges && !heap.empty()) {
+        HeapEntry top = heap.top();
+        heap.pop();
+        auto cit = counts.find(top.key);
+        if (cit == counts.end() || cit->second != top.count || top.count < static_cast<std::int64_t>(minFreq))
+            continue;
+
+        int a = static_cast<int>(static_cast<std::uint32_t>(top.key >> 32));
+        int b = static_cast<int>(static_cast<std::uint32_t>(top.key & 0xffffffffu));
+        int newId = baseVocab + static_cast<int>(model.merges.size());
+        model.merges.emplace_back(a, b);
+
+        auto wit = where.find(top.key);
+        if (wit == where.end())
+            continue;
+        std::vector<int> positions = std::move(wit->second);
+        where.erase(wit);
+
+        for (int idx : positions) {
+            std::size_t i = static_cast<std::size_t>(idx);
+            if (sym[i] != a)
+                continue;
+            int jIdx = next[i];
+            if (jIdx < 0)
+                continue;
+            std::size_t j = static_cast<std::size_t>(jIdx);
+            if (sym[j] != b)
+                continue;
+
+            int pIdx = prev[i];
+            int qIdx = next[j];
+            adjust(pIdx, idx, -1);
+            adjust(idx, jIdx, -1);
+            adjust(jIdx, qIdx, -1);
+
+            sym[i] = newId;
+            sym[j] = -1;
+            next[i] = qIdx;
+            if (qIdx >= 0)
+                prev[static_cast<std::size_t>(qIdx)] = idx;
+
+            adjust(pIdx, idx, 1);
+            adjust(idx, qIdx, 1);
+        }
+    }
+
+    const std::size_t vocab = static_cast<std::size_t>(baseVocab) + model.merges.size();
+    std::vector<std::size_t> finalCounts(vocab, 0);
+    std::size_t totalLive = 0;
+    for (int s : sym) {
+        if (s >= 0 && static_cast<std::size_t>(s) < vocab) {
+            ++finalCounts[static_cast<std::size_t>(s)];
+            ++totalLive;
+        }
+    }
+    model.weight.resize(vocab, 0.0);
+    if (totalLive > 0) {
+        for (std::size_t id = 0; id < vocab; ++id) {
+            std::size_t c = std::max<std::size_t>(1, finalCounts[id]);
+            model.weight[id] = -std::log2(static_cast<double>(c) / static_cast<double>(totalLive));
+        }
+    }
+    return model;
+}
+
+std::vector<std::pair<int, bool>> applyIrBpe(const IrBpeModel& model, std::span<const int> tokens, std::span<const int> lines)
+{
+    return applyIrBpeWithRanks(irBpePairRanks(model), model.baseVocab, tokens, lines);
+}
+
+std::vector<TokenRepeat> leftMaximalRepeats(std::span<const int> sequence, std::size_t minLength)
+{
+    const std::size_t n = sequence.size();
+    if (n < 2)
+        return {};
+    std::vector<int> sa = suffixArray(sequence);
+    std::vector<int> lcp = lcpArray(sequence, sa);
+
+    // The token "before" the first position, equal to no element.
+    constexpr int startOfSequence = std::numeric_limits<int>::min();
+    std::vector<TokenRepeat> repeats;
+    auto report = [&](int length, std::size_t left, std::size_t right) {
+        if (static_cast<std::size_t>(length) < minLength)
+            return;
+        TokenRepeat repeat{ static_cast<std::size_t>(length), {} };
+        bool precededAlike = true;
+        int firstBefore = 0;
+        for (std::size_t i = left; i <= right; ++i) {
+            std::size_t at = static_cast<std::size_t>(sa[i]);
+            repeat.positions.push_back(at);
+            int before = at == 0 ? startOfSequence : sequence[at - 1];
+            if (i == left)
+                firstBefore = before;
+            else if (before != firstBefore)
+                precededAlike = false;
+        }
+        // An interval is right-maximal by construction; one whose occurrences are all preceded by
+        // one token is the tail of a longer repeat that is reported on its own.
+        if (precededAlike)
+            return;
+        std::sort(repeat.positions.begin(), repeat.positions.end());
+        repeats.push_back(std::move(repeat));
+    };
+
+    // The LCP intervals, by a stack of (value, left bound): an interval closes when the next LCP
+    // value drops below its own (Abouelhoda, Kurtz and Ohlebusch, "Replacing suffix trees with
+    // enhanced suffix arrays", 2004).
+    struct Open {
+        int value;
+        std::size_t left;
+    };
+    std::vector<Open> stack = { Open{ 0, 0 } };
+    for (std::size_t i = 1; i <= n; ++i) {
+        int current = i < n ? lcp[i] : 0;
+        std::size_t left = i - 1;
+        while (current < stack.back().value) {
+            Open closed = stack.back();
+            stack.pop_back();
+            report(closed.value, closed.left, i - 1);
+            left = closed.left;
+        }
+        if (current > stack.back().value)
+            stack.push_back(Open{ current, left });
+    }
+    std::sort(repeats.begin(), repeats.end(), [](const TokenRepeat& a, const TokenRepeat& b) {
+        return std::tie(a.length, a.positions[0]) < std::tie(b.length, b.positions[0]);
+    });
+    return repeats;
+}
+
+std::vector<SimilarGroup> findSimilarGroups(std::span<const SimilarUnit> inlined, std::span<const SimilarUnit> separate)
+{
+    std::vector<SimilarGroup> groups = passGroups(inlined);
+    std::vector<SimilarGroup> others = passGroups(separate);
+    groups.insert(groups.end(), std::make_move_iterator(others.begin()), std::make_move_iterator(others.end()));
+
+    // Groups with the same (file, first, last) occurrences are one finding, found by both passes or
+    // by two repeats of one pass; the higher bits stay.
+    std::unordered_map<std::string, std::size_t> byPlaces;
+    std::vector<SimilarGroup> merged;
+    for (SimilarGroup& group : groups) {
+        std::string key;
+        for (const SimilarOccurrence& occurrence : group.occurrences)
+            key += occurrence.file + '\0' + std::to_string(occurrence.first) + ',' + std::to_string(occurrence.last) + ';';
+        auto [found, fresh] = byPlaces.try_emplace(key, merged.size());
+        if (fresh)
+            merged.push_back(std::move(group));
+        else if (group.bits > merged[found->second].bits)
+            merged[found->second] = std::move(group);
+    }
+    std::sort(merged.begin(), merged.end(), groupBefore);
+    return merged;
+}
+
+std::vector<SimilarGroup> dropNestedGroups(std::vector<SimilarGroup> groups)
+{
+    std::sort(groups.begin(), groups.end(), groupBefore);
+    // A group nested in a dropped group is nested in whatever dropped that one (more bits again,
+    // and the occurrences nest), so only the groups kept so far can hold a later one.
+    // Exact midpoint-bucket index: for any interval small = [a, b] of length L = b - a + 1, any
+    // interval big with 2 * overlap(big, small) >= L MUST cover mid = (a + b) / 2 (odd L) or at
+    // least one of {mid, mid + 1} (even L), because any subinterval avoiding those points has
+    // length < L / 2. Checking only the bucket(s) holding mid / mid+1 (plus wide spans > 16
+    // buckets) yields the exact same result without an O(G * K) full scan per file.
+    constexpr int bucketShift = 6; // 64 lines per bucket
+    constexpr int maxBucketsPerSpan = 16;
+    struct Span {
+        int first;
+        int last;
+        std::uint32_t group;
+    };
+    struct FileIndex {
+        std::vector<std::vector<Span>> buckets;
+        std::vector<Span> wide;
+    };
+
+    std::unordered_map<std::string, std::uint32_t> fileIds;
+    std::vector<FileIndex> byFile;
+    auto fileIdOf = [&](const std::string& file) -> std::uint32_t {
+        auto [it, inserted] = fileIds.try_emplace(file, static_cast<std::uint32_t>(byFile.size()));
+        if (inserted)
+            byFile.emplace_back();
+        return it->second;
+    };
+
+    std::vector<SimilarGroup> kept;
+    kept.reserve(groups.size());
+    std::vector<std::uint32_t> seenStamp;
+    std::uint32_t stamp = 0;
+
+    auto holds = [](const SimilarOccurrence& big, const SimilarOccurrence& small) {
+        if (big.file != small.file)
+            return false;
+        if (big.first <= small.first && small.last <= big.last)
+            return true;
+        int overlapStart = std::max(big.first, small.first);
+        int overlapEnd = std::min(big.last, small.last);
+        if (overlapEnd < overlapStart)
+            return false;
+        int overlap = overlapEnd - overlapStart + 1;
+        int smallSpan = small.last - small.first + 1;
+        return overlap * 2 >= smallSpan;
+    };
+
+    for (SimilarGroup& group : groups) {
+        const SimilarOccurrence& probe = group.occurrences[0];
+        auto fidIt = fileIds.find(probe.file);
+        bool nested = false;
+        if (fidIt != fileIds.end()) {
+            const FileIndex& fi = byFile[fidIt->second];
+            if (++stamp == 0) {
+                std::fill(seenStamp.begin(), seenStamp.end(), 0u);
+                stamp = 1;
+            }
+            const int probeSpan = probe.last - probe.first + 1;
+            const int mid = probe.first + (probe.last - probe.first) / 2;
+            const int b0 = mid >= 0 ? (mid >> bucketShift) : 0;
+            const int b1 = ((probeSpan & 1) == 0 && mid + 1 >= 0) ? ((mid + 1) >> bucketShift) : b0;
+
+            auto checkList = [&](const std::vector<Span>& list) -> bool {
+                for (const Span& span : list) {
+                    if (seenStamp[span.group] == stamp)
+                        continue;
+                    if (kept[span.group].bits <= group.bits)
+                        continue;
+                    int overlapStart = std::max(span.first, probe.first);
+                    int overlapEnd = std::min(span.last, probe.last);
+                    if (!((span.first <= probe.first && probe.last <= span.last) ||
+                          (overlapEnd >= overlapStart && (overlapEnd - overlapStart + 1) * 2 >= probeSpan)))
+                        continue;
+                    seenStamp[span.group] = stamp;
+                    bool allHeld = std::all_of(group.occurrences.begin(), group.occurrences.end(),
+                                               [&](const SimilarOccurrence& occurrence) {
+                                                   return std::any_of(kept[span.group].occurrences.begin(),
+                                                                      kept[span.group].occurrences.end(),
+                                                                      [&](const SimilarOccurrence& big) { return holds(big, occurrence); });
+                                               });
+                    if (allHeld)
+                        return true;
+                }
+                return false;
+            };
+
+            if (static_cast<std::size_t>(b0) < fi.buckets.size() && checkList(fi.buckets[static_cast<std::size_t>(b0)]))
+                nested = true;
+            else if (b1 != b0 && static_cast<std::size_t>(b1) < fi.buckets.size() &&
+                     checkList(fi.buckets[static_cast<std::size_t>(b1)]))
+                nested = true;
+            else if (!fi.wide.empty() && checkList(fi.wide))
+                nested = true;
+        }
+        if (nested)
+            continue;
+        std::uint32_t gid = static_cast<std::uint32_t>(kept.size());
+        kept.push_back(std::move(group));
+        seenStamp.push_back(0u);
+        for (const SimilarOccurrence& occurrence : kept.back().occurrences) {
+            std::uint32_t fid = fileIdOf(occurrence.file);
+            FileIndex& fi = byFile[fid];
+            int firstBucket = occurrence.first >= 0 ? (occurrence.first >> bucketShift) : 0;
+            int lastBucket = occurrence.last >= 0 ? (occurrence.last >> bucketShift) : 0;
+            if (lastBucket < firstBucket)
+                lastBucket = firstBucket;
+            Span span{ occurrence.first, occurrence.last, gid };
+            if (lastBucket - firstBucket + 1 > maxBucketsPerSpan) {
+                fi.wide.push_back(span);
+            } else {
+                if (static_cast<std::size_t>(lastBucket) >= fi.buckets.size())
+                    fi.buckets.resize(static_cast<std::size_t>(lastBucket) + 1);
+                for (int b = firstBucket; b <= lastBucket; ++b)
+                    fi.buckets[static_cast<std::size_t>(b)].push_back(span);
+            }
+        }
+    }
+    return kept;
+}
+
+std::vector<SimilarMatch> coveringGroups(std::span<const SimilarGroup> groups, std::string_view file, int first, int last)
+{
+    // A line of the occurrence lies in the range: the span first..last does not say that.
+    auto covers = [&](const SimilarOccurrence& occurrence) {
+        if (occurrence.file != file)
+            return false;
+        auto line = std::lower_bound(occurrence.lines.begin(), occurrence.lines.end(), first);
+        return line != occurrence.lines.end() && *line <= last;
+    };
+    std::vector<const SimilarGroup*> found;
+    for (const SimilarGroup& group : groups)
+        if (std::any_of(group.occurrences.begin(), group.occurrences.end(), covers))
+            found.push_back(&group);
+    std::sort(found.begin(), found.end(), [](const SimilarGroup* a, const SimilarGroup* b) { return groupBefore(*a, *b); });
+
+    std::vector<SimilarMatch> matches;
+    for (const SimilarGroup* group : found) {
+        SimilarMatch match{ group->bits, group->tokens, {}, {} };
+        for (const SimilarOccurrence& occurrence : group->occurrences)
+            (covers(occurrence) ? match.here : match.others).push_back(occurrence);
+        // A group whose occurrences all lie in the range (a function inlined at two call sites of
+        // one function) names nothing else to look at.
+        if (!match.others.empty())
+            matches.push_back(std::move(match));
+    }
+    return matches;
+}
+
+// --- The command (similar design, "Commands") ---
+
+namespace {
+
+// How much memory one clang-cl compile to IR is assumed to need. Its peak working set compiling
+// retro.cpp (the largest unit) to IR was 329 MB in two runs on 2026-10-21 on the development
+// machine; 400 MB is that plus about 20%. A knob to re-measure on another machine or after a
+// toolchain change, not a limit clang obeys.
+constexpr std::uint64_t similarCompileBytes = 400ull * 1024 * 1024;
+
+// The physical memory free now, in bytes, or 0 when the system will not say (which allows one
+// worker).
+std::uint64_t availablePhysicalBytes()
+{
+#ifdef _WIN32
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof status;
+    return GlobalMemoryStatusEx(&status) ? status.ullAvailPhys : 0;
+#else
+    std::ifstream meminfo("/proc/meminfo");
+    std::string line;
+    while (std::getline(meminfo, line))
+        if (line.starts_with("MemAvailable:")) {
+            std::uint64_t kilobytes = std::strtoull(line.c_str() + 13, nullptr, 10);
+            return kilobytes * 1024;
+        }
+    return 0;
+#endif
+}
+
+// Workers for jobs compiles: the hardware threads, the jobs, and as many as the free memory holds
+// at similarCompileBytes each, but at least one.
+int similarWorkers(std::size_t jobs, std::uint64_t availableBytes)
+{
+    std::uint64_t byMemory = std::max<std::uint64_t>(1, availableBytes / similarCompileBytes);
+    std::uint64_t byHardware = std::max(1u, std::thread::hardware_concurrency());
+    return static_cast<int>(std::min<std::uint64_t>({ byMemory, byHardware, std::max<std::size_t>(1, jobs) }));
+}
+
+std::string similarHelp()
+{
+    std::string version(clangFormatVersion);
+    return "usage: forge similar <file>:<first>-<last> ...\n"
+           "       forge similar --changed\n"
+           "       forge similar --base <rev>\n"
+           "       forge similar --all\n"
+           "       forge similar --like <file>:<first>-<last> ... [--limit N]\n"
+           "       forge similar --explain <file>:<first>-<last> <file>:<first>-<last>\n"
+           "       forge similar --find <query> [--limit N] [--lang cpp|js|py]\n"
+           "       forge similar --help | -h\n"
+           "\n"
+           "forge similar finds code that does what other code does, under other names, and lets you\n"
+           "search existing helpers before writing new ones. For IR modes, each translation unit of\n"
+           "compile_commands.json (arguments or command form) is compiled to LLVM IR with the pinned\n"
+           "clang " +
+           version +
+           ", twice (as built, and with -fno-inline), and read as canonical tokens: names,\n"
+           "constants (integer and floating-point) and block order are gone, and a library call inlined\n"
+           "into the code is one token. Canonical tokens are cached in compact binary form under\n"
+           "build/similar/*.tok. Corpus-wide IR-BPE idiom compression discounts ubiquitous boilerplate\n"
+           "(e.g. fluent serializer chains and error returns) while keeping rare clones at full weight.\n"
+           "\n"
+           "<file>:<first>-<last>  query: for each range, the groups with an occurrence on one of its lines,\n"
+           "                       best first, each with the occurrences on those lines (here) and the others.\n"
+           "--changed              query on the lines changed since HEAD, and on untracked C/C++ files whole,\n"
+           "                       as forge format selects them. A changed file that is not a unit in the\n"
+           "                       database (a header) is noted on stderr and skipped.\n"
+           "--base <rev>           match added or modified lines in <rev>...HEAD against existing code.\n"
+           "                       Requires a clean tracked checkout and one local merge base; no fetch.\n"
+           "--all                  audit: every group, best first, except groups subsumed by a stronger group.\n"
+           "--like <range> ...     function-level IDF-weighted IR shingle similarity (catches edited,\n"
+           "                       reordered, and loop-skeleton clones even when exact runs break).\n"
+           "--explain <a> <b>      align two source and canonical IR ranges and report extraction evidence,\n"
+           "                       advisory parameters, and estimates before helper or call overhead.\n"
+           "--find <query>         proactive BM25 helper/intent search across C/C++ sources & headers,\n"
+           "                       JS/TS, and Python (names, signatures, comments, calls; no compile needed).\n"
+           "--limit N              cap results for --find or --like (default 10).\n"
+           "--lang cpp|js|py       restrict --find to one language family.\n"
+           "\n"
+           "IR modes need git, compile_commands.json at the repository root, and clang-cl / clang / clang++ " +
+           version +
+           ".\n"
+           "stdout: one line of compact JSON.\n"
+           "stderr: progress and errors.\n"
+           "Exit 0 when the query ran; 2 for an argument, a missing or unreadable database, or a unit that\n"
+           "did not compile (it is named with clang's first error; the other units are still matched and\n"
+           "printed). There is no exit 1.\n";
+}
+
+} // namespace
+
+// Windows paths such as C:\a.cpp:1-2 split at the last ':'.
+std::expected<SimilarQuery, std::string> parseQuery(std::string_view argument)
+{
+    std::string where = std::string(argument) + ": ";
+    std::size_t colon = argument.rfind(':');
+    if (colon == std::string_view::npos || colon == 0)
+        return std::unexpected(where + "expected <file>:<first>-<last>");
+    std::string_view range = argument.substr(colon + 1);
+    std::size_t dash = range.find('-');
+    auto number = [](std::string_view text) -> std::optional<int> {
+        int value = 0;
+        auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+        if (text.empty() || error != std::errc() || end != text.data() + text.size())
+            return std::nullopt;
+        return value;
+    };
+    std::optional<int> first = dash == std::string_view::npos ? std::nullopt : number(range.substr(0, dash));
+    std::optional<int> last = dash == std::string_view::npos ? std::nullopt : number(range.substr(dash + 1));
+    if (!first || !last)
+        return std::unexpected(where + "expected <file>:<first>-<last>, with whole numbers");
+    if (*first < 1)
+        return std::unexpected(where + "lines start at 1");
+    if (*first > *last)
+        return std::unexpected(where + "the first line is after the last");
+    return SimilarQuery{ std::string(argument.substr(0, colon)), *first, *last };
+}
+
+namespace {
+
+// path with "." and ".." resolved, '/' separators.
+std::string lexicallyNormal(std::string_view path)
+{
+    std::u8string text = pathFromUtf8(path).lexically_normal().generic_u8string();
+    return std::string(reinterpret_cast<const char*>(text.data()), text.size());
+}
+
+// What compiling one unit in one pass gave.
+struct PassResult {
+    std::vector<IrFunction> functions;
+    std::vector<std::string> resolvedDeps;
+    std::string error;
+    bool fromCache = false;
+    std::uint64_t tokenFingerprint = 0;
+    std::uint32_t tokenCount = 0;
+};
+
+std::uint64_t hashFunctions(std::span<const IrFunction> functions)
+{
+    Hasher hash;
+    for (const IrFunction& function : functions) {
+        hash.add(function.tokens.size());
+        for (const IrToken& token : function.tokens) {
+            hash.add(token.text);
+            hash.add(static_cast<std::uint64_t>(token.line));
+        }
+    }
+    return hash.value;
+}
+
+std::uint32_t countFunctionTokens(std::span<const IrFunction> functions)
+{
+    std::size_t total = 0;
+    for (const IrFunction& function : functions)
+        total += function.tokens.size();
+    return static_cast<std::uint32_t>(std::min<std::size_t>(total, UINT32_MAX));
+}
+
+void appendU64(std::string& out, std::uint64_t v)
+{
+    appendU32(out, static_cast<std::uint32_t>(v & 0xffffffffu));
+    appendU32(out, static_cast<std::uint32_t>(v >> 32));
+}
+
+bool readU64(std::string_view data, std::size_t& pos, std::uint64_t& out)
+{
+    std::uint32_t lo = 0, hi = 0;
+    if (!readU32(data, pos, lo) || !readU32(data, pos, hi))
+        return false;
+    out = (static_cast<std::uint64_t>(hi) << 32) | lo;
+    return true;
+}
+
+void appendStr(std::string& out, std::string_view s)
+{
+    appendU32(out, static_cast<std::uint32_t>(s.size()));
+    out.append(s);
+}
+
+bool readStr(std::string_view data, std::size_t& pos, std::string& out)
+{
+    std::uint32_t len = 0;
+    if (!readU32(data, pos, len) || pos + len > data.size())
+        return false;
+    out.assign(data.data() + pos, len);
+    pos += len;
+    return true;
+}
+
+// Bump the format tag when the exact matcher, scorer, or occurrence selection changes.
+constexpr std::string_view cloneIndexTag = "FSG3";
+constexpr std::string_view shingleIndexTag = "FSS1";
+constexpr std::string_view manifestTag = "FSM1";
+constexpr std::size_t cloneIndexMaxBytes = 64 * 1024 * 1024;
+
+std::string checksum(std::string_view bytes)
+{
+    Hasher hash;
+    hash.add(bytes);
+    return hash.hex();
+}
+
+void writeAtomicIndexFile(std::string_view path, std::string_view bytes)
+{
+    // The shared atomic replacement helper needs an existing file; opening in append mode never
+    // truncates one.
+    std::ofstream initial(pathFromUtf8(path), std::ios::binary | std::ios::app);
+    initial.close();
+    if (initial)
+        (void)replaceFileContents(path, bytes);
+}
+
+std::string corpusFingerprintHex(std::span<const DatabaseUnit> units, std::span<const PassResult> passes)
+{
+    Hasher hash;
+    for (std::size_t u = 0; u < units.size(); ++u) {
+        hash.add(units[u].file);
+        hash.add(passes[2 * u].tokenFingerprint);
+        hash.add(passes[2 * u + 1].tokenFingerprint);
+    }
+    return hash.hex();
+}
+
+std::string cloneIndexKey(std::span<const DatabaseUnit> units, std::span<const PassResult> passes)
+{
+    return std::string(cloneIndexTag) + corpusFingerprintHex(units, passes);
+}
+
+std::string shingleIndexKey(std::span<const DatabaseUnit> units, std::span<const PassResult> passes)
+{
+    return std::string(shingleIndexTag) + corpusFingerprintHex(units, passes);
+}
+
+// Reads only the compact pre-deduped --all section at the front of groups.index.
+std::optional<std::vector<SimilarGroup>> readCloneIndexAll(std::string_view path, std::string_view key,
+                                                           std::span<const DatabaseUnit> units)
+{
+    std::error_code ec;
+    auto fileSize = std::filesystem::file_size(pathFromUtf8(path), ec);
+    if (ec || fileSize < key.size() + 8 + 16 || fileSize > cloneIndexMaxBytes)
+        return std::nullopt;
+    std::ifstream in(pathFromUtf8(path), std::ios::binary);
+    if (!in)
+        return std::nullopt;
+    std::string header(key.size() + 8, '\0');
+    if (!in.read(header.data(), static_cast<std::streamsize>(header.size())))
+        return std::nullopt;
+    if (std::string_view(header).substr(0, key.size()) != key)
+        return std::nullopt;
+    std::size_t hpos = key.size();
+    std::uint32_t allBytes = 0, rawBytes = 0;
+    if (!readU32(header, hpos, allBytes) || !readU32(header, hpos, rawBytes) || allBytes < 20 || rawBytes < 20 ||
+        static_cast<std::uint64_t>(header.size()) + allBytes + rawBytes != fileSize)
+        return std::nullopt;
+
+    std::string section(allBytes, '\0');
+    if (!in.read(section.data(), static_cast<std::streamsize>(section.size())))
+        return std::nullopt;
+    std::string_view payload(section.data(), section.size() - 16);
+    std::string_view digest(section.data() + section.size() - 16, 16);
+    Hasher h;
+    h.add(header);
+    h.add(payload);
+    if (h.hex() != digest)
+        return std::nullopt;
+
+    std::size_t pos = 0;
+    std::uint32_t count = 0;
+    if (!readU32(payload, pos, count) || count > (payload.size() - pos) / 16)
+        return std::nullopt;
+    std::vector<SimilarGroup> groups;
+    groups.reserve(count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        std::uint32_t lo = 0, hi = 0, tokens = 0, places = 0;
+        if (!readU32(payload, pos, lo) || !readU32(payload, pos, hi) || !readU32(payload, pos, tokens) ||
+            !readU32(payload, pos, places) || tokens < similarMinTokens || tokens > INT_MAX ||
+            places < 2 || places > (payload.size() - pos) / 12)
+            return std::nullopt;
+        double bits = std::bit_cast<double>((static_cast<std::uint64_t>(hi) << 32) | lo);
+        if (!std::isfinite(bits) || bits < 0)
+            return std::nullopt;
+        SimilarGroup group{ bits, static_cast<int>(tokens), {} };
+        group.occurrences.reserve(places);
+        for (std::uint32_t p = 0; p < places; ++p) {
+            std::uint32_t unit = 0, first = 0, last = 0;
+            if (!readU32(payload, pos, unit) || unit >= units.size() || !readU32(payload, pos, first) ||
+                !readU32(payload, pos, last) || first == 0 || last < first || last > INT_MAX)
+                return std::nullopt;
+            group.occurrences.push_back({ units[unit].file, static_cast<int>(first), static_cast<int>(last), {} });
+        }
+        groups.push_back(std::move(group));
+    }
+    if (pos != payload.size())
+        return std::nullopt;
+    return groups;
+}
+
+// Reads the raw section of groups.index; when wantedUnits is non-empty, skips materializing groups
+// that have no occurrence in any wanted unit.
+std::optional<std::vector<SimilarGroup>> readCloneIndexRaw(std::string_view path, std::string_view key,
+                                                           std::span<const DatabaseUnit> units,
+                                                           const std::vector<std::uint8_t>* wantedUnits = nullptr)
+{
+    std::error_code ec;
+    auto fileSize = std::filesystem::file_size(pathFromUtf8(path), ec);
+    if (ec || fileSize < key.size() + 8 + 40 || fileSize > cloneIndexMaxBytes)
+        return std::nullopt;
+    std::ifstream in(pathFromUtf8(path), std::ios::binary);
+    if (!in)
+        return std::nullopt;
+    std::string header(key.size() + 8, '\0');
+    if (!in.read(header.data(), static_cast<std::streamsize>(header.size())))
+        return std::nullopt;
+    if (std::string_view(header).substr(0, key.size()) != key)
+        return std::nullopt;
+    std::size_t hpos = key.size();
+    std::uint32_t allBytes = 0, rawBytes = 0;
+    if (!readU32(header, hpos, allBytes) || !readU32(header, hpos, rawBytes) || allBytes < 20 || rawBytes < 20 ||
+        static_cast<std::uint64_t>(header.size()) + allBytes + rawBytes != fileSize)
+        return std::nullopt;
+
+    in.seekg(static_cast<std::streamoff>(header.size() + allBytes), std::ios::beg);
+    std::string section(rawBytes, '\0');
+    if (!in.read(section.data(), static_cast<std::streamsize>(section.size())))
+        return std::nullopt;
+    std::string_view payload(section.data(), section.size() - 16);
+    std::string_view digest(section.data() + section.size() - 16, 16);
+    Hasher h;
+    h.add(key);
+    h.add(payload);
+    if (h.hex() != digest)
+        return std::nullopt;
+
+    std::size_t pos = 0;
+    std::uint32_t count = 0;
+    if (!readU32(payload, pos, count) || count > (payload.size() - pos) / 20)
+        return std::nullopt;
+    std::vector<SimilarGroup> groups;
+    groups.reserve(wantedUnits ? std::min<std::size_t>(count, 4096) : count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        std::uint32_t groupBytes = 0;
+        if (!readU32(payload, pos, groupBytes) || groupBytes < 16 || pos + groupBytes > payload.size())
+            return std::nullopt;
+        std::size_t groupEnd = pos + groupBytes;
+        std::uint32_t lo = 0, hi = 0, tokens = 0, places = 0;
+        if (!readU32(payload, pos, lo) || !readU32(payload, pos, hi) || !readU32(payload, pos, tokens) ||
+            !readU32(payload, pos, places) || tokens < similarMinTokens || tokens > INT_MAX ||
+            places < 2 || pos + static_cast<std::size_t>(places) * 4 > groupEnd)
+            return std::nullopt;
+        double bits = std::bit_cast<double>((static_cast<std::uint64_t>(hi) << 32) | lo);
+        if (!std::isfinite(bits) || bits < 0)
+            return std::nullopt;
+        std::size_t unitListPos = pos;
+        bool relevant = (wantedUnits == nullptr);
+        for (std::uint32_t p = 0; p < places; ++p) {
+            std::uint32_t unit = 0;
+            if (!readU32(payload, pos, unit) || unit >= units.size())
+                return std::nullopt;
+            if (wantedUnits != nullptr && (*wantedUnits)[unit])
+                relevant = true;
+        }
+        if (!relevant) {
+            pos = groupEnd;
+            continue;
+        }
+        SimilarGroup group{ bits, static_cast<int>(tokens), {} };
+        group.occurrences.reserve(places);
+        for (std::uint32_t p = 0; p < places; ++p) {
+            std::uint32_t unit = 0, lineCount = 0;
+            std::size_t uPos = unitListPos + static_cast<std::size_t>(p) * 4;
+            if (!readU32(payload, uPos, unit) || !readU32(payload, pos, lineCount) ||
+                lineCount == 0 || pos + static_cast<std::size_t>(lineCount) * 4 > groupEnd)
+                return std::nullopt;
+            std::vector<int> lines;
+            lines.reserve(lineCount);
+            std::uint32_t previous = 0;
+            for (std::uint32_t l = 0; l < lineCount; ++l) {
+                std::uint32_t line = 0;
+                if (!readU32(payload, pos, line) || line <= previous || line > INT_MAX)
+                    return std::nullopt;
+                lines.push_back(static_cast<int>(line));
+                previous = line;
+            }
+            group.occurrences.push_back({ units[unit].file, lines.front(), lines.back(), std::move(lines) });
+        }
+        if (pos != groupEnd)
+            return std::nullopt;
+        groups.push_back(std::move(group));
+    }
+    if (pos != payload.size())
+        return std::nullopt;
+    return groups;
+}
+
+void saveCloneIndex(std::string_view path, const std::string& key, std::span<const DatabaseUnit> units,
+                    std::span<const SimilarGroup> rawGroups, std::span<const SimilarGroup> allGroups)
+{
+    std::unordered_map<std::string_view, std::uint32_t> unitIds;
+    for (std::size_t u = 0; u < units.size(); ++u)
+        unitIds.try_emplace(units[u].file, static_cast<std::uint32_t>(u));
+    if (rawGroups.size() > cloneIndexMaxBytes / 24 || allGroups.size() > cloneIndexMaxBytes / 16)
+        return;
+
+    std::string allPayload;
+    allPayload.reserve(allGroups.size() * 48 + 32);
+    appendU32(allPayload, static_cast<std::uint32_t>(allGroups.size()));
+    for (const SimilarGroup& group : allGroups) {
+        if (group.occurrences.size() > cloneIndexMaxBytes / 12 || allPayload.size() + 32 > cloneIndexMaxBytes)
+            return;
+        std::uint64_t bits = std::bit_cast<std::uint64_t>(group.bits);
+        appendU32(allPayload, static_cast<std::uint32_t>(bits));
+        appendU32(allPayload, static_cast<std::uint32_t>(bits >> 32));
+        appendU32(allPayload, static_cast<std::uint32_t>(group.tokens));
+        appendU32(allPayload, static_cast<std::uint32_t>(group.occurrences.size()));
+        for (const SimilarOccurrence& occurrence : group.occurrences) {
+            appendU32(allPayload, unitIds.at(occurrence.file));
+            appendU32(allPayload, static_cast<std::uint32_t>(occurrence.first));
+            appendU32(allPayload, static_cast<std::uint32_t>(occurrence.last));
+        }
+    }
+
+    std::string rawPayload;
+    rawPayload.reserve(rawGroups.size() * 96 + 32);
+    appendU32(rawPayload, static_cast<std::uint32_t>(rawGroups.size()));
+    for (const SimilarGroup& group : rawGroups) {
+        if (group.occurrences.size() > cloneIndexMaxBytes / 12)
+            return;
+        std::size_t groupBytes = 16 + group.occurrences.size() * 8;
+        for (const SimilarOccurrence& occurrence : group.occurrences) {
+            if (occurrence.lines.size() > cloneIndexMaxBytes / 4)
+                return;
+            groupBytes += occurrence.lines.size() * 4;
+        }
+        if (groupBytes > UINT32_MAX || allPayload.size() + rawPayload.size() + groupBytes + 128 > cloneIndexMaxBytes)
+            return;
+        appendU32(rawPayload, static_cast<std::uint32_t>(groupBytes));
+        std::uint64_t bits = std::bit_cast<std::uint64_t>(group.bits);
+        appendU32(rawPayload, static_cast<std::uint32_t>(bits));
+        appendU32(rawPayload, static_cast<std::uint32_t>(bits >> 32));
+        appendU32(rawPayload, static_cast<std::uint32_t>(group.tokens));
+        appendU32(rawPayload, static_cast<std::uint32_t>(group.occurrences.size()));
+        for (const SimilarOccurrence& occurrence : group.occurrences)
+            appendU32(rawPayload, unitIds.at(occurrence.file));
+        for (const SimilarOccurrence& occurrence : group.occurrences) {
+            appendU32(rawPayload, static_cast<std::uint32_t>(occurrence.lines.size()));
+            for (int line : occurrence.lines)
+                appendU32(rawPayload, static_cast<std::uint32_t>(line));
+        }
+    }
+
+    std::string header = key;
+    appendU32(header, static_cast<std::uint32_t>(allPayload.size() + 16));
+    appendU32(header, static_cast<std::uint32_t>(rawPayload.size() + 16));
+
+    Hasher allHash;
+    allHash.add(header);
+    allHash.add(allPayload);
+    std::string allDigest = allHash.hex();
+
+    Hasher rawHash;
+    rawHash.add(key);
+    rawHash.add(rawPayload);
+    std::string rawDigest = rawHash.hex();
+
+    std::string bytes;
+    bytes.reserve(header.size() + allPayload.size() + 16 + rawPayload.size() + 16);
+    bytes.append(header);
+    bytes.append(allPayload);
+    bytes.append(allDigest);
+    bytes.append(rawPayload);
+    bytes.append(rawDigest);
+    if (bytes.size() <= cloneIndexMaxBytes)
+        writeAtomicIndexFile(path, bytes);
+}
+
+// Persistent validation manifest: avoids re-opening 48 .d/.key/.tok files and re-hashing untouched
+// external system headers when the compilation database and workspace are unchanged.
+struct CorpusManifestResult {
+    std::vector<PassResult> passes; // tokenFingerprint + tokenCount filled; functions empty
+};
+
+bool isPathUnderRoot(std::string_view path, std::string_view root)
+{
+    std::string normPath = normalizedPath(std::string(path));
+    std::string normRoot = normalizedPath(std::string(root));
+    while (normRoot.size() > 1 && normRoot.back() == '/')
+        normRoot.pop_back();
+#ifdef _WIN32
+    normPath = lowered(normPath);
+    normRoot = lowered(normRoot);
+#endif
+    return normPath == normRoot || (normPath.size() > normRoot.size() && normPath.starts_with(normRoot) && normPath[normRoot.size()] == '/');
+}
+
+std::optional<CorpusManifestResult> validateCorpusManifest(std::string_view path, std::string_view root,
+                                                           std::span<const DatabaseUnit> units)
+{
+    std::error_code ec;
+    auto fileSize = std::filesystem::file_size(pathFromUtf8(path), ec);
+    if (ec || fileSize < 32 || fileSize > cloneIndexMaxBytes)
+        return std::nullopt;
+    auto raw = readFile(path);
+    if (!raw || raw->size() < 32 || std::string_view(*raw).substr(0, 4) != manifestTag)
+        return std::nullopt;
+    std::string_view bytes(raw->data(), raw->size() - 16);
+    std::string_view digest(raw->data() + raw->size() - 16, 16);
+    if (checksum(bytes) != digest)
+        return std::nullopt;
+
+    std::size_t pos = 4;
+    std::uint32_t tokVersion = 0;
+    std::uint64_t savedTimeU = 0, racyWindowU = 0;
+    if (!readU32(bytes, pos, tokVersion) || tokVersion != similarTokenFormatVersion ||
+        !readU64(bytes, pos, savedTimeU) || !readU64(bytes, pos, racyWindowU))
+        return std::nullopt;
+    const std::int64_t savedTimeTicks = static_cast<std::int64_t>(savedTimeU);
+    const std::int64_t racyWindowTicks = static_cast<std::int64_t>(racyWindowU);
+    const std::int64_t racyCutoff = savedTimeTicks - racyWindowTicks;
+
+    // 1. Verify pinned clang driver binaries are unchanged.
+    std::uint32_t driverCount = 0;
+    if (!readU32(bytes, pos, driverCount) || driverCount == 0 || driverCount > 16)
+        return std::nullopt;
+    for (std::uint32_t i = 0; i < driverCount; ++i) {
+        std::string driverPath;
+        std::uint64_t expectedSize = 0, expectedMtimeU = 0;
+        if (!readStr(bytes, pos, driverPath) || !readU64(bytes, pos, expectedSize) || !readU64(bytes, pos, expectedMtimeU))
+            return std::nullopt;
+        FileStatMeta meta = statFileMeta(driverPath);
+        if (!meta.exists || meta.size != expectedSize || meta.mtimeTicks != static_cast<std::int64_t>(expectedMtimeU))
+            return std::nullopt;
+    }
+
+    // 2. Verify compile_commands.json units and arguments match exactly.
+    std::uint32_t unitCount = 0;
+    if (!readU32(bytes, pos, unitCount) || unitCount != units.size())
+        return std::nullopt;
+    CorpusManifestResult out;
+    out.passes.resize(units.size() * 2);
+    for (std::size_t u = 0; u < units.size(); ++u) {
+        std::string file, dir;
+        std::uint32_t argCount = 0;
+        if (!readStr(bytes, pos, file) || !readStr(bytes, pos, dir) || !readU32(bytes, pos, argCount))
+            return std::nullopt;
+        if (file != units[u].file || dir != units[u].command.directory || argCount != units[u].command.arguments.size())
+            return std::nullopt;
+        for (std::uint32_t a = 0; a < argCount; ++a) {
+            std::string arg;
+            if (!readStr(bytes, pos, arg) || arg != units[u].command.arguments[a])
+                return std::nullopt;
+        }
+        for (std::size_t pass = 0; pass < 2; ++pass) {
+            std::uint64_t fp = 0;
+            std::uint32_t tc = 0;
+            if (!readU64(bytes, pos, fp) || !readU32(bytes, pos, tc))
+                return std::nullopt;
+            out.passes[2 * u + pass].fromCache = true;
+            out.passes[2 * u + pass].tokenFingerprint = fp;
+            out.passes[2 * u + pass].tokenCount = tc;
+        }
+    }
+
+    // 3. Parse unique dependency files and validate them (repo files and racy-window files always
+    // content-hashed; untouched external headers verified by size + mtime).
+    struct ManifestFile {
+        std::string path;
+        std::uint64_t size = 0;
+        std::int64_t mtimeTicks = 0;
+        std::uint64_t contentHash = 0;
+        bool isUnderRepo = true;
+    };
+    std::uint32_t fileCount = 0;
+    if (!readU32(bytes, pos, fileCount) || fileCount > 500000)
+        return std::nullopt;
+    std::vector<ManifestFile> files(fileCount);
+    for (std::uint32_t i = 0; i < fileCount; ++i) {
+        std::uint64_t mtU = 0;
+        std::uint32_t flags = 0;
+        if (!readStr(bytes, pos, files[i].path) || !readU64(bytes, pos, files[i].size) || !readU64(bytes, pos, mtU) ||
+            !readU64(bytes, pos, files[i].contentHash) || !readU32(bytes, pos, flags))
+            return std::nullopt;
+        files[i].mtimeTicks = static_cast<std::int64_t>(mtU);
+        files[i].isUnderRepo = (flags != 0) || isPathUnderRoot(files[i].path, root);
+    }
+
+    // 4. Parse lowered component set and directory listings.
+    std::uint32_t compCount = 0;
+    if (!readU32(bytes, pos, compCount) || compCount > 500000)
+        return std::nullopt;
+    std::set<std::string> allComponents;
+    for (std::uint32_t i = 0; i < compCount; ++i) {
+        std::string comp;
+        if (!readStr(bytes, pos, comp))
+            return std::nullopt;
+        allComponents.insert(std::move(comp));
+    }
+
+    struct ManifestDir {
+        std::string path;
+        bool filtered = false;
+        std::uint64_t listingHash = 0;
+    };
+    std::uint32_t dirCount = 0;
+    if (!readU32(bytes, pos, dirCount) || dirCount > 100000)
+        return std::nullopt;
+    std::vector<ManifestDir> dirs(dirCount);
+    for (std::uint32_t i = 0; i < dirCount; ++i) {
+        std::uint32_t filt = 0;
+        if (!readStr(bytes, pos, dirs[i].path) || !readU32(bytes, pos, filt) || !readU64(bytes, pos, dirs[i].listingHash))
+            return std::nullopt;
+        dirs[i].filtered = (filt != 0);
+    }
+    if (pos != bytes.size())
+        return std::nullopt;
+
+    // Validate all files in parallel, aborting early on first mismatch.
+    std::atomic<bool> ok{ true };
+    std::atomic<std::size_t> nextFile{ 0 };
+    unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    std::size_t workers = files.size() >= 32 ? std::min<std::size_t>(hw, 8) : 1;
+    auto checkFiles = [&] {
+        for (std::size_t i = nextFile++; i < files.size() && ok.load(std::memory_order_relaxed); i = nextFile++) {
+            const ManifestFile& mf = files[i];
+            FileStatMeta meta = statFileMeta(mf.path);
+            if (!meta.exists) {
+                ok.store(false, std::memory_order_relaxed);
+                return;
+            }
+            bool mustHash = mf.isUnderRepo || meta.size != mf.size || meta.mtimeTicks != mf.mtimeTicks ||
+                            meta.mtimeTicks >= racyCutoff || mf.mtimeTicks >= racyCutoff;
+            if (mustHash) {
+                auto contents = readFile(mf.path);
+                if (!contents) {
+                    ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+                Hasher h;
+                h.add(*contents);
+                if (h.value != mf.contentHash) {
+                    ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        }
+    };
+    std::vector<std::thread> threads;
+    for (std::size_t w = 1; w < workers; ++w)
+        threads.emplace_back(checkFiles);
+    checkFiles();
+    for (std::thread& t : threads)
+        t.join();
+    if (!ok.load(std::memory_order_relaxed))
+        return std::nullopt;
+
+    // Always re-list every unique directory to catch newly dropped shadowing headers.
+    for (const ManifestDir& md : dirs) {
+        CachedDirListing listing = readDirectoryListing(md.path);
+        Hasher h;
+        hashCachedDirectoryListing(h, md.path, listing, md.filtered ? &allComponents : nullptr);
+        if (h.value != md.listingHash)
+            return std::nullopt;
+    }
+    return out;
+}
+
+void saveCorpusManifest(std::string_view path, std::string_view root, std::int64_t savedTimeTicks,
+                        std::span<const std::string> clangs, std::span<const DatabaseUnit> units,
+                        std::span<const PassResult> passes, ValidationCache& cache)
+{
+    std::vector<std::string> uniqueDrivers;
+    for (const std::string& c : clangs)
+        if (!c.empty() && std::find(uniqueDrivers.begin(), uniqueDrivers.end(), c) == uniqueDrivers.end())
+            uniqueDrivers.push_back(c);
+    if (uniqueDrivers.empty())
+        return;
+
+    // One scope over every unit's dependencies: a superset of each unit's own components, so the
+    // manifest invalidates whenever any unit's cache key would.
+    std::set<std::string> uniqueDepFiles;
+    std::set<std::string> includeDirs;
+    ShadowScope scope;
+    for (std::size_t u = 0; u < units.size(); ++u) {
+        for (const std::string& d : extractIncludeDirectories(units[u].command, units[u].command.directory))
+            includeDirs.insert(d);
+        for (std::size_t pass = 0; pass < 2; ++pass) {
+            for (const std::string& dep : passes[2 * u + pass].resolvedDeps) {
+                uniqueDepFiles.insert(dep);
+                scope.add(dep);
+            }
+        }
+    }
+    const std::set<std::string>& depDirs = scope.directories;
+    const std::set<std::string>& allComponents = scope.components;
+
+    std::string bytes;
+    bytes.reserve(65536);
+    bytes.append(manifestTag);
+    appendU32(bytes, similarTokenFormatVersion);
+    appendU64(bytes, static_cast<std::uint64_t>(savedTimeTicks));
+    appendU64(bytes, static_cast<std::uint64_t>(racyGuardWindowTicks()));
+
+    appendU32(bytes, static_cast<std::uint32_t>(uniqueDrivers.size()));
+    for (const std::string& driver : uniqueDrivers) {
+        FileStatMeta meta = statFileMeta(driver);
+        if (!meta.exists)
+            return;
+        appendStr(bytes, driver);
+        appendU64(bytes, meta.size);
+        appendU64(bytes, static_cast<std::uint64_t>(meta.mtimeTicks));
+    }
+
+    appendU32(bytes, static_cast<std::uint32_t>(units.size()));
+    for (std::size_t u = 0; u < units.size(); ++u) {
+        appendStr(bytes, units[u].file);
+        appendStr(bytes, units[u].command.directory);
+        appendU32(bytes, static_cast<std::uint32_t>(units[u].command.arguments.size()));
+        for (const std::string& arg : units[u].command.arguments)
+            appendStr(bytes, arg);
+        for (std::size_t pass = 0; pass < 2; ++pass) {
+            appendU64(bytes, passes[2 * u + pass].tokenFingerprint);
+            appendU32(bytes, passes[2 * u + pass].tokenCount);
+        }
+    }
+
+    appendU32(bytes, static_cast<std::uint32_t>(uniqueDepFiles.size()));
+    for (const std::string& dep : uniqueDepFiles) {
+        auto entry = cache.getFile(dep);
+        if (!entry->ok || !entry->meta.exists)
+            return;
+        appendStr(bytes, dep);
+        appendU64(bytes, entry->meta.size);
+        appendU64(bytes, static_cast<std::uint64_t>(entry->meta.mtimeTicks));
+        appendU64(bytes, entry->contentHash);
+        appendU32(bytes, isPathUnderRoot(dep, root) ? 1u : 0u);
+    }
+
+    appendU32(bytes, static_cast<std::uint32_t>(allComponents.size()));
+    for (const std::string& comp : allComponents)
+        appendStr(bytes, comp);
+
+    struct DirRecord {
+        std::string path;
+        bool filtered;
+        std::uint64_t listingHash;
+    };
+    std::vector<DirRecord> dirRecords;
+    dirRecords.reserve(includeDirs.size() + depDirs.size());
+    for (const std::string& dir : includeDirs) {
+        auto listing = cache.getDir(dir);
+        Hasher h;
+        hashCachedDirectoryListing(h, dir, *listing, nullptr);
+        dirRecords.push_back({ dir, false, h.value });
+    }
+    for (const std::string& dir : depDirs) {
+        if (includeDirs.contains(dir))
+            continue; // already checked unfiltered
+        auto listing = cache.getDir(dir);
+        Hasher h;
+        hashCachedDirectoryListing(h, dir, *listing, &allComponents);
+        dirRecords.push_back({ dir, true, h.value });
+    }
+    appendU32(bytes, static_cast<std::uint32_t>(dirRecords.size()));
+    for (const DirRecord& dr : dirRecords) {
+        appendStr(bytes, dr.path);
+        appendU32(bytes, dr.filtered ? 1u : 0u);
+        appendU64(bytes, dr.listingHash);
+    }
+    bytes += checksum(bytes);
+    if (bytes.size() <= cloneIndexMaxBytes)
+        writeAtomicIndexFile(path, bytes);
+}
+
+// Persistent function-level IR shingle index (--like).
+struct ShingleFnEntry {
+    std::uint32_t unitIdx = 0;
+    int firstLine = 0;
+    int lastLine = 0;
+    std::string name;
+    std::vector<int> sortedLines;        // sorted distinct token lines in this function
+    std::vector<std::uint64_t> shingles; // sorted unique IR-BPE k-shingles
+};
+
+struct ShinglePassIndex {
+    std::uint32_t totalFnCount = 0; // N in IDF = log2((N+1)/(df+1)) + 1
+    std::vector<ShingleFnEntry> functions;
+    std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> inverted;
+};
+
+struct ShingleCorpusIndex {
+    ShinglePassIndex inlined;
+    ShinglePassIndex separate;
+};
+
+void buildShingleInverted(ShinglePassIndex& pass)
+{
+    pass.inverted.clear();
+    pass.inverted.reserve(pass.functions.size() * 16 + 1);
+    for (std::uint32_t i = 0; i < pass.functions.size(); ++i)
+        for (std::uint64_t s : pass.functions[i].shingles)
+            pass.inverted[s].push_back(i);
+}
+
+ShinglePassIndex buildShinglePassIndex(std::span<const SimilarUnit> units)
+{
+    ShinglePassIndex out;
+    if (units.empty())
+        return out;
+
+    std::unordered_map<std::string_view, int> ids;
+    std::vector<int> corpus;
+    int gaps = 0;
+    struct RawFn {
+        std::uint32_t unitIdx;
+        std::size_t fnIdx;
+        int firstLine = 0;
+        int lastLine = 0;
+        std::vector<int> tokenIds;
+        std::vector<int> tokenLines;
+    };
+    std::vector<RawFn> rawFns;
+    for (std::size_t u = 0; u < units.size(); ++u) {
+        for (std::size_t f = 0; f < units[u].functions.size(); ++f) {
+            const IrFunction& fn = units[u].functions[f];
+            if (fn.tokens.size() < 4)
+                continue;
+            RawFn ref;
+            ref.unitIdx = static_cast<std::uint32_t>(u);
+            ref.fnIdx = f;
+            corpus.push_back(-(++gaps));
+            int lo = std::numeric_limits<int>::max();
+            int hi = 0;
+            for (const IrToken& t : fn.tokens) {
+                auto [it, fresh] = ids.try_emplace(t.text, static_cast<int>(ids.size()));
+                corpus.push_back(it->second);
+                ref.tokenIds.push_back(it->second);
+                ref.tokenLines.push_back(t.line);
+                if (t.line > 0) {
+                    lo = std::min(lo, t.line);
+                    hi = std::max(hi, t.line);
+                }
+            }
+            if (hi == 0)
+                continue;
+            ref.firstLine = lo;
+            ref.lastLine = hi;
+            rawFns.push_back(std::move(ref));
+        }
+    }
+    if (rawFns.size() < 2)
+        return out;
+    corpus.push_back(-(++gaps));
+    out.totalFnCount = static_cast<std::uint32_t>(rawFns.size());
+
+    IrBpeModel bpe = trainIrBpe(corpus, static_cast<int>(ids.size()), 8, 1024);
+    std::unordered_map<std::uint64_t, int> pairRanks = irBpePairRanks(bpe);
+
+    out.functions.reserve(rawFns.size());
+    for (RawFn& ref : rawFns) {
+        auto compressed = applyIrBpeWithRanks(pairRanks, bpe.baseVocab, ref.tokenIds, ref.tokenLines);
+        std::size_t k = compressed.size() >= 4 ? 4 : compressed.size() >= 3 ? 3
+                                                                            : 2;
+        if (compressed.size() < k)
+            continue;
+        ShingleFnEntry entry;
+        entry.unitIdx = ref.unitIdx;
+        entry.firstLine = ref.firstLine;
+        entry.lastLine = ref.lastLine;
+        entry.name = units[ref.unitIdx].functions[ref.fnIdx].name;
+        entry.sortedLines.reserve(ref.tokenLines.size());
+        for (int ln : ref.tokenLines)
+            if (ln > 0)
+                entry.sortedLines.push_back(ln);
+        std::sort(entry.sortedLines.begin(), entry.sortedLines.end());
+        entry.sortedLines.erase(std::unique(entry.sortedLines.begin(), entry.sortedLines.end()), entry.sortedLines.end());
+
+        entry.shingles.reserve(compressed.size() - k + 1);
+        for (std::size_t i = 0; i + k <= compressed.size(); ++i) {
+            Hasher h;
+            for (std::size_t j = 0; j < k; ++j)
+                h.add(static_cast<std::uint64_t>(static_cast<std::uint32_t>(compressed[i + j].first)));
+            entry.shingles.push_back(h.value);
+        }
+        std::sort(entry.shingles.begin(), entry.shingles.end());
+        entry.shingles.erase(std::unique(entry.shingles.begin(), entry.shingles.end()), entry.shingles.end());
+        out.functions.push_back(std::move(entry));
+    }
+    buildShingleInverted(out);
+    return out;
+}
+
+// The --like ranking: higher similarity, then more shared shingles, then file, first line and name.
+// Similarities within 1e-9 count as equal so that the deterministic keys decide them.
+bool likeHitBefore(const SimilarFunctionHit& a, const SimilarFunctionHit& b)
+{
+    if (std::fabs(a.similarity - b.similarity) > 1e-9)
+        return a.similarity > b.similarity;
+    if (a.sharedShingles != b.sharedShingles)
+        return a.sharedShingles > b.sharedShingles;
+    return std::tie(a.file, a.first, a.function) < std::tie(b.file, b.first, b.function);
+}
+
+template <typename FileOf>
+std::vector<SimilarFunctionHit> queryShinglePassIndex(const ShinglePassIndex& pass, const FileOf& fileOf,
+                                                      std::string_view file, int first, int last, std::size_t limit)
+{
+    if (pass.functions.size() < 2 || limit == 0)
+        return {};
+    const double N = static_cast<double>(pass.totalFnCount);
+    auto idfOf = [&](std::uint64_t s) {
+        auto it = pass.inverted.find(s);
+        double df = (it != pass.inverted.end()) ? static_cast<double>(it->second.size()) : 1.0;
+        return std::log2((N + 1.0) / (df + 1.0)) + 1.0;
+    };
+
+    std::vector<std::uint32_t> queried;
+    for (std::uint32_t i = 0; i < pass.functions.size(); ++i) {
+        const ShingleFnEntry& fn = pass.functions[i];
+        if (fileOf(fn.unitIdx) != file || fn.shingles.empty())
+            continue;
+        auto it = std::lower_bound(fn.sortedLines.begin(), fn.sortedLines.end(), first);
+        if (it != fn.sortedLines.end() && *it <= last)
+            queried.push_back(i);
+    }
+
+    std::vector<SimilarFunctionHit> hits;
+    std::vector<std::uint32_t> candidateSeen(pass.functions.size(), 0u);
+    std::uint32_t stamp = 0;
+    std::vector<std::uint32_t> candidates;
+    for (std::uint32_t qi : queried) {
+        const ShingleFnEntry& q = pass.functions[qi];
+        if (++stamp == 0) {
+            std::fill(candidateSeen.begin(), candidateSeen.end(), 0u);
+            stamp = 1;
+        }
+        candidates.clear();
+        for (std::uint64_t s : q.shingles) {
+            auto it = pass.inverted.find(s);
+            if (it == pass.inverted.end())
+                continue;
+            for (std::uint32_t ci : it->second) {
+                if (ci == qi || candidateSeen[ci] == stamp)
+                    continue;
+                candidateSeen[ci] = stamp;
+                candidates.push_back(ci);
+            }
+        }
+        const std::string& qFile = fileOf(q.unitIdx);
+        for (std::uint32_t ci : candidates) {
+            const ShingleFnEntry& c = pass.functions[ci];
+            const std::string& cFile = fileOf(c.unitIdx);
+            if (cFile == qFile && c.firstLine <= q.lastLine && q.firstLine <= c.lastLine)
+                continue;
+            double interW = 0.0;
+            double unionW = 0.0;
+            int shared = 0;
+            std::size_t a = 0, b = 0;
+            while (a < q.shingles.size() && b < c.shingles.size()) {
+                if (q.shingles[a] == c.shingles[b]) {
+                    double w = idfOf(q.shingles[a]);
+                    interW += w;
+                    unionW += w;
+                    ++shared;
+                    ++a;
+                    ++b;
+                } else if (q.shingles[a] < c.shingles[b]) {
+                    unionW += idfOf(q.shingles[a++]);
+                } else {
+                    unionW += idfOf(c.shingles[b++]);
+                }
+            }
+            while (a < q.shingles.size())
+                unionW += idfOf(q.shingles[a++]);
+            while (b < c.shingles.size())
+                unionW += idfOf(c.shingles[b++]);
+            if (shared == 0 || unionW <= 0.0)
+                continue;
+            double sim = interW / unionW;
+            hits.push_back(SimilarFunctionHit{ sim, shared, q.name, q.firstLine, q.lastLine,
+                                               cFile, c.name, c.firstLine, c.lastLine });
+        }
+    }
+
+    std::sort(hits.begin(), hits.end(), likeHitBefore);
+    if (hits.size() > limit)
+        hits.resize(limit);
+    return hits;
+}
+
+std::optional<ShingleCorpusIndex> readShingleIndex(std::string_view path, std::string_view key,
+                                                   std::span<const DatabaseUnit> units)
+{
+    std::error_code ec;
+    auto fileSize = std::filesystem::file_size(pathFromUtf8(path), ec);
+    if (ec || fileSize < key.size() + 24 || fileSize > cloneIndexMaxBytes)
+        return std::nullopt;
+    auto raw = readFile(path);
+    if (!raw || raw->size() < key.size() + 24 || !raw->starts_with(key))
+        return std::nullopt;
+    std::string_view bytes(raw->data(), raw->size() - 16);
+    std::string_view digest(raw->data() + raw->size() - 16, 16);
+    if (checksum(bytes) != digest)
+        return std::nullopt;
+
+    std::size_t pos = key.size();
+    auto readPass = [&](ShinglePassIndex& pass) -> bool {
+        std::uint32_t fnCount = 0;
+        if (!readU32(bytes, pos, pass.totalFnCount) || !readU32(bytes, pos, fnCount) || fnCount > 500000)
+            return false;
+        pass.functions.reserve(fnCount);
+        for (std::uint32_t i = 0; i < fnCount; ++i) {
+            ShingleFnEntry e;
+            std::uint32_t firstU = 0, lastU = 0, lineCount = 0, shCount = 0;
+            if (!readU32(bytes, pos, e.unitIdx) || e.unitIdx >= units.size() ||
+                !readU32(bytes, pos, firstU) || !readU32(bytes, pos, lastU) ||
+                firstU == 0 || lastU < firstU || lastU > INT_MAX || !readStr(bytes, pos, e.name) ||
+                !readU32(bytes, pos, lineCount) || lineCount == 0 || pos + static_cast<std::size_t>(lineCount) * 4 > bytes.size())
+                return false;
+            e.firstLine = static_cast<int>(firstU);
+            e.lastLine = static_cast<int>(lastU);
+            e.sortedLines.reserve(lineCount);
+            std::uint32_t prevLine = 0;
+            for (std::uint32_t l = 0; l < lineCount; ++l) {
+                std::uint32_t ln = 0;
+                if (!readU32(bytes, pos, ln) || ln <= prevLine || ln > INT_MAX)
+                    return false;
+                e.sortedLines.push_back(static_cast<int>(ln));
+                prevLine = ln;
+            }
+            if (!readU32(bytes, pos, shCount) || pos + static_cast<std::size_t>(shCount) * 8 > bytes.size())
+                return false;
+            e.shingles.reserve(shCount);
+            for (std::uint32_t s = 0; s < shCount; ++s) {
+                std::uint64_t sh = 0;
+                if (!readU64(bytes, pos, sh))
+                    return false;
+                e.shingles.push_back(sh);
+            }
+            pass.functions.push_back(std::move(e));
+        }
+        buildShingleInverted(pass);
+        return true;
+    };
+
+    ShingleCorpusIndex out;
+    if (!readPass(out.inlined) || !readPass(out.separate) || pos != bytes.size())
+        return std::nullopt;
+    return out;
+}
+
+void saveShingleIndex(std::string_view path, const std::string& key, const ShingleCorpusIndex& corpus)
+{
+    std::string bytes = key;
+    auto writePass = [&](const ShinglePassIndex& pass) -> bool {
+        appendU32(bytes, pass.totalFnCount);
+        appendU32(bytes, static_cast<std::uint32_t>(pass.functions.size()));
+        for (const ShingleFnEntry& e : pass.functions) {
+            if (bytes.size() + 64 + e.name.size() + e.sortedLines.size() * 4 + e.shingles.size() * 8 > cloneIndexMaxBytes)
+                return false;
+            appendU32(bytes, e.unitIdx);
+            appendU32(bytes, static_cast<std::uint32_t>(e.firstLine));
+            appendU32(bytes, static_cast<std::uint32_t>(e.lastLine));
+            appendStr(bytes, e.name);
+            appendU32(bytes, static_cast<std::uint32_t>(e.sortedLines.size()));
+            for (int ln : e.sortedLines)
+                appendU32(bytes, static_cast<std::uint32_t>(ln));
+            appendU32(bytes, static_cast<std::uint32_t>(e.shingles.size()));
+            for (std::uint64_t sh : e.shingles)
+                appendU64(bytes, sh);
+        }
+        return true;
+    };
+    if (!writePass(corpus.inlined) || !writePass(corpus.separate))
+        return;
+    bytes += checksum(bytes);
+    if (bytes.size() <= cloneIndexMaxBytes)
+        writeAtomicIndexFile(path, bytes);
+}
+
+// One occurrence as {"file":...,"first":...,"last":...}. json: the writer, with a value due.
+void writeOccurrence(JsonWriter& json, const SimilarOccurrence& occurrence)
+{
+    json.beginObject()
+        .key("file")
+        .string(occurrence.file)
+        .key("first")
+        .integer(occurrence.first)
+        .key("last")
+        .integer(occurrence.last)
+        .endObject();
+}
+
+// occurrences as an array. json: the writer, with a value due.
+void writeOccurrences(JsonWriter& json, std::span<const SimilarOccurrence> occurrences)
+{
+    json.beginArray();
+    for (const SimilarOccurrence& occurrence : occurrences)
+        writeOccurrence(json, occurrence);
+    json.endArray();
+}
+
+} // namespace
+
+std::expected<RepositoryPosition, std::string> repositoryPosition()
+{
+    auto top = runProcess("git", std::vector<std::string>{ "rev-parse", "--show-toplevel", "--show-prefix" }, "");
+    if (!top)
+        return std::unexpected(top.error());
+    if (top->exitCode != 0)
+        return std::unexpected("not in a git repository: " + std::string(trim(top->err)));
+    RepositoryPosition position;
+    std::string_view text = top->out;
+    std::size_t newline = text.find('\n');
+    position.root = std::string(trim(text.substr(0, newline)));
+    if (newline != std::string_view::npos)
+        position.prefix = std::string(trim(text.substr(newline + 1)));
+    return position;
+}
+
+std::optional<std::string> underRoot(const std::string& path, std::string_view root)
+{
+    std::string full = slashes(path);
+    std::string base = slashes(std::string(root));
+    while (base.size() > 1 && base.back() == '/')
+        base.pop_back();
+    if (full.size() > base.size() + 1 && full[base.size()] == '/' && normalizedPath(full.substr(0, base.size())) == normalizedPath(base))
+        return full.substr(base.size() + 1);
+    return std::nullopt;
+}
+
+std::expected<std::vector<DatabaseUnit>, std::string> readDatabaseUnits(std::string_view root)
+{
+    std::string databasePath = std::string(root) + "/compile_commands.json";
+    auto database = readFile(databasePath);
+    if (!database)
+        return std::unexpected("cannot read " + databasePath + " (a compile database at the repository root is needed): " + database.error());
+    auto commands = parseCompileCommands(*database);
+    if (!commands)
+        return std::unexpected(commands.error());
+    std::vector<DatabaseUnit> units;
+    for (CompileCommand& command : *commands) {
+        std::string absolute = isAbsolutePath(command.file) ? command.file : joinPath(command.directory, command.file);
+        std::string file = underRoot(absolute, root).value_or(slashes(absolute));
+        units.push_back(DatabaseUnit{ std::move(command), std::move(absolute), std::move(file) });
+    }
+    return units;
+}
+
+const DatabaseUnit* findUnit(std::span<const DatabaseUnit> units, const std::string& file)
+{
+    for (const DatabaseUnit& unit : units)
+        if (normalizedPath(unit.file) == normalizedPath(file))
+            return &unit;
+    return nullptr;
+}
+
+namespace {
+
+struct BranchScope {
+    std::string base;
+    std::string head;
+    std::string mergeBase;
+    std::unordered_set<std::string> tracked;
+    std::unordered_map<std::string, std::vector<LineRange>> changed;
+};
+
+std::expected<std::string, std::string> branchGit(const std::string& root, std::initializer_list<std::string> args)
+{
+    std::vector<std::string> command = { "--no-optional-locks", "--no-replace-objects", "-c", "protocol.allow=never",
+                                        "-c", "core.fsmonitor=false", "-C", root };
+    command.insert(command.end(), args);
+    auto result = runProcess("git", command, "");
+    if (!result)
+        return std::unexpected(result.error());
+    if (result->exitCode != 0 || !trim(result->err).empty())
+        return std::unexpected(std::string(trim(result->err)));
+    return std::move(result->out);
+}
+
+std::expected<std::string, std::string> branchCommit(const std::string& root, const std::string& rev)
+{
+    auto result = branchGit(root, { "rev-parse", "--verify", "--end-of-options", rev + "^{commit}" });
+    if (!result)
+        return std::unexpected("cannot resolve local commit " + rev + (result.error().empty() ? "" : ": " + result.error()));
+    return std::string(trim(*result));
+}
+
+std::expected<void, std::string> checkBranchCheckout(const std::string& root, const std::string& head)
+{
+    auto status = branchGit(root, { "status", "--porcelain=v1", "-uno", "--ignore-submodules=none" });
+    if (!status)
+        return std::unexpected("cannot check tracked checkout: " + status.error());
+    if (!status->empty())
+        return std::unexpected("--base requires a clean tracked checkout; use --changed for local edits");
+    auto flags = branchGit(root, { "ls-files", "-v", "-z" });
+    if (!flags)
+        return std::unexpected("cannot check tracked index flags: " + flags.error());
+    for (std::size_t p = 0; p < flags->size();) {
+        char flag = (*flags)[p];
+        if (flag == 'S' || (flag >= 'a' && flag <= 'z'))
+            return std::unexpected("--base requires a full tracked checkout without skip-worktree or assume-unchanged files");
+        std::size_t end = flags->find('\0', p);
+        if (end == flags->npos)
+            return std::unexpected("invalid Git index record");
+        p = end + 1;
+    }
+    auto current = branchCommit(root, "HEAD");
+    if (!current || *current != head)
+        return std::unexpected("HEAD changed during the scan; retry --base");
+    return {};
+}
+
+std::optional<std::string_view> takeNul(std::string_view& text)
+{
+    std::size_t end = text.find('\0');
+    if (end == text.npos)
+        return std::nullopt;
+    auto field = text.substr(0, end);
+    text.remove_prefix(end + 1);
+    return field;
+}
+
+std::expected<std::vector<LineRange>, std::string> addedHunkLines(std::string_view patch)
+{
+    std::vector<LineRange> ranges;
+    for (std::string_view line : splitLines(patch)) {
+        if (!line.starts_with("@@ "))
+            continue;
+        std::size_t plus = line.find(" +");
+        if (plus == line.npos)
+            return std::unexpected("invalid Git hunk header");
+        const char* end = line.data() + line.size();
+        int first = 0, count = 1;
+        auto [p, ec] = std::from_chars(line.data() + plus + 2, end, first);
+        if (ec != std::errc() || p == end)
+            return std::unexpected("invalid Git hunk line number");
+        if (*p == ',') {
+            auto n = std::from_chars(p + 1, end, count);
+            if (n.ec != std::errc())
+                return std::unexpected("invalid Git hunk length");
+            p = n.ptr;
+        }
+        if (!std::string_view(p, end).starts_with(" @@") || first < 0 || count < 0 ||
+            (count > 0 && (first == 0 || count - 1 > INT_MAX - first)))
+            return std::unexpected("invalid Git hunk range");
+        if (count > 0)
+            ranges.push_back({ first, first + (count - 1) });
+    }
+    return ranges;
+}
+
+std::expected<BranchScope, std::string> readBranchScope(const std::string& root, const std::string& rev,
+                                                       std::span<const DatabaseUnit> units, Sink err)
+{
+    // Older supported Git versions can fetch a missing promisor object even during a read-only diff.
+    auto config = branchGit(root, { "config", "--list", "--name-only", "-z" });
+    if (!config)
+        return std::unexpected("cannot check local Git configuration: " + config.error());
+    for (std::string_view records = *config; !records.empty();) {
+        auto key = takeNul(records);
+        if (!key)
+            return std::unexpected("invalid Git configuration record");
+        if (*key == "extensions.partialclone" || (key->starts_with("remote.") && key->ends_with(".promisor")))
+            return std::unexpected("--base requires a full local clone; no partial-clone objects were fetched");
+    }
+    auto base = branchCommit(root, rev);
+    if (!base)
+        return std::unexpected(base.error());
+    auto head = branchCommit(root, "HEAD");
+    if (!head)
+        return std::unexpected(head.error());
+    auto bases = branchGit(root, { "merge-base", "--all", *base, *head });
+    if (!bases || trim(*bases).empty()) {
+        std::string message = "no common ancestor is available locally for " + rev;
+        if (!bases && !bases.error().empty())
+            message += ": " + bases.error();
+        return std::unexpected(std::move(message));
+    }
+    std::string_view mergeBase = trim(*bases);
+    if (mergeBase.find('\n') != mergeBase.npos)
+        return std::unexpected("multiple merge bases; choose a different --base revision");
+    BranchScope scope{ std::move(*base), std::move(*head), std::string(mergeBase), {}, {} };
+    if (auto clean = checkBranchCheckout(root, scope.head); !clean)
+        return std::unexpected(clean.error());
+    if (scope.head == scope.mergeBase)
+        return scope;
+
+    auto tree = branchGit(root, { "ls-tree", "-rz", "--full-tree", scope.head });
+    if (!tree)
+        return std::unexpected("cannot list HEAD files: " + tree.error());
+    for (std::string_view records = *tree; !records.empty();) {
+        auto entry = takeNul(records);
+        if (!entry || entry->find('\t') == entry->npos)
+            return std::unexpected("invalid Git tree record");
+        if (entry->starts_with("100644 blob ") || entry->starts_with("100755 blob "))
+            scope.tracked.insert(normalizedPath(std::string(entry->substr(entry->find('\t') + 1))));
+    }
+
+    auto changes = branchGit(root, { "diff", "--name-status", "-z", "--no-ext-diff", "--no-textconv", "--no-relative",
+                                     "--find-renames=50%", "-l1000", "--diff-filter=AMRT", "--ignore-submodules=none",
+                                     scope.mergeBase, scope.head, "--" });
+    if (!changes)
+        return std::unexpected("cannot list branch changes: " + changes.error());
+    for (std::string_view records = *changes; !records.empty();) {
+        auto status = takeNul(records);
+        auto oldPath = takeNul(records);
+        auto newPath = status && status->starts_with('R') ? takeNul(records) : oldPath;
+        if (!status || status->empty() || !oldPath || !newPath || newPath->empty())
+            return std::unexpected("invalid Git branch change record");
+        std::string file = normalizedPath(std::string(*newPath));
+        if (!scope.tracked.contains(file))
+            continue;
+        if (!findUnit(units, file)) {
+            if (hasFormatExtension(*newPath))
+                say(err, "forge similar: " + std::string(*newPath) + " is not a unit in compile_commands.json, skipped\n");
+            continue;
+        }
+        if (*status == "A" || *status == "T") {
+            scope.changed.emplace(std::move(file), std::vector<LineRange>{ { 1, INT_MAX } });
+        } else {
+            // Diff the exact old and new blobs, so rename detection is not repeated on a pathspec subset.
+            auto patch = branchGit(root, { "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-indent-heuristic",
+                                           "--diff-algorithm=myers", "--inter-hunk-context=0", "--unified=0",
+                                           "--output-indicator-new=+", "--output-indicator-old=-", "--output-indicator-context= ",
+                                           scope.mergeBase + ":" + std::string(*oldPath), scope.head + ":" + std::string(*newPath), "--" });
+            if (!patch)
+                return std::unexpected("cannot diff " + std::string(*newPath) + ": " + patch.error());
+            auto lines = addedHunkLines(*patch);
+            if (!lines)
+                return std::unexpected(std::string(*newPath) + ": " + lines.error());
+            if (!lines->empty())
+                scope.changed.emplace(std::move(file), std::move(*lines));
+        }
+    }
+    return scope;
+}
+
+bool branchOccurrenceChanged(const BranchScope& scope, const SimilarOccurrence& occurrence, bool actualLines)
+{
+    auto found = scope.changed.find(normalizedPath(occurrence.file));
+    if (found == scope.changed.end())
+        return false;
+    for (const LineRange& range : found->second) {
+        if (range.first > occurrence.last)
+            break;
+        if (range.last < occurrence.first)
+            continue;
+        if (!actualLines)
+            return true;
+        auto line = std::lower_bound(occurrence.lines.begin(), occurrence.lines.end(), range.first);
+        if (line != occurrence.lines.end() && *line <= range.last)
+            return true;
+    }
+    return false;
+}
+
+void writeBranchGroups(JsonWriter& json, const BranchScope& scope, std::vector<SimilarGroup> groups)
+{
+    auto isHere = [&](const SimilarOccurrence& occurrence) { return branchOccurrenceChanged(scope, occurrence, true); };
+    std::erase_if(groups, [&](SimilarGroup& group) {
+        std::erase_if(group.occurrences, [&](const SimilarOccurrence& occurrence) {
+            return !scope.tracked.contains(normalizedPath(occurrence.file)) ||
+                   (!isHere(occurrence) && branchOccurrenceChanged(scope, occurrence, false));
+        });
+        std::size_t here = static_cast<std::size_t>(std::count_if(group.occurrences.begin(), group.occurrences.end(), isHere));
+        return here == 0 || here == group.occurrences.size();
+    });
+    json.beginObject().key("base").string(scope.base).key("head").string(scope.head).key("mergeBase").string(scope.mergeBase)
+        .key("groups").beginArray();
+    for (const SimilarGroup& group : dropNestedGroups(std::move(groups))) {
+        json.beginObject().key("bits").number(group.bits, 1).key("tokens").integer(group.tokens).key("here").beginArray();
+        for (const SimilarOccurrence& occurrence : group.occurrences)
+            if (isHere(occurrence))
+                writeOccurrence(json, occurrence);
+        json.endArray().key("occurrences").beginArray();
+        for (const SimilarOccurrence& occurrence : group.occurrences)
+            if (!isHere(occurrence))
+                writeOccurrence(json, occurrence);
+        json.endArray().endObject();
+    }
+    json.endArray().endObject();
+}
+
+} // namespace
+
+std::expected<const DatabaseUnit*, std::string> unitForPath(std::span<const DatabaseUnit> units, std::string_view root, std::string_view prefix, const std::string& path)
+{
+    std::string file = isAbsolutePath(path) ? underRoot(path, root).value_or("../") : std::string(prefix) + slashes(path);
+    file = lexicallyNormal(file);
+    if (file.starts_with("../") || file == "..")
+        return std::unexpected(path + ": outside the repository " + std::string(root));
+    const DatabaseUnit* unit = findUnit(units, file);
+    if (unit == nullptr)
+        return std::unexpected(path + ": not a unit in compile_commands.json");
+    return unit;
+}
+
+// --- Proactive intent search (--find) and function-level IR shingle matching (--like) ---
+
+namespace {
+
+std::string languageForPath(std::string_view relPath)
+{
+    std::size_t dot = relPath.rfind('.');
+    if (dot == std::string_view::npos)
+        return {};
+    std::string ext = lowered(relPath.substr(dot));
+    if (ext == ".c" || ext == ".h" || ext == ".cc" || ext == ".cpp" || ext == ".hpp" || ext == ".hh" ||
+        ext == ".cxx" || ext == ".hxx" || ext == ".cu")
+        return "cpp";
+    if (ext == ".js" || ext == ".mjs" || ext == ".cjs" || ext == ".ts" || ext == ".tsx" || ext == ".jsx")
+        return "js";
+    if (ext == ".py")
+        return "py";
+    return {};
+}
+
+bool isControlKeyword(std::string_view word)
+{
+    static const std::unordered_set<std::string_view> kw = {
+        "if", "else", "for", "while", "switch", "case", "catch", "do", "return", "sizeof", "decltype",
+        "alignof", "static_assert", "namespace", "struct", "class", "union", "enum", "typedef", "using",
+        "template", "try", "throw", "new", "delete", "typeof", "instanceof", "await", "yield", "import",
+        "export", "from", "with", "assert", "raise", "pass", "break", "continue", "elif", "except",
+        "finally", "lambda", "def", "function", "const", "let", "var", "static", "inline", "virtual",
+        "constexpr", "consteval", "noexcept", "requires", "concept", "co_await", "co_return", "co_yield",
+        "default", "public", "private", "protected", "friend", "explicit", "override", "final",
+        "CHECK", "assert", "static_cast", "dynamic_cast", "reinterpret_cast", "const_cast", "std"
+    };
+    return kw.contains(word);
+}
+
+// Strips // line comments, /* */ block comments, and "..."/'...' string literals from C/JS source,
+// preserving newlines so 1-based line numbers match the original text line-for-line.
+std::string stripCommentsAndStringsCLike(std::string_view text)
+{
+    std::string out;
+    out.reserve(text.size());
+    bool inLine = false;
+    bool inBlock = false;
+    char quote = 0;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        char c = text[i];
+        char next = (i + 1 < text.size()) ? text[i + 1] : '\0';
+        if (inLine) {
+            if (c == '\n') {
+                inLine = false;
+                out += '\n';
+            } else {
+                out += ' ';
+            }
+            continue;
+        }
+        if (inBlock) {
+            if (c == '*' && next == '/') {
+                inBlock = false;
+                out += "  ";
+                ++i;
+            } else {
+                out += (c == '\n') ? '\n' : ' ';
+            }
+            continue;
+        }
+        if (quote != 0) {
+            if (c == '\\' && i + 1 < text.size()) {
+                out += (next == '\n') ? "\n" : "  ";
+                ++i;
+            } else if (c == quote) {
+                quote = 0;
+                out += ' ';
+            } else {
+                out += (c == '\n') ? '\n' : ' ';
+            }
+            continue;
+        }
+        if (c == '/' && next == '/') {
+            inLine = true;
+            out += "  ";
+            ++i;
+        } else if (c == '/' && next == '*') {
+            inBlock = true;
+            out += "  ";
+            ++i;
+        } else if (c == '"' || c == '\'' || c == '`') {
+            quote = c;
+            out += ' ';
+        } else {
+            out += c;
+        }
+    }
+    return out;
+}
+
+std::vector<std::string_view> splitLinesPreserveEmpty(std::string_view text)
+{
+    std::vector<std::string_view> out;
+    std::size_t start = 0;
+    while (start <= text.size()) {
+        std::size_t nl = text.find('\n', start);
+        if (nl == std::string_view::npos) {
+            out.push_back(text.substr(start));
+            break;
+        }
+        std::string_view line = text.substr(start, nl - start);
+        if (!line.empty() && line.back() == '\r')
+            line.remove_suffix(1);
+        out.push_back(line);
+        start = nl + 1;
+    }
+    return out;
+}
+
+std::string collectLeadingComment(const std::vector<std::string_view>& rawLines, std::size_t declLineIdx, bool python)
+{
+    std::vector<std::string> collected;
+    std::size_t i = declLineIdx;
+    bool inBlock = false;
+    while (i > 0 && collected.size() < 12) {
+        --i;
+        std::string_view t = trim(rawLines[i]);
+        if (t.empty()) {
+            if (!collected.empty())
+                break;
+            continue;
+        }
+        if (python) {
+            if (t.starts_with('#')) {
+                t.remove_prefix(1);
+                collected.emplace_back(trim(t));
+            } else if (t.starts_with('@')) {
+                continue; // skip decorators above def
+            } else {
+                break;
+            }
+        } else {
+            if (t.starts_with("//")) {
+                while (!t.empty() && (t.front() == '/' || t.front() == ' ' || t.front() == '\t'))
+                    t.remove_prefix(1);
+                collected.emplace_back(t);
+            } else if (t.ends_with("*/")) {
+                inBlock = true;
+                std::string_view body = t.substr(0, t.size() - 2);
+                if (body.starts_with("/*")) {
+                    body.remove_prefix(2);
+                    inBlock = false;
+                }
+                while (!body.empty() && (body.front() == '*' || body.front() == ' ' || body.front() == '\t'))
+                    body.remove_prefix(1);
+                if (!body.empty())
+                    collected.emplace_back(trim(body));
+            } else if (inBlock) {
+                if (t.starts_with("/*")) {
+                    t.remove_prefix(2);
+                    inBlock = false;
+                }
+                while (!t.empty() && (t.front() == '*' || t.front() == ' ' || t.front() == '\t'))
+                    t.remove_prefix(1);
+                if (!t.empty())
+                    collected.emplace_back(trim(t));
+            } else if (t.starts_with("template") || t.starts_with("[[")) {
+                continue; // skip template/attribute lines directly above C++ functions
+            } else {
+                break;
+            }
+        }
+    }
+    std::reverse(collected.begin(), collected.end());
+    std::string joined;
+    for (std::size_t k = 0; k < collected.size(); ++k) {
+        if (k > 0)
+            joined += ' ';
+        joined += collected[k];
+    }
+    if (joined.size() > 300)
+        joined.resize(300);
+    return joined;
+}
+
+std::vector<std::string> collectBodyCalls(const std::vector<std::string_view>& cleanLines, std::size_t firstIdx, std::size_t lastIdx,
+                                          std::string_view selfName)
+{
+    std::unordered_set<std::string> seen;
+    std::vector<std::string> calls;
+    for (std::size_t li = firstIdx; li <= lastIdx && li < cleanLines.size(); ++li) {
+        std::string_view line = cleanLines[li];
+        for (std::size_t i = 0; i < line.size(); ++i) {
+            unsigned char c = static_cast<unsigned char>(line[i]);
+            if (!(std::isalpha(c) || c == '_'))
+                continue;
+            std::size_t start = i;
+            while (i < line.size() && (std::isalnum(static_cast<unsigned char>(line[i])) || line[i] == '_'))
+                ++i;
+            std::string_view ident = line.substr(start, i - start);
+            std::size_t j = i;
+            while (j < line.size() && (line[j] == ' ' || line[j] == '\t'))
+                ++j;
+            if (j < line.size() && line[j] == '(' && ident.size() >= 2 && ident != selfName && !isControlKeyword(ident)) {
+                if (seen.emplace(ident).second) {
+                    calls.emplace_back(ident);
+                    if (calls.size() >= 32)
+                        return calls;
+                }
+            }
+        }
+    }
+    return calls;
+}
+
+// Extracts the function name from a cleaned C/C++ or JS/TS header ending before '{'.
+std::string extractFuncNameFromHeader(std::string_view header, bool isJs)
+{
+    std::string_view h = trim(header);
+    if (h.empty())
+        return {};
+    if (isJs) {
+        // Handle `const foo = (...) =>` or `export const foo = async (...) =>`
+        if (auto arrow = h.find("=>"); arrow != std::string_view::npos) {
+            std::size_t eq = h.find('=');
+            if (eq != std::string_view::npos && eq < arrow) {
+                std::string_view lhs = trim(h.substr(0, eq));
+                // Strip optional TypeScript type annotation `: ...`
+                if (auto colon = lhs.find(':'); colon != std::string_view::npos)
+                    lhs = trim(lhs.substr(0, colon));
+                std::size_t end = lhs.size();
+                while (end > 0 && (std::isalnum(static_cast<unsigned char>(lhs[end - 1])) || lhs[end - 1] == '_' || lhs[end - 1] == '$'))
+                    --end;
+                std::string_view name = lhs.substr(end);
+                if (!name.empty() && !isControlKeyword(name))
+                    return std::string(name);
+            }
+            return {};
+        }
+    }
+    // Find the matching '(' of the parameter list by scanning backward from the last ')'.
+    // Strip trailing qualifiers (const, noexcept, override, final, -> Ret, : init-list).
+    std::size_t closeParen = std::string_view::npos;
+    if (!isJs) {
+        // Avoid picking ')' inside a member initializer list after ') : a(1), b(2)'
+        int depth = 0;
+        std::size_t firstOpen = h.find('(');
+        if (firstOpen == std::string_view::npos)
+            return {};
+        // For C++ `Ret (*fn)(...)` or normal `Ret foo(args)`, find the closing ')' of the main param list.
+        // Walk from the start to skip template `<...>` then find matching `(...)`.
+        int angle = 0;
+        std::size_t openParen = std::string_view::npos;
+        for (std::size_t i = 0; i < h.size(); ++i) {
+            if (h[i] == '<')
+                ++angle;
+            else if (h[i] == '>' && angle > 0)
+                --angle;
+            else if (h[i] == '(' && angle == 0) {
+                openParen = i;
+                break;
+            }
+        }
+        if (openParen == std::string_view::npos)
+            return {};
+        depth = 0;
+        for (std::size_t i = openParen; i < h.size(); ++i) {
+            if (h[i] == '(')
+                ++depth;
+            else if (h[i] == ')') {
+                if (--depth == 0) {
+                    closeParen = i;
+                    break;
+                }
+            }
+        }
+        if (closeParen == std::string_view::npos)
+            return {};
+        std::string_view before = trim(h.substr(0, openParen));
+        if (before.empty() || before.back() == '=' || before.back() == ',')
+            return {};
+        std::size_t end = before.size();
+        std::size_t start = end;
+        while (start > 0 && (std::isalnum(static_cast<unsigned char>(before[start - 1])) || before[start - 1] == '_' ||
+                             before[start - 1] == '~'))
+            --start;
+        std::string_view name = before.substr(start, end - start);
+        if (name.empty() || isControlKeyword(name))
+            return {};
+        // Reject macro calls or statements like `FOO(x)` when there is no return type / qualifier and no `::` or `~`
+        if (start == 0 && name.front() != '~')
+            return {};
+        return std::string(name);
+    } else {
+        std::size_t openParen = h.find('(');
+        if (openParen == std::string_view::npos)
+            return {};
+        std::string_view before = trim(h.substr(0, openParen));
+        if (before.empty())
+            return {};
+        std::size_t end = before.size();
+        std::size_t start = end;
+        while (start > 0 && (std::isalnum(static_cast<unsigned char>(before[start - 1])) || before[start - 1] == '_' || before[start - 1] == '$'))
+            --start;
+        std::string_view name = before.substr(start, end - start);
+        if (name.empty() || isControlKeyword(name))
+            return {};
+        return std::string(name);
+    }
+}
+
+void splitIdentifierTerms(std::string_view text, std::vector<std::string>& out)
+{
+    std::size_t i = 0;
+    while (i < text.size()) {
+        unsigned char c = static_cast<unsigned char>(text[i]);
+        if (!std::isalnum(c)) {
+            ++i;
+            continue;
+        }
+        std::size_t start = i;
+        while (i < text.size() && (std::isalnum(static_cast<unsigned char>(text[i])) || text[i] == '_'))
+            ++i;
+        std::string_view token = text.substr(start, i - start);
+        // Emit full lowered token when it has no underscores and mixes letters/digits (e.g. uint64).
+        std::string full;
+        bool hasSubsplit = false;
+        std::string part;
+        auto flushPart = [&] {
+            if (part.size() >= 2 || (!part.empty() && std::isdigit(static_cast<unsigned char>(part[0]))))
+                out.push_back(part);
+            part.clear();
+        };
+        for (std::size_t k = 0; k < token.size(); ++k) {
+            unsigned char ch = static_cast<unsigned char>(token[k]);
+            if (ch == '_') {
+                hasSubsplit = true;
+                flushPart();
+                continue;
+            }
+            bool upper = std::isupper(ch) != 0;
+            bool digit = std::isdigit(ch) != 0;
+            if (!part.empty()) {
+                bool prevUpper = std::isupper(static_cast<unsigned char>(token[k - 1])) != 0;
+                bool prevDigit = std::isdigit(static_cast<unsigned char>(token[k - 1])) != 0;
+                bool nextLower = (k + 1 < token.size()) && (std::islower(static_cast<unsigned char>(token[k + 1])) != 0);
+                if ((upper && (!prevUpper || nextLower)) || (digit != prevDigit)) {
+                    hasSubsplit = true;
+                    flushPart();
+                }
+            }
+            char low = static_cast<char>(std::tolower(ch));
+            part.push_back(low);
+            full.push_back(low);
+        }
+        flushPart();
+        if (hasSubsplit && full.size() >= 3 && full.find('_') == std::string::npos)
+            out.push_back(std::move(full));
+    }
+}
+
+void collectRepoSourceFiles(const std::filesystem::path& root, const std::filesystem::path& dir,
+                            const std::string& relPrefix,
+                            std::vector<std::pair<std::string, std::vector<GrepIgnoreRule>>>& ignoreStack,
+                            std::string_view langFilter, std::vector<std::string>& outRelPaths)
+{
+    std::error_code ec;
+    // Load local .gitignore if present
+    bool pushedIgnore = false;
+    std::filesystem::path gitignorePath = dir / ".gitignore";
+    if (std::filesystem::is_regular_file(gitignorePath, ec)) {
+        if (auto txt = readFile(pathToUtf8(gitignorePath))) {
+            auto rules = parseGrepIgnoreFile(*txt);
+            if (!rules.empty()) {
+                ignoreStack.emplace_back(relPrefix, std::move(rules));
+                pushedIgnore = true;
+            }
+        }
+    }
+
+    auto isIgnored = [&](const std::string& relPath, bool isDir) {
+        bool ignored = false;
+        for (const auto& [base, rules] : ignoreStack) {
+            std::string_view sub = relPath;
+            if (!base.empty()) {
+                if (!sub.starts_with(base))
+                    continue;
+                sub.remove_prefix(base.size());
+            }
+            if (auto d = grepIgnoreDecision(rules, sub, isDir))
+                ignored = *d;
+        }
+        return ignored;
+    };
+
+    std::vector<std::pair<std::string, bool>> entries;
+    std::filesystem::directory_iterator it(dir, ec);
+    for (; !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+        std::string name = pathToUtf8(it->path().filename());
+        if (name == ".git" || name == "node_modules" || name == ".venv" || name == "build" ||
+            name == ".pytest_cache" || name == ".vscode-test" || name == ".worktrees" || name == ".superpowers")
+            continue;
+        bool isDir = it->is_directory(ec);
+        if (ec) {
+            ec.clear();
+            continue;
+        }
+        entries.emplace_back(std::move(name), isDir);
+    }
+    std::sort(entries.begin(), entries.end());
+
+    for (const auto& [name, isDir] : entries) {
+        std::string rel = relPrefix.empty() ? name : (relPrefix + name);
+        if (isIgnored(rel, isDir))
+            continue;
+        if (isDir) {
+            collectRepoSourceFiles(root, dir / pathFromUtf8(name), rel + "/", ignoreStack, langFilter, outRelPaths);
+        } else {
+            std::string lang = languageForPath(rel);
+            if (lang.empty())
+                continue;
+            if (!langFilter.empty() && lang != langFilter)
+                continue;
+            outRelPaths.push_back(std::move(rel));
+        }
+    }
+
+    if (pushedIgnore)
+        ignoreStack.pop_back();
+}
+
+} // namespace
+
+std::vector<IndexedFunction> extractFileFunctions(std::string_view relPath, std::string_view text)
+{
+    std::vector<IndexedFunction> out;
+    std::string lang = languageForPath(relPath);
+    if (lang.empty() || text.empty())
+        return out;
+
+    std::vector<std::string_view> rawLines = splitLinesPreserveEmpty(text);
+
+    if (lang == "py") {
+        auto indentOf = [](std::string_view s) {
+            std::size_t n = 0;
+            while (n < s.size() && (s[n] == ' ' || s[n] == '\t'))
+                n += (s[n] == '\t') ? 4 : 1;
+            return n;
+        };
+        for (std::size_t i = 0; i < rawLines.size(); ++i) {
+            std::string_view t = trim(rawLines[i]);
+            bool isDef = t.starts_with("def ") || t.starts_with("async def ");
+            if (!isDef)
+                continue;
+            std::size_t nameStart = t.starts_with("async def ") ? 10 : 4;
+            std::size_t nameEnd = nameStart;
+            while (nameEnd < t.size() && (std::isalnum(static_cast<unsigned char>(t[nameEnd])) || t[nameEnd] == '_'))
+                ++nameEnd;
+            if (nameEnd == nameStart)
+                continue;
+            std::string name(t.substr(nameStart, nameEnd - nameStart));
+            std::size_t baseIndent = indentOf(rawLines[i]);
+            std::size_t last = i;
+            for (std::size_t j = i + 1; j < rawLines.size(); ++j) {
+                std::string_view jt = trim(rawLines[j]);
+                if (jt.empty() || jt.starts_with('#'))
+                    continue;
+                if (indentOf(rawLines[j]) <= baseIndent)
+                    break;
+                last = j;
+            }
+            std::string comment = collectLeadingComment(rawLines, i, true);
+            // Capture immediate docstring if present on the first non-empty body line.
+            for (std::size_t j = i + 1; j <= last && j <= i + 3; ++j) {
+                std::string_view jt = trim(rawLines[j]);
+                if (jt.empty())
+                    continue;
+                if (jt.starts_with("\"\"\"") || jt.starts_with("'''")) {
+                    std::string_view delim = jt.substr(0, 3);
+                    std::string doc(jt.substr(3));
+                    if (auto endPos = doc.find(delim); endPos != std::string::npos) {
+                        doc.resize(endPos);
+                    } else {
+                        for (std::size_t k = j + 1; k <= last && k <= j + 4; ++k) {
+                            std::string_view kt = trim(rawLines[k]);
+                            if (auto endPos = kt.find(delim); endPos != std::string_view::npos) {
+                                if (endPos > 0)
+                                    doc += " " + std::string(kt.substr(0, endPos));
+                                break;
+                            }
+                            doc += " " + std::string(kt);
+                        }
+                    }
+                    doc = std::string(trim(doc));
+                    if (!doc.empty())
+                        comment = comment.empty() ? doc : (comment + " " + doc);
+                }
+                break;
+            }
+            if (comment.size() > 300)
+                comment.resize(300);
+            std::string sig(t);
+            if (sig.size() > 200)
+                sig.resize(200);
+            IndexedFunction fn;
+            fn.file = std::string(relPath);
+            fn.first = static_cast<int>(i + 1);
+            fn.last = static_cast<int>(last + 1);
+            fn.lang = lang;
+            fn.name = std::move(name);
+            fn.signature = std::move(sig);
+            fn.comment = std::move(comment);
+            fn.calls = collectBodyCalls(rawLines, i + 1, last, fn.name);
+            out.push_back(std::move(fn));
+        }
+        return out;
+    }
+
+    // C/C++ and JS/TS
+    std::string cleaned = stripCommentsAndStringsCLike(text);
+    std::vector<std::string_view> cleanLines = splitLinesPreserveEmpty(cleaned);
+    bool isJs = (lang == "js");
+    int depth = 0;
+    for (std::size_t i = 0; i < cleanLines.size(); ++i) {
+        std::string_view line = cleanLines[i];
+        int depthAtStart = depth;
+        std::size_t bracePos = std::string_view::npos;
+        for (std::size_t c = 0; c < line.size(); ++c) {
+            if (line[c] == '{') {
+                if (bracePos == std::string_view::npos && depth <= 1)
+                    bracePos = c;
+                ++depth;
+            } else if (line[c] == '}') {
+                if (depth > 0)
+                    --depth;
+            }
+        }
+        if (bracePos == std::string_view::npos || depthAtStart > 1)
+            continue;
+
+        // Gather 1-4 lines of header ending right before '{'
+        std::size_t headerStart = i;
+        std::string header(trim(line.substr(0, bracePos)));
+        while (headerStart > 0 && headerStart + 3 > i) {
+            bool needMore = header.empty() || header.find('(') == std::string::npos;
+            if (!needMore && !isJs) {
+                // If '(' is at the very start of header or preceded only by name without return type, pull one more line
+                std::size_t op = header.find('(');
+                std::string_view before = trim(std::string_view(header).substr(0, op));
+                if (before.find(' ') == std::string_view::npos && before.find(':') == std::string_view::npos &&
+                    before.find('~') == std::string_view::npos)
+                    needMore = true;
+            }
+            if (!needMore)
+                break;
+            std::string_view prev = trim(cleanLines[headerStart - 1]);
+            if (prev.empty() || prev.ends_with(';') || prev.ends_with('{') || prev.ends_with('}') || prev.starts_with('#'))
+                break;
+            --headerStart;
+            header = std::string(prev) + (header.empty() ? "" : " ") + header;
+        }
+        if (header.empty() || header.find(';') != std::string::npos || header.starts_with('#'))
+            continue;
+        std::string name = extractFuncNameFromHeader(header, isJs);
+        if (name.empty())
+            continue;
+
+        // Find matching closing '}' for the brace opened at (i, bracePos)
+        int bodyDepth = depthAtStart;
+        std::size_t last = i;
+        bool closed = false;
+        for (std::size_t j = i; j < cleanLines.size() && !closed; ++j) {
+            std::size_t startCol = (j == i) ? bracePos : 0;
+            for (std::size_t c = startCol; c < cleanLines[j].size(); ++c) {
+                if (cleanLines[j][c] == '{')
+                    ++bodyDepth;
+                else if (cleanLines[j][c] == '}') {
+                    --bodyDepth;
+                    if (bodyDepth == depthAtStart) {
+                        last = j;
+                        closed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!closed)
+            continue;
+
+        IndexedFunction fn;
+        fn.file = std::string(relPath);
+        fn.first = static_cast<int>(headerStart + 1);
+        fn.last = static_cast<int>(last + 1);
+        fn.lang = lang;
+        fn.name = std::move(name);
+        fn.signature = header.size() > 200 ? header.substr(0, 200) : header;
+        fn.comment = collectLeadingComment(rawLines, headerStart, false);
+        fn.calls = collectBodyCalls(cleanLines, i, last, fn.name);
+        out.push_back(std::move(fn));
+    }
+    return out;
+}
+
+std::vector<SimilarFindHit> searchFunctionsByIntent(std::span<const IndexedFunction> functions, std::string_view query,
+                                                    std::size_t limit)
+{
+    std::vector<std::string> qTerms;
+    splitIdentifierTerms(query, qTerms);
+    if (qTerms.empty() || functions.empty() || limit == 0)
+        return {};
+    std::sort(qTerms.begin(), qTerms.end());
+    qTerms.erase(std::unique(qTerms.begin(), qTerms.end()), qTerms.end());
+
+    struct DocTerms {
+        std::unordered_map<std::string, double> tf;
+        double length = 0.0;
+    };
+    std::vector<DocTerms> docs(functions.size());
+    std::unordered_map<std::string, std::size_t> df;
+    double totalLen = 0.0;
+
+    auto addField = [](std::string_view text, double weight, DocTerms& doc) {
+        std::vector<std::string> terms;
+        splitIdentifierTerms(text, terms);
+        for (const std::string& t : terms) {
+            doc.tf[t] += weight;
+            doc.length += weight;
+        }
+    };
+
+    for (std::size_t i = 0; i < functions.size(); ++i) {
+        const IndexedFunction& fn = functions[i];
+        DocTerms& doc = docs[i];
+        addField(fn.name, 3.0, doc);
+        addField(fn.comment, 2.0, doc);
+        addField(fn.signature, 1.5, doc);
+        for (const std::string& c : fn.calls)
+            addField(c, 1.0, doc);
+        totalLen += doc.length;
+        for (const auto& [term, _] : doc.tf)
+            ++df[term];
+    }
+
+    const double N = static_cast<double>(functions.size());
+    const double avgLen = std::max(1.0, totalLen / N);
+    constexpr double k1 = 1.5;
+    constexpr double b = 0.75;
+
+    std::vector<SimilarFindHit> hits;
+    for (std::size_t i = 0; i < functions.size(); ++i) {
+        const DocTerms& doc = docs[i];
+        double score = 0.0;
+        for (const std::string& qt : qTerms) {
+            if (auto it = doc.tf.find(qt); it != doc.tf.end()) {
+                double n = static_cast<double>(df[qt]);
+                double idf = std::log((N - n + 0.5) / (n + 0.5) + 1.0);
+                double tf = it->second;
+                score += idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * (doc.length / avgLen)));
+            } else if (qt.size() >= 4) {
+                // Deterministic prefix fallback (e.g. `escap` -> `escape`, `serializ` -> `serialize`)
+                double bestPrefix = 0.0;
+                for (const auto& [term, tf] : doc.tf) {
+                    if (term.size() > qt.size() && term.starts_with(qt)) {
+                        double n = static_cast<double>(df[term]);
+                        double idf = std::log((N - n + 0.5) / (n + 0.5) + 1.0);
+                        double s = 0.5 * idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * (doc.length / avgLen)));
+                        bestPrefix = std::max(bestPrefix, s);
+                    }
+                }
+                score += bestPrefix;
+            }
+        }
+        if (score > 0.0)
+            hits.push_back(SimilarFindHit{ score, functions[i] });
+    }
+
+    std::sort(hits.begin(), hits.end(), [](const SimilarFindHit& a, const SimilarFindHit& b) {
+        if (std::fabs(a.score - b.score) > 1e-9)
+            return a.score > b.score;
+        return std::tie(a.fn.file, a.fn.first, a.fn.name) < std::tie(b.fn.file, b.fn.first, b.fn.name);
+    });
+    if (hits.size() > limit)
+        hits.resize(limit);
+    return hits;
+}
+
+std::vector<SimilarFunctionHit> findLikeFunctions(std::span<const SimilarUnit> units, std::string_view file, int first, int last,
+                                                  std::size_t limit)
+{
+    if (units.empty() || limit == 0)
+        return {};
+    ShinglePassIndex index = buildShinglePassIndex(units);
+    return queryShinglePassIndex(
+        index, [&](std::uint32_t u) -> const std::string& { return units[u].file; }, file, first, last, limit);
+}
+
+int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
+{
+    const std::string name = "forge similar: ";
+    bool all = false;
+    bool changed = false;
+    bool likeMode = false;
+    std::optional<std::string> baseRev;
+    std::optional<std::string> findQuery;
+    std::string langFilter;
+    std::size_t limit = 10;
+    std::vector<SimilarQuery> queries;
+    for (std::string_view argument : args) {
+        if (argument == "--help" || argument == "-h") {
+            sayHelp(out, similarHelp());
+            return 0;
+        }
+    }
+    if (!args.empty() && args.front() == "--explain")
+        return similarExplainCommand(args.subspan(1), out, err);
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        std::string_view argument = args[i];
+        if (argument == "--all")
+            all = true;
+        else if (argument == "--changed")
+            changed = true;
+        else if (argument == "--like")
+            likeMode = true;
+        else if (argument == "--base") {
+            if (baseRev || i + 1 >= args.size() || args[i + 1].empty() || args[i + 1].starts_with('-')) {
+                say(err, name + "--base requires exactly one local revision\n");
+                return 2;
+            }
+            baseRev = std::string(args[++i]);
+        }
+        else if (argument == "--find") {
+            if (i + 1 >= args.size()) {
+                say(err, name + "missing query after --find\n");
+                return 2;
+            }
+            findQuery = std::string(args[++i]);
+        } else if (argument == "--limit") {
+            if (i + 1 >= args.size()) {
+                say(err, name + "missing number after --limit\n");
+                return 2;
+            }
+            auto n = parseUnsignedInt64(args[++i]);
+            if (!n || *n == 0 || *n > 10000) {
+                say(err, name + "--limit expects an integer in 1..10000\n");
+                return 2;
+            }
+            limit = static_cast<std::size_t>(*n);
+        } else if (argument == "--lang") {
+            if (i + 1 >= args.size()) {
+                say(err, name + "missing language after --lang (cpp, js, py)\n");
+                return 2;
+            }
+            langFilter = lowered(args[++i]);
+            if (langFilter != "cpp" && langFilter != "js" && langFilter != "py") {
+                say(err, name + "unknown --lang '" + langFilter + "' (expected cpp, js, or py)\n");
+                return 2;
+            }
+        } else if (argument.starts_with("-")) {
+            say(err, name + "unknown option " + std::string(argument) + "\n");
+            return 2;
+        } else {
+            auto query = parseQuery(argument);
+            if (!query) {
+                say(err, name + query.error() + "\n");
+                return 2;
+            }
+            queries.push_back(std::move(*query));
+        }
+    }
+
+    // Proactive intent search mode (--find): fast, polyglot, no compile_commands.json required.
+    if (findQuery) {
+        if (all || changed || baseRev || likeMode || !queries.empty()) {
+            say(err, name + "--find cannot be combined with ranges, --changed, --base, --all, or --like\n");
+            return 2;
+        }
+        auto started = std::chrono::steady_clock::now();
+        std::filesystem::path rootPath;
+        if (auto pos = repositoryPosition()) {
+            rootPath = pathFromUtf8(pos->root);
+        } else {
+            std::error_code ec;
+            rootPath = std::filesystem::current_path(ec);
+        }
+        std::vector<std::string> relFiles;
+        std::vector<std::pair<std::string, std::vector<GrepIgnoreRule>>> ignoreStack;
+        collectRepoSourceFiles(rootPath, rootPath, "", ignoreStack, langFilter, relFiles);
+
+        std::vector<IndexedFunction> allFunctions;
+        for (const std::string& rel : relFiles) {
+            auto bytes = readFile(pathToUtf8(rootPath / pathFromUtf8(rel)));
+            if (!bytes)
+                continue;
+            auto fns = extractFileFunctions(rel, *bytes);
+            allFunctions.insert(allFunctions.end(), std::make_move_iterator(fns.begin()), std::make_move_iterator(fns.end()));
+        }
+        auto hits = searchFunctionsByIntent(allFunctions, *findQuery, limit);
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+        char elapsed[32];
+        std::snprintf(elapsed, sizeof elapsed, "%.1f", ms);
+        say(err, name + "indexed " + std::to_string(relFiles.size()) + " files, " + std::to_string(allFunctions.size()) +
+                     " functions, " + std::to_string(hits.size()) + " hits, " + elapsed + " ms\n");
+
+        JsonWriter json;
+        json.beginObject()
+            .key("query")
+            .string(*findQuery)
+            .key("indexedFiles")
+            .integer(relFiles.size())
+            .key("indexedFunctions")
+            .integer(allFunctions.size())
+            .key("results")
+            .beginArray();
+        for (const SimilarFindHit& hit : hits) {
+            json.beginObject()
+                .key("score")
+                .number(hit.score, 2)
+                .key("file")
+                .string(hit.fn.file)
+                .key("first")
+                .integer(hit.fn.first)
+                .key("last")
+                .integer(hit.fn.last)
+                .key("lang")
+                .string(hit.fn.lang)
+                .key("name")
+                .string(hit.fn.name)
+                .key("signature")
+                .string(hit.fn.signature)
+                .key("comment")
+                .string(hit.fn.comment)
+                .key("calls")
+                .beginArray();
+            for (const std::string& c : hit.fn.calls)
+                json.string(c);
+            json.endArray().endObject();
+        }
+        json.endArray().endObject();
+        say(out, json.text() + "\n");
+        return 0;
+    }
+
+    if (likeMode && (all || changed || baseRev || queries.empty())) {
+        say(err, name + "--like requires one or more <file>:<first>-<last> ranges (not --changed, --base, or --all)\n");
+        return 2;
+    }
+    if (!likeMode) {
+        if (int modes = (all ? 1 : 0) + (changed ? 1 : 0) + (baseRev ? 1 : 0) + (queries.empty() ? 0 : 1); modes != 1) {
+            say(err, name + (modes == 0 ? "give <file>:<first>-<last> ranges, --changed, --base, --all, --like, --explain, or --find\n"
+                                        : "give ranges, --changed, --base, --all, --like, or --find, not a mix\n"));
+            return 2;
+        }
+    }
+
+    auto position = repositoryPosition();
+    if (!position) {
+        say(err, name + position.error() + "\n");
+        return 2;
+    }
+    const std::string& root = position->root;
+    auto database = readDatabaseUnits(root);
+    if (!database) {
+        say(err, name + database.error() + "\n");
+        return 2;
+    }
+    const std::vector<DatabaseUnit>& units = *database;
+
+    std::optional<BranchScope> branch;
+    if (baseRev) {
+        auto scope = readBranchScope(root, *baseRev, units, err);
+        if (!scope) {
+            say(err, name + scope.error() + "\n");
+            return 2;
+        }
+        branch = std::move(*scope);
+        if (branch->changed.empty()) {
+            say(err, name + "no unit has added or modified lines in the branch\n");
+            JsonWriter json;
+            writeBranchGroups(json, *branch, {});
+            say(out, json.text() + "\n");
+            return 0;
+        }
+    }
+
+    // The ranges to ask about, before anything is compiled: a file that is not a unit is an error
+    // now, and nothing changed means nothing to compile.
+    std::vector<SimilarQuery> ranges;
+    if (!all && !branch) {
+        if (changed) {
+            auto targets = listChangedFiles(".");
+            if (!targets) {
+                say(err, name + targets.error() + "\n");
+                return 2;
+            }
+            for (const FormatTarget& target : *targets) {
+                std::string file = underRoot(target.path, root).value_or(slashes(target.path));
+                const DatabaseUnit* unit = findUnit(units, file);
+                if (unit == nullptr) {
+                    say(err, name + file + " is not a unit in compile_commands.json, skipped\n");
+                    continue;
+                }
+                auto bytes = readFile(target.path);
+                auto text = bytes ? decodeSource(*bytes) : std::unexpected(bytes.error());
+                auto base = decodeSource(target.base);
+                if (!text || !base) {
+                    say(err, name + file + ": " + (!text ? text.error() : base.error()) + "\n");
+                    return 2;
+                }
+                for (const LineRange& range : changedLines(base->text, text->text))
+                    ranges.push_back(SimilarQuery{ unit->file, range.first, range.last });
+            }
+            if (ranges.empty()) {
+                say(err, name + "no unit has changed lines\n");
+                say(out, JsonWriter().beginObject().key("ranges").beginArray().endArray().endObject().text() + "\n");
+                return 0;
+            }
+        } else {
+            for (const SimilarQuery& query : queries) {
+                auto unit = unitForPath(units, root, position->prefix, query.file);
+                if (!unit) {
+                    say(err, name + unit.error() + "\n");
+                    return 2;
+                }
+                ranges.push_back(SimilarQuery{ (*unit)->file, query.first, query.last });
+            }
+        }
+    }
+
+    auto started = std::chrono::steady_clock::now();
+    const std::size_t jobs = units.size() * 2;
+    const std::string manifestPath = joinPath(root, "build/similar/manifest.bin");
+    const std::string cloneIndexPath = joinPath(root, "build/similar/groups.index");
+    const std::string shingleIndexPath = joinPath(root, "build/similar/shingles.index");
+
+    // A flag per unit, set for the units a query names (--base, --changed, ranges), so that only
+    // their raw groups are read back from the index.
+    std::vector<std::uint8_t> wantedUnits;
+    const std::vector<std::uint8_t>* wantedUnitsPtr = nullptr;
+    if (!likeMode && !all) {
+        wantedUnits.assign(units.size(), 0u);
+        if (branch) {
+            for (std::size_t u = 0; u < units.size(); ++u)
+                if (branch->changed.contains(normalizedPath(units[u].file)))
+                    wantedUnits[u] = 1u;
+        } else {
+            for (const SimilarQuery& range : ranges)
+                for (std::size_t u = 0; u < units.size(); ++u)
+                    if (units[u].file == range.file)
+                        wantedUnits[u] = 1u;
+        }
+        wantedUnitsPtr = &wantedUnits;
+    }
+
+    // The summary line on err: compiles from the cache, tokens per pass, detail (each part ending
+    // ", "), then seconds since started to the millisecond, since a warm index hit takes a few.
+    auto saySummary = [&](std::size_t cachedCount, std::uint64_t inlTokens, std::uint64_t sepTokens,
+                          const std::string& detail) {
+        double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        char elapsed[32];
+        std::snprintf(elapsed, sizeof elapsed, "%.3f", seconds);
+        say(err, name + std::to_string(cachedCount) + " of " + std::to_string(jobs) + " compiles came from the cache, " +
+                     std::to_string(inlTokens) + " tokens as built and " + std::to_string(sepTokens) + " with -fno-inline, " +
+                     detail + elapsed + " s\n");
+    };
+
+    auto formatLikeJson = [&](const ShingleCorpusIndex& corpus, std::size_t cachedCount, std::uint64_t inlTokens,
+                              std::uint64_t sepTokens, bool indexHit) {
+        auto unitFileOf = [&](std::uint32_t u) -> const std::string& { return units[u].file; };
+        JsonWriter json;
+        json.beginObject().key("ranges").beginArray();
+        for (const SimilarQuery& range : ranges) {
+            auto inlHits = queryShinglePassIndex(corpus.inlined, unitFileOf, range.file, range.first, range.last, limit * 2);
+            auto sepHits = queryShinglePassIndex(corpus.separate, unitFileOf, range.file, range.first, range.last, limit * 2);
+            std::unordered_map<std::string, SimilarFunctionHit> best;
+            for (auto& list : { inlHits, sepHits }) {
+                for (const SimilarFunctionHit& h : list) {
+                    std::string key = h.file + '\0' + std::to_string(h.first) + ',' + std::to_string(h.last);
+                    auto it = best.find(key);
+                    if (it == best.end() || h.similarity > it->second.similarity)
+                        best[key] = h;
+                }
+            }
+            std::vector<SimilarFunctionHit> merged;
+            merged.reserve(best.size());
+            for (auto& [_, h] : best)
+                merged.push_back(std::move(h));
+            std::sort(merged.begin(), merged.end(), likeHitBefore);
+            if (merged.size() > limit)
+                merged.resize(limit);
+
+            json.beginObject()
+                .key("file")
+                .string(range.file)
+                .key("first")
+                .integer(range.first)
+                .key("last")
+                .integer(range.last)
+                .key("similar")
+                .beginArray();
+            for (const SimilarFunctionHit& h : merged) {
+                json.beginObject()
+                    .key("similarity")
+                    .number(h.similarity, 3)
+                    .key("sharedShingles")
+                    .integer(h.sharedShingles)
+                    .key("here")
+                    .beginObject()
+                    .key("function")
+                    .string(h.hereFunction)
+                    .key("first")
+                    .integer(h.hereFirst)
+                    .key("last")
+                    .integer(h.hereLast)
+                    .endObject()
+                    .key("match")
+                    .beginObject()
+                    .key("file")
+                    .string(h.file)
+                    .key("function")
+                    .string(h.function)
+                    .key("first")
+                    .integer(h.first)
+                    .key("last")
+                    .integer(h.last)
+                    .endObject()
+                    .endObject();
+            }
+            json.endArray().endObject();
+        }
+        json.endArray().endObject();
+        saySummary(cachedCount, inlTokens, sepTokens, indexHit ? "shingle index hit, " : "");
+        say(out, json.text() + "\n");
+    };
+
+    // Prints the summary line and the groups as JSON for the manifest fast path and the compiling
+    // path alike; returns the exit code. deduped: groups already passed through dropNestedGroups.
+    // failed: a unit did not compile.
+    auto formatGroupsJson = [&](std::vector<SimilarGroup> groups, bool deduped, std::size_t cachedCount,
+                                std::uint64_t inlTokens, std::uint64_t sepTokens, bool indexHit, bool failed) {
+        saySummary(cachedCount, inlTokens, sepTokens,
+                   std::to_string(groups.size()) + " groups, " + (indexHit ? "clone index hit, " : ""));
+        JsonWriter json;
+        if (branch) {
+            if (auto clean = checkBranchCheckout(root, branch->head); !clean) {
+                say(err, name + clean.error() + "\n");
+                return 2;
+            }
+            json.reserve(groups.size() * 128);
+            writeBranchGroups(json, *branch, std::move(groups));
+        } else if (all) {
+            if (!deduped)
+                groups = dropNestedGroups(std::move(groups));
+            json.reserve(groups.size() * 512);
+            json.beginObject().key("groups").beginArray();
+            for (const SimilarGroup& group : groups) {
+                json.beginObject().key("bits").number(group.bits, 1).key("tokens").integer(group.tokens).key("occurrences");
+                writeOccurrences(json, group.occurrences);
+                json.endObject();
+            }
+            json.endArray().endObject();
+        } else {
+            json.reserve(groups.size() * 128);
+            json.beginObject().key("ranges").beginArray();
+            for (const SimilarQuery& range : ranges) {
+                json.beginObject().key("file").string(range.file).key("first").integer(range.first).key("last").integer(range.last);
+                json.key("matches").beginArray();
+                for (const SimilarMatch& match : coveringGroups(groups, range.file, range.first, range.last)) {
+                    json.beginObject().key("bits").number(match.bits, 1).key("tokens").integer(match.tokens).key("here");
+                    writeOccurrences(json, match.here);
+                    json.key("occurrences");
+                    writeOccurrences(json, match.others);
+                    json.endObject();
+                }
+                json.endArray().endObject();
+            }
+            json.endArray().endObject();
+        }
+        say(out, json.text() + "\n");
+        return failed ? 2 : 0;
+    };
+
+    // Fast path: validate the persistent corpus manifest once and read only the needed index
+    // section.
+    if (!units.empty()) {
+        if (auto manifest = validateCorpusManifest(manifestPath, root, units)) {
+            std::uint64_t inlTokens = 0, sepTokens = 0;
+            for (std::size_t u = 0; u < units.size(); ++u) {
+                inlTokens += manifest->passes[2 * u].tokenCount;
+                sepTokens += manifest->passes[2 * u + 1].tokenCount;
+            }
+            if (likeMode) {
+                std::string sKey = shingleIndexKey(units, manifest->passes);
+                if (auto corpus = readShingleIndex(shingleIndexPath, sKey, units)) {
+                    formatLikeJson(*corpus, jobs, inlTokens, sepTokens, true);
+                    return 0;
+                }
+            } else {
+                std::string cKey = cloneIndexKey(units, manifest->passes);
+                auto indexed = all ? readCloneIndexAll(cloneIndexPath, cKey, units)
+                                   : readCloneIndexRaw(cloneIndexPath, cKey, units, wantedUnitsPtr);
+                if (indexed)
+                    return formatGroupsJson(std::move(*indexed), all, jobs, inlTokens, sepTokens, true, false);
+            }
+        }
+    }
+
+    // Slow/incremental path: compile or validate every unit in both passes on workers using the
+    // compact binary .tok cache and a shared per-run validation cache.
+    std::int64_t validationStartTicks = currentFileTimeTicks();
+    std::vector<std::string> clangs(units.size());
+    {
+        std::vector<std::pair<std::pair<bool, bool>, std::string>> found; // (cl-style, C source) -> driver
+        for (std::size_t u = 0; u < units.size(); ++u) {
+            std::pair<bool, bool> kind(isClStyle(units[u].command), units[u].command.file.ends_with(".c"));
+            auto known = std::find_if(found.begin(), found.end(), [&](const auto& entry) { return entry.first == kind; });
+            if (known == found.end()) {
+                auto clang = findPinnedClang(units[u].command);
+                if (!clang) {
+                    say(err, name + clang.error() + "\n");
+                    return 2;
+                }
+                found.emplace_back(kind, std::move(*clang));
+                known = found.end() - 1;
+            }
+            clangs[u] = known->second;
+        }
+    }
+    int workers = similarWorkers(jobs, availablePhysicalBytes());
+    say(err, name + std::to_string(units.size()) + " units, " + std::to_string(jobs) + " IR compiles, " + std::to_string(workers) +
+                 " workers, " + std::to_string(availablePhysicalBytes() >> 20) + " MB free\n");
+    ValidationCache validationCache;
+    std::vector<PassResult> results(jobs);
+    std::atomic<std::size_t> nextJob{ 0 };
+    auto work = [&] {
+        for (std::size_t job = nextJob++; job < jobs; job = nextJob++) {
+            const DatabaseUnit& unit = units[job / 2];
+            PassResult& result = results[job];
+            auto tok = compileUnitTokensCached(clangs[job / 2], unit.command, job % 2 == 0, root, unit.absolute,
+                                               &validationCache, &result.resolvedDeps);
+            if (!tok) {
+                result.error = tok.error();
+                continue;
+            }
+            result.fromCache = tok->fromCache;
+            result.functions = std::move(tok->functions);
+            result.tokenFingerprint = hashFunctions(result.functions);
+            result.tokenCount = countFunctionTokens(result.functions);
+        }
+    };
+    std::vector<std::thread> threads;
+    for (int w = 1; w < workers; ++w)
+        threads.emplace_back(work);
+    work();
+    for (std::thread& thread : threads)
+        thread.join();
+
+    std::vector<SimilarUnit> inlined;
+    std::vector<SimilarUnit> separate;
+    std::size_t cached = 0;
+    int errors = 0;
+    std::uint64_t inlTokens = 0, sepTokens = 0;
+    for (std::size_t u = 0; u < units.size(); ++u) {
+        for (std::size_t pass = 0; pass < 2; ++pass) {
+            PassResult& result = results[2 * u + pass];
+            cached += result.fromCache ? 1 : 0;
+            if (!result.error.empty()) {
+                // Both passes of a unit that does not compile fail alike: name it once.
+                if (pass == 0 || result.error != results[2 * u].error) {
+                    say(err, name + result.error + "\n");
+                    ++errors;
+                }
+                continue;
+            }
+            (pass == 0 ? inlTokens : sepTokens) += result.tokenCount;
+            (pass == 0 ? inlined : separate).push_back(SimilarUnit{ units[u].file, std::move(result.functions) });
+        }
+    }
+
+    if (errors == 0 && !units.empty())
+        saveCorpusManifest(manifestPath, root, validationStartTicks, clangs, units, results, validationCache);
+
+    if (likeMode) {
+        std::optional<ShingleCorpusIndex> indexedShingles;
+        std::string sKey;
+        if (errors == 0 && !units.empty()) {
+            sKey = shingleIndexKey(units, results);
+            indexedShingles = readShingleIndex(shingleIndexPath, sKey, units);
+        }
+        ShingleCorpusIndex corpus;
+        bool hit = indexedShingles.has_value();
+        if (hit) {
+            corpus = std::move(*indexedShingles);
+        } else {
+            corpus.inlined = buildShinglePassIndex(inlined);
+            corpus.separate = buildShinglePassIndex(separate);
+            if (errors == 0 && !units.empty())
+                saveShingleIndex(shingleIndexPath, sKey, corpus);
+        }
+        formatLikeJson(corpus, cached, inlTokens, sepTokens, hit);
+        return errors == 0 ? 0 : 2;
+    }
+
+    std::optional<std::vector<SimilarGroup>> indexed;
+    std::string indexKey;
+    if (errors == 0 && !units.empty()) {
+        indexKey = cloneIndexKey(units, results);
+        indexed = all ? readCloneIndexAll(cloneIndexPath, indexKey, units)
+                      : readCloneIndexRaw(cloneIndexPath, indexKey, units, wantedUnitsPtr);
+    }
+    std::vector<SimilarGroup> groups;
+    bool allAlreadyDeduped = false;
+    if (indexed) {
+        groups = std::move(*indexed);
+        allAlreadyDeduped = all;
+    } else {
+        groups = findSimilarGroups(inlined, separate);
+        if (errors == 0 && !units.empty()) {
+            std::vector<SimilarGroup> deduped = dropNestedGroups(groups);
+            saveCloneIndex(cloneIndexPath, indexKey, units, groups, deduped);
+            if (all) {
+                groups = std::move(deduped);
+                allAlreadyDeduped = true;
+            }
+        }
+    }
+    return formatGroupsJson(std::move(groups), allAlreadyDeduped, cached, inlTokens, sepTokens, indexed.has_value(),
+                            errors != 0);
+}

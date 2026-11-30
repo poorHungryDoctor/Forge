@@ -1,0 +1,25 @@
+# SDD scratch (progress ledger, task briefs, review packages)
+.superpowers/
+
+# Internal state, designs and development notes: the private forge-internal repository's checkout
+internal/
+
+# Local git worktrees
+.worktrees/
+
+# Python / uv
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+*.vsix
+vscode/metrics/node_modules/
+vscode/metrics/.vscode-test/
+vscode/branch-review/node_modules/
+vscode/branch-review/.vscode-test/
+
+# Written by toolkit/build.sh; holds absolute paths
+compile_commands.json
