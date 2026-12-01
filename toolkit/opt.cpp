@@ -348,6 +348,7 @@ void appendOptRemarks(OptReport& report, std::vector<OptRemark> remarks,
                       std::string_view directory = {}, std::string_view root = {})
 {
     std::string passLower = passFilter ? lowered(*passFilter) : std::string{};
+    std::unordered_map<std::string, std::string> locations;
 
     for (OptRemark& r : remarks) {
         if (passFilter && lowered(r.pass) != passLower)
@@ -362,9 +363,13 @@ void appendOptRemarks(OptReport& report, std::vector<OptRemark> remarks,
         if (missedOnly && r.kind != "missed")
             continue;
         if (!r.file.empty() && !directory.empty()) {
-            auto path = pathFromUtf8(isAbsolutePath(r.file) ? r.file : joinPath(directory, r.file)).lexically_normal();
-            std::string full = slashes(pathToUtf8(path));
-            r.file = underRoot(full, root).value_or(full);
+            auto [location, newFile] = locations.try_emplace(r.file);
+            if (newFile) {
+                auto path = pathFromUtf8(isAbsolutePath(r.file) ? r.file : joinPath(directory, r.file)).lexically_normal();
+                std::string full = pathToUtf8(path);
+                location->second = compilePathUnderRoot(full, root).value_or(std::move(full));
+            }
+            r.file = location->second;
         }
         report.remarks.push_back(std::move(r));
     }

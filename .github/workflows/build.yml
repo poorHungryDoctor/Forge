@@ -173,12 +173,8 @@ jobs:
         include:
           - os: windows-2025
             artifact: forgeWindowsX64
-            llvmCache: ~\AppData\Local\toolchains
-            llvmKey: windows-x64
           - os: ubuntu-24.04
             artifact: forgeLinuxX64
-            llvmCache: ~/.cache/toolchains
-            llvmKey: linux-x64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
@@ -190,16 +186,9 @@ jobs:
         with:
           name: ${{ matrix.artifact }}
           path: toolkit/build
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ matrix.llvmCache }}
-          key: llvm-${{ matrix.llvmKey }}-${{ hashFiles('toolkit/fetchLlvm.sh') }}
-      - name: Ensure pinned LLVM is present for the similarity hook test
-        shell: bash
-        run: bash toolkit/fetchLlvm.sh
-      - name: Test the CLI help and the similarity hook
+      - name: Test setup and CLI help
         shell: bash
         run: |
           set -euo pipefail
           python -m pytest --version || python -m pip install 'pytest>=8'
-          python -m pytest harness/tests/test_help.py harness/tests/test_similar_hook.py -q
+          python -m pytest harness/tests -q

@@ -50,29 +50,51 @@ There are no packaged releases; Forge is built from source.
 - Free disk for the pinned LLVM, fetched once per machine: 1.6 GB on Windows (a 901 MB
   download; 643 MB kept) and 3.2 GB on Linux (a 2.0 GB download; 1.1 GB kept).
 
-### Build the CLI
+### Quick setup
 
 In Git Bash on Windows, or Bash on Linux:
 
 ```bash
 git clone https://github.com/poorHungryDoctor/Forge.git   # or: gh repo fork poorHungryDoctor/Forge --clone
 cd Forge
+bash setup.sh
+```
+
+`setup.sh` fetches the pinned LLVM, builds and tests `forge`, adds
+`toolkit/build` to your `PATH` (including Windows User `PATH` and `~/.bashrc`),
+and configures any detected integrations (Claude Code harness, Copilot skills
+under `~/.copilot/skills/`, and VS Code extensions). Pass `--cli-only` to skip
+auto-detected integrations, `--claude`, `--copilot`, or `--vscode` to require
+one, and `--no-path` to leave your PATH settings alone. Open a new terminal
+(or `source ~/.bashrc`) and verify with `forge --version`. To use Windows capture
+from Forge Process Metrics, set `forgeMetrics.forgePath` in VS Code to the
+absolute path to `toolkit\build\forge.exe`.
+
+To update later: `git pull && bash setup.sh`.
+
+### Manual component setup
+
+<details>
+<summary>Individual build and integration steps (if you prefer not to run setup.sh)</summary>
+
+#### Build the CLI
+
+```bash
 bash toolkit/fetchLlvm.sh   # the pinned LLVM 23.1.1, once per machine
 bash toolkit/build.sh       # builds forge and runs its tests
 echo "export PATH=\"$PWD/toolkit/build:\$PATH\"" >> ~/.bashrc && source ~/.bashrc
 forge --version             # forge <commit>: the checkout it was built from
 ```
 
-The `PATH` line covers Bash. For PowerShell, cmd or the VS Code extensions on Windows,
-add `...\Forge\toolkit\build` to the user `PATH` in Settings (not with `setx`, which
-truncates `PATH` at 1,024 characters). To update, `git pull` and run `bash toolkit/build.sh`
-again. The [build notes](toolkit/README.md#build) give the toolchain search order and what
-the Linux binary needs from glibc.
+For PowerShell, cmd, or the VS Code extensions on Windows, add
+`...\Forge\toolkit\build` to the user `PATH` in Settings (not with `setx`, which
+truncates `PATH` at 1,024 characters). The [build notes](toolkit/README.md#build)
+give the toolchain search order and what the Linux binary needs from glibc.
 
 To debug Forge itself, use [a separate sanitizer build](toolkit/README.md#sanitizer-builds):
 `bash toolkit/build.sh --san`.
 
-### VS Code extensions
+#### VS Code extensions
 
 With Node.js 22, package and install each extension from its folder in the clone:
 
@@ -82,7 +104,7 @@ npm ci && npm run package
 code --install-extension forge-*.vsix
 ```
 
-### Claude Code harness
+#### Claude Code harness
 
 Needs [`uv`](https://docs.astral.sh/uv/) (no system Python assumed) and
 [Claude Code](https://claude.com/claude-code). From the clone:
@@ -101,6 +123,8 @@ Machine without a clone: `claude plugin marketplace add poorHungryDoctor/Forge` 
 `claude plugin install forge@forge` — but never on a machine that also has
 the junction, it produces a second, divergent copy.
 
+</details>
+
 ## Quickstart
 
 Run a workflow retrospective from the installed CLI:
@@ -116,7 +140,7 @@ forge retro --watch   # keep ~/.forge/retros/live.json updated in real time
 - `vscode/` — Forge Process Metrics and Forge Branch Review extensions and docs.
 - `harness/` — the plugin root: `.claude-plugin/plugin.json`, `PHILOSOPHY.md`
   (imported into `~/.claude/CLAUDE.md`), `skills/`, `bootstrap.sh`, and the one
-  `uv` project (`pyproject.toml`, `tests/`: CLI-help and similarity-hook tests).
+  `uv` project (`pyproject.toml`, `tests/`: setup and CLI-help tests).
 - `.claude-plugin/marketplace.json` — self-hosted marketplace pointing at `./harness`.
 - `docs/` — user guides: duplicate-code review.
 - `.superpowers/`, `.worktrees/`, `internal/` — local-only (gitignored; not cloned).

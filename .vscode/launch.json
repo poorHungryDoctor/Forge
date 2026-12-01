@@ -1,0 +1,22 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Metrics Demo (30 seconds)",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/toolkit/build/metrics-demo.exe",
+      "cwd": "${workspaceFolder}",
+      "externalConsole": false
+    },
+    {
+      "name": "Forge (spell --all)",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/toolkit/build/forge.exe",
+      "args": ["spell", "--all"],
+      "cwd": "${workspaceFolder}",
+      "stopAtEntry": true
+    }
+  ]
+}

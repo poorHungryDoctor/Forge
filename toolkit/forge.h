@@ -1559,6 +1559,9 @@ std::expected<RepositoryPosition, std::string> repositoryPosition();
 // compares case-insensitively.
 std::optional<std::string> underRoot(const std::string& path, std::string_view root);
 
+// Like underRoot, but also reconciles filesystem aliases (such as Windows junctions).
+std::optional<std::string> compilePathUnderRoot(const std::string& path, std::string_view root);
+
 // A compile database entry with its paths settled. absolute: the path the compiler is given, which
 // the IR's DIFile records. file: relative to the repository root, '/' separators.
 struct DatabaseUnit {

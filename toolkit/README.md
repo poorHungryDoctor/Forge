@@ -877,11 +877,6 @@ and limits: [`docs/similar.md`](../docs/similar.md).
   functions (C/C++ sources **and headers**, JS/TS, Python), indexing camelCase/snake_case-split
   names, signatures, adjacent doc comments, and body calls. Respects `.gitignore`, needs no
   `compile_commands.json`, or LLVM.
-- The plugin's Stop hook (`harness/hooks/similarStop.py`) runs `forge similar --changed` at the end
-  of a turn in a repository with `compile_commands.json`, keys reported matches by content hash (so
-  line shifts above a match do not re-trigger), suppresses overlapping superset sub-matches and
-  test-vs-test boilerplate, and exits 1 if a changed unit fails to compile instead of silently
-  passing. Timeout 300 s.
 
 Measured on the development machine (8 threads, 7.6 GB, about 1.0 to 1.6 GB free), 2026-10-21, this
 repository's 13 units (the toolkit and its tests, 26 compiles): 143,661 tokens as built, 86,075 with

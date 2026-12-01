@@ -3315,6 +3315,20 @@ std::optional<std::string> underRoot(const std::string& path, std::string_view r
     return std::nullopt;
 }
 
+std::optional<std::string> compilePathUnderRoot(const std::string& path, std::string_view root)
+{
+    if (auto relative = underRoot(path, root))
+        return relative;
+    std::error_code ec;
+    auto physicalPath = std::filesystem::canonical(pathFromUtf8(path), ec);
+    if (ec)
+        return std::nullopt;
+    auto physicalRoot = std::filesystem::canonical(pathFromUtf8(root), ec);
+    if (ec)
+        return std::nullopt;
+    return underRoot(pathToUtf8(physicalPath), pathToUtf8(physicalRoot));
+}
+
 std::expected<std::vector<DatabaseUnit>, std::string> readDatabaseUnits(std::string_view root)
 {
     std::string databasePath = std::string(root) + "/compile_commands.json";
@@ -3328,7 +3342,10 @@ std::expected<std::vector<DatabaseUnit>, std::string> readDatabaseUnits(std::str
     for (CompileCommand& command : *commands) {
         std::string absolute = isAbsolutePath(command.file) ? command.file : joinPath(command.directory, command.file);
         std::string normal = lexicallyNormal(absolute);
-        std::string file = underRoot(normal, root).value_or(std::move(normal));
+        auto relative = compilePathUnderRoot(normal, root);
+        std::string file = relative.value_or(normal);
+        if (relative)
+            absolute = joinPath(root, *relative);
         units.push_back(DatabaseUnit{ std::move(command), std::move(absolute), std::move(file) });
     }
     return units;
@@ -3574,7 +3591,8 @@ void writeBranchGroups(JsonWriter& json, const BranchScope& scope, std::vector<S
 
 std::expected<const DatabaseUnit*, std::string> unitForPath(std::span<const DatabaseUnit> units, std::string_view root, std::string_view prefix, const std::string& path)
 {
-    std::string file = isAbsolutePath(path) ? underRoot(path, root).value_or("../") : std::string(prefix) + slashes(path);
+    std::string file = isAbsolutePath(path) ? compilePathUnderRoot(lexicallyNormal(path), root).value_or("../")
+                                            : std::string(prefix) + slashes(path);
     file = lexicallyNormal(file);
     if (file.starts_with("../") || file == "..")
         return std::unexpected(path + ": outside the repository " + std::string(root));

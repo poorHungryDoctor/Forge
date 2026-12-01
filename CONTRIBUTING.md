@@ -9,9 +9,10 @@ pass `claude plugin validate --strict harness/skills`. Run harness Python as
 installed plugin is copied on its own and cannot reference files outside
 `harness/`, so a skill calls toolkit commands by name on PATH.
 
-Copilot discovers direct skill directories under `~/.copilot/skills/`. Link each
-desired directory to `harness/skills/<name>` (a junction on Windows, a symlink
-elsewhere); do not copy the skill or change the user's workspace launch settings.
+Copilot discovers direct skill directories under `~/.copilot/skills/`. Running
+`bash setup.sh --copilot` (or `bash setup.sh`) links each skill directory to
+`harness/skills/<name>` (a junction on Windows, a symlink elsewhere); do not
+copy the skill or change the user's workspace launch settings.
 The canonical files stay in this repo. Reopen skill discovery or start a new chat
 after adding links; existing chats may retain their original skill list.
 
@@ -29,7 +30,7 @@ one is needed.
 ## Conventions
 
 - Harness Python is one `uv` project at `harness/` (`pyproject.toml`), holding
-  only tests (`harness/tests/`: CLI help, the similar Stop hook); `requires-python >= 3.12`, no runtime dependencies. Every tool is a
+  only tests (`harness/tests/`: setup and CLI help); `requires-python >= 3.12`, no runtime dependencies. Every tool is a
   native `forge` subcommand in `toolkit/`.
 - Keep `toolkit/README.md` and each native command's `--help` aligned with
   behavior and platform support. Update the root `README.md` capability
@@ -38,5 +39,13 @@ one is needed.
 - Run tests from the repo root: `bash toolkit/build.sh` builds `forge` and runs
   the native tests; `uv run --project harness pytest harness/tests -v` runs the
   harness tests.
+- On Windows, the checked-in VS Code launch profiles use the Microsoft C/C++ extension.
+  Build Forge normally before using **Forge (spell --all)**. For **Metrics Demo**, run
+  this in an x64 Visual Studio Developer Command Prompt at the repository root
+  after building Forge:
+
+  ```bat
+  cl /nologo /std:c++20 /EHsc /O2 /Z7 /Fotoolkit\build\metrics-demo.obj /Fetoolkit\build\metrics-demo.exe vscode\metrics\test\metrics_demo.cpp /link /DEBUG /PDB:toolkit\build\metrics-demo.pdb
+  ```
 - What every tool owes its user (README, `--help`, progress on stderr) is in
   [`PHILOSOPHY.md`](harness/PHILOSOPHY.md), "Tools and builds".

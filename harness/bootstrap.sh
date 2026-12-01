@@ -23,7 +23,11 @@ if [ -e "$LINK" ]; then
 else
   mkdir -p "$(dirname "$LINK")"
   if [ "$IS_WIN" -eq 1 ]; then
-    powershell -NoProfile -Command "New-Item -ItemType Junction -Path '$(cygpath -w "$LINK")' -Target '$(cygpath -w "$REPO")' | Out-Null"
+    FORGE_SETUP_LINK="$(cygpath -w "$LINK")" FORGE_SETUP_TARGET="$(cygpath -w "$REPO")" \
+      powershell.exe -NoProfile -NonInteractive -Command '
+        $ErrorActionPreference = "Stop"
+        New-Item -ItemType Junction -Path $env:FORGE_SETUP_LINK -Target $env:FORGE_SETUP_TARGET | Out-Null
+      ' || exit 1
   else
     ln -s "$REPO" "$LINK"
   fi
