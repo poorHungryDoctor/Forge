@@ -132,9 +132,15 @@ def versionBuild(tmp_path):
     (mocks / "uname").chmod(0o755)
     compiler = root / "cache/toolchains/llvm-23.1.1/bin/clang++"
     compiler.parent.mkdir(parents=True)
-    compiler.write_text("#!/usr/bin/env bash\necho 'version fixture: stopping before compilation' >&2\nexit 77\n",
+    compiler.write_text("#!/usr/bin/env bash\n"
+                        "if [[ $1 == --version ]]; then echo 'clang version 23.1.1'; exit; fi\n"
+                        "printf '%s\\n' \"$@\"\n"
+                        "echo 'version fixture: stopping before compilation' >&2\nexit 77\n",
                         newline="\n")
     compiler.chmod(0o755)
+    header = compiler.parent.parent / "include/clang-c/Index.h"
+    header.parent.mkdir(parents=True)
+    header.touch()
 
     def git(*args):
         result = subprocess.run(["git", "-c", "core.autocrlf=false", "-c", "commit.gpgsign=false",
@@ -147,15 +153,16 @@ def versionBuild(tmp_path):
     git("add", ".")
     git("commit", "-m", "Initial fixture")
 
-    def build():
+    def build(*args):
         environment = {**os.environ, "XDG_CACHE_HOME": (root / "cache").as_posix(),
                        "FIXTURE_MOCKS": mocks.as_posix()}
         entry = ('mockRoot="$FIXTURE_MOCKS"; '
                  'if command -v cygpath >/dev/null; then mockRoot="$(cygpath -u "$mockRoot")"; fi; '
-                 'export PATH="$mockRoot:$PATH"; exec bash "$1" --seek')
-        result = subprocess.run([bash, "-c", entry, "fixture", (toolkit / "build.sh").as_posix()],
+                 'export PATH="$mockRoot:$PATH"; exec bash "$@"')
+        result = subprocess.run([bash, "-c", entry, "fixture", (toolkit / "build.sh").as_posix(),
+                                 *(args or ("--seek",))],
                                 cwd=root, env=environment, capture_output=True, text=True, timeout=20)
-        return result, toolkit / "build/version.h"
+        return result, toolkit / ("build/san/version.h" if "--san" in args else "build/version.h")
 
     return root, git, build
 
@@ -180,3 +187,21 @@ def test_build_embeds_git_identity(versionBuild, state):
         assert expected.startswith("v1.2.3-1-g")
     elif state == "dirty":
         assert expected == "v1.2.3-dirty"
+
+
+def test_sanitized_build_leaves_normal_outputs_alone(versionBuild):
+    root, _, build = versionBuild
+    _, release_header = build()
+    release_version = release_header.read_bytes()
+    database = root / "compile_commands.json"
+    compile_commands = database.read_bytes()
+    (root / "toolkit/words.txt").write_text("make the sanitizer build's version different\n")
+
+    result, header = build("--json", "--san")
+    assert result.returncode == 77, result.stdout + result.stderr
+    assert "-fsanitize=address,undefined" in result.stdout.splitlines()
+    assert "-fno-sanitize-recover=all" in result.stdout.splitlines()
+    assert "build/san/forge" in result.stdout.splitlines()
+    assert "-dirty" in header.read_text()
+    assert release_header.read_bytes() == release_version
+    assert database.read_bytes() == compile_commands

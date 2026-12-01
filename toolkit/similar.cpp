@@ -3327,7 +3327,8 @@ std::expected<std::vector<DatabaseUnit>, std::string> readDatabaseUnits(std::str
     std::vector<DatabaseUnit> units;
     for (CompileCommand& command : *commands) {
         std::string absolute = isAbsolutePath(command.file) ? command.file : joinPath(command.directory, command.file);
-        std::string file = underRoot(absolute, root).value_or(slashes(absolute));
+        std::string normal = lexicallyNormal(absolute);
+        std::string file = underRoot(normal, root).value_or(std::move(normal));
         units.push_back(DatabaseUnit{ std::move(command), std::move(absolute), std::move(file) });
     }
     return units;
@@ -3351,15 +3352,16 @@ struct BranchScope {
     std::unordered_map<std::string, std::vector<LineRange>> changed;
 };
 
-std::expected<std::string, std::string> branchGit(const std::string& root, std::initializer_list<std::string> args)
+std::expected<std::string, std::string> branchGit(const std::string& root, std::vector<std::string> args,
+                                                  bool strictStderr = true)
 {
     std::vector<std::string> command = { "--no-optional-locks", "--no-replace-objects", "-c", "protocol.allow=never",
                                         "-c", "core.fsmonitor=false", "-C", root };
-    command.insert(command.end(), args);
+    std::move(args.begin(), args.end(), std::back_inserter(command));
     auto result = runProcess("git", command, "");
     if (!result)
         return std::unexpected(result.error());
-    if (result->exitCode != 0 || !trim(result->err).empty())
+    if (result->exitCode != 0 || (strictStderr && !trim(result->err).empty()))
         return std::unexpected(std::string(trim(result->err)));
     return std::move(result->out);
 }
@@ -3580,6 +3582,97 @@ std::expected<const DatabaseUnit*, std::string> unitForPath(std::span<const Data
     if (unit == nullptr)
         return std::unexpected(path + ": not a unit in compile_commands.json");
     return unit;
+}
+
+std::expected<RepositoryPosition, std::string> compileTargetPosition(const CompileTargets& targets)
+{
+    auto position = repositoryPosition();
+    if (position || (!targets.all && targets.paths.empty()))
+        return position;
+    std::error_code ec;
+    auto cwd = std::filesystem::current_path(ec);
+    if (ec)
+        return std::unexpected("cannot locate the working directory: " + ec.message());
+    return RepositoryPosition{ pathToUtf8(cwd), {} };
+}
+
+std::expected<std::vector<const DatabaseUnit*>, std::string> selectCompileUnits(
+    std::span<const DatabaseUnit> units, const RepositoryPosition& position, const CompileTargets& targets,
+    std::string_view command, Sink err)
+{
+    std::vector<const DatabaseUnit*> selected;
+    std::unordered_set<std::string> seen;
+    auto add = [&](const DatabaseUnit& unit) {
+        if (seen.insert(normalizedPath(unit.file)).second)
+            selected.push_back(&unit);
+    };
+    if (targets.all) {
+        for (const DatabaseUnit& unit : units)
+            add(unit);
+        return selected;
+    }
+    if (!targets.paths.empty()) {
+        for (const std::string& path : targets.paths) {
+            auto unit = unitForPath(units, position.root, position.prefix, path);
+            if (!unit)
+                return std::unexpected(unit.error());
+            add(**unit);
+        }
+        return selected;
+    }
+
+    const auto& root = position.root;
+    std::string from = "HEAD";
+    std::string head;
+    if (targets.base) {
+        auto base = branchCommit(root, *targets.base);
+        if (!base)
+            return std::unexpected(base.error());
+        auto current = branchCommit(root, "HEAD");
+        if (!current)
+            return std::unexpected(current.error());
+        head = std::move(*current);
+        auto mergeBase = branchGit(root, { "merge-base", *base, head });
+        if (!mergeBase || trim(*mergeBase).empty())
+            return std::unexpected("no common ancestor for " + *targets.base + " and HEAD");
+        from = trim(*mergeBase);
+    } else {
+        auto unmerged = branchGit(root, { "ls-files", "--unmerged", "-z" });
+        if (!unmerged)
+            return std::unexpected(unmerged.error());
+        if (!unmerged->empty())
+            return std::unexpected("unresolved merge conflicts; resolve them first");
+    }
+
+    std::vector<std::string> args{ "diff", "--name-only", "-z", "--no-ext-diff", "--no-renames", "--no-relative",
+                                   "--diff-filter=AMT", from };
+    if (targets.base)
+        args.push_back(head);
+    args.emplace_back("--");
+    auto diff = branchGit(root, std::move(args), false);
+    if (!diff)
+        return std::unexpected("cannot list changed files: " + diff.error());
+
+    std::unordered_map<std::string, const DatabaseUnit*> byPath;
+    for (const DatabaseUnit& unit : units)
+        byPath.try_emplace(normalizedPath(unit.file), &unit);
+    auto addPaths = [&](std::string_view paths) {
+        while (auto entry = takeNul(paths)) {
+            auto found = byPath.find(normalizedPath(std::string(*entry)));
+            if (found != byPath.end())
+                add(*found->second);
+            else if (hasFormatExtension(*entry))
+                say(err, std::string(command) + ": " + std::string(*entry) + " is not a unit in compile_commands.json, skipped\n");
+        }
+    };
+    addPaths(*diff);
+    if (!targets.base) {
+        auto untracked = branchGit(root, { "ls-files", "--others", "--exclude-standard", "-z" });
+        if (!untracked)
+            return std::unexpected(untracked.error());
+        addPaths(*untracked);
+    }
+    return selected;
 }
 
 // --- Proactive intent search (--find) and function-level IR shingle matching (--like) ---

@@ -592,22 +592,38 @@ On Windows (Git Bash) it finds clang-cl 23 or newer (the major version of the LL
 `C:\Program Files\LLVM`, or in the newest Visual Studio or Build Tools install; on Linux it finds clang++
 23 or newer in `${XDG_CACHE_HOME:-~/.cache}/toolchains/llvm-23.1.1/bin` or on `PATH`. Nobody sets a path.
 On a new machine, `bash toolkit/fetchLlvm.sh` puts the pinned LLVM in the first of those: it checks free
-disk space and the archive's sha256, and unpacks only the tools forge and the owner's other C/C++
-builds use (553 MB of the
-Windows archive's 4.3 GB; 913 MB on Linux). It removes only build-owned Forge/test objects,
-binaries, PDBs/link outputs and generated `words.cpp`, preserving captures and isolated workload
-builds under `toolkit/build/`. It builds forge and its tests
+disk space and the archive's sha256, and unpacks the tools and runtimes Forge uses. The build script
+replaces only its own outputs, preserving captures and other workload builds under `toolkit/build/`.
+It builds Forge and its tests
 (C++23; `/O2 /MT /W4 /WX` with clang-cl, `-O2 -Wall -Wextra -Werror -static-libstdc++ -static-libgcc` with clang++), and runs the
 tests; a compile error, a warning or a failed test fails the build. The Windows `forge.exe` needs no DLL
 beyond Windows' own; the Linux `forge` needs only glibc, one that has every symbol version it references (`forge inspect
 build/forge` lists them; GLIBC_2.38 at most for CI's Ubuntu 24.04 build, so glibc 2.38
 or newer): forge keys loads libclang, which cannot be loaded into a fully static binary.
-`bash toolkit/build.sh --seek`, `--claims`, `--bounds`, `--ps`, `--hardware`, `--json`, `--du`, `--sort`, or `--grep` builds the same binaries but runs only
-the selected tests and skips the unrelated Windows memory self-tests. With no argument, the full
-existing test suite still runs.
-The build generates `build/version.h` from Git metadata (`git describe --tags --always
---dirty`). Native CI checks out full history. Windows builds also emit development PDBs and automatically run `forge.exe memory --self-test`
-before the normal tests. [memory.cpp](memory.cpp) is compiled on both platforms, with an
+`bash toolkit/build.sh --help` lists the test selectors. Pass one, such as `--tidy` or `--opt`, to
+build the same binaries but run just that suite and skip the Windows memory self-tests. Without a
+selector, the full suite runs.
+
+### Sanitizer builds
+
+```bash
+bash toolkit/build.sh --san          # run all native tests with ASan and UBSan
+bash toolkit/build.sh --san --json   # run just the JSON tests with both sanitizers
+```
+
+`--san` enables AddressSanitizer and UndefinedBehaviorSanitizer on Windows x64 (Git Bash,
+`clang-cl`) and Linux (`clang++`). Sanitizer findings fail the run. The instrumented binaries
+and their build files go in `toolkit/build/san/`; your normal executable, `PATH`, and
+`compile_commands.json` are unchanged. On Windows the script copies the needed ASan DLL next
+to the binaries so they can be run directly. Windows disables ASan's stack-use-after-return
+check because the pinned compiler can crash during C++ exception unwinding with it enabled;
+other ASan and UBSan checks remain enabled. Sanitized binaries are for debugging, not for timing
+benchmarks or deployment.
+
+The build generates `version.h` in the selected output directory from Git metadata
+(`git describe --tags --always --dirty`). Native CI checks out full history. Windows builds also
+emit development PDBs and run `forge.exe memory --self-test` before the full suite.
+[memory.cpp](memory.cpp) is compiled on both platforms, with an
 unsupported-platform stub on Linux. The Windows public archive still contains only `forge.exe`.
 
 ## forge format
@@ -878,6 +894,56 @@ compile, templates nobody instantiates and branches of an inactive `#if` are inv
 and the information weighting are the probe's choices, not tuned. Two loops with the same skeleton and
 different work in the body share only the skeleton, so they are found as a group of that skeleton and
 not as one function (design, "Open problems").
+
+## forge tidy
+
+```bash
+forge tidy [--changed|--base <rev>|--all|<path>...] [--checks <list>] [--fix] [--text]
+forge tidy --changed --text
+forge tidy src/main.cpp --checks 'modernize-use-nullptr' --fix
+```
+
+Runs pinned `clang-tidy` 23.1.1 without editing files unless you pass `--fix`. It honors
+each source file's `.clang-tidy` configuration (including inherited options). If none is
+found, it enables `performance-*`, `bugprone-*`, and `clang-analyzer-*`, excluding
+`bugprone-easily-swappable-parameters`. `--checks` replaces the enabled checks with a
+comma-separated list of globs; it leaves other settings, such as `WarningsAsErrors`, intact.
+
+Stdout is compact JSON (`checked`: units attempted, `diagnostics`: unique findings, `counts`:
+warning/error totals) or diagnostic lines with `--text`. Progress and failure details go to stderr.
+Exit 0 means no findings, 1 means findings (even if `--fix` applied a change), and 2 means invalid
+input, a tool failure, or a compile error. An incomplete check can still report diagnostics.
+
+## forge opt
+
+```bash
+forge opt [--changed|--base <rev>|--all|<path>...] [--missed-only|--all-remarks] [--pass <name>] [--text]
+forge opt src/main.cpp --pass loop-vectorize --text
+forge opt --base main --all-remarks
+```
+
+Recompiles each selected unit with pinned Clang 23.1.1 and reads its optimization record. Objects
+and records go in a temporary directory, not the normal build output. Explicit optimization levels
+are kept (including `/Od` and `-O0`); otherwise Forge uses `-O2` (`/O2` for `clang-cl`). Use an optimized
+compile database to investigate release performance. Entries using `@response` files must be expanded
+in the database first.
+
+Stdout is compact JSON (`units`, `remarks`, `summary`) or a text report with `--text`. Only missed
+remarks are listed by default, but summary counts cover all kinds. `--all-remarks` also lists
+successful and analysis remarks. `--pass` filters both the list and the counts by exact pass name,
+ignoring case. Some passes do not report a source location. Exit 0 means the scan completed,
+including when it reports missed optimizations; exit 2 means invalid input or a tool/compile failure.
+
+### Target selection for tidy and opt
+
+Both use `compile_commands.json` at the Git repository root. For a CMake project using Ninja
+or Makefiles, configure with `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON` and copy the generated file there.
+Outside Git, run `--all` or pass source
+paths from the directory containing the database. Inside Git, explicit paths are relative to your
+current directory. `--changed` (the default) selects worktree changes relative to `HEAD` plus untracked
+units. `--base <rev>` selects files changed from the merge base to `HEAD`, then analyzes your current
+files and compiler flags, not a historical snapshot. Changed headers without their own database entry
+do not automatically select dependent translation units; pass an affected source file or use `--all`.
 
 ## forge bounds
 

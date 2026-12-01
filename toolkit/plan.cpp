@@ -5533,7 +5533,8 @@ DtcParetoBnbResult solveDtcBnbPareto(const PlanGraph& g, const std::vector<std::
         return ms;
     };
 
-    struct ArchiveEntry {
+    // MSVC STL's vector::insert helper needs explicit alignment for Clang's __int128.
+    struct alignas(i128) ArchiveEntry {
         i128 makespan = 0;
         i128 cost = 0;
         std::vector<std::size_t> chosenMode;

@@ -1,7 +1,7 @@
 // forge: deterministic developer tools that an AI can call; they never call an AI.
 // This file: the command line, running child processes, and finding the tools forge runs.
 #include "forge.h"
-#include "build/version.h"
+#include "version.h"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -587,6 +587,8 @@ std::string usage()
            "  cpu                 sampled CPU capture with WPR/xperf; forge cpu --help (Windows)\n"
            "  retro               deterministic retrospective & AI workflow cost monitor; forge retro --help\n"
            "  similar             find code that resembles given lines, or every repeated region; forge similar --help\n"
+           "  tidy                run clang-tidy checks (performance, bugprone, analyzer) on C/C++ units; forge tidy --help\n"
+           "  opt                 report LLVM optimization remarks (missed inlines/vectorization); forge opt --help\n"
            "  bounds              bound roundoff in scalar LLVM IR; forge bounds --help\n"
            "  keys                check string arguments of annotated functions against a JSON Schema; forge keys --help\n"
 #ifdef _WIN32
@@ -943,6 +945,10 @@ int run(std::span<const std::string_view> args, Sink out, Sink err)
         return keysCommand(args.subspan(1), out, err);
     if (args[0] == "similar")
         return similarCommand(args.subspan(1), out, err);
+    if (args[0] == "tidy")
+        return tidyCommand(args.subspan(1), out, err);
+    if (args[0] == "opt")
+        return optCommand(args.subspan(1), out, err);
     if (args[0] == "bounds")
         return boundsCommand(args.subspan(1), out, err);
     if (args[0] == "hardware")

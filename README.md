@@ -18,15 +18,15 @@ runs on Windows, works offline, deterministic and auditable end-to-end, and
 keeps session/knowledge data on local disk instead of a SaaS. The commands in
 `toolkit/` build into one executable with no runtime dependency beyond the
 operating system, except the pinned LLVM
-tools that `format`, `similar` and `keys` call and the Windows Performance
+tools that `format`, `similar`, `tidy`, `opt`, and `keys` call and the Windows Performance
 Toolkit behind `cpu`.
 
 ## What's here
 
 | Area | Capabilities | Details |
 | --- | --- | --- |
-| Code quality | [Format changed or selected C/C++ files](toolkit/README.md#forge-format), [check comment spelling](toolkit/README.md#forge-spell), [explain conditional claims](toolkit/README.md#forge-claims), [review repeated code introduced on a branch](toolkit/README.md#forge-similar), and [check annotated string arguments against JSON Schema](toolkit/README.md#forge-keys). | Native `forge` CLI |
-| Analysis | [Inspect PE/ELF binaries](toolkit/README.md#forge-inspect), [bound floating-point roundoff from LLVM IR](toolkit/README.md#forge-bounds), and [search filenames fuzzily](toolkit/README.md#forge-seek-windows). | Native `forge` CLI |
+| Code quality | [Format changed or selected C/C++ files](toolkit/README.md#forge-format), [check comment spelling](toolkit/README.md#forge-spell), [explain conditional claims](toolkit/README.md#forge-claims), [review repeated code introduced on a branch](toolkit/README.md#forge-similar), [run clang-tidy checks](toolkit/README.md#forge-tidy), and [check annotated string arguments against JSON Schema](toolkit/README.md#forge-keys). | Native `forge` CLI |
+| Analysis | [Inspect PE/ELF binaries](toolkit/README.md#forge-inspect), [report LLVM optimization remarks](toolkit/README.md#forge-opt), [bound floating-point roundoff from LLVM IR](toolkit/README.md#forge-bounds), and [search filenames fuzzily](toolkit/README.md#forge-seek-windows). | Native `forge` CLI |
 | Hardware and profiling | Report [CPU, memory, NUMA, and GPU hardware](toolkit/README.md#forge-hardware-windows); [sample CPU profiles](toolkit/README.md#forge-cpu-windows); and [monitor process memory or capture heap activity](toolkit/README.md#forge-memory-windows). | Windows profiling commands; hardware and memory support details in the linked docs |
 | AI workflow history | Correlate git history with Claude Code, Copilot CLI/Agent Host, and VS Code Chat sessions; report tokens, available costs, skills, and subagents. | [`forge retro`](toolkit/README.md#forge-retro) / `forge retro --stdout` |
 | VS Code extensions | [Live process metrics and saved CPU/memory profile views](vscode/metrics/README.md); [review committed branch changes and compare clone pairs](vscode/branch-review/README.md). | Forge Process Metrics and Forge Branch Review |
@@ -68,6 +68,9 @@ add `...\Forge\toolkit\build` to the user `PATH` in Settings (not with `setx`, w
 truncates `PATH` at 1,024 characters). To update, `git pull` and run `bash toolkit/build.sh`
 again. The [build notes](toolkit/README.md#build) give the toolchain search order and what
 the Linux binary needs from glibc.
+
+To debug Forge itself, use [a separate sanitizer build](toolkit/README.md#sanitizer-builds):
+`bash toolkit/build.sh --san`.
 
 ### VS Code extensions
 

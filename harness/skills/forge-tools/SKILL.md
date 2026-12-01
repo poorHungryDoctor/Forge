@@ -12,7 +12,7 @@ description: >-
 # Use Forge tools
 
 Forge is a local deterministic CLI; it never calls an AI. Invoke `forge help`
-first, and `forge hardware --help`, `forge ps --help`, `forge json --help`, `forge plan --help`, `forge deps --help`, `forge impact --help`, `forge du --help`, `forge sort --help`, `forge grep --help`, `forge similar --help`, `forge seek --help`, `forge cpu --help`,
+first, and `forge hardware --help`, `forge ps --help`, `forge json --help`, `forge plan --help`, `forge deps --help`, `forge impact --help`, `forge du --help`, `forge sort --help`, `forge grep --help`, `forge similar --help`, `forge tidy --help`, `forge opt --help`, `forge seek --help`, `forge cpu --help`,
 `forge memory --help`, or `forge retro --help` before those commands.
 Help is plain text when captured; stdout data must not be mixed with stderr.
 Do not invent flags, capabilities, measurements, or a successful check.
@@ -32,6 +32,8 @@ description of the checkout it was built from. Forge is built from source
 | Find repeated / similar C/C++ code in IR | `forge similar --changed\|--all\|<file:a-b>\|--like <file:a-b>` | Compiles `compile_commands.json` units to canonical IR (cached in `build/similar/*.tok`), discounts corpus idioms via IR-BPE; `--like` scores edited/reordered functions by weighted IR shingles. 0 ok, 2 error/compile failure. |
 | Review repeats introduced on a committed branch | `forge similar --base <rev>` | Clean tracked checkout; checks `<rev>...HEAD` added/modified lines against existing code. Read `groups[].here` and `groups[].occurrences`; exit 2 means the scan was incomplete. No fetch. |
 | Decide whether two matches can share a helper | `forge similar --explain <left:a-b> <right:a-b>` | Aligns source and canonical IR, identifies potential literal/type/callee parameters, and estimates duplicate lines/bits before helper overhead. Review correctness; the result is advisory. |
+| Run clang-tidy performance/bugprone/analyzer checks | `forge tidy [--changed\|--base REV\|--all\|PATH...] [--checks LIST] [--fix] [--text]` | Uses `compile_commands.json` and per-source `.clang-tidy` settings. Read-only unless `--fix`. 0 clean, 1 findings, 2 invalid input or incomplete check. |
+| Report LLVM optimization remarks (missed inlining/vectorization) | `forge opt [--changed\|--base REV\|--all\|PATH...] [--all-remarks] [--pass NAME] [--text]` | Recompiles using `compile_commands.json`; keeps explicit optimization levels, defaults to `-O2`. Summaries count all matching kinds even when only misses are listed. 0 complete, 2 error. |
 | Read binary dependencies/exports/imports | `forge inspect <path>...` | PE32+/ELF64 or recursive directories; JSON. 0 success, 2 any error. |
 | Inspect Windows hardware | `forge hardware [section...\|--all]` | Windows only, compact JSON (~90 ms fast default; ~25 ms single section like `storage`/`pci`; pass `thermals` or `--all` for ACPI thermal zones). Covers CPU/clocks/NUMA, SMBIOS/BIOS/DIMMs, DXGI/CUDA, displays/EDID/HDR, disks/NVMe SMART/volumes, network/Wi-Fi, PCIe/USB/PnP problems, power/battery health. 0 ok, 1 error, 2 bad args. |
 | List, filter, inspect, or manage processes | `forge ps [--name X\|--port P\|--tree\|--sample 200\|--top 10]` | Windows only; compact JSON (~52 ms vs ~500 ms for `tasklist`/PowerShell). Also `wait`, guarded `kill`/`suspend`/`resume`/`priority` (`--dry-run`, `--create-time`, `--yes`), and interactive `top`. 0 ok, 1 error, 2 bad args/confirmation required. |

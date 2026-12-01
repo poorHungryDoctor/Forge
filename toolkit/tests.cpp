@@ -1,6 +1,6 @@
 // forge's tests: every case runs, and the process exits 1 if any check failed.
 #include "forge.h"
-#include "build/version.h"
+#include "version.h"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -105,7 +105,8 @@ void helpPrintsUsageToStdoutAndSucceeds()
 
 void helpStylingChangesOnlyPresentation()
 {
-    for (const auto& args : std::vector<std::vector<std::string_view>>{ { "help" }, { "seek", "--help" }, { "retro", "--help" }
+    for (const auto& args : std::vector<std::vector<std::string_view>>{ { "help" }, { "seek", "--help" }, { "retro", "--help" },
+                                                                        { "tidy", "--help" }, { "opt", "--help" }
 #ifdef _WIN32
                                                                         ,
                                                                         { "memory", "--help" }
@@ -643,12 +644,10 @@ std::string testExecutablePath()
 // first"), found beside testExecutablePath()'s <toolkit>/build/tests(.exe).
 std::string fixturesDirectory()
 {
-    std::string exe = testExecutablePath();
-    std::size_t lastSlash = exe.find_last_of("/\\");
-    std::string buildDir = lastSlash == std::string::npos ? std::string() : exe.substr(0, lastSlash);
-    std::size_t previousSlash = buildDir.find_last_of("/\\");
-    std::string toolkitDir = previousSlash == std::string::npos ? std::string() : buildDir.substr(0, previousSlash);
-    return toolkitDir + "/fixtures/";
+    auto buildDir = pathFromUtf8(testExecutablePath()).parent_path();
+    if (buildDir.filename() == "san")
+        buildDir = buildDir.parent_path();
+    return joinPath(pathToUtf8(buildDir.parent_path()), "fixtures/");
 }
 
 // The hardware page size, so GuardedBuffer places its guard page on a real page boundary.
@@ -3514,6 +3513,11 @@ void nativeMemoryDispatchAndLiteralUnicodeTarget()
     CHECK(bytes.has_value());
     if (bytes) {
         writeFixture(target, *bytes);
+#if __has_feature(address_sanitizer)
+        const auto runtime = pathFromUtf8(executable).parent_path() / "clang_rt.asan_dynamic-x86_64.dll";
+        std::error_code ec;
+        CHECK(std::filesystem::copy_file(runtime, pathFromUtf8(dir) / runtime.filename(), ec));
+#endif
         const std::vector<std::string> literals{ "", "has space", "has\ttab", "has\"quote", "\\\"",
                                                  "trailing space slash\\", "Unicode \xE6\xB5\x8B\xF0\x9F\x94\xA7", "--window" };
         std::vector<std::string> args{ "memory", "--monitor", output, "--", target, "--child", "echo", "0" };
@@ -5002,6 +5006,11 @@ void inspectEveryTruncationOfEachPeFixtureGivesTheFullReportOrANamedError()
 void guardedBufferCrashesOnAReadPastTheEnd()
 {
     ProcessResult r = runSelfChild({ "--child", "guard" });
+#if __has_feature(address_sanitizer)
+    if (r.exitCode != 0 && r.err.find("AddressSanitizer:") != std::string::npos &&
+        r.err.find("READ memory access") != std::string::npos)
+        return;
+#endif
 #ifdef _WIN32
     CHECK(r.exitCode == static_cast<int>(0xC0000005));
 #else
@@ -15154,6 +15163,77 @@ int runDepsTests()
     return failures == failedBefore ? 0 : 1;
 }
 
+int runLlvmCommandTests(std::string_view command)
+{
+    const int before = failures;
+    failures += command == "tidy" ? runTidyTests() : runOptTests();
+    const std::string dir = makeTempDir();
+    std::filesystem::create_directory(pathFromUtf8(dir + "src"));
+    std::filesystem::create_directory(pathFromUtf8(dir + "objects"));
+    const std::string file = dir + "src/unit with spaces.cpp";
+    constexpr std::string_view source = "extern int helper(int);\n"
+                                        "int sample(int n) { int* p = 0; return helper(n) + (p != 0); }\n";
+    writeFixture(file, "int sample(int n) { return n; }\n");
+    makeRepository(dir, { "src" }, "initial", __LINE__);
+    writeFixture(file, source);
+    commitFiles(dir, { "src" }, "new body", __LINE__);
+
+    JsonWriter db;
+    db.beginArray().beginObject()
+        .key("directory").string(slashes(dir + "objects"))
+        .key("file").string("../src/unit with spaces.cpp")
+        .key("arguments").beginArray();
+#ifdef _WIN32
+    if (command == "tidy")
+        db.string("clang-cl").string("/WX").string("/c");
+    else
+#endif
+        db.string("clang++").string("-c").string("-MD").string("-MF").string("original.d").string("-o").string("original.o");
+    db.string("../src/unit with spaces.cpp").endArray().endObject().endArray();
+    writeFixture(dir + "compile_commands.json", db.text());
+    writeFixture(dir + "src/.clang-tidy",
+                 "Checks: '-*,modernize-use-nullptr'\nWarningsAsErrors: '*'\nUseColor: true\n");
+
+    withCurrentDirectory(dir + "src", [&] {
+        const char* count = command == "tidy" ? "checked" : "units";
+        auto selected = [&](const Result& result, int expected) {
+            auto doc = parseJson(result.out);
+            CHECK(doc && doc->get(count) && doc->get(count)->intOr(-1) == expected);
+        };
+        auto unchanged = runForge({ command });
+        CHECK(unchanged.code == 0);
+        selected(unchanged, 0);
+        auto branch = runForge({ command, "--base", "HEAD^" });
+        selected(branch, 1);
+        if (command == "tidy") {
+            CHECK(branch.code == 1);
+            CHECK(branch.out.find("modernize-use-nullptr,-warnings-as-errors") != std::string::npos);
+            CHECK(branch.out.find("src/unit with spaces.cpp") != std::string::npos);
+            CHECK(readFile(file) == source);
+            auto override = runForge({ "tidy", "unit with spaces.cpp", "--checks", "modernize-use-override" });
+            CHECK(override.code == 0);
+            auto invalid = runForge({ "tidy", "unit with spaces.cpp", "--checks", "does-not-exist" });
+            CHECK(invalid.code == 2 && invalid.err.find("no checks enabled") != std::string::npos);
+            auto fix = runForge({ "tidy", "unit with spaces.cpp", "--fix" });
+            auto fixed = readFile(file);
+            CHECK(fix.code == 1 && fixed && fixed->find("nullptr") != std::string::npos);
+        } else {
+            CHECK(branch.code == 0);
+            auto missed = runForge({ "opt", "unit with spaces.cpp", "--text", "--pass", "INLINE" });
+            CHECK(missed.code == 0 && missed.out.find("missed [inline/NoDefinition]") != std::string::npos);
+            CHECK(missed.out.find("src/unit with spaces.cpp:2:") != std::string::npos);
+            CHECK(std::filesystem::is_empty(pathFromUtf8(dir + "objects")));
+        }
+
+        writeFixture(file, "#include \"missing.h\"\n");
+        auto broken = runForge({ command });
+        CHECK(broken.code == 2);
+        CHECK((broken.out + broken.err).find("missing.h") != std::string::npos);
+    });
+    removeAll(dir);
+    return failures == before ? 0 : 1;
+}
+
 int runAllTests()
 {
     isolateFromCallersRepository();
@@ -15354,6 +15434,8 @@ int runAllTests()
     runDuTests();
     runSortTests();
     runGrepTests();
+    runLlvmCommandTests("tidy");
+    runLlvmCommandTests("opt");
     inspectReadsPeAndElfInOneRun();
     inspectHelpAndMissingPaths();
     inspectJsonEscapesAndWritesAnEmptyList();
@@ -15533,6 +15615,8 @@ int wmain(int argc, wchar_t** argv)
     if (args == std::vector<std::string>{ "--sort" }) return runSortTests();
     if (args == std::vector<std::string>{ "--grep" }) return runGrepTests();
     if (args == std::vector<std::string>{ "--similar" }) return runSimilarTests();
+    if (args == std::vector<std::string>{ "--tidy" }) return runLlvmCommandTests("tidy");
+    if (args == std::vector<std::string>{ "--opt" }) return runLlvmCommandTests("opt");
     if (args == std::vector<std::string>{ "--seek-benchmark" }) return benchmarkSeek();
     if (auto childMode = getEnvVar(childModeEnvVar))
         return runChildMode(std::vector<std::string>{ "--child", *childMode });
@@ -15558,6 +15642,8 @@ int main(int argc, char** argv)
     if (args == std::vector<std::string>{ "--sort" }) return runSortTests();
     if (args == std::vector<std::string>{ "--grep" }) return runGrepTests();
     if (args == std::vector<std::string>{ "--similar" }) return runSimilarTests();
+    if (args == std::vector<std::string>{ "--tidy" }) return runLlvmCommandTests("tidy");
+    if (args == std::vector<std::string>{ "--opt" }) return runLlvmCommandTests("opt");
     if (args == std::vector<std::string>{ "--seek-benchmark" }) return benchmarkSeek();
     if (auto childMode = getEnvVar(childModeEnvVar))
         return runChildMode(std::vector<std::string>{ "--child", *childMode });

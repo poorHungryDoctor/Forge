@@ -825,6 +825,13 @@ int runImpactWithIo(std::span<const std::string_view> args, Sink out, Sink err, 
 // Implements `forge impact`. args: arguments after "impact".
 int impactCommand(std::span<const std::string_view> args, Sink out, Sink err);
 
+// --- forge tidy & forge opt: clang-tidy checks and LLVM optimization remarks ---
+
+int tidyCommand(std::span<const std::string_view> args, Sink out, Sink err);
+int optCommand(std::span<const std::string_view> args, Sink out, Sink err);
+int runTidyTests();
+int runOptTests();
+
 // Writes one compact JSON document as it is called ({"a":1,"b":[2]}: no spaces, no newlines).
 // Every method throws std::logic_error naming the misuse: a value in an object without a key, a key
 // outside an object or twice in a row, an end that does not match what is open or that leaves a key
@@ -1571,6 +1578,21 @@ const DatabaseUnit* findUnit(std::span<const DatabaseUnit> units, const std::str
 // repository is root and prefix (see RepositoryPosition), or absolute. A named error for a path
 // outside the repository and for one the database lacks.
 std::expected<const DatabaseUnit*, std::string> unitForPath(std::span<const DatabaseUnit> units, std::string_view root, std::string_view prefix, const std::string& path);
+
+// Shared by tidy and opt. With no base, paths, or all, selects worktree changes plus untracked files.
+struct CompileTargets {
+    bool changed = false;
+    bool all = false;
+    std::optional<std::string> base;
+    std::vector<std::string> paths;
+
+    bool conflicting() const { return changed + all + base.has_value() + !paths.empty() > 1; }
+};
+
+std::expected<RepositoryPosition, std::string> compileTargetPosition(const CompileTargets& targets);
+std::expected<std::vector<const DatabaseUnit*>, std::string> selectCompileUnits(
+    std::span<const DatabaseUnit> units, const RepositoryPosition& position, const CompileTargets& targets,
+    std::string_view command, Sink err);
 
 // The arguments, after the compiler itself, that compile one unit to LLVM IR text for forge similar.
 // command: the database entry; its first argument is the compiler. inlined: false adds the
