@@ -363,7 +363,7 @@ std::expected<std::string, std::string> formatText(std::string_view clangFormat,
     std::unreachable(); // every iteration above returns: equal, error, or continue with pass < 3
 }
 
-std::expected<bool, std::string> formatFile(std::string_view clangFormat, const FormatTarget& target)
+std::expected<bool, std::string> formatFile(std::string_view clangFormat, const FormatTarget& target, bool check)
 {
     auto bytes = readFile(target.path);
     if (!bytes)
@@ -384,6 +384,8 @@ std::expected<bool, std::string> formatFile(std::string_view clangFormat, const 
     std::string encoded = encodeSource(*formatted, decoded->lineEndings, decoded->byteOrderMark);
     if (encoded == *bytes)
         return false;
+    if (check)
+        return true;
 
     auto written = replaceFileContents(target.path, encoded);
     if (!written)
@@ -391,7 +393,8 @@ std::expected<bool, std::string> formatFile(std::string_view clangFormat, const 
     return true;
 }
 
-int formatFiles(std::string_view clangFormat, std::span<const FormatTarget> targets, int workers, Sink out, Sink err)
+int formatFiles(std::string_view clangFormat, std::span<const FormatTarget> targets, int workers, Sink out, Sink err,
+                bool check)
 {
     // Each file's outcome goes in its own slot: no lock is needed while formatting, and writing the
     // outcomes afterward in slot order makes the output independent of which worker finishes first.
@@ -402,7 +405,7 @@ int formatFiles(std::string_view clangFormat, std::span<const FormatTarget> targ
     {
         std::size_t i;
         while ((i = nextIndex.fetch_add(1)) < targets.size())
-            outcomes[i] = formatFile(clangFormat, targets[i]);
+            outcomes[i] = formatFile(clangFormat, targets[i], check);
     };
 
     int threadCount = std::max(1, workers);
@@ -429,7 +432,8 @@ int formatFiles(std::string_view clangFormat, std::span<const FormatTarget> targ
         }
     }
     int unchanged = static_cast<int>(targets.size()) - changed - errors;
-    say(err, "forge format: " + std::to_string(changed) + " changed, " + std::to_string(unchanged) + " unchanged, " +
+    say(err, "forge format: " + std::to_string(changed) + (check ? " would change, " : " changed, ") +
+             std::to_string(unchanged) + " unchanged, " +
              std::to_string(errors) + " errors\n");
-    return errors == 0 ? 0 : 1;
+    return errors > 0 || (check && changed > 0) ? 1 : 0;
 }

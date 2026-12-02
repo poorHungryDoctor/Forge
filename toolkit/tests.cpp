@@ -53,6 +53,11 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
+int psNativeTests(Sink err);
+int seekNativeTests(Sink err);
+#endif
+
 namespace {
 int checks = 0;
 int failures = 0;
@@ -106,7 +111,7 @@ void helpPrintsUsageToStdoutAndSucceeds()
 
 void helpStylingChangesOnlyPresentation()
 {
-    for (const auto& args : std::vector<std::vector<std::string_view>>{ { "help" }, { "seek", "--help" }, { "retro", "--help" }, { "tidy", "--help" }, { "opt", "--help" }, { "locks", "--help" }, { "eval", "--help" }, { "shrink", "--help" }, { "shake", "--help" }
+    for (const auto& args : std::vector<std::vector<std::string_view>>{ { "help" }, { "seek", "--help" }, { "retro", "--help" }, { "tidy", "--help" }, { "opt", "--help" }, { "layout", "--help" }, { "bloat", "--help" }, { "buildtime", "--help" }, { "odr", "--help" }, { "locks", "--help" }, { "eval", "--help" }, { "shrink", "--help" }, { "shake", "--help" }
 #ifdef _WIN32
                                                                         ,
                                                                         { "memory", "--help" }
@@ -4063,6 +4068,12 @@ void formatPathsFormatsNamedFilesInArgumentOrderAndSecondRunPrintsNothing()
     std::string narrowY = pathY;
     std::string narrowX = pathX;
 
+    Result checked = runForge({ "format", narrowZ, "--check", narrowY, narrowX });
+    CHECK(checked.code == 1);
+    CHECK(checked.out == narrowZ + "\n" + narrowX + "\n");
+    CHECK(checked.err.find("2 would change, 1 unchanged, 0 errors") != std::string::npos);
+    CHECK(readFile(narrowZ) == misformattedCpp && readFile(narrowX) == misformattedCpp);
+
     Result r = runForge({ "format", narrowZ, narrowY, narrowX });
     CHECK(r.code == 0);
     CHECK(r.out == narrowZ + "\n" + narrowX + "\n");
@@ -4070,6 +4081,9 @@ void formatPathsFormatsNamedFilesInArgumentOrderAndSecondRunPrintsNothing()
     Result r2 = runForge({ "format", narrowZ, narrowY, narrowX });
     CHECK(r2.code == 0);
     CHECK(r2.out.empty());
+
+    Result clean = runForge({ "format", "--check", narrowZ, narrowY, narrowX });
+    CHECK(clean.code == 0 && clean.out.empty());
 
     removeAll(dir);
 }
@@ -4137,8 +4151,12 @@ void allFormatsTrackedCppFilesOnlyLeavingUntrackedCppAndTrackedTxtUntouched()
 
     withCurrentDirectory(dir,
                          [&] {
+                             Result checked = runForge({ "format", "--all", "--check" });
+                             CHECK(checked.code == 1 && checked.out.ends_with("tracked.cpp\n"));
+                             CHECK(readFile(trackedCppPath) == misformattedCpp);
                              Result r = runForge({ "format", "--all" });
                              CHECK(r.code == 0);
+                             CHECK(checked.out == r.out);
                              int newlineCount = 0;
                              for (char c : r.out)
                                  if (c == '\n')
@@ -4188,8 +4206,13 @@ void formatWithNoArgumentsFormatsChangedLinesAndUntrackedFilesThenPrintsNothingO
 
     withCurrentDirectory(dir,
                          [&] {
+                             Result checked = runForge({ "format", "--check" });
+                             CHECK(checked.code == 1);
+                             CHECK(readFile(narrowCommitted) == "int a = 1;\nint c=3;\nint b = 2;\n");
+                             CHECK(readFile(narrowUntracked) == misformattedCpp);
                              Result r = runForge({ "format" });
                              CHECK(r.code == 0);
+                             CHECK(checked.out == r.out);
                              CHECK(r.out.find("committed.cpp") != std::string::npos);
                              CHECK(r.out.find("untracked.cpp") != std::string::npos);
                          });
@@ -5981,9 +6004,15 @@ void retroAggregatesMultiHostCostsSkillsAndSubagents()
         ccMain += "{\"type\":\"assistant\",\"sessionId\":\"sess-cc1\",\"requestId\":\"r1\",\"apiBlockIndex\":1,\"timestamp\":\"2026-10-15T10:00:10.000Z\","
                   "\"message\":{\"role\":\"assistant\",\"model\":\"claude-opus-5\",\"usage\":{\"input_tokens\":50,\"output_tokens\":200,\"cache_read_input_tokens\":1000,\"cache_creation_input_tokens\":300},"
                   "\"content\":[{\"type\":\"tool_use\",\"id\":\"tu1\",\"name\":\"Skill\",\"input\":{\"skill\":\"forge:retro\"}}]}}\n";
-        ccMain += "{\"type\":\"user\",\"sessionId\":\"sess-cc1\",\"timestamp\":\"2026-10-15T10:00:12.000Z\","
-                  "\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu1\",\"content\":\"" +
-                  std::string(400, 'S') + "\"}]}}\n";
+        ccMain += "{\"type\":\"user\",\"sessionId\":\"sess-cc1\",\"uuid\":\"result1\",\"timestamp\":\"2026-10-15T10:00:12.000Z\","
+                  "\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu1\",\"content\":\"Launching skill: forge:retro\"}]}}\n";
+        const std::string prefix = "Base directory for this skill: /test/retro";
+        ccMain += "{\"type\":\"user\",\"sessionId\":\"sess-cc1\",\"parentUuid\":\"result1\",\"sourceToolUseID\":\"tu1\",\"isMeta\":true,"
+                  "\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":" +
+                  qJson(prefix + std::string(400 - prefix.size(), 'S')) + "}]}}\n";
+        ccMain += "{\"type\":\"user\",\"sessionId\":\"sess-cc1\",\"parentUuid\":\"other-result\",\"isMeta\":true,"
+                  "\"message\":{\"role\":\"user\",\"content\":" +
+                  qJson(prefix + std::string(800, 'X')) + "}}\n";
         writeBin(claudeProj + "/sess-cc1.jsonl", ccMain);
     }
     writeBin(claudeProj + "/sess-cc1/subagents/agent-sub1.meta.json",
@@ -7338,6 +7367,45 @@ void thePinnedClangFindsTheLabelledPairsAndRanksNoControlAboveThem()
                     CHECK(anyGroupHoldsBoth(document, family[a], family[b]));
         for (const std::vector<Region>& family : families)
             expectFamilyFound(family, controls, __LINE__);
+
+        const auto* groups = document.get("groups");
+        CHECK(groups && !groups->arrVal.empty());
+        if (!groups || groups->arrVal.empty())
+            return;
+        std::vector<const JsonValue*> crossFile;
+        for (const JsonValue& group : groups->arrVal) {
+            auto occurrences = occurrencesOf(group);
+            if (!occurrences.empty() && std::any_of(occurrences.begin(), occurrences.end(), [&](const FoundOccurrence& occurrence) {
+                    return occurrence.file != occurrences.front().file;
+                }))
+                crossFile.push_back(&group);
+        }
+        CHECK(crossFile.size() > 1 && crossFile.size() < groups->arrVal.size());
+        if (crossFile.size() < 2)
+            return;
+        Result bounded = runForge({ "similar", "--all", "--cross-file", "--top", "1" });
+        CHECK(bounded.code == 0 && bounded.err.find("clone index hit") != std::string::npos);
+        JsonValue limited = parseOutput(bounded);
+        CHECK(limited.get("total") && limited.get("total")->intOr() == static_cast<std::int64_t>(crossFile.size()));
+        CHECK(limited.get("returned") && limited.get("returned")->intOr() == 1);
+        CHECK(limited.get("truncated") && limited.get("truncated")->boolVal);
+        const auto* kept = limited.get("groups");
+        CHECK(kept && kept->arrVal.size() == 1);
+        if (kept && kept->arrVal.size() == 1) {
+            const JsonValue& first = kept->arrVal.front();
+            CHECK(first.get("bits")->numVal == crossFile.front()->get("bits")->numVal);
+            auto occurrences = occurrencesOf(first);
+            CHECK(!occurrences.empty() && std::any_of(occurrences.begin(), occurrences.end(), [&](const FoundOccurrence& occurrence) {
+                return occurrence.file != occurrences.front().file;
+            }));
+        }
+        Result text = runForge({ "similar", "--all", "--cross-file", "--top=1", "--text" });
+        CHECK(text.code == 0 && std::count(text.out.begin(), text.out.end(), '\n') == 2);
+        CHECK(text.out.find(" bits, ") != std::string::npos && text.out.find(" <> ") != std::string::npos);
+        CHECK(text.out.ends_with("Showing 1 of " + std::to_string(crossFile.size()) + " groups (truncated)\n"));
+
+        Result scored = runForge({ "similar", "--all", "--min-bits=1000000000.5" });
+        CHECK(scored.code == 0 && scored.out == "{\"groups\":[],\"total\":0,\"returned\":0,\"truncated\":false}\n");
     });
     removeAll(repo.dir);
 }
@@ -7560,6 +7628,16 @@ void similarArgumentsAreCheckedAndNamed()
     Result both = runForge({ "similar", "--all", "--changed" });
     CHECK(both.code == 2);
     CHECK(noArguments.out.empty() && badSyntax.out.empty() && backwards.out.empty() && unknownFlag.out.empty());
+    for (std::string_view flag : { "--top", "--min-bits" }) {
+        Result missing = runForge({ "similar", "--all", flag });
+        CHECK(missing.code == 2 && missing.out.empty() && missing.err.find(flag) != std::string::npos);
+        Result negative = runForge({ "similar", "--all", flag, "-1" });
+        CHECK(negative.code == 2 && negative.err.find(flag) != std::string::npos);
+    }
+    CHECK(runForge({ "similar", "--all", "--top", "18446744073709551616" }).code == 2);
+    CHECK(runForge({ "similar", "--all", "--min-bits", "nan" }).code == 2);
+    CHECK(runForge({ "similar", "--find", "helper", "--cross-file" }).code == 2);
+    CHECK(runForge({ "similar", "--like", "a.cpp:1-2", "--text" }).code == 2);
 
     Result help = runForge({ "similar", "--help" });
     CHECK(help.code == 0 && help.out.starts_with("usage: forge similar") && help.err.empty());
@@ -7597,6 +7675,8 @@ void similarChangedExplicitFilesAndBrokenUnits()
         Result clean = runForge({ "similar", "--changed" });
         CHECK(clean.code == 0);
         CHECK(clean.out.find("\"ranges\":[]") != std::string::npos);
+        Result empty = runForge({ "similar", "--changed", "--top", "0", "--text" });
+        CHECK(empty.code == 0 && empty.out == "Showing 0 of 0 matches\n");
 
         // One line of countCommentLines changes (an initial value, an integer constant, which the
         // tokens leave out), and a new header no unit includes appears.
@@ -7625,6 +7705,24 @@ void similarChangedExplicitFilesAndBrokenUnits()
             CHECK(entry.get("first")->intVal == editedLine && entry.get("last")->intVal == editedLine);
             const JsonValue* matches = entry.get("matches");
             CHECK(matches != nullptr && matches->isArray() && !matches->arrVal.empty());
+            if (matches) {
+                Result counted = runForge({ "similar", "--changed", "--top", "0" });
+                JsonValue counts = parseOutput(counted);
+                CHECK(counted.code == 0 && counts.get("returned") && counts.get("returned")->intOr() == 0);
+                CHECK(counts.get("total") && counts.get("total")->intOr() == static_cast<std::int64_t>(matches->arrVal.size()));
+                CHECK(counts.get("truncated") && counts.get("truncated")->boolVal);
+
+                std::string query = "lineSplitA.cpp:" + std::to_string(editedLine) + "-" + std::to_string(editedLine);
+                Result limited = runForge({ "similar", query, query, "--top", "1" });
+                JsonValue selection = parseOutput(limited);
+                const auto* selectedRanges = selection.get("ranges");
+                CHECK(limited.code == 0 && selectedRanges && selectedRanges->arrVal.size() == 2);
+                CHECK(selection.get("total") && selection.get("total")->intOr() == static_cast<std::int64_t>(2 * matches->arrVal.size()));
+                if (selectedRanges && selectedRanges->arrVal.size() == 2) {
+                    CHECK(selectedRanges->arrVal[0].get("matches")->arrVal.size() == 1);
+                    CHECK(selectedRanges->arrVal[1].get("matches")->arrVal.empty());
+                }
+            }
         }
 
         writeFixture(repo.dir + "bad.cpp", "int broken( { return 0; }\n");
@@ -7780,6 +7878,13 @@ void similarBaseOnlyMatchesBranchCodeAgainstExistingCode()
             }
         }
         CHECK(found);
+
+        Result limited = runForge({ "similar", "--base", "upstream", "--cross-file", "--top", "1" });
+        JsonValue triage = parseOutput(limited);
+        CHECK(limited.code == 0 && triage.get("mergeBase") && triage.get("mergeBase")->strVal == ancestor);
+        CHECK(triage.get("returned") && triage.get("returned")->intOr() == 1);
+        const auto* kept = triage.get("groups");
+        CHECK(kept && kept->arrVal.size() == 1 && !kept->arrVal[0].get("here")->arrVal.empty());
 
         Result warm = runForge({ "similar", "--base", "upstream" });
         CHECK(warm.code == 0 && warm.out == result.out);
@@ -8045,6 +8150,30 @@ export function formatDurationMs(ms) {
 
         Result badLang = runForge({ "similar", "--find", "x", "--lang", "rust" });
         CHECK(badLang.code == 2);
+
+        std::filesystem::create_directories(pathFromUtf8("nested/vendor"));
+        writeFixture("nested/vendor/dep.hpp", cppHeader);
+        writeFixture("include/generated.hpp", cppHeader);
+        Result unfiltered = runForge({ "similar", "--find", "escape windows argv" });
+        JsonValue unfilteredDoc = parseOutput(unfiltered);
+        const auto* indexedAll = unfilteredDoc.get("indexedFiles");
+        CHECK(unfiltered.code == 0 && indexedAll && indexedAll->intOr() == 4);
+
+        Result excluded = runForge({ "similar", "--exclude", "vendor/", "--find", "escape windows argv",
+                                     "--exclude=include/gen*.hpp", "--lang", "cpp" });
+        CHECK(excluded.code == 0);
+        JsonValue filtered = parseOutput(excluded);
+        const auto* indexed = filtered.get("indexedFiles");
+        CHECK(indexed && indexed->intOr() == 1);
+        const auto* remaining = filtered.get("results");
+        CHECK(remaining && remaining->isArray() && remaining->arrVal.size() == 1);
+        if (remaining && remaining->arrVal.size() == 1) {
+            const auto* file = remaining->arrVal[0].get("file");
+            CHECK(file && file->strOr() == "include/win.hpp");
+        }
+
+        CHECK(runForge({ "similar", "--find", "x", "--exclude", "--lang", "cpp" }).code == 2);
+        CHECK(runForge({ "similar", "--all", "--exclude", "vendor/" }).code == 2);
     });
     removeAll(dir);
 }
@@ -15350,11 +15479,22 @@ int runLlvmCommandTests(std::string_view command)
     std::filesystem::create_directory(pathFromUtf8(dir + "src"));
     std::filesystem::create_directory(pathFromUtf8(dir + "objects"));
     const std::string file = dir + "src/unit with spaces.cpp";
-    constexpr std::string_view source = "extern int helper(int);\n"
-                                        "int sample(int n) { int* p = 0; return helper(n) + (p != 0); }\n";
+    const std::string shared = dir + "src/shared.h";
+    const std::string changedHeader = dir + "src/changed[1].h";
+    constexpr std::string_view sharedSource = "int* shared = 0;\n";
+    std::string source = "extern int helper(int);\n"
+                         "int sample(int n) { int* p = 0; return helper(n) + (p != 0); }\n";
+    if (command == "tidy") {
+        writeFixture(shared, sharedSource);
+        writeFixture(changedHeader, "int* changed = nullptr;\n");
+        writeFixture(dir + "src/system.h", "#pragma clang system_header\nint* systemValue = 0;\n");
+        source.insert(0, "#include \"shared.h\"\n#include \"changed[1].h\"\n#include \"system.h\"\n");
+    }
     writeFixture(file, "int sample(int n) { return n; }\n");
     makeRepository(dir, { "src" }, "initial", __LINE__);
     writeFixture(file, source);
+    if (command == "tidy")
+        writeFixture(changedHeader, "int* changed = 0;\n");
     commitFiles(dir, { "src" }, "new body", __LINE__);
 
     JsonWriter db;
@@ -15371,7 +15511,7 @@ int runLlvmCommandTests(std::string_view command)
     db.string("../src/unit with spaces.cpp").endArray().endObject().endArray();
     writeFixture(dir + "compile_commands.json", db.text());
     writeFixture(dir + "src/.clang-tidy",
-                 "Checks: '-*,modernize-use-nullptr'\nWarningsAsErrors: '*'\nUseColor: true\n");
+                 "Checks: '-*,modernize-use-nullptr'\nWarningsAsErrors: '*'\nUseColor: true\nSystemHeaders: true\n");
 
     withCurrentDirectory(dir + "src", [&] {
         const char* count = command == "tidy" ? "checked" : "units";
@@ -15388,14 +15528,35 @@ int runLlvmCommandTests(std::string_view command)
             CHECK(branch.code == 1);
             CHECK(branch.out.find("modernize-use-nullptr,-warnings-as-errors") != std::string::npos);
             CHECK(branch.out.find("src/unit with spaces.cpp") != std::string::npos);
+            CHECK(branch.out.find("src/shared.h") != std::string::npos);
+            CHECK(branch.out.find("src/system.h") == std::string::npos);
+            auto system = runForge({ "tidy", "unit with spaces.cpp", "--system-headers" });
+            CHECK(system.code == 1 && system.out.find("src/system.h") != std::string::npos);
+            auto scoped = runForge({ "tidy", "--base", "HEAD^", "--only-targets", "--text" });
+            CHECK(scoped.code == 1 && scoped.out.find("src/changed[1].h") != std::string::npos);
+            CHECK(scoped.out.find("src/shared.h") == std::string::npos);
+            CHECK(scoped.out.find("modernize-use-nullptr: 3") != std::string::npos);
+            auto named = runForge({ "tidy", "unit with spaces.cpp", "--only-targets" });
+            CHECK(named.code == 1 && named.out.find("src/changed[1].h") == std::string::npos);
+            writeFixture(changedHeader, "int* changed = 0; // unstaged edit\n");
+            auto worktree = runForge({ "tidy", "unit with spaces.cpp", "--only-targets" });
+            CHECK(worktree.code == 1 && worktree.out.find("src/changed[1].h") != std::string::npos);
             CHECK(readFile(file) == source);
             auto override = runForge({ "tidy", "unit with spaces.cpp", "--checks", "modernize-use-override" });
             CHECK(override.code == 0);
             auto invalid = runForge({ "tidy", "unit with spaces.cpp", "--checks", "does-not-exist" });
             CHECK(invalid.code == 2 && invalid.err.find("no checks enabled") != std::string::npos);
-            auto fix = runForge({ "tidy", "unit with spaces.cpp", "--fix" });
+            auto fix = runForge({ "tidy", "--base", "HEAD^", "--only-targets", "--fix" });
             auto fixed = readFile(file);
             CHECK(fix.code == 1 && fixed && fixed->find("nullptr") != std::string::npos);
+            auto fixedHeader = readFile(changedHeader);
+            CHECK(fixedHeader && fixedHeader->find("nullptr") != std::string::npos);
+            CHECK(readFile(shared) == sharedSource);
+
+            writeFixture(shared, "#error failure in excluded header\n");
+            commitFiles(dir, { "src/shared.h" }, "broken shared header", __LINE__);
+            auto brokenHeader = runForge({ "tidy", "unit with spaces.cpp", "--only-targets" });
+            CHECK(brokenHeader.code == 2 && brokenHeader.out.find("failure in excluded header") != std::string::npos);
         } else {
             CHECK(branch.code == 0);
             auto missed = runForge({ "opt", "unit with spaces.cpp", "--text", "--pass", "INLINE" });
@@ -15409,6 +15570,248 @@ int runLlvmCommandTests(std::string_view command)
         CHECK(broken.code == 2);
         CHECK((broken.out + broken.err).find("missing.h") != std::string::npos);
     });
+    removeAll(dir);
+    return failures == before ? 0 : 1;
+}
+
+int runLayoutCommandTests()
+{
+    const int before = failures;
+    failures += runLayoutTests();
+
+    const std::string dir = makeTempDir();
+    std::filesystem::create_directory(pathFromUtf8(dir + "src"));
+    std::filesystem::create_directory(pathFromUtf8(dir + "objects"));
+
+    const std::string header = dir + "src/types.h";
+    const std::string mainCpp = dir + "src/main.cpp";
+    constexpr std::string_view headerSource =
+        "#pragma once\n"
+        "#include <cstddef>\n"
+        "#include <cstdint>\n"
+        "\n"
+        "struct Shrinkable {\n"
+        "    char a;\n"
+        "    double b;\n"
+        "    char c;\n"
+        "};\n"
+        "\n"
+        "struct CacheBreaker {\n"
+        "    char head;\n"
+        "    std::uint64_t payload[7];\n"
+        "    char tail;\n"
+        "};\n"
+        "\n"
+        "struct HazardStruct {\n"
+        "    char tag;\n"
+        "    double val;\n"
+        "    char flag;\n"
+        "};\n"
+        "\n"
+        "struct DesignatedOnly {\n"
+        "    char a;\n"
+        "    double b;\n"
+        "    char c;\n"
+        "};\n"
+        "\n"
+        "struct CtorDep {\n"
+        "    char a;\n"
+        "    double b;\n"
+        "    int c;\n"
+        "    CtorDep(int x) : a(static_cast<char>(x)), b(static_cast<double>(a) + 1.0), c(x) {}\n"
+        "};\n"
+        "\n"
+        "#pragma pack(push, 1)\n"
+        "struct PackedWire {\n"
+        "    char a;\n"
+        "    double b;\n"
+        "    char c;\n"
+        "};\n"
+        "#pragma pack(pop)\n"
+        "\n"
+        "extern \"C\" {\n"
+        "struct ExternCStruct {\n"
+        "    char a;\n"
+        "    double b;\n"
+        "    char c;\n"
+        "};\n"
+        "}\n"
+        "\n"
+        "struct AlignedCounter {\n"
+        "    char flag;\n"
+        "    alignas(64) int hot;\n"
+        "    char tail;\n"
+        "};\n"
+        "\n"
+        "class SplitAccessClass {\n"
+        "public:\n"
+        "    char a;\n"
+        "private:\n"
+        "    double b;\n"
+        "public:\n"
+        "    char c;\n"
+        "};\n";
+
+    constexpr std::string_view mainSource =
+        "#include \"types.h\"\n"
+        "\n"
+        "static_assert(sizeof(HazardStruct) == 24);\n"
+        "\n"
+        "std::size_t exercise() {\n"
+        "    HazardStruct h{ 'a', 1.5, 'b' };\n"
+        "    auto [t, v, f] = h;\n"
+        "    DesignatedOnly d{ .a = 'x', .b = 2.0, .c = 'y' };\n"
+        "    DesignatedOnly empty{};\n"
+        "    CtorDep cd(7);\n"
+        "    Shrinkable s{};\n"
+        "    CacheBreaker cb{};\n"
+        "    PackedWire pw{};\n"
+        "    ExternCStruct ec{};\n"
+        "    AlignedCounter ac{};\n"
+        "    SplitAccessClass sc{};\n"
+        "    (void)t; (void)v; (void)f; (void)d; (void)empty; (void)cd;\n"
+        "    (void)s; (void)cb; (void)pw; (void)ec; (void)ac; (void)sc;\n"
+        "    return offsetof(HazardStruct, val);\n"
+        "}\n";
+
+    writeFixture(header, headerSource);
+    writeFixture(mainCpp, mainSource);
+    makeRepository(dir, { "src" }, "initial", __LINE__);
+
+    JsonWriter db;
+    db.beginArray().beginObject().key("directory").string(slashes(dir + "objects")).key("file").string("../src/main.cpp").key("arguments").beginArray();
+#ifdef _WIN32
+    db.string("clang-cl").string("/clang:-std=c++23").string("/W4").string("/WX").string("/c");
+#else
+    db.string("clang++").string("-std=c++23").string("-Wall").string("-Werror").string("-c");
+#endif
+    db.string("../src/main.cpp").endArray().endObject().endArray();
+    writeFixture(dir + "compile_commands.json", db.text());
+
+    auto findStruct = [](const JsonValue& doc, std::string_view name) -> const JsonValue* {
+        const JsonValue* arr = doc.get("structs");
+        if (!arr || !arr->isArray())
+            return nullptr;
+        for (const JsonValue& s : arr->arrVal) {
+            if (s.get("name") && s.get("name")->strOr() == name)
+                return &s;
+        }
+        return nullptr;
+    };
+    auto hasHazard = [](const JsonValue& rec, std::string_view kind, std::string_view substr = {}) -> bool {
+        const JsonValue* hz = rec.get("hazards");
+        if (!hz || !hz->isArray())
+            return false;
+        for (const JsonValue& h : hz->arrVal) {
+            if (h.get("kind") && h.get("kind")->strOr() == kind) {
+                if (substr.empty() || (h.get("detail") && h.get("detail")->strOr().find(substr) != std::string_view::npos))
+                    return true;
+            }
+        }
+        return false;
+    };
+
+    withCurrentDirectory(dir + "src", [&] {
+        // Default --all JSON check.
+        auto res = runForge({ "layout", "--all" });
+        CHECK(res.code == 0);
+        auto doc = parseJson(res.out);
+        CHECK(doc.has_value());
+        if (doc) {
+            CHECK(doc->get("units") && doc->get("units")->intOr(-1) == 1);
+            CHECK(doc->get("analyzed") && doc->get("analyzed")->intOr(-1) >= 9);
+
+            const JsonValue* shrink = findStruct(*doc, "Shrinkable");
+            CHECK(shrink != nullptr);
+            if (shrink) {
+                CHECK(shrink->get("file")->strOr() == "src/types.h");
+                CHECK(shrink->get("sizeBytes")->intOr(-1) == 24);
+                CHECK(shrink->get("optimalSizeBytes")->intOr(-1) == 16);
+                CHECK(shrink->get("savedBytes")->intOr(-1) == 8);
+                CHECK(shrink->get("hazards")->arrVal.empty());
+            }
+
+            const JsonValue* cb = findStruct(*doc, "CacheBreaker");
+            CHECK(cb != nullptr);
+            if (cb) {
+                CHECK(cb->get("sizeBytes")->intOr(-1) == 72);
+                CHECK(cb->get("optimalSizeBytes")->intOr(-1) == 64);
+                CHECK(cb->get("savedCacheLines")->intOr(-1) == 1);
+            }
+
+            const JsonValue* hz = findStruct(*doc, "HazardStruct");
+            CHECK(hz != nullptr);
+            if (hz) {
+                CHECK(hasHazard(*hz, "positional-init", "3 elements"));
+                CHECK(hasHazard(*hz, "structured-binding"));
+                CHECK(hasHazard(*hz, "static-assert"));
+                CHECK(hasHazard(*hz, "offsetof"));
+            }
+
+            const JsonValue* des = findStruct(*doc, "DesignatedOnly");
+            CHECK(des != nullptr);
+            if (des) {
+                CHECK(!hasHazard(*des, "positional-init"));
+            }
+
+            const JsonValue* cd = findStruct(*doc, "CtorDep");
+            CHECK(cd != nullptr);
+            if (cd) {
+                CHECK(hasHazard(*cd, "ctor-init-order", "reordering breaks init order"));
+            }
+
+            const JsonValue* ec = findStruct(*doc, "ExternCStruct");
+            CHECK(ec != nullptr);
+            if (ec) {
+                CHECK(hasHazard(*ec, "extern-c"));
+            }
+
+            // PackedWire and SplitAccessClass (within-access) save 0B so they are excluded unless
+            // --all-structs / --cross-access.
+            CHECK(findStruct(*doc, "PackedWire") == nullptr);
+            CHECK(findStruct(*doc, "SplitAccessClass") == nullptr);
+        }
+
+        // --all-structs includes PackedWire (with packed hazard) and AlignedCounter (with
+        // explicit-alignas).
+        auto allRes = runForge({ "layout", "--all", "--all-structs" });
+        CHECK(allRes.code == 0);
+        auto allDoc = parseJson(allRes.out);
+        CHECK(allDoc.has_value());
+        if (allDoc) {
+            const JsonValue* pw = findStruct(*allDoc, "PackedWire");
+            CHECK(pw != nullptr && pw->get("savedBytes")->intOr(-1) == 0 && hasHazard(*pw, "packed"));
+            const JsonValue* ac = findStruct(*allDoc, "AlignedCounter");
+            CHECK(ac != nullptr && ac->get("alignBytes")->intOr(-1) == 64 && hasHazard(*ac, "explicit-alignas"));
+            const JsonValue* sc = findStruct(*allDoc, "SplitAccessClass");
+            CHECK(sc != nullptr && sc->get("savedBytes")->intOr(-1) == 0 && sc->get("crossAccessSavedBytes")->intOr(-1) == 8);
+        }
+
+        // --cross-access shrinks SplitAccessClass from 24B to 16B.
+        auto crossRes = runForge({ "layout", "--all", "--cross-access" });
+        CHECK(crossRes.code == 0);
+        auto crossDoc = parseJson(crossRes.out);
+        CHECK(crossDoc.has_value());
+        if (crossDoc) {
+            const JsonValue* sc = findStruct(*crossDoc, "SplitAccessClass");
+            CHECK(sc != nullptr && sc->get("savedBytes")->intOr(-1) == 8 && sc->get("optimalSizeBytes")->intOr(-1) == 16);
+        }
+
+        // --text output includes header path, size delta, hazards, and suggested section.
+        auto textRes = runForge({ "layout", "--all", "--text" });
+        CHECK(textRes.code == 0);
+        CHECK(textRes.out.find("src/types.h:") != std::string::npos);
+        CHECK(textRes.out.find("24B -> 16B") != std::string::npos);
+        CHECK(textRes.out.find("hazard [positional-init]") != std::string::npos);
+        CHECK(textRes.out.find("suggested:") != std::string::npos);
+
+        // Parse error exits 2.
+        writeFixture(mainCpp, "#include \"no_such_header.h\"\n");
+        auto broken = runForge({ "layout", "main.cpp" });
+        CHECK(broken.code == 2);
+        CHECK(broken.err.find("no_such_header.h") != std::string::npos);
+    });
+
     removeAll(dir);
     return failures == before ? 0 : 1;
 }
@@ -15509,6 +15912,45 @@ void benchRejectsInvalidInputsAndStopsOnChildFailure()
     CHECK(failed.err.find("cannot start") == std::string::npos);
     auto noProgram = runForge({ "bench", "--warmup", "0", "--", missing, "--vs", worker });
     CHECK(noProgram.code == 1 && noProgram.out.empty() && noProgram.err.find("cannot start") != std::string::npos);
+
+    auto checkPartial = [](const Result& result, std::size_t a, std::size_t b) {
+        CHECK(result.code == 1 && result.err.find("cannot start") != std::string::npos);
+        auto report = parseJson(result.out);
+        CHECK(report);
+        if (!report)
+            return;
+        const auto* pairs = report->get("pairs");
+        CHECK(pairs && pairs->intOr(-1) == static_cast<std::int64_t>(std::min(a, b)));
+        const auto* comparison = report->get("comparison");
+        CHECK(comparison && comparison->isNull());
+        for (auto [side, count] : { std::pair{ "a", a }, std::pair{ "b", b } }) {
+            const auto* summary = report->get(side);
+            const auto* samples = summary ? summary->get("samples_ms") : nullptr;
+            CHECK(samples && samples->isArray() && samples->arrVal.size() == count);
+            const auto* min = summary ? summary->get("min_ms") : nullptr;
+            CHECK(min && (count == 0 ? min->isNull() : min->doubleOr() > 0));
+        }
+    };
+    checkPartial(runForge({ "bench", "--warmup", "0", "--", worker, "--child", "echo", "0",
+                            "--vs", missing }), 1, 0);
+
+    const std::string copy = dir + "benchmark copy.exe";
+    std::filesystem::copy_file(pathFromUtf8(worker), pathFromUtf8(copy));
+    Result late;
+    struct FailureFixture {
+        std::string& err;
+        const std::string& copy;
+    } fixture{ late.err, copy };
+    Sink removeBeforeSecondPair{ &fixture, [](void* ctx, std::string_view text) {
+        auto& f = *static_cast<FailureFixture*>(ctx);
+        f.err += text;
+        if (text == "forge bench: pair 2/2 (B A)\n")
+            CHECK(std::filesystem::remove(pathFromUtf8(f.copy)));
+    } };
+    const std::string_view args[] = { "--runs", "2", "--warmup", "0", "--max-regression", "0",
+                                     "--", worker, "--child", "echo", "0", "--vs", copy, "--child", "echo", "0" };
+    late.code = benchCommand(args, Sink{ &late.out, writeString }, removeBeforeSecondPair);
+    checkPartial(late, 1, 1);
     removeAll(dir);
 }
 
@@ -16212,6 +16654,10 @@ int runAllTests()
     runGrepTests();
     runLlvmCommandTests("tidy");
     runLlvmCommandTests("opt");
+    runLayoutCommandTests();
+    failures += runBloatTests();
+    failures += runBuildtimeTests();
+    failures += runOdrTests();
     inspectReadsPeAndElfInOneRun();
     inspectHelpAndMissingPaths();
     inspectJsonEscapesAndWritesAnEmptyList();
@@ -16402,6 +16848,10 @@ int wmain(int argc, wchar_t** argv)
     if (args == std::vector<std::string>{ "--similar" }) return runSimilarTests();
     if (args == std::vector<std::string>{ "--tidy" }) return runLlvmCommandTests("tidy");
     if (args == std::vector<std::string>{ "--opt" }) return runLlvmCommandTests("opt");
+    if (args == std::vector<std::string>{ "--layout" }) return runLayoutCommandTests();
+    if (args == std::vector<std::string>{ "--bloat" }) return runBloatTests() == 0 ? 0 : 1;
+    if (args == std::vector<std::string>{ "--buildtime" }) return runBuildtimeTests() == 0 ? 0 : 1;
+    if (args == std::vector<std::string>{ "--odr" }) return runOdrTests() == 0 ? 0 : 1;
     if (args == std::vector<std::string>{ "--seek-benchmark" }) return benchmarkSeek();
     if (auto childMode = getEnvVar(childModeEnvVar))
         return runChildMode(std::vector<std::string>{ "--child", *childMode });
@@ -16438,6 +16888,10 @@ int main(int argc, char** argv)
     if (args == std::vector<std::string>{ "--similar" }) return runSimilarTests();
     if (args == std::vector<std::string>{ "--tidy" }) return runLlvmCommandTests("tidy");
     if (args == std::vector<std::string>{ "--opt" }) return runLlvmCommandTests("opt");
+    if (args == std::vector<std::string>{ "--layout" }) return runLayoutCommandTests();
+    if (args == std::vector<std::string>{ "--bloat" }) return runBloatTests() == 0 ? 0 : 1;
+    if (args == std::vector<std::string>{ "--buildtime" }) return runBuildtimeTests() == 0 ? 0 : 1;
+    if (args == std::vector<std::string>{ "--odr" }) return runOdrTests() == 0 ? 0 : 1;
     if (args == std::vector<std::string>{ "--seek-benchmark" }) return benchmarkSeek();
     if (auto childMode = getEnvVar(childModeEnvVar))
         return runChildMode(std::vector<std::string>{ "--child", *childMode });

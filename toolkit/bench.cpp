@@ -20,6 +20,7 @@ constexpr std::string_view benchUsage =
     "Pairs alternate A B and B A. Commands run without a shell or timeout, with EOF\n"
     "on stdin and stdout/stderr discarded. Wall time includes process startup.\n"
     "stdout: JSON samples, min/median/p95 in ms, and a paired bootstrap interval.\n"
+    "On process failure, collected samples are reported without a comparison.\n"
     "stderr: progress and errors. Exit 0 complete, 1 process error, 2 bad arguments,\n"
     "3 when the lower bound for B's slowdown exceeds the nonnegative threshold.\n";
 
@@ -57,19 +58,17 @@ void writeSummary(JsonWriter& json, std::span<const std::string> command, std::s
 {
     std::vector<double> sorted(times.begin(), times.end());
     std::sort(sorted.begin(), sorted.end());
-    const auto p95 = sorted.size() - sorted.size() / 20 - 1; // ceil(0.95 * size) - 1
     json.beginObject().key("argv").beginArray();
     for (const auto& arg : command)
         json.string(arg);
-    json.endArray()
-        .key("min_ms")
-        .number(sorted.front())
-        .key("median_ms")
-        .number(median(sorted))
-        .key("p95_ms")
-        .number(sorted[p95])
-        .key("samples_ms")
-        .beginArray();
+    json.endArray();
+    if (sorted.empty())
+        json.key("min_ms").null().key("median_ms").null().key("p95_ms").null();
+    else {
+        const auto p95 = sorted.size() - sorted.size() / 20 - 1; // ceil(0.95 * size) - 1
+        json.key("min_ms").number(sorted.front()).key("median_ms").number(median(sorted)).key("p95_ms").number(sorted[p95]);
+    }
+    json.key("samples_ms").beginArray();
     for (double time : times)
         json.number(time);
     json.endArray().endObject();
@@ -162,8 +161,22 @@ int benchCommand(std::span<const std::string_view> args, Sink out, Sink err)
         }
         return true;
     };
-    if (!runPairs(warmups, true) || !runPairs(runs, false))
+    const bool complete = runPairs(warmups, true) && runPairs(runs, false);
+    if (times[0].empty() && times[1].empty())
         return 1;
+
+    JsonWriter json;
+    json.beginObject().key("pairs").integer(std::min(times[0].size(), times[1].size()))
+        .key("warmup_pairs").integer(warmups).key("a");
+    writeSummary(json, commands[0], times[0]);
+    json.key("b");
+    writeSummary(json, commands[1], times[1]);
+    json.key("comparison");
+    if (!complete) {
+        json.null().endObject();
+        say(out, json.text() + "\n");
+        return 1;
+    }
 
     std::vector<double> changes(runs);
     for (std::size_t i = 0; i < runs; ++i)
@@ -172,12 +185,7 @@ int benchCommand(std::span<const std::string_view> args, Sink out, Sink err)
     const auto [low, high] = bootstrapInterval(changes);
     const bool regression = threshold && low > *threshold;
 
-    JsonWriter json;
-    json.beginObject().key("pairs").integer(runs).key("warmup_pairs").integer(warmups).key("a");
-    writeSummary(json, commands[0], times[0]);
-    json.key("b");
-    writeSummary(json, commands[1], times[1]);
-    json.key("comparison").beginObject().key("median_change_pct").number(median(changes)).key("ci95_pct").beginArray().number(low).number(high).endArray().key("max_regression_pct");
+    json.beginObject().key("median_change_pct").number(median(changes)).key("ci95_pct").beginArray().number(low).number(high).endArray().key("max_regression_pct");
     if (threshold)
         json.number(*threshold).key("regression").boolean(regression);
     else

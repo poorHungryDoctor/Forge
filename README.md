@@ -18,7 +18,7 @@ runs on Windows, works offline, deterministic and auditable end-to-end, and
 keeps session/knowledge data on local disk instead of a SaaS. The commands in
 `toolkit/` build into one executable with no runtime dependency beyond the
 operating system, except the pinned LLVM
-tools that `format`, `similar`, `tidy`, `opt`, and `keys` call and the Windows Performance
+tools that `format`, `similar`, `tidy`, `opt`, `layout`, `buildtime`, `odr`, and `keys` call and the Windows Performance
 Toolkit behind `cpu`.
 
 ## What's here
@@ -26,7 +26,7 @@ Toolkit behind `cpu`.
 | Area | Capabilities | Details |
 | --- | --- | --- |
 | Code quality | [Format changed or selected C/C++ files](toolkit/README.md#forge-format), [check comment spelling](toolkit/README.md#forge-spell), [explain conditional claims](toolkit/README.md#forge-claims), [review repeated code introduced on a branch](toolkit/README.md#forge-similar), [run clang-tidy checks](toolkit/README.md#forge-tidy), [check annotated string arguments against JSON Schema](toolkit/README.md#forge-keys), [minimize failing inputs](toolkit/README.md#forge-shrink), and [detect hidden nondeterminism](toolkit/README.md#forge-shake). | Native `forge` CLI |
-| Analysis | [Inspect PE/ELF binaries, loader search paths, and `PATH` shadowing](toolkit/README.md#forge-inspect), [analyze DAGs and what-if bottlenecks](toolkit/README.md#forge-plan), [report LLVM optimization remarks](toolkit/README.md#forge-opt), [bound floating-point roundoff from LLVM IR](toolkit/README.md#forge-bounds), [search filenames fuzzily](toolkit/README.md#forge-seek-windows), [clean](toolkit/README.md#forge-clean) or [split and pack](toolkit/README.md#forge-pack) AI training data, and [gate paired eval runs](toolkit/README.md#forge-eval). | Native `forge` CLI |
+| Analysis | [Inspect PE/ELF binaries, loader search paths, and `PATH` shadowing](toolkit/README.md#forge-inspect), [analyze PE+PDB / ELF binary size, template bloat, duplicate statics, and diffs](toolkit/README.md#forge-bloat), [profile C/C++ compile times and template/header costs](toolkit/README.md#forge-buildtime), [detect cross-TU ODR and ABI layout drift](toolkit/README.md#forge-odr), [analyze DAGs and what-if bottlenecks](toolkit/README.md#forge-plan), [report LLVM optimization remarks](toolkit/README.md#forge-opt), [analyze C/C++ struct padding and safe field reordering](toolkit/README.md#forge-layout), [bound floating-point roundoff from LLVM IR](toolkit/README.md#forge-bounds), [search filenames fuzzily](toolkit/README.md#forge-seek-windows), [clean](toolkit/README.md#forge-clean) or [split and pack](toolkit/README.md#forge-pack) AI training data, and [gate paired eval runs](toolkit/README.md#forge-eval). | Native `forge` CLI |
 | Hardware and profiling | Report [CPU, memory, NUMA, and GPU hardware](toolkit/README.md#forge-hardware-windows); [inspect or safely clear file/directory locks](toolkit/README.md#forge-locks); [sample CPU profiles](toolkit/README.md#forge-cpu-windows); [monitor process memory or capture heap activity](toolkit/README.md#forge-memory-windows); [monitor long HPC/training runs](toolkit/README.md#forge-watch); and [benchmark A/B commands](toolkit/README.md#forge-bench). | Windows profiling commands; `locks`, `watch`, and `bench` are cross-platform |
 | AI workflow history | Correlate git history with Claude Code, Copilot CLI/Agent Host, and VS Code Chat sessions; report tokens, available costs, skills, and subagents. | [`forge retro`](toolkit/README.md#forge-retro) / `forge retro --stdout` |
 | VS Code extensions | [Live process metrics and saved CPU/memory profile views](vscode/metrics/README.md); [review committed branch changes and compare clone pairs](vscode/branch-review/README.md). | Forge Process Metrics and Forge Branch Review |
@@ -147,5 +147,5 @@ forge retro --watch   # keep ~/.forge/retros/live.json updated in real time
 
 ## Contributing
 
-See [`CONTRIBUTING.md`](CONTRIBUTING.md) for how to add a skill and the
-conventions.
+Fork Forge and open a pull request against `main` from a branch in your fork.
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the workflow, tests, and conventions.

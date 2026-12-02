@@ -207,6 +207,24 @@ void testWatchMemoryLeakRegressionSlope()
     CHECK(std::abs(watchLinearSlopeMbPerMin(growing) - 10.0) < 1e-6);
 }
 
+void testWatchReportsCurrentProcessAlive()
+{
+#ifdef _WIN32
+    std::string pid = std::to_string(GetCurrentProcessId());
+#else
+    std::string pid = std::to_string(getpid());
+#endif
+    Result r = runForge({ "watch", "--pid", pid, "--once", "--json" });
+    auto summary = parseJsonDetailed(trim(r.out));
+    CHECK(r.code == 0 && summary);
+    if (summary) {
+        const auto* alive = summary->get("alive");
+        CHECK(alive && alive->boolOr(false));
+        const auto* count = summary->get("processCount");
+        CHECK(count && count->intOr() == 1);
+    }
+}
+
 void testWatchChildCommandWrapping()
 {
 #ifdef _WIN32
@@ -256,5 +274,6 @@ void runWatchTestSuite()
     testWatchFatalPatterns();
     testWatchLogRotationAndPartialLines();
     testWatchMemoryLeakRegressionSlope();
+    testWatchReportsCurrentProcessAlive();
     testWatchChildCommandWrapping();
 }

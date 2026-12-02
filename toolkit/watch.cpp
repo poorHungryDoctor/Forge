@@ -401,14 +401,12 @@ std::vector<std::uint64_t> collectProcessTreeWin32(std::uint64_t rootPid)
 
 bool querySingleProcessWin32(std::uint64_t pid, bool& alive, double& cpuSec, double& rssMb, double& privateMb)
 {
-    Handle proc(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid)));
+    Handle proc(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, static_cast<DWORD>(pid)));
     if (!proc) {
         alive = false;
         return false;
     }
-    DWORD exitCode = 0;
-    alive = GetExitCodeProcess(proc.value, &exitCode) && exitCode == STILL_ACTIVE &&
-            WaitForSingleObject(proc.value, 0) == WAIT_TIMEOUT;
+    alive = WaitForSingleObject(proc.value, 0) == WAIT_TIMEOUT;
 
     FILETIME creation{}, exitTime{}, kernel{}, user{};
     if (GetProcessTimes(proc.value, &creation, &exitTime, &kernel, &user))

@@ -626,6 +626,7 @@ std::expected<std::vector<Commit>, std::string> collectCommits(
 struct ClaudeEvent {
     enum class Type {
         userMsg,
+        skillPrompt,
         thinking,
         toolCall,
         toolResult,
@@ -634,6 +635,7 @@ struct ClaudeEvent {
     Type type;
     std::string text;
     std::string id;
+    std::string messageId;
     std::string name;
     std::string filePath;
     std::string skillName;
@@ -728,8 +730,22 @@ ParsedClaudeStream parseClaudeJsonlFile(const fs::path& jsonlPath)
         }
         if (ltype != "user" && ltype != "assistant")
             return;
-        if (auto* isMeta = obj.get("isMeta"); isMeta && isMeta->boolOr(false))
+        if (auto* isMeta = obj.get("isMeta"); isMeta && isMeta->boolOr(false)) {
+            // Claude records the injected prompt separately from the Skill tool acknowledgement.
+            const auto* message = obj.get("message");
+            std::string prompt = flattenToolResultContent(message ? message->get("content") : nullptr);
+            if (ltype == "user" && prompt.starts_with("Base directory for this skill:")) {
+                ClaudeEvent ev{};
+                ev.type = ClaudeEvent::Type::skillPrompt;
+                ev.text = std::move(prompt);
+                if (auto* id = obj.get("sourceToolUseID"))
+                    ev.id = id->strOr();
+                if (auto* parent = obj.get("parentUuid"))
+                    ev.messageId = parent->strOr();
+                out.events.push_back(std::move(ev));
+            }
             return;
+        }
 
         std::string lineTs;
         if (auto* tsV = obj.get("timestamp"); tsV && tsV->isString() && !tsV->strVal.empty()) {
@@ -815,7 +831,8 @@ ParsedClaudeStream parseClaudeJsonlFile(const fs::path& jsonlPath)
                 ev.type = ClaudeEvent::Type::toolResult;
                 if (auto* tid = block.get("tool_use_id"); tid && tid->isString())
                     ev.id = tid->strVal;
-                ev.text = flattenToolResultContent(block.get("content"));
+                if (auto* id = obj.get("uuid"))
+                    ev.messageId = id->strOr();
                 ev.commandName = commandName;
                 out.events.push_back(std::move(ev));
             }
@@ -889,6 +906,7 @@ SessionFacts parseClaudeSession(const fs::path& jsonlPath)
     std::int64_t turnmetaMs = 0;
     std::size_t activeSpanIdx = std::numeric_limits<std::size_t>::max();
     std::unordered_map<std::string, std::size_t> skillCallSpanIdx;
+    std::unordered_map<std::string, std::size_t> skillResultSpanIdx;
     // A prompt is a user text message or a slash command (a tool result with no tool_use_id);
     // every other timestamped event is agent work.
     std::vector<std::pair<std::string, bool>> marks;
@@ -928,13 +946,21 @@ SessionFacts parseClaudeSession(const fs::path& jsonlPath)
         } else if (ev.type == ClaudeEvent::Type::toolResult) {
             if (!ev.commandName.empty())
                 sf.commands[ev.commandName]++;
-            if (!ev.id.empty() && !ev.text.empty()) {
+            if (!ev.id.empty() && !ev.messageId.empty()) {
                 auto it = skillCallSpanIdx.find(ev.id);
-                if (it != skillCallSpanIdx.end() && it->second < sf.skillSpans.size()) {
-                    auto& sp = sf.skillSpans[it->second];
-                    sp.contentChars = utf8CodePointCount(ev.text);
-                    sp.estContextTokens = sp.contentChars / 4;
-                }
+                if (it != skillCallSpanIdx.end())
+                    skillResultSpanIdx[ev.messageId] = it->second;
+            }
+        } else if (ev.type == ClaudeEvent::Type::skillPrompt) {
+            std::size_t spanIdx = sf.skillSpans.size();
+            if (auto call = skillCallSpanIdx.find(ev.id); call != skillCallSpanIdx.end())
+                spanIdx = call->second;
+            else if (auto result = skillResultSpanIdx.find(ev.messageId); result != skillResultSpanIdx.end())
+                spanIdx = result->second;
+            if (spanIdx < sf.skillSpans.size()) {
+                auto& sp = sf.skillSpans[spanIdx];
+                sp.contentChars = utf8CodePointCount(ev.text);
+                sp.estContextTokens = sp.contentChars / 4;
             }
         } else if (ev.type == ClaudeEvent::Type::turnMeta) {
             sf.turns++;

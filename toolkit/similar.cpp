@@ -2158,15 +2158,22 @@ std::vector<SimilarGroup> dropNestedGroups(std::vector<SimilarGroup> groups)
     return kept;
 }
 
-std::vector<SimilarMatch> coveringGroups(std::span<const SimilarGroup> groups, std::string_view file, int first, int last)
+namespace {
+
+bool occurrenceCovers(const SimilarOccurrence& occurrence, std::string_view file, int first, int last)
 {
     // A line of the occurrence lies in the range: the span first..last does not say that.
-    auto covers = [&](const SimilarOccurrence& occurrence) {
-        if (occurrence.file != file)
-            return false;
-        auto line = std::lower_bound(occurrence.lines.begin(), occurrence.lines.end(), first);
-        return line != occurrence.lines.end() && *line <= last;
-    };
+    if (occurrence.file != file)
+        return false;
+    auto line = std::lower_bound(occurrence.lines.begin(), occurrence.lines.end(), first);
+    return line != occurrence.lines.end() && *line <= last;
+}
+
+} // namespace
+
+std::vector<SimilarMatch> coveringGroups(std::span<const SimilarGroup> groups, std::string_view file, int first, int last)
+{
+    auto covers = [&](const SimilarOccurrence& occurrence) { return occurrenceCovers(occurrence, file, first, last); };
     std::vector<const SimilarGroup*> found;
     for (const SimilarGroup& group : groups)
         if (std::any_of(group.occurrences.begin(), group.occurrences.end(), covers))
@@ -2228,13 +2235,13 @@ int similarWorkers(std::size_t jobs, std::uint64_t availableBytes)
 std::string similarHelp()
 {
     std::string version(clangFormatVersion);
-    return "usage: forge similar <file>:<first>-<last> ...\n"
-           "       forge similar --changed\n"
-           "       forge similar --base <rev>\n"
-           "       forge similar --all\n"
+    return "usage: forge similar <file>:<first>-<last> ... [triage options]\n"
+           "       forge similar --changed [triage options]\n"
+           "       forge similar --base <rev> [triage options]\n"
+           "       forge similar --all [triage options]\n"
            "       forge similar --like <file>:<first>-<last> ... [--limit N]\n"
            "       forge similar --explain <file>:<first>-<last> <file>:<first>-<last>\n"
-           "       forge similar --find <query> [--limit N] [--lang cpp|js|py]\n"
+           "       forge similar --find <query> [--limit N] [--lang cpp|js|py] [--exclude PAT ...]\n"
            "       forge similar --help | -h\n"
            "\n"
            "forge similar finds code that does what other code does, under other names, and lets you\n"
@@ -2264,11 +2271,19 @@ std::string similarHelp()
            "                       JS/TS, and Python (names, signatures, comments, calls; no compile needed).\n"
            "--limit N              cap results for --find or --like (default 10).\n"
            "--lang cpp|js|py       restrict --find to one language family.\n"
+           "--exclude PAT          skip files/directories matching a gitignore glob in --find; repeatable.\n"
+           "\n"
+           "Triage options (exact clone modes only):\n"
+           "--top N                show at most N rows across the whole run (0 for counts only).\n"
+           "--min-bits N           keep scores at least N (nonnegative, decimals allowed).\n"
+           "--cross-file           keep only groups spanning more than one file.\n"
+           "--text                 show ranked rows with two locations each and a count summary.\n"
+           "Triage reports total (after filters, before --top), returned, and truncated.\n"
            "\n"
            "IR modes need git, compile_commands.json at the repository root, and clang-cl / clang / clang++ " +
            version +
            ".\n"
-           "stdout: one line of compact JSON.\n"
+           "stdout: one line of compact JSON unless --text is used.\n"
            "stderr: progress and errors.\n"
            "Exit 0 when the query ran; 2 for an argument, a missing or unreadable database, or a unit that\n"
            "did not compile (it is named with clang's first error; the other units are still matched and\n"
@@ -3560,7 +3575,7 @@ bool branchOccurrenceChanged(const BranchScope& scope, const SimilarOccurrence& 
     return false;
 }
 
-void writeBranchGroups(JsonWriter& json, const BranchScope& scope, std::vector<SimilarGroup> groups)
+std::vector<SimilarGroup> selectBranchGroups(const BranchScope& scope, std::vector<SimilarGroup> groups)
 {
     auto isHere = [&](const SimilarOccurrence& occurrence) { return branchOccurrenceChanged(scope, occurrence, true); };
     std::erase_if(groups, [&](SimilarGroup& group) {
@@ -3571,19 +3586,155 @@ void writeBranchGroups(JsonWriter& json, const BranchScope& scope, std::vector<S
         std::size_t here = static_cast<std::size_t>(std::count_if(group.occurrences.begin(), group.occurrences.end(), isHere));
         return here == 0 || here == group.occurrences.size();
     });
-    json.beginObject().key("base").string(scope.base).key("head").string(scope.head).key("mergeBase").string(scope.mergeBase)
-        .key("groups").beginArray();
-    for (const SimilarGroup& group : dropNestedGroups(std::move(groups))) {
-        json.beginObject().key("bits").number(group.bits, 1).key("tokens").integer(group.tokens).key("here").beginArray();
-        for (const SimilarOccurrence& occurrence : group.occurrences)
-            if (isHere(occurrence))
-                writeOccurrence(json, occurrence);
-        json.endArray().key("occurrences").beginArray();
-        for (const SimilarOccurrence& occurrence : group.occurrences)
-            if (!isHere(occurrence))
-                writeOccurrence(json, occurrence);
+    return dropNestedGroups(std::move(groups));
+}
+
+void writeBranchMetadata(JsonWriter& json, const BranchScope& scope)
+{
+    json.key("base").string(scope.base).key("head").string(scope.head).key("mergeBase").string(scope.mergeBase);
+}
+
+void writeSplitClone(JsonWriter& json, const SimilarGroup& group, const auto& isHere)
+{
+    json.beginObject().key("bits").number(group.bits, 1).key("tokens").integer(group.tokens).key("here").beginArray();
+    for (const SimilarOccurrence& occurrence : group.occurrences)
+        if (isHere(occurrence))
+            writeOccurrence(json, occurrence);
+    json.endArray().key("occurrences").beginArray();
+    for (const SimilarOccurrence& occurrence : group.occurrences)
+        if (!isHere(occurrence))
+            writeOccurrence(json, occurrence);
+    json.endArray().endObject();
+}
+
+struct CloneTriage {
+    std::optional<std::size_t> top;
+    std::optional<double> minBits;
+    bool crossFile = false;
+    bool text = false;
+
+    bool enabled() const { return top || minBits || crossFile || text; }
+};
+
+std::string cloneTextLocation(std::string_view file, int first, int last)
+{
+    std::string path = file.find_first_of("\r\n\t") == std::string_view::npos ? std::string(file) : JsonWriter().string(file).text();
+    return path + ":" + std::to_string(first) + "-" + std::to_string(last);
+}
+
+void writeCloneText(Sink out, const SimilarGroup& group, const auto& isHere, bool split, bool crossFile, const SimilarQuery* range)
+{
+    const SimilarOccurrence* left = &group.occurrences.front();
+    const SimilarOccurrence* right = &group.occurrences[1];
+    if (split) {
+        left = &*std::find_if(group.occurrences.begin(), group.occurrences.end(), isHere);
+        right = &*std::find_if_not(group.occurrences.begin(), group.occurrences.end(), isHere);
+    }
+    if (crossFile && left->file == right->file) {
+        for (const SimilarOccurrence& occurrence : group.occurrences) {
+            if (occurrence.file != left->file) {
+                (split && isHere(occurrence) ? left : right) = &occurrence;
+                break;
+            }
+        }
+    }
+    std::string row;
+    if (range)
+        row = cloneTextLocation(range->file, range->first, range->last) + " | ";
+    char bits[64];
+    std::snprintf(bits, sizeof bits, "%.1f", group.bits);
+    row += std::string(bits) + " bits, " + std::to_string(group.tokens) + " tokens: " +
+           cloneTextLocation(left->file, left->first, left->last) + " <> " +
+           cloneTextLocation(right->file, right->first, right->last) + " (" + std::to_string(group.occurrences.size()) + " occurrences)\n";
+    say(out, row);
+}
+
+void writeCloneTriage(Sink out, const CloneTriage& triage, std::vector<SimilarGroup> groups, bool all,
+                      const BranchScope* branch, std::span<const SimilarQuery> ranges)
+{
+    const bool grouped = all || branch != nullptr;
+    // Grouped modes were ranked by dropNestedGroups (including the cached --all section).
+    if (!grouped)
+        std::sort(groups.begin(), groups.end(), groupBefore);
+
+    JsonWriter json;
+    if (!triage.text) {
+        json.beginObject();
+        if (branch)
+            writeBranchMetadata(json, *branch);
+        json.key(grouped ? "groups" : "ranges").beginArray();
+    }
+    std::size_t total = 0, returned = 0;
+    auto takeRow = [&] {
+        ++total;
+        if (triage.top && returned >= *triage.top)
+            return false;
+        ++returned;
+        return true;
+    };
+    auto branchHere = [&](const SimilarOccurrence& occurrence) { return branch && branchOccurrenceChanged(*branch, occurrence, true); };
+    std::vector<std::vector<const SimilarGroup*>> rangeRows(!triage.text && !grouped ? ranges.size() : 0);
+    auto covers = [](const SimilarOccurrence& occurrence, const SimilarQuery& range) {
+        return occurrenceCovers(occurrence, range.file, range.first, range.last);
+    };
+    for (const SimilarGroup& group : groups) {
+        if (triage.minBits && group.bits < *triage.minBits)
+            break;
+        if (triage.crossFile && std::all_of(group.occurrences.begin(), group.occurrences.end(), [&](const SimilarOccurrence& occurrence) {
+                return occurrence.file == group.occurrences.front().file;
+            }))
+            continue;
+        if (grouped) {
+            if (!takeRow())
+                continue;
+            if (triage.text)
+                writeCloneText(out, group, branchHere, branch != nullptr, triage.crossFile, nullptr);
+            else if (branch)
+                writeSplitClone(json, group, branchHere);
+            else {
+                json.beginObject().key("bits").number(group.bits, 1).key("tokens").integer(group.tokens).key("occurrences");
+                writeOccurrences(json, group.occurrences);
+                json.endObject();
+            }
+        } else {
+            for (std::size_t i = 0; i < ranges.size(); ++i) {
+                const SimilarQuery& range = ranges[i];
+                auto isHere = [&](const SimilarOccurrence& occurrence) { return covers(occurrence, range); };
+                if (!std::any_of(group.occurrences.begin(), group.occurrences.end(), isHere) ||
+                    std::all_of(group.occurrences.begin(), group.occurrences.end(), isHere) || !takeRow())
+                    continue;
+                if (triage.text)
+                    writeCloneText(out, group, isHere, true, triage.crossFile, &range);
+                else
+                    rangeRows[i].push_back(&group);
+            }
+        }
+    }
+
+    if (triage.text) {
+        say(out, "Showing " + std::to_string(returned) + " of " + std::to_string(total) + " " + (grouped ? "groups" : "matches") +
+                     (returned < total ? " (truncated)\n" : "\n"));
+        return;
+    }
+    for (std::size_t i = 0; i < rangeRows.size(); ++i) {
+        const SimilarQuery& range = ranges[i];
+        json.beginObject().key("file").string(range.file).key("first").integer(range.first).key("last").integer(range.last);
+        json.key("matches").beginArray();
+        for (const SimilarGroup* group : rangeRows[i])
+            writeSplitClone(json, *group, [&](const SimilarOccurrence& occurrence) { return covers(occurrence, range); });
         json.endArray().endObject();
     }
+    json.endArray().key("total").integer(total).key("returned").integer(returned).key("truncated").boolean(returned < total).endObject();
+    say(out, json.text() + "\n");
+}
+
+void writeBranchGroups(JsonWriter& json, const BranchScope& scope, std::span<const SimilarGroup> groups)
+{
+    json.beginObject();
+    writeBranchMetadata(json, scope);
+    json.key("groups").beginArray();
+    for (const SimilarGroup& group : groups)
+        writeSplitClone(json, group, [&](const SimilarOccurrence& occurrence) { return branchOccurrenceChanged(scope, occurrence, true); });
     json.endArray().endObject();
 }
 
@@ -4050,9 +4201,9 @@ void splitIdentifierTerms(std::string_view text, std::vector<std::string>& out)
     }
 }
 
-void collectRepoSourceFiles(const std::filesystem::path& root, const std::filesystem::path& dir,
-                            const std::string& relPrefix,
+void collectRepoSourceFiles(const std::filesystem::path& dir, const std::string& relPrefix,
                             std::vector<std::pair<std::string, std::vector<GrepIgnoreRule>>>& ignoreStack,
+                            std::span<const GrepIgnoreRule> exclusions,
                             std::string_view langFilter, std::vector<std::string>& outRelPaths)
 {
     std::error_code ec;
@@ -4102,10 +4253,10 @@ void collectRepoSourceFiles(const std::filesystem::path& root, const std::filesy
 
     for (const auto& [name, isDir] : entries) {
         std::string rel = relPrefix.empty() ? name : (relPrefix + name);
-        if (isIgnored(rel, isDir))
+        if ((!exclusions.empty() && grepIgnoreDecision(exclusions, rel, isDir).value_or(false)) || isIgnored(rel, isDir))
             continue;
         if (isDir) {
-            collectRepoSourceFiles(root, dir / pathFromUtf8(name), rel + "/", ignoreStack, langFilter, outRelPaths);
+            collectRepoSourceFiles(dir / pathFromUtf8(name), rel + "/", ignoreStack, exclusions, langFilter, outRelPaths);
         } else {
             std::string lang = languageForPath(rel);
             if (lang.empty())
@@ -4391,9 +4542,11 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
     bool all = false;
     bool changed = false;
     bool likeMode = false;
+    CloneTriage triage;
     std::optional<std::string> baseRev;
     std::optional<std::string> findQuery;
     std::string langFilter;
+    std::vector<GrepIgnoreRule> exclusions;
     std::size_t limit = 10;
     std::vector<SimilarQuery> queries;
     for (std::string_view argument : args) {
@@ -4412,6 +4565,37 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
             changed = true;
         else if (argument == "--like")
             likeMode = true;
+        else if (argument == "--cross-file")
+            triage.crossFile = true;
+        else if (argument == "--text")
+            triage.text = true;
+        else if (argument == "--top" || argument.starts_with("--top=") ||
+                 argument == "--min-bits" || argument.starts_with("--min-bits=")) {
+            std::size_t equal = argument.find('=');
+            std::string_view flag = argument.substr(0, equal);
+            std::string_view value = equal != std::string_view::npos ? argument.substr(equal + 1)
+                                     : i + 1 < args.size() ? args[++i] : std::string_view{};
+            if (flag == "--top") {
+                auto n = parseUnsignedInt64(value);
+                if (!n || *n > SIZE_MAX) {
+                    say(err, name + "--top expects a nonnegative integer\n");
+                    return 2;
+                }
+                triage.top = static_cast<std::size_t>(*n);
+            } else {
+                double bits = 0;
+                if (value.empty()) {
+                    say(err, name + "--min-bits expects a finite, nonnegative number\n");
+                    return 2;
+                }
+                auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), bits);
+                if (error != std::errc() || end != value.data() + value.size() || !std::isfinite(bits) || bits < 0) {
+                    say(err, name + "--min-bits expects a finite, nonnegative number\n");
+                    return 2;
+                }
+                triage.minBits = bits;
+            }
+        }
         else if (argument == "--base") {
             if (baseRev || i + 1 >= args.size() || args[i + 1].empty() || args[i + 1].starts_with('-')) {
                 say(err, name + "--base requires exactly one local revision\n");
@@ -4446,6 +4630,18 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
                 say(err, name + "unknown --lang '" + langFilter + "' (expected cpp, js, or py)\n");
                 return 2;
             }
+        } else if (argument == "--exclude" || argument.starts_with("--exclude=")) {
+            std::string_view pattern;
+            if (argument.starts_with("--exclude="))
+                pattern = argument.substr(std::string_view("--exclude=").size());
+            else if (i + 1 < args.size() && !args[i + 1].starts_with("--"))
+                pattern = args[++i];
+            auto rule = parseGrepIgnoreLine(pattern);
+            if (!rule || rule->negate) {
+                say(err, name + "--exclude expects a nonempty gitignore pattern without negation\n");
+                return 2;
+            }
+            exclusions.push_back(std::move(*rule));
         } else if (argument.starts_with("-")) {
             say(err, name + "unknown option " + std::string(argument) + "\n");
             return 2;
@@ -4457,6 +4653,15 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
             }
             queries.push_back(std::move(*query));
         }
+    }
+
+    if (triage.enabled() && (findQuery || likeMode)) {
+        say(err, name + "--top, --min-bits, --cross-file, and --text are only for exact clone queries\n");
+        return 2;
+    }
+    if (!exclusions.empty() && !findQuery) {
+        say(err, name + "--exclude is only for --find\n");
+        return 2;
     }
 
     // Proactive intent search mode (--find): fast, polyglot, no compile_commands.json required.
@@ -4475,7 +4680,7 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
         }
         std::vector<std::string> relFiles;
         std::vector<std::pair<std::string, std::vector<GrepIgnoreRule>>> ignoreStack;
-        collectRepoSourceFiles(rootPath, rootPath, "", ignoreStack, langFilter, relFiles);
+        collectRepoSourceFiles(rootPath, "", ignoreStack, exclusions, langFilter, relFiles);
 
         std::vector<IndexedFunction> allFunctions;
         for (const std::string& rel : relFiles) {
@@ -4566,9 +4771,13 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
         branch = std::move(*scope);
         if (branch->changed.empty()) {
             say(err, name + "no unit has added or modified lines in the branch\n");
-            JsonWriter json;
-            writeBranchGroups(json, *branch, {});
-            say(out, json.text() + "\n");
+            if (triage.enabled())
+                writeCloneTriage(out, triage, {}, false, &*branch, {});
+            else {
+                JsonWriter json;
+                writeBranchGroups(json, *branch, {});
+                say(out, json.text() + "\n");
+            }
             return 0;
         }
     }
@@ -4602,7 +4811,10 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
             }
             if (ranges.empty()) {
                 say(err, name + "no unit has changed lines\n");
-                say(out, JsonWriter().beginObject().key("ranges").beginArray().endArray().endObject().text() + "\n");
+                if (triage.enabled())
+                    writeCloneTriage(out, triage, {}, false, nullptr, {});
+                else
+                    say(out, JsonWriter().beginObject().key("ranges").beginArray().endArray().endObject().text() + "\n");
                 return 0;
             }
         } else {
@@ -4723,24 +4935,31 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
         say(out, json.text() + "\n");
     };
 
-    // Prints the summary line and the groups as JSON for the manifest fast path and the compiling
+    // Prints the summary line and the groups for the manifest fast path and the compiling
     // path alike; returns the exit code. deduped: groups already passed through dropNestedGroups.
     // failed: a unit did not compile.
-    auto formatGroupsJson = [&](std::vector<SimilarGroup> groups, bool deduped, std::size_t cachedCount,
-                                std::uint64_t inlTokens, std::uint64_t sepTokens, bool indexHit, bool failed) {
+    auto formatGroups = [&](std::vector<SimilarGroup> groups, bool deduped, std::size_t cachedCount,
+                            std::uint64_t inlTokens, std::uint64_t sepTokens, bool indexHit, bool failed) {
         saySummary(cachedCount, inlTokens, sepTokens,
                    std::to_string(groups.size()) + " groups, " + (indexHit ? "clone index hit, " : ""));
-        JsonWriter json;
         if (branch) {
             if (auto clean = checkBranchCheckout(root, branch->head); !clean) {
                 say(err, name + clean.error() + "\n");
                 return 2;
             }
+            groups = selectBranchGroups(*branch, std::move(groups));
+        } else if (all && !deduped) {
+            groups = dropNestedGroups(std::move(groups));
+        }
+        if (triage.enabled()) {
+            writeCloneTriage(out, triage, std::move(groups), all, branch ? &*branch : nullptr, ranges);
+            return failed ? 2 : 0;
+        }
+        JsonWriter json;
+        if (branch) {
             json.reserve(groups.size() * 128);
-            writeBranchGroups(json, *branch, std::move(groups));
+            writeBranchGroups(json, *branch, groups);
         } else if (all) {
-            if (!deduped)
-                groups = dropNestedGroups(std::move(groups));
             json.reserve(groups.size() * 512);
             json.beginObject().key("groups").beginArray();
             for (const SimilarGroup& group : groups) {
@@ -4790,7 +5009,7 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
                 auto indexed = all ? readCloneIndexAll(cloneIndexPath, cKey, units)
                                    : readCloneIndexRaw(cloneIndexPath, cKey, units, wantedUnitsPtr);
                 if (indexed)
-                    return formatGroupsJson(std::move(*indexed), all, jobs, inlTokens, sepTokens, true, false);
+                    return formatGroups(std::move(*indexed), all, jobs, inlTokens, sepTokens, true, false);
             }
         }
     }
@@ -4914,6 +5133,5 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
             }
         }
     }
-    return formatGroupsJson(std::move(groups), allAlreadyDeduped, cached, inlTokens, sepTokens, indexed.has_value(),
-                            errors != 0);
+    return formatGroups(std::move(groups), allAlreadyDeduped, cached, inlTokens, sepTokens, indexed.has_value(), errors != 0);
 }

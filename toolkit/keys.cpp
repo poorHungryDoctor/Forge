@@ -13,6 +13,7 @@
 #include <clang-c/Index.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <fstream>
 #include <set>
@@ -405,12 +406,165 @@ KeyVerdict checkKey(const KeySet& set, std::string_view key)
     X(clang_getRangeStart)                  \
     X(clang_getInclusions)
 
-struct LibClang {
-    void* module = nullptr;
+struct LibClangModule {
+    void* handle = nullptr;
     // lib/clang/<major> of the LLVM the library came from, where clang's own headers (stddef.h)
     // are. Passed on every parse: libclang loaded into forge on Linux could not find its own
     // install directory ("InstalledDir:" empty under -v) and searched the relative
     // lib/clang/23/include, failing every unit with "'stddef.h' file not found" (seen on Linux CI).
+    std::string resourceDirectory;
+    decltype(&clang_getClangVersion) clang_getClangVersion = nullptr;
+    decltype(&clang_getCString) clang_getCString = nullptr;
+    decltype(&clang_disposeString) clang_disposeString = nullptr;
+    decltype(&clang_parseTranslationUnit2) clang_parseTranslationUnit2 = nullptr;
+    decltype(&clang_getNumDiagnostics) clang_getNumDiagnostics = nullptr;
+    decltype(&clang_getDiagnostic) clang_getDiagnostic = nullptr;
+    decltype(&clang_disposeDiagnostic) clang_disposeDiagnostic = nullptr;
+    decltype(&clang_getDiagnosticSeverity) clang_getDiagnosticSeverity = nullptr;
+    decltype(&clang_getDiagnosticLocation) clang_getDiagnosticLocation = nullptr;
+    decltype(&clang_getDiagnosticSpelling) clang_getDiagnosticSpelling = nullptr;
+    decltype(&clang_getSpellingLocation) clang_getSpellingLocation = nullptr;
+    decltype(&clang_getFileName) clang_getFileName = nullptr;
+};
+
+void LibClangModuleDeleter::operator()(LibClangModule* module) const
+{
+    if (module == nullptr)
+        return;
+    if (module->handle != nullptr) {
+#ifdef _WIN32
+        FreeLibrary(static_cast<HMODULE>(module->handle));
+#else
+        dlclose(module->handle);
+#endif
+    }
+    delete module;
+}
+
+std::string_view libClangResourceDirectory(const LibClangModule& module)
+{
+    return module.resourceDirectory;
+}
+
+namespace {
+
+std::string takeModuleString(const LibClangModule& module, CXString string)
+{
+    const char* text = module.clang_getCString(string);
+    std::string copy = text != nullptr ? text : "";
+    module.clang_disposeString(string);
+    return copy;
+}
+
+} // namespace
+
+std::expected<LibClangModuleHandle, std::string> openLibClangModule(std::string_view path,
+                                                                    std::string_view version,
+                                                                    std::span<const LibClangSymbolSlot> slots)
+{
+    LibClangModuleHandle module(new LibClangModule);
+    std::string name(path);
+    // The library is bin/libclang.dll or lib/libclang.so.<version>, two levels below the LLVM root.
+    std::u8string root = pathFromUtf8(name).parent_path().parent_path().generic_u8string();
+    module->resourceDirectory = std::string(root.begin(), root.end()) + "/lib/clang/" +
+                                std::string(version.substr(0, version.find('.')));
+#ifdef _WIN32
+    module->handle = LoadLibraryW(utf8ToUtf16(name).c_str());
+    std::string reason = "Windows error " + std::to_string(GetLastError());
+#else
+    module->handle = dlopen(name.c_str(), RTLD_NOW | RTLD_LOCAL);
+    const char* loadError = dlerror();
+    std::string reason = loadError != nullptr ? loadError : "unknown error";
+#endif
+    if (module->handle == nullptr)
+        return std::unexpected("cannot load libclang from " + name + " (" + reason +
+                               "); bash toolkit/fetchLlvm.sh puts LLVM " + std::string(version) +
+                               " in the toolchain cache");
+    auto symbol = [&](const char* fn) -> void* {
+#ifdef _WIN32
+        return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(module->handle), fn));
+#else
+        return dlsym(module->handle, fn);
+#endif
+    };
+    auto resolveInto = [&](const char* fn, void** target) -> std::expected<void, std::string> {
+        *target = symbol(fn);
+        if (*target == nullptr)
+            return std::unexpected(name + " lacks the function " + fn + ", so it is not libclang");
+        return {};
+    };
+    const std::array<LibClangSymbolSlot, 12> coreSlots = {{
+        { "clang_getClangVersion", reinterpret_cast<void**>(&module->clang_getClangVersion) },
+        { "clang_getCString", reinterpret_cast<void**>(&module->clang_getCString) },
+        { "clang_disposeString", reinterpret_cast<void**>(&module->clang_disposeString) },
+        { "clang_parseTranslationUnit2", reinterpret_cast<void**>(&module->clang_parseTranslationUnit2) },
+        { "clang_getNumDiagnostics", reinterpret_cast<void**>(&module->clang_getNumDiagnostics) },
+        { "clang_getDiagnostic", reinterpret_cast<void**>(&module->clang_getDiagnostic) },
+        { "clang_disposeDiagnostic", reinterpret_cast<void**>(&module->clang_disposeDiagnostic) },
+        { "clang_getDiagnosticSeverity", reinterpret_cast<void**>(&module->clang_getDiagnosticSeverity) },
+        { "clang_getDiagnosticLocation", reinterpret_cast<void**>(&module->clang_getDiagnosticLocation) },
+        { "clang_getDiagnosticSpelling", reinterpret_cast<void**>(&module->clang_getDiagnosticSpelling) },
+        { "clang_getSpellingLocation", reinterpret_cast<void**>(&module->clang_getSpellingLocation) },
+        { "clang_getFileName", reinterpret_cast<void**>(&module->clang_getFileName) },
+    }};
+    for (const LibClangSymbolSlot& slot : coreSlots) {
+        if (auto ok = resolveInto(slot.name, slot.target); !ok)
+            return std::unexpected(ok.error());
+    }
+    for (const LibClangSymbolSlot& slot : slots) {
+        if (auto ok = resolveInto(slot.name, slot.target); !ok)
+            return std::unexpected(ok.error());
+    }
+    std::string reported = takeModuleString(*module, module->clang_getClangVersion());
+    if (auto checked = checkLibClangVersion(reported, version); !checked)
+        return std::unexpected(name + ": " + checked.error());
+    return module;
+}
+
+std::expected<void, std::string> parseLibClangTu(const LibClangModule& module, void* index,
+                                                 std::string_view source,
+                                                 std::span<const std::string> arguments,
+                                                 void*& tuOut)
+{
+    std::vector<const char*> pointers;
+    pointers.reserve(arguments.size());
+    for (const std::string& argument : arguments)
+        pointers.push_back(argument.c_str());
+    std::string sourceCopy(source);
+    CXTranslationUnit tu = nullptr;
+    CXErrorCode code = module.clang_parseTranslationUnit2(static_cast<CXIndex>(index), sourceCopy.c_str(),
+                                                          pointers.data(), static_cast<int>(pointers.size()),
+                                                          nullptr, 0, CXTranslationUnit_None, &tu);
+    tuOut = tu;
+    if (code != CXError_Success || tu == nullptr)
+        return std::unexpected(sourceCopy + ": libclang could not parse the unit (error code " +
+                               std::to_string(static_cast<int>(code)) + ")");
+    std::string errors;
+    unsigned count = module.clang_getNumDiagnostics(tu);
+    for (unsigned i = 0; i < count; ++i) {
+        CXDiagnostic diagnostic = module.clang_getDiagnostic(tu, i);
+        CXDiagnosticSeverity severity = module.clang_getDiagnosticSeverity(diagnostic);
+        if (severity == CXDiagnostic_Error || severity == CXDiagnostic_Fatal) {
+            CXFile file = nullptr;
+            unsigned line = 0, column = 0;
+            module.clang_getSpellingLocation(module.clang_getDiagnosticLocation(diagnostic), &file, &line, &column,
+                                             nullptr);
+            std::string where = file != nullptr ? takeModuleString(module, module.clang_getFileName(file)) : sourceCopy;
+            if (!errors.empty())
+                errors += '\n';
+            errors += where + ":" + std::to_string(line) + ":" + std::to_string(column) + ": " +
+                      (severity == CXDiagnostic_Fatal ? "fatal error: " : "error: ") +
+                      takeModuleString(module, module.clang_getDiagnosticSpelling(diagnostic));
+        }
+        module.clang_disposeDiagnostic(diagnostic);
+    }
+    if (!errors.empty())
+        return std::unexpected(std::move(errors));
+    return {};
+}
+
+struct LibClang {
+    LibClangModuleHandle module;
     std::string resourceDirectory;
 #define FORGE_LIBCLANG_MEMBER(name) decltype(&name) name = nullptr;
     FORGE_LIBCLANG_FUNCTIONS(FORGE_LIBCLANG_MEMBER)
@@ -419,13 +573,6 @@ struct LibClang {
 
 void LibClangDeleter::operator()(LibClang* library) const
 {
-    if (library->module != nullptr) {
-#ifdef _WIN32
-        FreeLibrary(static_cast<HMODULE>(library->module));
-#else
-        dlclose(library->module);
-#endif
-    }
     delete library;
 }
 
@@ -474,36 +621,15 @@ std::string fileNameOf(const LibClang& library, CXFile file)
 std::expected<LibClangHandle, std::string> loadLibClang(std::string_view path, std::string_view version)
 {
     LibClangHandle library(new LibClang);
-    std::string name(path);
-    // The library is bin/libclang.dll or lib/libclang.so.<version>, two levels below the LLVM root.
-    std::u8string root = pathFromUtf8(name).parent_path().parent_path().generic_u8string();
-    library->resourceDirectory = std::string(root.begin(), root.end()) + "/lib/clang/" + std::string(version.substr(0, version.find('.')));
-#ifdef _WIN32
-    library->module = LoadLibraryW(utf8ToUtf16(name).c_str());
-    std::string reason = "Windows error " + std::to_string(GetLastError());
-#else
-    library->module = dlopen(name.c_str(), RTLD_NOW | RTLD_LOCAL);
-    const char* loadError = dlerror();
-    std::string reason = loadError != nullptr ? loadError : "unknown error";
-#endif
-    if (library->module == nullptr)
-        return std::unexpected("cannot load libclang from " + name + " (" + reason + "); bash toolkit/fetchLlvm.sh puts LLVM " +
-                               std::string(version) + " in the toolchain cache");
-    auto symbol = [&](const char* function) -> void* {
-#ifdef _WIN32
-        return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(library->module), function));
-#else
-        return dlsym(library->module, function);
-#endif
-    };
-#define FORGE_LIBCLANG_RESOLVE(function)                                                         \
-    library->function = reinterpret_cast<decltype(&function)>(symbol(#function));                \
-    if (library->function == nullptr)                                                            \
-        return std::unexpected(name + " lacks the function " #function ", so it is not libclang");
-    FORGE_LIBCLANG_FUNCTIONS(FORGE_LIBCLANG_RESOLVE)
-#undef FORGE_LIBCLANG_RESOLVE
-    if (auto checked = checkLibClangVersion(libClangVersion(*library), version); !checked)
-        return std::unexpected(name + ": " + checked.error());
+    std::vector<LibClangSymbolSlot> slots;
+#define FORGE_LIBCLANG_SLOT(fn) slots.push_back({ #fn, reinterpret_cast<void**>(&library->fn) });
+    FORGE_LIBCLANG_FUNCTIONS(FORGE_LIBCLANG_SLOT)
+#undef FORGE_LIBCLANG_SLOT
+    auto opened = openLibClangModule(path, version, slots);
+    if (!opened)
+        return std::unexpected(opened.error());
+    library->resourceDirectory = std::string(libClangResourceDirectory(**opened));
+    library->module = std::move(*opened);
     return library;
 }
 
@@ -581,34 +707,14 @@ std::expected<ParsedUnitHandle, std::string> parseUnit(const LibClang& library, 
 {
     std::vector<std::string> arguments = libClangArguments(command);
     arguments.push_back("-resource-dir=" + library.resourceDirectory);
-    std::vector<const char*> pointers;
-    for (const std::string& argument : arguments)
-        pointers.push_back(argument.c_str());
     // libclang runs in forge's working directory, so the source path is made absolute here.
     std::string source = isAbsolutePath(command.file) ? command.file : joinPath(command.directory, command.file);
     ParsedUnitHandle parsed(new ParsedUnit{ &library, library.clang_createIndex(0, 0), nullptr });
-    CXErrorCode code = library.clang_parseTranslationUnit2(parsed->index, source.c_str(), pointers.data(), static_cast<int>(pointers.size()),
-                                                           nullptr, 0, CXTranslationUnit_None, &parsed->unit);
-    if (code != CXError_Success)
-        return std::unexpected(source + ": libclang could not parse the unit (error code " + std::to_string(static_cast<int>(code)) + ")");
-    std::string errors;
-    for (unsigned i = 0; i < library.clang_getNumDiagnostics(parsed->unit); ++i) {
-        CXDiagnostic diagnostic = library.clang_getDiagnostic(parsed->unit, i);
-        CXDiagnosticSeverity severity = library.clang_getDiagnosticSeverity(diagnostic);
-        if (severity == CXDiagnostic_Error || severity == CXDiagnostic_Fatal) {
-            CXFile file = nullptr;
-            unsigned line = 0, column = 0;
-            library.clang_getSpellingLocation(library.clang_getDiagnosticLocation(diagnostic), &file, &line, &column, nullptr);
-            std::string where = file != nullptr ? takeString(library, library.clang_getFileName(file)) : source;
-            if (!errors.empty())
-                errors += '\n';
-            errors += where + ":" + std::to_string(line) + ":" + std::to_string(column) + ": " +
-                      (severity == CXDiagnostic_Fatal ? "fatal error: " : "error: ") + takeString(library, library.clang_getDiagnosticSpelling(diagnostic));
-        }
-        library.clang_disposeDiagnostic(diagnostic);
-    }
-    if (!errors.empty())
-        return std::unexpected(errors);
+    void* rawTu = nullptr;
+    auto ok = parseLibClangTu(*library.module, parsed->index, source, arguments, rawTu);
+    parsed->unit = static_cast<CXTranslationUnit>(rawTu);
+    if (!ok)
+        return std::unexpected(ok.error());
     return parsed;
 }
 

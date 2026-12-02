@@ -568,6 +568,7 @@ std::string usage()
            "  format              format the lines that differ from HEAD; untracked C/C++ files whole\n"
            "  format --all        format every tracked C/C++ file in the repository\n"
            "  format <path>...    format the named files\n"
+           "                      add --check to list files that would change without writing them; exit 1 if any\n"
            "  spell               check comment spelling on the lines that differ from HEAD; untracked C/C++ files whole\n"
            "  spell --all         check comment spelling in every tracked C/C++ file in the repository\n"
            "  spell <path>...     check comment spelling in the named files\n"
@@ -597,6 +598,10 @@ std::string usage()
            "  similar             find code that resembles given lines, or every repeated region; forge similar --help\n"
            "  tidy                run clang-tidy checks (performance, bugprone, analyzer) on C/C++ units; forge tidy --help\n"
            "  opt                 report LLVM optimization remarks (missed inlines/vectorization); forge opt --help\n"
+           "  layout              analyze C/C++ struct/class padding, suggest safer field orders, and flag hazards; forge layout --help\n"
+           "  bloat               analyze PE+PDB / ELF64 binary size, template bloat, duplicate statics, and diffs; forge bloat --help\n"
+           "  buildtime           profile C/C++ compile time and template/header costs via Clang -ftime-trace; forge buildtime --help\n"
+           "  odr                 detect cross-TU C/C++ ODR and ABI layout drift via libclang; forge odr --help\n"
            "  bounds              bound roundoff in scalar LLVM IR; forge bounds --help\n"
            "  keys                check string arguments of annotated functions against a JSON Schema; forge keys --help\n"
 #ifdef _WIN32
@@ -749,7 +754,7 @@ namespace
 // --help or -h among them, the help and 0. command: "format" or "spell", for messages. rest: the
 // arguments after the command.
 std::expected<std::vector<FormatTarget>, int> selectTargets(std::string_view command, std::span<const std::string_view> rest,
-                                                            Sink out, Sink err)
+                                                            Sink out, Sink err, bool* check = nullptr)
 {
     std::string name = "forge " + std::string(command) + ": ";
     bool all = false;
@@ -763,6 +768,8 @@ std::expected<std::vector<FormatTarget>, int> selectTargets(std::string_view com
         }
         if (arg == "--all")
             all = true;
+        else if (arg == "--check" && check)
+            *check = true;
         else
             paths.push_back(std::string(arg));
     }
@@ -838,7 +845,8 @@ std::expected<std::vector<FormatTarget>, int> selectTargets(std::string_view com
 // Implements `forge format` (design "Command line"). rest: the arguments after "format".
 int runFormat(std::span<const std::string_view> rest, Sink out, Sink err)
 {
-    auto targets = selectTargets("format", rest, out, err);
+    bool check = false;
+    auto targets = selectTargets("format", rest, out, err, &check);
     if (!targets)
         return targets.error();
 
@@ -854,7 +862,7 @@ int runFormat(std::span<const std::string_view> rest, Sink out, Sink err)
     int workers = std::max(1, std::min(static_cast<int>(hardware == 0 ? 1u : hardware), static_cast<int>(targets->size())));
     say(err, "forge format: " + std::to_string(targets->size()) + " files, " + std::to_string(workers) + " workers\n");
 
-    return formatFiles(*clangFormat, *targets, workers, out, err);
+    return formatFiles(*clangFormat, *targets, workers, out, err, check);
 }
 
 // Implements `forge spell` (toolkit/README.md "forge spell"), on the same files format would take.
@@ -955,6 +963,14 @@ int run(std::span<const std::string_view> args, Sink out, Sink err)
         return tidyCommand(args.subspan(1), out, err);
     if (args[0] == "opt")
         return optCommand(args.subspan(1), out, err);
+    if (args[0] == "layout")
+        return layoutCommand(args.subspan(1), out, err);
+    if (args[0] == "bloat")
+        return bloatCommand(args.subspan(1), out, err);
+    if (args[0] == "buildtime")
+        return buildtimeCommand(args.subspan(1), out, err);
+    if (args[0] == "odr")
+        return odrCommand(args.subspan(1), out, err);
     if (args[0] == "bounds")
         return boundsCommand(args.subspan(1), out, err);
     if (args[0] == "hardware")

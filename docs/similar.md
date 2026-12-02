@@ -4,6 +4,10 @@ Use `forge similar --find "intent"` before writing a helper. This is a local
 source search across C/C++, Python, and JavaScript/TypeScript: BM25 ranks names,
 signatures, nearby comments, and callees. It is not semantic clone detection and
 does not need a compilation database.
+Use repeatable `--exclude` patterns to skip vendored sources before indexing, for
+example `forge similar --find "parse duration" --exclude "vendor/" --exclude "deps/**"`.
+The patterns use `.gitignore` syntax without negation and are evaluated relative
+to the search root. A basename pattern such as `vendor/` matches at any depth.
 
 After making an edit, run `forge similar --changed` to inspect repeated C/C++
 code on working-tree changes, or `forge similar --like path.cpp:10-40` to look

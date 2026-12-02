@@ -460,49 +460,13 @@ std::string formatOptText(const OptReport& report)
 std::expected<std::vector<std::string>, std::string> optCompileArguments(
     const CompileCommand& command, std::string_view objPath, std::string_view yamlPath)
 {
-    std::vector<std::string> result;
-    bool clStyle = isClStyle(command);
-    bool hasOptLevel = false;
-    std::size_t end = command.arguments.size();
-
-    for (std::size_t i = 1; i < end; ++i) {
-        std::string_view original = command.arguments[i];
-        if (original == "--") {
-            end = i;
-            break;
-        }
-        if (original.starts_with('@'))
-            return std::unexpected("response files are not supported; expand them in compile_commands.json");
-        std::string_view arg = original;
-        if (clStyle && arg.starts_with("/clang:"))
-            arg.remove_prefix(7);
-        if (arg == "-o" || arg == "-MF" || arg == "-MT" || arg == "-MQ" || arg == "-MJ" ||
-            arg == "-serialize-diagnostics" || (clStyle && (arg == "/Fo" || arg == "/Fe" || arg == "/Fd" || arg == "/Fa"))) {
-            if (++i == end || command.arguments[i] == "--")
-                return std::unexpected(std::string(arg) + " is missing its value in compile_commands.json");
-            continue;
-        }
-        if (arg == "-c" || arg == "-S" || arg == "-E" || arg == "-fsyntax-only" ||
-            arg == "-M" || arg == "-MM" || arg == "-MD" || arg == "-MMD" || arg == "-MP" || arg == "-MG" ||
-            arg.starts_with("-MF") || arg.starts_with("-MT") || arg.starts_with("-MQ") || arg.starts_with("-MJ") ||
-            arg.starts_with("-save-temps") || arg.starts_with("--save-temps") || arg.starts_with("-ftime-trace") ||
-            arg.starts_with("-fsave-optimization-record") || arg == "-fno-save-optimization-record" ||
-            arg.starts_with("-foptimization-record-") ||
-            (clStyle && (arg == "/c" || arg == "/Zs" || arg == "/E" || arg == "/EP" ||
-                         arg.starts_with("/Fo") || arg.starts_with("/Fe") || arg.starts_with("/Fd") ||
-                         arg.starts_with("/FA") || arg.starts_with("/Fa")))) {
-            continue;
-        }
-        if ((clStyle && (arg == "/O1" || arg == "/O2" || arg == "/Ox" || arg == "/Od")) ||
-            (arg.starts_with("-O") && !arg.starts_with("-ObjC"))) {
-            hasOptLevel = true;
-        }
-        result.emplace_back(original);
-    }
-
-    if (clStyle) {
+    auto stripped = stripCompileOutputArgs(command, true);
+    if (!stripped)
+        return std::unexpected(stripped.error());
+    std::vector<std::string> result = std::move(stripped->arguments);
+    if (stripped->clStyle) {
         result.push_back("/c");
-        if (!hasOptLevel)
+        if (!stripped->hasOptLevel)
             result.push_back("/O2");
         result.push_back("/clang:-gline-tables-only");
         result.push_back("/clang:-fsave-optimization-record=yaml");
@@ -510,7 +474,7 @@ std::expected<std::vector<std::string>, std::string> optCompileArguments(
         result.push_back("/Fo" + std::string(objPath));
     } else {
         result.push_back("-c");
-        if (!hasOptLevel)
+        if (!stripped->hasOptLevel)
             result.push_back("-O2");
         result.push_back("-gline-tables-only");
         result.push_back("-fsave-optimization-record=yaml");
@@ -518,7 +482,8 @@ std::expected<std::vector<std::string>, std::string> optCompileArguments(
         result.push_back("-o");
         result.push_back(std::string(objPath));
     }
-    result.insert(result.end(), command.arguments.begin() + end, command.arguments.end());
+    const auto tailOffset = static_cast<std::ptrdiff_t>(stripped->tailIndex);
+    result.insert(result.end(), command.arguments.begin() + tailOffset, command.arguments.end());
     return result;
 }
 
@@ -564,6 +529,57 @@ std::string firstErrorLine(std::string_view text)
 }
 
 } // namespace
+
+std::expected<StrippedCompileArgs, std::string> stripCompileOutputArgs(const CompileCommand& command,
+                                                                       bool stripOptRemarks)
+{
+    StrippedCompileArgs stripped;
+    stripped.clStyle = isClStyle(command);
+    std::size_t end = command.arguments.size();
+
+    for (std::size_t i = 1; i < end; ++i) {
+        std::string_view original = command.arguments[i];
+        if (original == "--") {
+            end = i;
+            break;
+        }
+        if (original.starts_with('@'))
+            return std::unexpected("response files are not supported; expand them in compile_commands.json");
+        std::string_view arg = original;
+        if (stripped.clStyle && arg.starts_with("/clang:"))
+            arg.remove_prefix(7);
+        const bool takesValue = arg == "-o" || arg == "-MF" || arg == "-MT" || arg == "-MQ" || arg == "-MJ" ||
+                                arg == "-serialize-diagnostics" ||
+                                (stripped.clStyle && (arg == "/Fo" || arg == "/Fe" || arg == "/Fd" || arg == "/Fa" || arg == "/FA"));
+        if (takesValue) {
+            ++i;
+            if (i == end || command.arguments[i] == "--")
+                return std::unexpected(std::string(arg) + " is missing its value in compile_commands.json");
+            continue;
+        }
+        if (arg == "-c" || arg == "-S" || arg == "-E" || arg == "-fsyntax-only" ||
+            arg.starts_with("-o") || arg == "-M" || arg == "-MM" || arg == "-MD" || arg == "-MMD" ||
+            arg == "-MP" || arg == "-MG" || arg.starts_with("-MF") || arg.starts_with("-MT") ||
+            arg.starts_with("-MQ") || arg.starts_with("-MJ") || arg.starts_with("-serialize-diagnostics=") ||
+            arg.starts_with("-save-temps") || arg.starts_with("--save-temps") ||
+            arg.starts_with("-ftime-trace") ||
+            (stripOptRemarks && (arg.starts_with("-fsave-optimization-record") ||
+                                 arg == "-fno-save-optimization-record" ||
+                                 arg.starts_with("-foptimization-record-"))) ||
+            (stripped.clStyle && (arg == "/c" || arg == "/Zs" || arg == "/E" || arg == "/EP" ||
+                                  arg.starts_with("/Fo") || arg.starts_with("/Fe") || arg.starts_with("/Fd") ||
+                                  arg.starts_with("/FA") || arg.starts_with("/Fa")))) {
+            continue;
+        }
+        if ((stripped.clStyle && (arg == "/O1" || arg == "/O2" || arg == "/Ox" || arg == "/Od")) ||
+            (arg.starts_with("-O") && !arg.starts_with("-ObjC"))) {
+            stripped.hasOptLevel = true;
+        }
+        stripped.arguments.emplace_back(original);
+    }
+    stripped.tailIndex = end;
+    return stripped;
+}
 
 int optCommand(std::span<const std::string_view> args, Sink out, Sink err)
 {

@@ -16,7 +16,7 @@ constexpr std::string_view defaultTidyChecks =
 std::string tidyHelp()
 {
     return "usage: forge tidy [--changed | --base <rev> | --all | <path>...]\n"
-           "                  [--checks <list>] [--fix] [--text]\n"
+           "                  [--checks <list>] [--only-targets] [--system-headers] [--fix] [--text]\n"
            "\n"
            "Run clang-tidy " +
            std::string(clangFormatVersion) + " on C/C++ translation units.\n"
@@ -26,8 +26,10 @@ std::string tidyHelp()
                                              "  --all            Select all units in compile_commands.json.\n"
                                              "  <path>...        Select specific source files, relative to the working directory.\n"
                                              "  --checks <list>  Replace the enabled checks with these comma-separated globs.\n"
-                                             "  --fix            Apply available fixes to source files (read-only by default).\n"
-                                             "  --text           Show diagnostics as text instead of JSON.\n"
+                                             "  --only-targets   Limit findings to selected units and Git-changed headers they include.\n"
+                                             "  --system-headers Include system header findings (excluded by default).\n"
+                                             "  --fix            Apply available fixes (read-only by default).\n"
+                                             "  --text           Show diagnostics and per-check counts instead of JSON.\n"
                                              "  -h, --help       Show this help.\n"
                                              "\n"
                                              "Needs compile_commands.json at the repository root (or working directory outside Git).\n"
@@ -40,6 +42,8 @@ struct TidyOptions {
     CompileTargets targets;
     bool help = false;
     std::optional<std::string> checks;
+    bool onlyTargets = false;
+    bool systemHeaders = false;
     bool fix = false;
     bool text = false;
 };
@@ -60,6 +64,10 @@ std::expected<TidyOptions, std::string> parseTidyArgs(std::span<const std::strin
             opts.targets.changed = true;
         } else if (arg == "--all") {
             opts.targets.all = true;
+        } else if (arg == "--only-targets") {
+            opts.onlyTargets = true;
+        } else if (arg == "--system-headers") {
+            opts.systemHeaders = true;
         } else if (arg == "--fix") {
             opts.fix = true;
         } else if (arg == "--text") {
@@ -101,7 +109,7 @@ struct TidyDiagnostic {
     bool operator==(const TidyDiagnostic& other) const = default;
 };
 
-bool parseDiagnosticLine(std::string_view rawLine, std::string_view root, TidyDiagnostic& out)
+bool parseDiagnosticLine(std::string_view rawLine, TidyDiagnostic& out)
 {
     if (!rawLine.empty() && rawLine.back() == '\r')
         rawLine.remove_suffix(1);
@@ -127,8 +135,6 @@ bool parseDiagnosticLine(std::string_view rawLine, std::string_view root, TidyDi
             !parseNumber(loc.substr(col + 1), out.column))
             return false;
         out.file = slashes(std::string(loc.substr(0, row)));
-        if (auto relative = underRoot(out.file, root))
-            out.file = std::move(*relative);
         message = rawLine.substr(at + 2);
     }
 
@@ -150,15 +156,178 @@ bool parseDiagnosticLine(std::string_view rawLine, std::string_view root, TidyDi
     return true;
 }
 
-std::vector<TidyDiagnostic> parseClangTidyDiagnostics(std::string_view output, std::string_view root)
+std::vector<TidyDiagnostic> parseClangTidyDiagnostics(std::string_view output)
 {
     std::vector<TidyDiagnostic> diagnostics;
     for (std::string_view line : splitLines(output)) {
         TidyDiagnostic diag;
-        if (parseDiagnosticLine(line, root, diag))
+        if (parseDiagnosticLine(line, diag))
             diagnostics.push_back(std::move(diag));
     }
     return diagnostics;
+}
+
+bool isTidyHeader(std::string_view path)
+{
+    const std::string ext = lowered(pathToUtf8(pathFromUtf8(path).extension()));
+    return ext == ".h" || ext == ".hh" || ext == ".hpp" || ext == ".hxx" || ext == ".inl" ||
+           ext == ".inc" || ext == ".ipp" || ext == ".tpp" || ext == ".cuh";
+}
+
+std::expected<std::vector<std::string>, std::string> tidyChangedHeaders(const TidyOptions& opts, const std::string& root)
+{
+    if (!opts.targets.paths.empty() || opts.targets.all) {
+        auto git = repositoryPosition();
+        if (!git)
+            return std::vector<std::string>{};
+    }
+
+    auto git = [&](std::vector<std::string> args) -> std::expected<std::string, std::string> {
+        std::vector<std::string> command{ "--no-optional-locks", "--no-replace-objects", "-c", "protocol.allow=never",
+                                          "-c", "core.fsmonitor=false", "-C", root };
+        std::move(args.begin(), args.end(), std::back_inserter(command));
+        auto result = runProcess("git", command, "");
+        if (!result)
+            return std::unexpected(result.error());
+        if (result->exitCode != 0)
+            return std::unexpected(std::string(trim(result->err)));
+        return std::move(result->out);
+    };
+
+    std::vector<std::string> diff{ "diff", "--name-only", "-z", "--no-ext-diff", "--no-renames", "--no-relative",
+                                   "--diff-filter=AMT" };
+    if (opts.targets.base) {
+        auto base = git({ "rev-parse", "--verify", "--end-of-options", *opts.targets.base + "^{commit}" });
+        if (!base)
+            return std::unexpected(base.error());
+        auto mergeBase = git({ "merge-base", std::string(trim(*base)), "HEAD" });
+        if (!mergeBase)
+            return std::unexpected(mergeBase.error());
+        diff.emplace_back(trim(*mergeBase));
+    }
+    diff.emplace_back("HEAD");
+    diff.emplace_back("--");
+    auto changed = git(std::move(diff));
+    if (!changed)
+        return std::unexpected(changed.error());
+
+    std::vector<std::string> headers;
+    auto append = [&](std::string_view paths) {
+        while (!paths.empty()) {
+            const auto end = paths.find('\0');
+            if (end == paths.npos)
+                break;
+            auto path = paths.substr(0, end);
+            if (isTidyHeader(path)) {
+                std::string full = joinPath(root, path);
+                std::error_code ec;
+                if (!std::filesystem::is_symlink(pathFromUtf8(full), ec))
+                    headers.push_back(std::move(full));
+            }
+            paths.remove_prefix(end + 1);
+        }
+    };
+    append(*changed);
+    if (!opts.targets.base) {
+        auto others = git({ "ls-files", "--others", "--exclude-standard", "-z" });
+        if (!others)
+            return std::unexpected(others.error());
+        append(*others);
+    }
+    return headers;
+}
+
+std::string tidyPathKey(std::string_view path, std::string_view directory = {})
+{
+    auto full = pathFromUtf8(path);
+    if (!full.is_absolute() && !directory.empty())
+        full = pathFromUtf8(directory) / full;
+    std::error_code ec;
+    auto canonical = std::filesystem::weakly_canonical(full, ec);
+    auto key = slashes(pathToUtf8(ec ? full.lexically_normal() : canonical));
+#ifdef _WIN32
+    return lowered(key);
+#else
+    return key;
+#endif
+}
+
+std::string tidyHeaderFilter(const std::vector<std::string>& paths, std::string_view directory)
+{
+    if (paths.empty())
+        return "^$";
+    std::string regex = "^(";
+    auto add = [&](std::string_view path) {
+        if (regex.size() > 2)
+            regex += '|';
+        for (char c : path) {
+#ifdef _WIN32
+            if (c == '/') {
+                regex += "[/\\\\]";
+                continue;
+            }
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+                const char lower = c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+                regex += { '[', lower, static_cast<char>(lower - 'a' + 'A'), ']' };
+                continue;
+            }
+#endif
+            if (std::string_view(R"(\.^$|()[]*+?{})").find(c) != std::string_view::npos)
+                regex += '\\';
+            regex += c;
+        }
+    };
+    for (const auto& path : paths) {
+        add(slashes(path));
+        const auto relative = pathFromUtf8(path).lexically_relative(pathFromUtf8(directory));
+        if (!relative.empty()) {
+            auto local = slashes(pathToUtf8(relative));
+            add(local);
+            add("./" + local);
+        }
+    }
+    return regex + ")$";
+}
+
+std::optional<std::string> tidyReplacementPath(std::string_view field)
+{
+    field = trim(field);
+    if (field.empty() || field.starts_with('"') || field.starts_with('|') || field.starts_with('>'))
+        return std::nullopt;
+    if (!field.starts_with('\''))
+        return std::string(field);
+    if (field.size() < 2 || !field.ends_with('\''))
+        return std::nullopt;
+    field.remove_prefix(1);
+    field.remove_suffix(1);
+    std::string path;
+    for (std::size_t i = 0; i < field.size(); ++i) {
+        path += field[i];
+        if (field[i] == '\'' && (++i == field.size() || field[i] != '\''))
+            return std::nullopt;
+    }
+    return path;
+}
+
+// clang-tidy can offer a fix in a different file than the displayed diagnostic. Check its
+// exported replacement destinations before permitting the native --fix pass to write.
+enum class TidyFixScope { noFixes, selected, excluded };
+
+TidyFixScope tidyFixScope(std::string_view output, std::string_view directory,
+                          const std::unordered_set<std::string>& targets)
+{
+    bool found = false;
+    constexpr std::string_view field = "- FilePath:";
+    for (auto line : splitLines(output)) {
+        line = trim(line);
+        if (!line.starts_with(field))
+            continue;
+        auto path = tidyReplacementPath(line.substr(field.size()));
+        if (!path || !targets.contains(tidyPathKey(*path, directory)))
+            return TidyFixScope::excluded;
+        found = true;
+    }
+    return found ? TidyFixScope::selected : TidyFixScope::noFixes;
 }
 
 bool hasClangTidyConfig(std::string_view file)
@@ -180,13 +349,24 @@ void emitTidyReport(const TidyOptions& opts, std::size_t checkedCount,
                     std::size_t errorCount, Sink out, Sink err)
 {
     if (opts.text) {
+        std::map<std::string_view, std::size_t> checkCounts;
         for (const TidyDiagnostic& d : diagnostics) {
             if (!d.file.empty())
                 say(out, d.file + ":" + std::to_string(d.line) + ":" + std::to_string(d.column) + ": ");
             say(out, d.severity + ": " + d.message);
-            if (!d.check.empty())
+            if (!d.check.empty()) {
                 say(out, " [" + d.check + "]");
+                std::string_view check = d.check;
+                if (check.ends_with(",-warnings-as-errors"))
+                    check.remove_suffix(std::string_view(",-warnings-as-errors").size());
+                ++checkCounts[check];
+            }
             say(out, "\n");
+        }
+        if (!checkCounts.empty()) {
+            say(out, "\nChecks:\n");
+            for (const auto& [check, count] : checkCounts)
+                say(out, "  " + std::string(check) + ": " + std::to_string(count) + "\n");
         }
     } else {
         JsonWriter json;
@@ -262,17 +442,33 @@ int tidyCommand(std::span<const std::string_view> args, Sink out, Sink err)
         return 0;
     }
 
+    std::vector<std::string> headers;
+    std::unordered_set<std::string> targetPaths;
+    if (opts.onlyTargets) {
+        auto changed = tidyChangedHeaders(opts, root);
+        const bool gitScope = !opts.targets.all && opts.targets.paths.empty();
+        if (!changed && gitScope)
+            return fail("cannot list changed headers: " + changed.error());
+        if (changed)
+            headers = std::move(*changed);
+        for (const auto& header : headers)
+            targetPaths.insert(tidyPathKey(header));
+        for (const DatabaseUnit* unit : *selected)
+            targetPaths.insert(tidyPathKey(unit->absolute));
+    }
+
     auto clangTidy = selectTool("clang-tidy", findToolCandidates("clang-tidy"));
     if (!clangTidy)
         return fail(clangTidy.error());
 
     const std::size_t total = selected->size();
-    const std::size_t workers = opts.fix ? 1 : std::min<std::size_t>({ std::max(1u, std::thread::hardware_concurrency()), total, 8 });
+    const std::size_t workers = opts.fix ? 1 : std::min<std::size_t>(std::max(1u, std::thread::hardware_concurrency()), total);
     std::atomic<std::size_t> nextIndex{ 0 };
     std::mutex progress;
     struct UnitResult {
         std::vector<TidyDiagnostic> diagnostics;
         std::string failure;
+        bool skippedFixes = false;
     };
     std::vector<UnitResult> results(total);
 
@@ -286,15 +482,21 @@ int tidyCommand(std::span<const std::string_view> args, Sink out, Sink err)
                 std::lock_guard lock(progress);
                 say(err, "forge tidy: [" + std::to_string(idx + 1) + "/" + std::to_string(total) + "] " + unit.file + "\n");
             }
-            std::vector<std::string> argv{ "-p", root, "--quiet", "--use-color=false" };
+            std::vector<std::string> argv{ "-p", root, "--quiet", "--use-color=false",
+                                          opts.systemHeaders ? "--system-headers=true" : "--system-headers=false" };
             if (isClStyle(unit.command))
                 argv.push_back("--extra-arg=-Wno-unused-command-line-argument"); // clang-tidy replaces /c with a syntax-only check.
             if (opts.checks)
                 argv.push_back("--checks=-*," + *opts.checks);
             else if (!hasClangTidyConfig(unit.absolute))
                 argv.push_back("--checks=" + std::string(defaultTidyChecks));
-            if (opts.fix)
+            if (opts.onlyTargets) {
+                argv.push_back("--header-filter=" + (opts.fix ? tidyHeaderFilter(headers, unit.command.directory) : ".*"));
+                if (opts.fix)
+                    argv.emplace_back("--export-fixes=-");
+            } else if (opts.fix) {
                 argv.emplace_back("--fix");
+            }
             argv.push_back(unit.absolute);
 
             UnitResult& report = results[idx];
@@ -303,8 +505,8 @@ int tidyCommand(std::span<const std::string_view> args, Sink out, Sink err)
                 report.failure = result.error();
                 continue;
             }
-            report.diagnostics = parseClangTidyDiagnostics(result->out, root);
-            auto errDiags = parseClangTidyDiagnostics(result->err, root);
+            report.diagnostics = parseClangTidyDiagnostics(result->out);
+            auto errDiags = parseClangTidyDiagnostics(result->err);
             std::move(errDiags.begin(), errDiags.end(), std::back_inserter(report.diagnostics));
             bool promoted = false;
             bool compileError = false;
@@ -321,6 +523,27 @@ int tidyCommand(std::span<const std::string_view> args, Sink out, Sink err)
                 report.failure = "clang-tidy failed (exit " + std::to_string(result->exitCode) + ")";
                 if (!detail.empty())
                     report.failure += ": " + std::string(detail.substr(0, detail.find_first_of("\r\n")));
+            } else if (opts.fix && opts.onlyTargets && !report.diagnostics.empty()) {
+                const auto fixScope = tidyFixScope(result->out, unit.command.directory, targetPaths);
+                if (fixScope == TidyFixScope::excluded) {
+                    report.skippedFixes = true;
+                } else if (fixScope == TidyFixScope::selected) {
+                    argv[argv.size() - 2] = "--fix";
+                    auto fixed = runProcess(*clangTidy, argv, "", root);
+                    if (!fixed || (fixed->exitCode != 0 && !(fixed->exitCode == 1 && promoted)))
+                        report.failure = fixed ? "clang-tidy --fix failed (exit " + std::to_string(fixed->exitCode) + ")"
+                                               : fixed.error();
+                }
+            }
+            if (opts.onlyTargets) {
+                std::erase_if(report.diagnostics, [&](const TidyDiagnostic& d) {
+                    return !d.file.empty() && (d.severity != "error" || d.check.ends_with(",-warnings-as-errors")) &&
+                           !targetPaths.contains(tidyPathKey(d.file, unit.command.directory));
+                });
+            }
+            for (auto& d : report.diagnostics) {
+                if (auto relative = underRoot(d.file, root))
+                    d.file = std::move(*relative);
             }
         }
     };
@@ -341,6 +564,8 @@ int tidyCommand(std::span<const std::string_view> args, Sink out, Sink err)
             say(err, "forge tidy: " + (*selected)[i]->file + ": " + report.failure + "\n");
             incomplete = true;
         }
+        if (report.skippedFixes)
+            say(err, "forge tidy: " + (*selected)[i]->file + ": skipped fixes with out-of-scope replacements\n");
         std::move(report.diagnostics.begin(), report.diagnostics.end(), std::back_inserter(allDiagnostics));
     }
 
@@ -387,17 +612,17 @@ void testParseClangTidyDiagnostics()
         "C:\\repo\\toolkit\\foo.cpp:15:10: note: expanded from macro 'X'\n"
         "toolkit/bar.cpp:3:1: warning: unused variable 'v'\n"
         "error: unknown argument: '-bad-option' [clang-diagnostic-error]\n";
-    auto diags = parseClangTidyDiagnostics(sample, "C:/repo");
+    auto diags = parseClangTidyDiagnostics(sample);
     CHECK(diags.size() == 4);
     if (diags.size() == 4) {
-        CHECK(diags[0].file == "toolkit/foo.cpp");
+        CHECK(diags[0].file == "C:/repo/toolkit/foo.cpp");
         CHECK(diags[0].line == 12);
         CHECK(diags[0].column == 5);
         CHECK(diags[0].severity == "warning");
         CHECK(diags[0].check == "modernize-use-nullptr");
         CHECK(diags[0].message == "use nullptr");
 
-        CHECK(diags[1].file == "toolkit/foo.cpp");
+        CHECK(diags[1].file == "C:/repo/toolkit/foo.cpp");
         CHECK(diags[1].line == 15);
         CHECK(diags[1].column == 10);
         CHECK(diags[1].severity == "error");
@@ -429,7 +654,8 @@ void testParseTidyOptions()
         }
     }
     {
-        std::vector<std::string_view> args{ "--base", "main", "--checks", "bugprone-*", "--fix", "--text" };
+        std::vector<std::string_view> args{ "--base", "main", "--checks", "bugprone-*", "--fix", "--text",
+                                             "--only-targets", "--system-headers" };
         auto opts = parseTidyArgs(args);
         CHECK(opts.has_value());
         if (opts) {
@@ -437,6 +663,7 @@ void testParseTidyOptions()
             CHECK(opts->checks == "bugprone-*");
             CHECK(opts->fix == true);
             CHECK(opts->text == true);
+            CHECK(opts->onlyTargets && opts->systemHeaders);
             CHECK(!opts->targets.changed);
         }
     }
@@ -462,6 +689,20 @@ void testParseTidyOptions()
     CHECK(!parseTidyArgs(std::array<std::string_view, 2>{ "--checks", "--text" }));
 }
 
+void testTidyReplacementScope()
+{
+    const std::string directory = pathToUtf8(std::filesystem::current_path());
+    std::unordered_set<std::string> paths{ tidyPathKey("that's selected.cpp", directory) };
+    constexpr std::string_view selected =
+        "      Replacements:\n"
+        "        - FilePath:        'that''s selected.cpp'\n"
+        "          Offset:          0\n";
+    CHECK(tidyFixScope(selected, directory, paths) == TidyFixScope::selected);
+    CHECK(tidyFixScope(std::string(selected) + "        - FilePath: ../untouched.h\n", directory, paths) ==
+          TidyFixScope::excluded);
+    CHECK(tidyFixScope("        - FilePath: \"nonliteral\\tfile.h\"\n", directory, paths) == TidyFixScope::excluded);
+}
+
 #undef CHECK
 
 } // namespace
@@ -471,6 +712,7 @@ int runTidyTests()
     tidyTestFailures = 0;
     testParseClangTidyDiagnostics();
     testParseTidyOptions();
+    testTidyReplacementScope();
     return tidyTestFailures;
 }
 #endif

@@ -76,10 +76,12 @@ def terminalOutput(forge, args, environment):
 @pytest.mark.parametrize(
     "args",
     [["help"], ["seek", "--help"], ["retro", "--help"], ["locks", "--help"], ["eval", "--help"],
-     ["shrink", "--help"], ["shake", "--help"], ["memory", "--help"]]
+     ["shrink", "--help"], ["shake", "--help"], ["layout", "--help"], ["bloat", "--help"],
+     ["buildtime", "--help"], ["odr", "--help"], ["memory", "--help"]]
     if os.name == "nt"
     else [["help"], ["seek", "--help"], ["retro", "--help"], ["locks", "--help"], ["eval", "--help"],
-          ["shrink", "--help"], ["shake", "--help"]],
+          ["shrink", "--help"], ["shake", "--help"], ["layout", "--help"], ["bloat", "--help"],
+          ["buildtime", "--help"], ["odr", "--help"]],
 )
 def test_native_help_colors_only_terminal_handles_and_honors_opt_out(forge, args):
     environment = {**os.environ, "TERM": "xterm-256color"}
@@ -207,7 +209,8 @@ def test_sanitized_build_leaves_normal_outputs_alone(versionBuild):
     assert result.returncode == 77, result.stdout + result.stderr
     assert "-fsanitize=address,undefined" in result.stdout.splitlines()
     assert "-fno-sanitize-recover=all" in result.stdout.splitlines()
-    assert "build/san/forge" in result.stdout.splitlines()
+    assert any(arg.startswith("build/san/obj/") and arg.endswith(".obj")
+               for arg in result.stdout.splitlines())
     assert "-dirty" in header.read_text()
     assert release_header.read_bytes() == release_version
     assert database.read_bytes() == compile_commands

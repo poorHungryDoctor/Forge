@@ -65,8 +65,8 @@ enum HardwareSection : std::uint32_t {
 };
 
 struct HardwareOptions {
-    bool help = false;
     std::uint32_t sections = HARDWARE_SECTION_FAST_DEFAULT;
+    bool help = false;
     bool explicitSections = false;
 };
 
@@ -309,9 +309,6 @@ std::vector<SeekName> applySeekChanges(char drive, std::span<const SeekName> nam
 std::expected<std::vector<std::string>, std::string> searchSeekIndex(std::string_view bytes, std::string_view query,
                                                                      std::size_t limit, unsigned workers,
                                                                      std::string_view overlay = {});
-#if defined(FORGE_TESTS) && defined(_WIN32)
-int seekNativeTests(Sink err);
-#endif
 
 // Sink-based memory help and syntax validation; valid runtime modes return a named error directing
 // callers to the native CLI entry, whose streaming JSON and fixture protocol use OS handles.
@@ -589,10 +586,10 @@ struct JsonDiffEntry {
 };
 
 struct JsonDiffResult {
-    bool equal = true;
-    std::size_t totalChanges = 0;
-    bool truncated = false;
     std::vector<JsonDiffEntry> changes;
+    std::size_t totalChanges = 0;
+    bool equal = true;
+    bool truncated = false;
 };
 
 // Structural semantic diff between a and b, ignoring formatting and object key order. Duplicate
@@ -781,13 +778,13 @@ std::size_t grepFindLiteral(std::string_view haystack, std::string_view needle, 
 // What to collect from one buffer.
 struct GrepSearchOptions
 {
-    bool invert = false;                // select the lines that do not match
     std::size_t before = 0;             // context lines before each stored selected line
     std::size_t after = 0;              // context lines after each stored selected line
     std::size_t maxStored = SIZE_MAX;   // store at most this many selected lines (all are still counted)
+    std::size_t maxSelected = SIZE_MAX; // stop after this many selected lines (total is then capped at it)
+    bool invert = false;                // select the lines that do not match
     bool collect = true;                // false: count only
     bool needColumn = false;            // fill GrepLine::column
-    std::size_t maxSelected = SIZE_MAX; // stop after this many selected lines (total is then capped at it)
 };
 
 // One stored line. ordinal: index among the stored selected lines of the selected line this line is
@@ -864,12 +861,20 @@ int runImpactWithIo(std::span<const std::string_view> args, Sink out, Sink err, 
 // Implements `forge impact`. args: arguments after "impact".
 int impactCommand(std::span<const std::string_view> args, Sink out, Sink err);
 
-// --- forge tidy & forge opt: clang-tidy checks and LLVM optimization remarks ---
+// --- forge tidy, forge opt, forge layout, forge bloat, forge buildtime, & forge odr ---
 
 int tidyCommand(std::span<const std::string_view> args, Sink out, Sink err);
 int optCommand(std::span<const std::string_view> args, Sink out, Sink err);
+int layoutCommand(std::span<const std::string_view> args, Sink out, Sink err);
+int bloatCommand(std::span<const std::string_view> args, Sink out, Sink err);
+int buildtimeCommand(std::span<const std::string_view> args, Sink out, Sink err);
+int odrCommand(std::span<const std::string_view> args, Sink out, Sink err);
 int runTidyTests();
 int runOptTests();
+int runLayoutTests();
+int runBloatTests();
+int runBuildtimeTests();
+int runOdrTests();
 
 // Writes one compact JSON document as it is called ({"a":1,"b":[2]}: no spaces, no newlines).
 // Every method throws std::logic_error naming the misuse: a value in an object without a key, a key
@@ -1175,15 +1180,16 @@ std::expected<std::vector<FormatTarget>, std::string> listTrackedFiles(std::stri
 // base that does not decode is a named error saying it is the HEAD version), formatText, encode,
 // and write only if the bytes changed (design "Per file", "Changed-lines mode"). clangFormat: path
 // of the pinned clang-format. target: the file and its HEAD version.
-// Returns whether the file changed, or a named error; on error the file is left untouched.
-std::expected<bool, std::string> formatFile(std::string_view clangFormat, const FormatTarget& target);
+// Returns whether the file changed (or would change in check mode), or a named error.
+std::expected<bool, std::string> formatFile(std::string_view clangFormat, const FormatTarget& target, bool check = false);
 
 // Formats every target in targets with formatFile, on workers threads, and writes the results in
 // the order of targets: each changed file's path on out, one per line; each error on err as
 // "forge format: <error>"; then "forge format: <C> changed, <U> unchanged, <E> errors" on err.
 // clangFormat: path of the pinned clang-format. targets: the files. workers: how many are
-// formatted at once, at least 1. Returns 0 if every file formatted, 1 if any failed.
-int formatFiles(std::string_view clangFormat, std::span<const FormatTarget> targets, int workers, Sink out, Sink err);
+// formatted at once, at least 1. Returns 1 on error or if check mode finds a change, 0 otherwise.
+int formatFiles(std::string_view clangFormat, std::span<const FormatTarget> targets, int workers, Sink out, Sink err,
+                bool check = false);
 
 // The files that differ from HEAD (staged or unstaged), plus every untracked C/C++ file, each with
 // the HEAD version to diff against (design "Changed-lines mode", "Files and HEAD versions"): a
@@ -1936,6 +1942,46 @@ struct KeyVerdict {
 // Checks key against set (keys design, "The contract", "Key paths").
 KeyVerdict checkKey(const KeySet& set, std::string_view key);
 
+// Output/dependency/mode flags stripped from a compile_commands.json entry for recompilation by
+// forge opt and forge buildtime. tailIndex is the index in command.arguments where "--" starts.
+struct StrippedCompileArgs {
+    std::vector<std::string> arguments;
+    std::size_t tailIndex = 0;
+    bool clStyle = false;
+    bool hasOptLevel = false;
+};
+
+std::expected<StrippedCompileArgs, std::string> stripCompileOutputArgs(const CompileCommand& command,
+                                                                       bool stripOptRemarks = false);
+
+// Dynamically loaded libclang module shared by keys, layout, and odr.
+struct LibClangSymbolSlot {
+    const char* name;
+    void** target;
+};
+
+struct LibClangModule;
+struct LibClangModuleDeleter {
+    void operator()(LibClangModule* module) const;
+};
+using LibClangModuleHandle = std::unique_ptr<LibClangModule, LibClangModuleDeleter>;
+
+// Opens libclang at path, computes resourceDirectory, checks clang_getClangVersion against version,
+// and resolves every function in slots.
+std::expected<LibClangModuleHandle, std::string> openLibClangModule(std::string_view path,
+                                                                    std::string_view version,
+                                                                    std::span<const LibClangSymbolSlot> slots);
+
+// Returns the lib/clang/<major> resource directory derived for an opened LibClangModule.
+std::string_view libClangResourceDirectory(const LibClangModule& module);
+
+// Parses source with libclang using index (CXIndex) and arguments, returning any error/fatal
+// diagnostics formatted as "<file>:<line>:<col>: [fatal ]error: <msg>". Caller disposes *tuOut.
+std::expected<void, std::string> parseLibClangTu(const LibClangModule& module, void* index,
+                                                 std::string_view source,
+                                                 std::span<const std::string> arguments,
+                                                 void*& tuOut);
+
 // libclang, loaded at run time so that forge itself does not link it (keys design, "Decisions").
 struct LibClang;
 struct LibClangDeleter {
@@ -2069,21 +2115,23 @@ struct PsPort {
 // One process in a `forge ps` snapshot. Handle-only fields are std::nullopt when accessDenied is
 // true, --fast is set, or (for cwd) --cwd is not requested or the target is WOW64.
 struct PsProcess {
-    std::uint32_t pid = 0;
-    std::uint32_t ppid = 0;
+    std::optional<std::string> priorityClass;
+    std::optional<std::string> exe;
+    std::optional<std::string> commandLine;
+    std::optional<std::string> cwd;
+    std::optional<std::string> user;
+    std::optional<std::string> integrity;
     std::string name;
     std::string state = "running"; // "running" or "suspended"
-    bool accessDenied = false;
+    std::vector<PsPort> ports;
+    std::vector<std::uint32_t> children;
+    std::optional<double> cpuPercent;
+    std::optional<double> ioReadBytesPerSec;
+    std::optional<double> ioWriteBytesPerSec;
     std::uint64_t createTime = 0; // Windows FILETIME 100-ns ticks since 1601-01-01
     std::int64_t startUnixMs = 0;
-    std::uint32_t sessionId = 0;
-    std::int32_t basePriority = 0;
-    std::optional<std::string> priorityClass;
-    std::uint32_t threads = 0;
-    std::uint32_t handles = 0;
     std::uint64_t cpuKernelNs = 0;
     std::uint64_t cpuUserNs = 0;
-    std::optional<double> cpuPercent;
     std::uint64_t cycleTime = 0;
     std::uint64_t workingSetBytes = 0;
     std::uint64_t privateWorkingSetBytes = 0;
@@ -2094,18 +2142,16 @@ struct PsProcess {
     std::uint64_t ioWriteOps = 0;
     std::uint64_t ioReadBytes = 0;
     std::uint64_t ioWriteBytes = 0;
-    std::optional<double> ioReadBytesPerSec;
-    std::optional<double> ioWriteBytesPerSec;
-    std::optional<std::string> exe;
-    std::optional<std::string> commandLine;
-    std::optional<std::string> cwd;
-    std::optional<std::string> user;
-    std::optional<bool> elevated;
-    std::optional<std::string> integrity;
-    std::vector<PsPort> ports;
+    std::uint32_t pid = 0;
+    std::uint32_t ppid = 0;
+    std::uint32_t sessionId = 0;
+    std::int32_t basePriority = 0;
+    std::uint32_t threads = 0;
+    std::uint32_t handles = 0;
     std::uint32_t establishedTcpCount = 0;
     std::uint32_t treeDepth = 0;
-    std::vector<std::uint32_t> children;
+    std::optional<bool> elevated;
+    bool accessDenied = false;
 };
 
 // One system-wide process snapshot.
@@ -2179,18 +2225,18 @@ void applyPsDelta(PsSnapshot& after, const PsSnapshot& before, std::uint64_t ela
 // Pure interactive state for `forge ps top`, exposed so tests can drive key actions directly.
 struct PsTopState {
     std::string sortField = "cpu";
-    bool ascending = false;
-    bool treeMode = false;
     std::string filter;
-    bool filterEditing = false;
-    std::optional<std::uint16_t> portFilter;
-    std::uint64_t intervalMs = 1000;
-    bool paused = false;
-    bool showDetail = false;
-    std::uint32_t selectedPid = 0;
-    std::size_t scrollOffset = 0;
     std::string promptMode; // "", "kill", "suspend", "priority"
     std::string statusMessage;
+    std::uint64_t intervalMs = 1000;
+    std::size_t scrollOffset = 0;
+    std::uint32_t selectedPid = 0;
+    std::optional<std::uint16_t> portFilter;
+    bool ascending = false;
+    bool treeMode = false;
+    bool filterEditing = false;
+    bool paused = false;
+    bool showDetail = false;
 };
 
 // Renders one `forge ps top` frame for `snapshot` and `state` into a width x height viewport.
@@ -2239,8 +2285,4 @@ int runEvalWithIo(std::span<const std::string_view> args, Sink out, Sink err, co
 int evalCommand(std::span<const std::string_view> args, Sink out, Sink err);
 int shrinkCommand(std::span<const std::string_view> args, Sink out, Sink err);
 int shakeCommand(std::span<const std::string_view> args, Sink out, Sink err);
-
-#if defined(FORGE_TESTS) && defined(_WIN32)
-int psNativeTests(Sink err);
-#endif
 

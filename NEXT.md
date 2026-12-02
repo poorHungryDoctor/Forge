@@ -163,7 +163,7 @@ dependencies, deterministic, auditable end-to-end, and fast on Windows and Linux
   remote; `forge serve` requires running a listener process and opening a port (or
   bootstrapping once over WinRM).
 
-### 16. `forge layout` — Profile-Guided Function Ordering & Alignment
+### 16. `forge order` — Profile-Guided Function Ordering & Alignment
 
 - **Mechanism:** Reads a `forge cpu` (or Linux `perf`) call-stack sample profile plus
   binary symbol map (`forge inspect`), runs Call-Chain Clustering (C³ / HFSort) in
@@ -254,4 +254,245 @@ dependencies, deterministic, auditable end-to-end, and fast on Windows and Linux
   during otherwise unused time without turning it into a permanently busy server.
 - **Tradeoff:** Does not promise deadlines. Checkpointing requires cooperation from
   the job, and idle or power signals vary by platform.
+
+### 23. `toolkit/build.sh` — Parallel Compilation & Shared Object Cache
+
+**Implemented:** [Toolkit build](toolkit/README.md#build).
+
+- **Mechanism:** Compile translation units in parallel across CPU cores, share
+  object files that do not reference `FORGE_TESTS` between `forge` and `tests`
+  (recompiling only the handful of `FORGE_TESTS`-gated units twice), and key
+  incremental rebuilds on compiler flags plus header dependencies rather than
+  wiping every `.obj` on each run.
+- **Why Forge:** Full sequential rebuilds of 37 translation units twice took ~14 min
+  on Windows (`clang-cl`, up from ~300 s at 32 units); cutting incremental test loops to
+  seconds speeds up every toolkit change without adding an external `ninja` or `cmake`
+  dependency.
+- **Tradeoff:** Dependency tracking in shell must never serve a stale `.obj` when a
+  header or flag changes; any ambiguity must fall back to a clean compile.
+
+### 24. `forge format --changed <path>...` — Diff-Scoped Formatting on Named Files
+
+- **Mechanism:** Allow `--changed` alongside explicit `<path>...` arguments in
+  `forge format` and `forge spell` so `changedLines` against `HEAD` restricts
+  formatting and spelling checks to modified hunks within only the named files,
+  instead of formatting named files whole.
+- **Why Forge:** In dirty worktrees with unrelated modified or untracked files,
+  bare `forge format` touches every changed/untracked file while `forge format
+  <path>` reformats the entire file (503 unintended hunks in a 6-file edit).
+- **Tradeoff:** Adds one flag to `format` and `spell`, and still formats untracked
+  named files whole since they have no `HEAD` base.
+
+### 25. `forge cpu --sample-child` — Unelevated User-Mode Child Stack Sampler
+
+- **Mechanism:** Launch an owned child process and periodically sample its threads
+  from user mode (`SuspendThread` + `GetThreadContext` + `RtlVirtualUnwind` /
+  `dbghelp` on Windows; `perf_event_open` or `/proc/<pid>/syscall` + unwind on
+  Linux) without requiring Administrator ETW/WPR privileges.
+- **Why Forge:** `forge cpu` currently requires an elevated terminal for WPR/xperf;
+  an unelevated sampler pinpoints multi-second Win32/syscall or loop bottlenecks
+  (such as repeated kernel handle-table scans) immediately in normal dev shells and
+  AI agent sessions.
+- **Tradeoff:** Cannot see kernel stacks, other processes, or hardware PMU counters,
+  and `SuspendThread` sampling perturbs tight multi-threaded timing more than ETW
+  while requiring local PDB/DWARF symbols for function names.
+
+### 26. `forge traits` — Rule-of-0/5, Triviality, Silent Move-to-Copy & Container Init Audit
+
+- **Mechanism:** Parse `compile_commands.json` with pinned `libclang` to compute each
+  class's effective special-member table (Rule of 0/3/5: default/copy/move/`noexcept`
+  move/dtor, `is_trivial`, `is_trivially_copyable`), pinpoint the exact member or
+  user-declared special function (e.g., `~Foo() = default;` suppressing implicit move,
+  `const` member killing move assignment, or missing `noexcept` making `std::vector`
+  copy on reallocation), and flag `std::move(...)` calls resolving to copy constructors
+  plus `std::vector(n)` / `resize(n)` / `new T[n]` allocations that default-initialize
+  large or non-trivial element buffers before overwrite.
+- **Why Forge:** Compilers emit zero warnings when a refactor silently drops triviality
+  or `noexcept` moves, and C++'s Rule-of-5 suppression rules are notoriously easy to
+  misread without printing the compiler's actual generated matrix.
+- **Tradeoff:** Static analysis shows type properties and call sites, not runtime
+  allocation frequency; hot-path impact still needs profiling (`forge cpu` / `forge bench`).
+
+### 27. `forge init` — Default-Initialization Impact & Differential Poison Testing
+
+- **Mechanism:** Two-part Windows + Linux answer to missing MemorySanitizer on Windows:
+  1. **Static trivialization audit (`libclang`):** Given a target class or git diff, list
+     every default-initialized site (`T x;`, `new T`, uninitialized member in another
+     struct) whose semantics silently change from initialized to indeterminate when
+     removing a constructor or member initializer, distinguishing safe value-init (`T x{};`).
+  2. **Differential poison runs:** Pair with `forge shake` to compile/run tests under
+     opposite uninitialized-memory fill patterns (`-ftrivial-auto-var-init=zero` vs
+     `=pattern` plus `0x00` vs `0xAA` heap fill) and flag any output or behavior drift.
+- **Why Forge:** Valgrind and Clang MSan are Linux-only (and MSan requires an instrumented
+  stdlib); this catches hidden zero-init assumptions deterministically on Windows too.
+- **Tradeoff:** Differential fills catch values that affect observable behavior under the
+  tested workload, not a full bit-exact shadow-memory proof like MSan.
+
+### 28. `forge odr` — Cross-TU ODR & ABI Drift Detector
+
+**Implemented:** [`forge odr`](toolkit/README.md#forge-odr).
+
+- **Mechanism:** Reuse `forge layout`'s `libclang` record walker across all units in
+  `compile_commands.json` and compare every shared `USR`'s `sizeof`, `alignof`, field
+  count, and field bit-offsets across translation units, flagging any struct or class
+  whose ABI layout differs due to mismatched `#define`, `#pragma pack`, or build flags.
+- **Why Forge:** Compilers and `clang-tidy` inspect one TU at a time and linkers do not
+  verify struct layouts, so ODR layout drift becomes silent heap corruption at runtime.
+- **Tradeoff:** Only compares TUs present in `compile_commands.json`; ABI mismatches
+  against prebuilt third-party binaries still require header/symbol discipline.
+
+### 29. `forge cookies` — Stack Security-Cookie (`/GS` / `-fstack-protector`) Hotspot Audit
+
+- **Mechanism:** Compile selected units to LLVM IR / assembly with pinned Clang using the
+  project's real flags, identify functions emitting stack-protector cookies
+  (`__security_check_cookie` / `__stack_chk_fail` or `ssp`/`sspstrong` attributes), and
+  trace back to the exact local array or address-taken `alloca` that triggered the cookie
+  so hot leaf functions can replace small local arrays with explicit scalars where safe.
+- **Why Forge:** Windows `/GS` and Linux `-fstack-protector-strong` silently add prologue,
+  epilogue, and spill overhead in tight functions, and neither `clang` nor `forge opt`
+  explains which local variable triggered the protector.
+- **Tradeoff:** Never disables security protections globally; it is strictly diagnostic,
+  and removing a stack buffer is only worthwhile in measured hot functions.
+
+### 30. `forge parallel` — Loop Dependence & Parallelization Advisor
+
+- **Mechanism:** Combine pinned Clang's LLVM loop dependence/vectorization analysis
+  (`-Rpass-analysis=loop-vectorize` / LLVM IR `LoopAccessInfo`) with `libclang` loop
+  structure to classify loops into: dependence-free candidates for multi-threading or
+  SIMD, and loops blocked by a single concrete obstacle (pointer aliasing needing
+  `__restrict`, loop-carried reduction, non-const callee, or unknown trip count) with
+  plain-English C++ guidance.
+- **Why Forge:** `forge opt` surfaces raw compiler remarks, but translating them into
+  loop-level parallelizability and actionable fixes bridges the gap between compiler
+  internals and everyday C++ optimization.
+- **Tradeoff:** Static dependence analysis cannot estimate runtime trip counts or thread
+  synchronization overhead; parallelizing tiny loops can regress latency without `forge bench`.
+
+### 31. `forge traps` — `noexcept`→`terminate`, Object Slicing, Dangling Views & Boundary Narrowing
+
+- **Mechanism:** Focused `libclang` audit for high-bug-rate C++ footguns that compilers
+  either ignore or warn on too noisily: `noexcept` functions calling potentially-throwing
+  callees (silent `std::terminate`), pass/assign-by-value object slicing of polymorphic
+  types, `std::string_view`/`std::span` bound to temporaries across returns or struct
+  members, and lossy implicit narrowing (`size_t`→`int`, `double`→`float`, pointer→`bool`)
+  scoped strictly to function/struct API boundaries while ignoring safe constants.
+- **Why Forge:** `-Wconversion` is too noisy for most codebases and compilers do not warn
+  when `noexcept` calls throwing code; a boundary-scoped checker catches real bugs cleanly.
+- **Tradeoff:** Cross-TU exception/lifetime flow is best-effort without whole-program
+  summaries, so external library functions without `noexcept`/lifetime annotations may be
+  reported conservatively.
+
+### 32. `forge bloat` — PE+PDB / ELF Binary Size, Template Bloat & Duplicate-Static Diff
+
+**Implemented:** [`forge bloat`](toolkit/README.md#forge-bloat).
+
+- **Mechanism:** Extend `forge inspect`'s PE/ELF parser with PDB (`dbghelp`) and DWARF/ELF
+  symbol-table reading to attribute executable and library bytes by section, compile unit,
+  symbol, and demangled template family, diff two builds (`before` vs `after`), and
+  specifically flag duplicated internal-linkage globals (`static` or namespace-scope `const`
+  objects in headers) and their per-TU dynamic startup initializers / `atexit` destructors
+  (where C++17 `inline constexpr` / `std::string_view` eliminates N-way duplication).
+- **Why Forge:** `google/bloaty` has weak/awkward Windows PE+PDB ergonomics and doesn't
+  directly call out header `static` duplication or startup-initializer bloat; Forge
+  already ships PE/ELF parsing and `dbghelp` integration.
+- **Tradeoff:** Full per-TU and template attribution needs debug symbols (PDB on Windows,
+  unstripped/split DWARF on Linux); stripped release binaries can only be broken down by
+  section and exported symbols.
+
+### 33. `forge buildtime` — `-ftime-trace` Compile-Time & Template Cost Profiler
+
+**Implemented:** [`forge buildtime`](toolkit/README.md#forge-buildtime).
+
+- **Mechanism:** Compile selected `compile_commands.json` units with pinned Clang's
+  `-ftime-trace`, aggregate the Chrome-trace JSON across all TUs, and rank the most
+  expensive headers (self + transitive parse cost), template instantiations, and
+  backend-optimization functions — with an A/B diff mode against a saved baseline.
+- **Why Forge:** Brings `ClangBuildAnalyzer`-style build profiling into the same
+  zero-setup Windows/Linux CLI as `forge opt` and `forge layout`, using the already-pinned
+  Clang 23.1.1 toolchain.
+- **Tradeoff:** Requires a clean recompilation pass of the selected units into a temp
+  directory (like `forge opt`), so full-repo runs take roughly one compile time.
+
+### 34. `forge headers` — Header Weight & Unused-`#include` Auditor
+
+- **Mechanism:** Pair `forge deps`'s include graph with pinned `libclang` AST references
+  (and optional `-ftime-trace` header parse times) to flag directly included headers whose
+  declarations are never referenced in a TU, plus "blast-radius" heavy headers (e.g.,
+  `<regex>`, `<iostream>`, `<windows.h>`) pulled into widely included project headers.
+- **Why Forge:** `include-what-you-use` is notoriously painful to version-match with Clang
+  and noisy on MSVC STL headers; focusing on clearly unused direct includes and heavy
+  transitive fan-out gives most of the compile-time payoff with far fewer false positives.
+- **Tradeoff:** Macros, ADL, template specializations, and transitive platform headers
+  can make unused-include removal subtle, so findings stay read-only/advisory rather than
+  blindly deleting `#include` lines.
+
+### 35. `forge similar` — `--top`, `--min-bits`, `--cross-file`, and `--text` Triage Output
+
+**Implemented:** [`forge similar`](toolkit/README.md#forge-similar).
+
+- **Mechanism:** Add bounded triage flags (`--top <N>`, `--min-bits <N>`, `--cross-file`
+  to exclude same-file repeats, and `--text` dense summary output) to `forge similar` so
+  large `--changed` or `--all` runs can be read directly without post-processing multi-MB
+  JSON.
+- **Why Forge:** Dogfooding `forge similar --changed` across 4 new files emitted 58–64 MB
+  of JSON (68,000+ groups) and required an ad-hoc script just to surface the top 10
+  cross-file clones.
+- **Tradeoff:** Filtered output hides lower-ranked matches unless total/truncated counts
+  are reported alongside the top rows (following `forge grep` / `forge sort` conventions).
+
+### 36. `forge tidy` — Target-Scoped Diagnostics & Header Noise Filtering
+
+**Implemented:** [`forge tidy`](toolkit/README.md#forge-tidy).
+
+- **Mechanism:** Add `--only-targets` (or default filtering to selected source files /
+  explicit header filter) plus a per-check summary count in `forge tidy --text`, and
+  exclude system/STL headers (e.g., MSVC `xfilesystem_abi.h`) unless explicitly requested.
+- **Why Forge:** Dogfooding `forge tidy` on 4 new `.cpp` files emitted 29 warnings from
+  shared `forge.h` and 3 from MSVC STL headers against only 8 findings in the target
+  files, obscuring actionable regressions in changed code.
+- **Tradeoff:** Filtering header diagnostics can hide real warnings introduced in a
+  modified header unless modified headers in the git diff are still included.
+
+### 37. `forge layout` — Partial-Coverage Header Hazard Warnings
+
+**Implemented:** [`forge layout`](toolkit/README.md#forge-layout).
+
+- **Mechanism:** When `forge layout` runs on a subset of `compile_commands.json`
+  (`--changed`, `--base`, or named paths) rather than `--all`, flag header-defined structs
+  whose hazard scan covered only part of the database (e.g., `"hazardCoverage": "partial"`
+  and a short `--text` note).
+- **Why Forge:** Dogfooding `forge layout --changed` recommended reordering `GrammarParse`
+  in `forge.h` without seeing its positional aggregate initializer in untouched
+  `claims.cpp:524`; surfacing partial hazard coverage prevents silent breaks on shared
+  headers.
+- **Tradeoff:** Checking all TUs that include a header costs extra parses, so labeling
+  coverage honestly is cheaper and safer than silently assuming completeness.
+
+### 38. `forge buildtime` — Windows MSVC Symbol Demangling & Bounded `--text` Columns
+
+**Implemented:** [`forge buildtime`](toolkit/README.md#forge-buildtime).
+
+- **Mechanism:** Demangle MSVC `?`-prefixed names in `Functions` and `Passes` on Windows
+  via `UnDecorateSymbolName` (already linked through `dbghelp.lib`), and truncate or wrap
+  overlong STL template names and system header paths cleanly in `--text` tables.
+- **Why Forge:** Clang `-ftime-trace` emits raw MSVC mangled names on Windows, making
+  `Functions` and `Passes` hard to scan compared to `Headers` and `Templates`.
+- **Tradeoff:** Demangled names can be long and ambiguous across overloads if parameters
+  are stripped, so JSON should keep the raw name or include both raw and demangled forms.
+
+### 39. `forge bloat` — Windows PDB File-Static Duplication Detection
+
+**Implemented:** [`forge bloat`](toolkit/README.md#forge-bloat).
+
+- **Mechanism:** Extend `forge bloat`'s Windows PDB duplicate-static detector beyond
+  `SYMFLAG_LOCAL` (which `dbghelp` sets for function-local variables rather than
+  file-scope `static` globals) by grouping `SymTagData` symbols in `.rdata`/`.data`/`.bss`
+  that share identical undecorated names across distinct RVAs / compile units (or querying
+  `TI_GET_DATAKIND` for `DataIsFileStatic`).
+- **Why Forge:** Dogfooding `forge bloat` on `forge.exe` + `forge.pdb` accurately broke
+  down sections, units, templates, and startup initializers, but reported 0 duplicate
+  statics on PE where ELF `STB_LOCAL` catches them cleanly.
+- **Tradeoff:** PDB `SymEnumSymbolsW` does not always expose compile-unit file paths for
+  data symbols without extra DIA/type queries, so RVA/name grouping must avoid false
+  positives on unrelated function-local statics with common names.
 

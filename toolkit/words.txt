@@ -1,8 +1,6 @@
 # forge's own words for `forge spell`, added to SCOWL's list in english.txt: one per line, any case.
 # The English rules inflect a word here (-s, -ed, -ing, -er, -est, -ly) unless english.txt already
 # lists it; english.txt's words keep exactly the forms it lists, so add any form it lacks.
-# Seeded 2026-09-10 from every word `forge spell --all` did not know in Crucible, Performance,
-# ClearView, noema and Forge's toolkit; none of them was a misspelling.
 
 # People
 Abouelhoda
@@ -29,6 +27,7 @@ Zipf
 # Tools, libraries, hardware, formats and data sets
 AKU
 alignas
+alloca
 BLAS
 Cephes
 CFLAGS
@@ -39,11 +38,17 @@ EDG
 EPYC
 fopenmp
 glibc
+hardlink
+Hinnant
+INITGUID
 libc
 libm
 makefile
+MFT
+mintty
 mkdir
 MSVC
+NFA
 NOMINMAX
 nproc
 nvcc
@@ -52,17 +57,23 @@ OCC
 OCCT
 omp
 ostream
+pathspec
 POSIX
+prefilter
 RAII
 readme
 RTX
+SDK
 smi
+STL
 TinyShakespeare
 Vulkan
 Werror
+WOF
 Wunused
 
 # Programming and numerical terms
+accessor
 alloc
 async
 backend
@@ -142,6 +153,7 @@ denormal
 dereference
 desync
 desynchronised
+memoised
 microbatches
 microbenchmark
 mistokenize
@@ -152,16 +164,20 @@ preimage
 prescan
 reassociation
 recurse
+redeclaration
 reimplementation
 reimplemented
 retriangulate
 retriangulation
+signedness
 subgradient
 subtree
 tridiagonal
+uncrashing
 unescaped
 uninsertable
 unmerged
+unparseable
 unparsed
 unprojection
 unreferenced
@@ -171,6 +187,7 @@ unrotate
 unsuffixed
 unvalidated
 unvectorised
+unversioned
 
 # Forms that english.txt lacks of words it lists
 booleans
@@ -185,25 +202,5 @@ RCPSP
 segfaulted
 transcendentals
 uncrashed
+uncrashes
 unrun
-
-# Names from those repositories' code, written in their comments
-amat
-bmat
-cij
-condest
-datt
-dgamma
-fsqlf
-incx
-incy
-isos
-isperrbound
-mant
-mflop
-ntilde
-sincof
-smem
-ssssssss
-tflop
-ucol

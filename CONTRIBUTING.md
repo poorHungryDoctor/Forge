@@ -1,5 +1,12 @@
 # Contributing to Forge
 
+## Submit a pull request
+
+Fork Forge on GitHub, create a branch in your fork, and open a pull request
+from that branch into `poorHungryDoctor/Forge:main`. Describe what changed and
+how you tested it. A maintainer with write access to Forge reviews and merges
+the pull request when it's ready.
+
 ## Add a skill
 
 Put it under `harness/skills/<name>/SKILL.md`. It is live immediately, through

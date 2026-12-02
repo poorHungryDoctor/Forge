@@ -452,8 +452,11 @@ are not. Few pairs give weak evidence, and interleaving does not remove all mach
 With `--max-regression PERCENT` (a finite nonnegative number), exit **3** and set
 `comparison.regression` to `true` only if the interval's lower bound exceeds the threshold.
 Exit **0** otherwise; a passing gate does not prove equivalence. With no threshold,
-`comparison.regression` is `null`. Exit **1** on a launch, wait, or child exit failure
-(no partial report), and **2** on bad arguments. Progress and diagnostics go to stderr.
+`comparison.regression` is `null`. Exit **1** on a launch, wait, or child exit failure.
+If any measured commands already succeeded, their samples are reported, including any
+unpaired sample. `pairs` counts only complete pairs, `comparison` is `null`, and statistics
+for a side without samples are `null`. No report is printed if no samples were collected.
+Exit **2** on bad arguments. Progress and diagnostics go to stderr.
 Test selector: `bash toolkit/build.sh --bench`.
 
 ## forge eval
@@ -809,8 +812,12 @@ On Windows (Git Bash) it finds clang-cl 23 or newer (the major version of the LL
 `C:\Program Files\LLVM`, or in the newest Visual Studio or Build Tools install; on Linux it finds clang++
 23 or newer in `${XDG_CACHE_HOME:-~/.cache}/toolchains/llvm-23.1.1/bin` or on `PATH`. Nobody sets a path.
 On a new machine, `bash toolkit/fetchLlvm.sh` puts the pinned LLVM in the first of those: it checks free
-disk space and the archive's sha256, and unpacks the tools and runtimes Forge uses. The build script
-replaces only its own outputs, preserving captures and other workload builds under `toolkit/build/`.
+disk space and the archive's sha256, and unpacks the tools and runtimes Forge uses. The build
+compiles in parallel up to the available CPUs; use `-j N` to lower the limit. The two binaries
+share cached objects except where `FORGE_TESTS` affects compilation. Compiler settings and
+Clang's dependency lists determine which objects to rebuild. Delete `toolkit/build/obj` to
+clear the normal object cache (`toolkit/build/san/obj` for `--san`); captures and other outputs
+under `toolkit/build/` are not part of the cache.
 It builds Forge and its tests
 (C++23; `/O2 /MT /W4 /WX` with clang-cl, `-O2 -Wall -Wextra -Werror -static-libstdc++ -static-libgcc` with clang++), and runs the
 tests; a compile error, a warning or a failed test fails the build. The Windows `forge.exe` needs no DLL
@@ -862,6 +869,8 @@ change, through a temporary file, so an interrupted run never leaves a truncated
 - stderr: the file and worker counts, each error, and `<C> changed, <U> unchanged, <E> errors`.
 - Exit 0 on success, 1 on any error. An error names the file and the cause and leaves the file
   untouched.
+- Add `--check` to any form to list the files that would change without writing them. Exit 1
+  if any file would change or an error occurs, 0 otherwise.
 
 It needs `git` on `PATH`, and clang-format 23.1.1: on Windows in `%LOCALAPPDATA%\toolchains\llvm-23.1.1\bin`,
 on `PATH`, in `C:\Program Files\LLVM\bin`, or under Visual Studio; on Linux in
@@ -1063,9 +1072,10 @@ forge similar <file>:<first>-<last> ...              groups that cover each rang
 forge similar --changed                              the same, for lines changed since HEAD and untracked C/C++ files
 forge similar --base <rev>                           branch-added/modified lines versus existing code
 forge similar --all                                  audit: every group in the repository
+forge similar --changed --cross-file --min-bits 50 --top 10 --text
 forge similar --like <file>:<first>-<last> ...       function-level IDF-weighted IR shingle similarity
 forge similar --explain <left>:<a>-<b> <right>:<a>-<b>  align one clone pair for review
-forge similar --find <query> [--limit N] [--lang L]  proactive BM25 helper/intent search (C/C++ headers+sources, JS/TS, Python)
+forge similar --find <query> [--limit N] [--lang L] [--exclude PAT ...]  proactive BM25 helper/intent search
 ```
 
 It finds code that does the same work under other names (a helper written twice, a loop copied and
@@ -1103,6 +1113,11 @@ and limits: [`docs/similar.md`](../docs/similar.md).
   `HEAD`; generated build inputs may still affect compilation but are not reported as committed
   occurrences. No Git fetch or checkout is performed. In CI, a successful query exits 0 even if
   it finds clones; check `groups` separately and treat exit 2 as an incomplete scan.
+- On exact queries (source ranges, `--changed`, `--base`, `--all`), `--min-bits N` keeps scores
+  at least N (decimals allowed), `--cross-file` excludes single-file groups, and `--top N` caps
+  rows across the entire report (`0` for counts only). With triage options, the report includes
+  `total` after filters, `returned`, and `truncated` to show whether the cap hid rows. Use
+  `--text` for a compact ranked report.
 - `--like <file>:<first>-<last> ... [--limit N]`: compares functions via IDF-weighted 4-token
   shingles over IR-BPE-compressed tokens across both passes, catching edited/reordered clones and
   shared loop skeletons even when exact contiguous runs break.
@@ -1115,7 +1130,9 @@ and limits: [`docs/similar.md`](../docs/similar.md).
 - `--find <query> [--limit N] [--lang cpp|js|py]`: proactive BM25 search across all repository
   functions (C/C++ sources **and headers**, JS/TS, Python), indexing camelCase/snake_case-split
   names, signatures, adjacent doc comments, and body calls. Respects `.gitignore`, needs no
-  `compile_commands.json`, or LLVM.
+  `compile_commands.json`, or LLVM. Repeat `--exclude PAT` to skip files or whole directories
+  before indexing, e.g. `--exclude "vendor/" --exclude "deps/**"`. Patterns use `.gitignore`
+  syntax, without negation, relative to the search root.
 
 Measured on the development machine (8 threads, 7.6 GB, about 1.0 to 1.6 GB free), 2026-10-21, this
 repository's 13 units (the toolkit and its tests, 26 compiles): 143,661 tokens as built, 86,075 with
@@ -1132,8 +1149,8 @@ not as one function (design, "Open problems").
 ## forge tidy
 
 ```bash
-forge tidy [--changed|--base <rev>|--all|<path>...] [--checks <list>] [--fix] [--text]
-forge tidy --changed --text
+forge tidy [--changed|--base <rev>|--all|<path>...] [--checks <list>] [--only-targets] [--system-headers] [--fix] [--text]
+forge tidy --changed --only-targets --text
 forge tidy src/main.cpp --checks 'modernize-use-nullptr' --fix
 ```
 
@@ -1142,9 +1159,15 @@ each source file's `.clang-tidy` configuration (including inherited options). If
 found, it enables `performance-*`, `bugprone-*`, and `clang-analyzer-*`, excluding
 `bugprone-easily-swappable-parameters`. `--checks` replaces the enabled checks with a
 comma-separated list of globs; it leaves other settings, such as `WarningsAsErrors`, intact.
+`--only-targets` scopes findings to selected source files and included headers changed in the
+applicable Git diff. Compilation errors still surface even when outside that scope.
+System header findings are hidden unless you pass `--system-headers` and are still subject
+to `--only-targets` if both are set. With `--only-targets --fix`, a unit's fixes are skipped if
+any proposed replacement would write outside the selected scope.
 
 Stdout is compact JSON (`checked`: units attempted, `diagnostics`: unique findings, `counts`:
-warning/error totals) or diagnostic lines with `--text`. Progress and failure details go to stderr.
+warning/error totals) or diagnostic lines and per-check counts with `--text`. Progress and failure
+details go to stderr.
 Exit 0 means no findings, 1 means findings (even if `--fix` applied a change), and 2 means invalid
 input, a tool failure, or a compile error. An incomplete check can still report diagnostics.
 
@@ -1168,16 +1191,124 @@ successful and analysis remarks. `--pass` filters both the list and the counts b
 ignoring case. Some passes do not report a source location. Exit 0 means the scan completed,
 including when it reports missed optimizations; exit 2 means invalid input or a tool/compile failure.
 
-### Target selection for tidy and opt
+## forge layout
 
-Both use `compile_commands.json` at the Git repository root. For a CMake project using Ninja
+```bash
+forge layout [--changed|--base <rev>|--all|<path>...] [--min-save <bytes>] [--include-all] [--all-structs] [--cross-access] [--cache-line <bytes>] [--text]
+forge layout --all --min-save 8 --text
+forge layout src/main.cpp --cross-access
+```
+
+Parses selected translation units with runtime-loaded pinned `libclang` 23.1.1 under the project's
+target ABI (MSVC x64 on Windows, Itanium x64 on Linux) and analyzes concrete C/C++ `struct` and
+`class` definitions from repository files (including repo headers included by the selected units;
+pass `--include-all` to include non-system headers outside the repository root). For each record,
+Forge reports exact byte offsets, internal and tail padding, cache-line counts (`--cache-line`,
+default 64), and a suggested field order that minimizes size while preserving base/vptr prefixes,
+bitfield runs, explicit `alignas` alignments, and access-specifier sections (unless `--cross-access`
+is passed).
+
+Before you reorder fields, `forge layout` flags reorder hazards across all parsed units:
+- `packed` — `#pragma pack` or `packed` attribute (reordering is suppressed)
+- `extern-c` — C linkage / C ABI boundary
+- `explicit-alignas` — explicit `alignas` / `align` / `aligned` attribute (possible false-sharing or SIMD guard)
+- `static-assert` / `offsetof` — `static_assert` checking `sizeof`/`offsetof` or an `offsetof` use
+- `positional-init` — non-designated aggregate brace-initialization (`S{a, b}`), excluding empty `{}` and C++20 designated initializers
+- `structured-binding` — C++17 `auto [a, b] = s` unpacking fields in declaration order
+- `ctor-init-order` — constructor member-initializer reading another member (noted when reordering would invert initialization order)
+
+When a scan omits a unit from the compile database, header-defined records are marked
+`"hazardCoverage": "partial"` in JSON (with a note in `--text`). An unscanned unit may contain
+a hazard; run `--all` before relying on an absence of warnings for shared headers.
+
+Stdout is compact JSON (`units`, `analyzed`, `shrinkable`, `totalBytesSaved`, `totalCacheLinesSaved`,
+and ranked `structs`) or human-readable layout tables with `--text`. By default only structs saving
+at least `--min-save` bytes (default 1) are listed; pass `--all-structs` to inspect every analyzed
+struct. Read-only. Progress and summary go to stderr. Exit 0 when analysis completes, 2 for invalid
+input or a tool/parse error.
+
+### Target selection for tidy, opt, layout, buildtime, and odr
+
+All five use `compile_commands.json` at the Git repository root. For a CMake project using Ninja
 or Makefiles, configure with `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON` and copy the generated file there.
 Outside Git, run `--all` or pass source
 paths from the directory containing the database. Inside Git, explicit paths are relative to your
-current directory. `--changed` (the default) selects worktree changes relative to `HEAD` plus untracked
-units. `--base <rev>` selects files changed from the merge base to `HEAD`, then analyzes your current
-files and compiler flags, not a historical snapshot. Changed headers without their own database entry
-do not automatically select dependent translation units; pass an affected source file or use `--all`.
+current directory. `--changed` (the default for `tidy`, `opt`, `layout`, and `buildtime`) selects
+worktree changes relative to `HEAD` plus untracked units; `odr` defaults to `--all` because
+cross-TU comparison requires multiple units. `--base <rev>` selects files changed from the merge
+base to `HEAD`, then analyzes your current files and compiler flags, not a historical snapshot.
+Changed headers without their own database entry do not automatically select dependent translation
+units; pass an affected source file or use `--all`.
+
+## forge bloat
+
+```bash
+forge bloat <binary> [--diff <after>] [--pdb <path>] [--pdb-after <path>] [--top <N>] [--min-bytes <N>] [--by <all|sections|units|templates|symbols|statics>] [--text]
+forge bloat toolkit/build/forge.exe --text --top 15
+forge bloat before.exe --diff after.exe --text
+```
+
+Deterministic binary size attribution and before/after diffing for PE32+ (`.exe`/`.dll`) and
+little-endian ELF64 binaries. On Windows PE binaries, auto-discovers the matching PDB via the
+CodeView RSDS debug directory entry (or an explicit `--pdb` / `--pdb-after` override) and loads
+symbols offline with `dbghelp` (`SymInitializeW` / `SymEnumSymbolsW` / `SymGetLineFromAddrW64`),
+falling back gracefully to section sizes and exports (`"symbolsSource": "exports-only"`) for
+stripped binaries. On ELF64 binaries (cross-platform), parses sections, `.symtab`/`.strtab`
+(or `.dynsym`), and `STT_FILE` compile-unit records, with lightweight Itanium C++ demangling.
+
+Reports:
+- **Sections** (`code`, `rodata`, `data`, `bss`, `other`) with file and virtual bytes
+- **Compile units** and top **symbols** ranked by size
+- **Template families** collapsing `<...>` template argument lists to aggregate total instantiation cost
+- **Duplicate internal-linkage statics** with estimated wasted bytes and C++17 `inline constexpr` / `std::string_view` guidance. On Windows, PDB file-static records at distinct addresses are grouped by name and size, with known compilands used to avoid repeat records from the same translation unit. These are candidates, not proof that the data bytes match.
+- **Dynamic startup initializers / `atexit` destructors** (`__cxx_global_var_init`, `_GLOBAL__sub_I_`, MSVC dynamic initializers)
+- **`--diff`** signed byte deltas across totals, sections, compile units, template families, symbols, and duplicate statics
+
+Stdout is compact JSON by default or aligned tables with `--text`. Read-only. Exit 0 on success,
+2 on invalid arguments or unreadable/unsupported binaries.
+
+## forge buildtime
+
+```bash
+forge buildtime [--changed|--base <rev>|--all|<path>...] [--trace <path>...] [--top <N>] [--jobs <N>] [--save <file>] [--diff <baseline.json>] [--text]
+forge buildtime --all --save baseline.json --text
+forge buildtime --trace path/to/traces/ --diff baseline.json --text
+```
+
+Compiles selected `compile_commands.json` units in parallel into a temporary directory using pinned
+Clang 23.1.1 with `-ftime-trace`, or parses existing Chrome-trace `.json` files/directories via
+`--trace` without recompiling. Aggregates across all profiled translation units:
+- **Per-unit timing**: total, frontend, and backend milliseconds
+- **Headers**: both transitive (`inclusiveMs`) and exclusive (`selfMs`, computed via nested `"Source"` span subtraction without double-counting `Total *` summaries), include count, and distinct TUs
+- **Templates**: `InstantiateClass`, `InstantiateFunction`, and `PerformPendingInstantiations` costs
+- **Backend functions & passes**: `OptFunction` and `CodeGen Function` costs
+- **Baseline save & diff**: `--save <file>` persists a compact JSON report; `--diff <baseline.json>` computes signed `deltaMs` and `deltaPct` across summaries, units, headers, templates, and functions
+
+Stdout is compact JSON by default or aligned tables with `--text`; progress and errors go to
+stderr. On Windows, text reports demangle MSVC function and pass names when possible. Text table
+labels are shortened to fit; JSON preserves the original, unshortened names and paths.
+Exit 0 on success, 2 on invalid arguments, trace/database errors, or compilation failure.
+
+## forge odr
+
+```bash
+forge odr [--all|--changed|--base <rev>|<path>...] [--include-all] [--jobs <N>] [--text]
+forge odr --all --text
+forge odr src/a.cpp src/b.cpp
+```
+
+Parses selected `compile_commands.json` translation units in parallel with runtime-loaded pinned
+`libclang` 23.1.1 (defaulting to `--all`) and compares every shared record's (`struct`, `class`,
+`union`) canonical `USR` across translation units, skipping internal-linkage anonymous-namespace
+and function-local types. Detects cross-TU ODR and ABI layout drift:
+- `sizeof` and `alignof` mismatches
+- `base-mismatch` (differing base classes or virtual inheritance)
+- `field-count`, `field-name`, `field-type`, `field-offset`, `field-size`, and `bitfield-width` mismatches
+- `flagDiffs`: differing `-D`/`/D`, `-fpack-struct`, and `/Zp` flags between the TUs that observed each layout variant
+
+Stdout is compact JSON (`summary` and `mismatches` grouped into deterministic `variants`) or a
+human-readable report with `--text`. Read-only. Exit 0 when all shared records agree, 1 when
+ODR/ABI drift is detected, and 2 for invalid arguments or an incomplete check.
 
 ## forge bounds
 
