@@ -12,6 +12,17 @@
 #include <windows.h>
 #include <winternl.h>
 #include <iphlpapi.h>
+#include <RestartManager.h>
+#else
+#include <dirent.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <csignal>
+#include <fstream>
+#include <iterator>
 #endif
 
 #include <algorithm>
@@ -21,6 +32,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <map>
 #include <optional>
@@ -2662,8 +2674,804 @@ int runTopInteractiveWin32(PsTopState& state, Sink err, const PsBackend& backend
     return 0;
 }
 
+std::string normalizeComparePath(std::string_view p, bool caseInsensitive)
+{
+    std::string out = slashes(std::string(p));
+    while (out.size() > 1 && out.back() == '/') {
+        if (out.size() == 3 && out[1] == ':')
+            break;
+        out.pop_back();
+    }
+    if (caseInsensitive)
+        out = toLowerAscii(out);
+    return out;
+}
+
+bool pathEqualOrUnder(std::string_view candidateRaw, std::string_view targetNorm, bool isDir, bool caseInsensitive)
+{
+    if (candidateRaw.empty())
+        return false;
+    std::string cand = normalizeComparePath(candidateRaw, caseInsensitive);
+    if (cand == targetNorm)
+        return true;
+    if (!isDir)
+        return false;
+    std::string prefix(targetNorm);
+    if (!prefix.ends_with('/'))
+        prefix.push_back('/');
+    return cand.starts_with(prefix);
+}
+
+struct FileProcIdsList {
+    ULONG numberOfProcessIds = 0;
+    ULONG_PTR processIdList[1]{};
+};
+
+// Queries PIDs holding kernel file handles via
+// NtQueryInformationFile(FileProcessIdsUsingFileInformation). Sets *outSharingViolation = true when
+// CreateFileW is refused with ERROR_SHARING_VIOLATION so the caller knows to query Restart Manager
+// by path string.
+void queryNtFilePids(const std::wstring& wpath, bool isDir, std::vector<std::uint32_t>& outPids,
+                     bool* outSharingViolation = nullptr)
+{
+    if (outSharingViolation)
+        *outSharingViolation = false;
+    using NtQueryInfoFileFn = NTSTATUS(NTAPI*)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, ULONG);
+    static NtQueryInfoFileFn fn = reinterpret_cast<NtQueryInfoFileFn>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationFile"));
+    if (!fn)
+        return;
+
+    DWORD flags = isDir ? FILE_FLAG_BACKUP_SEMANTICS : FILE_ATTRIBUTE_NORMAL;
+    Handle h(CreateFileW(wpath.c_str(), FILE_READ_ATTRIBUTES,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, flags,
+                         nullptr));
+    if (!h) {
+        DWORD err1 = GetLastError();
+        h.reset(CreateFileW(wpath.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                            OPEN_EXISTING, flags, nullptr));
+        if (!h) {
+            DWORD err2 = GetLastError();
+            if (outSharingViolation && (err1 == ERROR_SHARING_VIOLATION || err2 == ERROR_SHARING_VIOLATION ||
+                                        err1 == ERROR_LOCK_VIOLATION || err2 == ERROR_LOCK_VIOLATION)) {
+                *outSharingViolation = true;
+            }
+            return;
+        }
+    }
+
+    constexpr ULONG kFileProcessIdsUsingFileInformation = 47;
+    ULONG cap = 4096;
+    while (cap <= (1u << 20)) {
+        std::vector<std::byte> buf(cap);
+        IO_STATUS_BLOCK iosb{};
+        NTSTATUS st = fn(h.value, &iosb, buf.data(), cap, kFileProcessIdsUsingFileInformation);
+        if (st == 0) {
+            const auto* info = reinterpret_cast<const FileProcIdsList*>(buf.data());
+            for (ULONG i = 0; i < info->numberOfProcessIds; ++i)
+                outPids.push_back(static_cast<std::uint32_t>(info->processIdList[i]));
+            return;
+        }
+        if (st == static_cast<NTSTATUS>(0xC0000004L) || st == static_cast<NTSTATUS>(0x80000005L)) {
+            cap *= 2;
+            continue;
+        }
+        return;
+    }
+}
+
+void queryRestartManagerFiles(std::span<const std::pair<std::wstring, std::string>> files,
+                              std::string_view fallbackDisplayPath, std::vector<RawLockHit>& outHits)
+{
+    constexpr std::size_t kBatchSize = 128;
+    for (std::size_t start = 0; start < files.size(); start += kBatchSize) {
+        std::size_t end = std::min(files.size(), start + kBatchSize);
+        DWORD session = 0;
+        WCHAR sessionKey[CCH_RM_SESSION_KEY + 1]{};
+        if (RmStartSession(&session, 0, sessionKey) != ERROR_SUCCESS)
+            continue;
+        struct RmGuard {
+            DWORD h;
+            ~RmGuard() { RmEndSession(h); }
+        } guard{ session };
+
+        std::vector<LPCWSTR> ptrs;
+        ptrs.reserve(end - start);
+        for (std::size_t i = start; i < end; ++i)
+            ptrs.push_back(files[i].first.c_str());
+
+        if (RmRegisterResources(session, static_cast<UINT>(ptrs.size()), ptrs.data(), 0, nullptr, 0, nullptr) !=
+            ERROR_SUCCESS) {
+            continue;
+        }
+
+        UINT needed = 0;
+        UINT count = 0;
+        DWORD rebootReasons = RmRebootReasonNone;
+        DWORD rc = RmGetList(session, &needed, &count, nullptr, &rebootReasons);
+        std::vector<RM_PROCESS_INFO> infos;
+        while (rc == ERROR_MORE_DATA && needed > 0 && needed <= 16384) {
+            infos.resize(needed);
+            count = needed;
+            rc = RmGetList(session, &needed, &count, infos.data(), &rebootReasons);
+        }
+        if (rc == ERROR_SUCCESS) {
+            std::string reportedPath = (end - start == 1) ? files[start].second : std::string(fallbackDisplayPath);
+            for (UINT i = 0; i < count; ++i) {
+                RawLockHit hit;
+                hit.pid = static_cast<std::uint32_t>(infos[i].Process.dwProcessId);
+                hit.createTime = filetimeToU64(infos[i].Process.ProcessStartTime);
+                hit.name = utf16ToUtf8(infos[i].strAppName);
+                hit.reason = "handle";
+                hit.lockedPath = reportedPath;
+                outHits.push_back(std::move(hit));
+            }
+        }
+    }
+}
+
+std::expected<LocksProbeResult, std::string> probeNativeLocks(std::string_view rawPath, const PsSnapshot& snap)
+{
+    std::wstring wInput = utf8ToUtf16(rawPath);
+    if (wInput.empty())
+        return std::unexpected("empty path");
+    DWORD needChars = GetFullPathNameW(wInput.c_str(), 0, nullptr, nullptr);
+    if (needChars == 0)
+        return std::unexpected("cannot resolve '" + std::string(rawPath) + "': Windows error " +
+                               std::to_string(GetLastError()));
+    std::wstring wFull(needChars + 1, L'\0');
+    DWORD written = GetFullPathNameW(wInput.c_str(), needChars + 1, wFull.data(), nullptr);
+    if (written == 0)
+        return std::unexpected("cannot resolve '" + std::string(rawPath) + "': Windows error " +
+                               std::to_string(GetLastError()));
+    wFull.resize(written);
+
+    DWORD attrs = GetFileAttributesW(wFull.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES)
+        return std::unexpected("cannot inspect '" + std::string(rawPath) + "': path does not exist or is inaccessible");
+
+    LocksProbeResult res;
+    res.isDirectory = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    res.targetPath = slashes(utf16ToUtf8(wFull));
+    std::string targetNorm = normalizeComparePath(res.targetPath, true);
+
+    const std::uint32_t selfPid = GetCurrentProcessId();
+
+    // 1. Snapshot image and CWD matches (catches running binaries and terminals cd'd into directories).
+    for (const PsProcess& p : snap.processes) {
+        if (p.pid == 0 || p.pid == selfPid)
+            continue;
+        if (p.exe && pathEqualOrUnder(*p.exe, targetNorm, res.isDirectory, true))
+            res.hits.push_back({ p.pid, p.createTime, p.name, "image", slashes(*p.exe) });
+        if (p.cwd && pathEqualOrUnder(*p.cwd, targetNorm, res.isDirectory, true))
+            res.hits.push_back({ p.pid, p.createTime, p.name, "cwd", slashes(*p.cwd) });
+    }
+
+    // 2. Direct NT handle query + Restart Manager on target file or files under target directory.
+    auto addPidHits = [&](const std::vector<std::uint32_t>& pids, std::string_view lockedPath) {
+        for (std::uint32_t pid : pids) {
+            if (pid == 0 || pid == selfPid)
+                continue;
+            res.hits.push_back({ pid, 0, {}, "handle", std::string(lockedPath) });
+        }
+    };
+
+    if (!res.isDirectory) {
+        std::vector<std::uint32_t> pids;
+        queryNtFilePids(wFull, false, pids);
+        addPidHits(pids, res.targetPath);
+
+        std::vector<std::pair<std::wstring, std::string>> rmFiles{ { wFull, res.targetPath } };
+        queryRestartManagerFiles(rmFiles, res.targetPath, res.hits);
+    } else {
+        std::vector<std::uint32_t> dirPids;
+        queryNtFilePids(wFull, true, dirPids);
+        addPidHits(dirPids, res.targetPath);
+
+        // Each NtQueryInformationFile(FileProcessIdsUsingFileInformation) call walks the kernel
+        // handle table (~24 ms on Windows 11), so directory scans batch regular files into Restart
+        // Manager sessions rather than issuing one kernel scan per file.
+        std::vector<std::pair<std::wstring, std::string>> rmFiles;
+        std::error_code ec;
+        std::filesystem::path fsRoot(wFull);
+        constexpr std::size_t kMaxScannedEntries = 512;
+        std::size_t scanned = 0;
+        for (std::filesystem::recursive_directory_iterator
+                 it(fsRoot, std::filesystem::directory_options::skip_permission_denied, ec),
+             end;
+             !ec && it != end && scanned < kMaxScannedEntries; it.increment(ec), ++scanned) {
+            auto st = it->symlink_status(ec);
+            if (ec || std::filesystem::is_symlink(st) || !std::filesystem::is_regular_file(st))
+                continue;
+            std::wstring entryW = it->path().wstring();
+            std::string entryDisp = slashes(utf16ToUtf8(entryW));
+            rmFiles.emplace_back(std::move(entryW), std::move(entryDisp));
+        }
+        if (!rmFiles.empty())
+            queryRestartManagerFiles(rmFiles, res.targetPath, res.hits);
+    }
+
+    return res;
+}
+
+LocksBackend makeNativeLocksBackend()
+{
+    LocksBackend b;
+    b.ps = makeNativeBackend();
+    b.probePath = probeNativeLocks;
+    return b;
+}
+
 } // namespace
 #endif // _WIN32
+
+namespace {
+
+std::string locksUsage()
+{
+    return "usage: forge locks <path>... [--kill [--force] [--graceful] [--timeout <ms>]\n"
+           "                             [--dry-run] [--yes]] [--text]\n"
+           "\n"
+           "Find processes holding open handles, memory-mapped images, or working directories\n"
+           "on <path> (files or directories). Unelevated on Windows (Restart Manager +\n"
+           "NtQueryInformationFile + CWD/exe) and Linux (/proc/<pid>/{fd,maps,cwd,exe}).\n"
+           "\n"
+           "options:\n"
+           "  --kill            terminate processes holding locks (refuses PID 0/4/self/ancestors)\n"
+           "  --force           terminate forcefully (TerminateProcess / SIGKILL)\n"
+           "  --graceful        try graceful close first (WM_CLOSE / SIGTERM; default without --force)\n"
+           "  --timeout <ms>    graceful wait timeout in ms (0..600000, default 3000)\n"
+           "  --dry-run         report which holders --kill would target without acting\n"
+           "  --yes             confirm killing >1 lock-holding process\n"
+           "  --text            human-readable summary instead of compact JSON\n"
+           "\n"
+           "Exit 0 on success (even when unlocked), 1 on missing path or kill failure,\n"
+           "2 on invalid arguments or multi-process --kill without --yes/--dry-run.\n";
+}
+
+#ifndef _WIN32
+std::optional<std::uint64_t> readLinuxProcStartTicks(std::uint32_t pid, std::uint32_t* outPpid = nullptr,
+                                                     std::string* outComm = nullptr)
+{
+    std::ifstream ifs("/proc/" + std::to_string(pid) + "/stat");
+    if (!ifs)
+        return std::nullopt;
+    std::string line;
+    std::getline(ifs, line);
+    std::size_t lparen = line.find('(');
+    std::size_t rparen = line.rfind(')');
+    if (lparen == std::string::npos || rparen == std::string::npos || rparen <= lparen)
+        return std::nullopt;
+    if (outComm)
+        *outComm = line.substr(lparen + 1, rparen - lparen - 1);
+    std::string_view rest = std::string_view(line).substr(rparen + 1);
+    rest = trim(rest);
+    // Fields after ')': 0=state, 1=ppid, ..., 19=starttime (22nd overall stat field).
+    std::vector<std::string_view> fields;
+    fields.reserve(24);
+    std::size_t pos = 0;
+    while (pos < rest.size() && fields.size() < 22) {
+        while (pos < rest.size() && rest[pos] == ' ')
+            ++pos;
+        std::size_t end = rest.find(' ', pos);
+        if (end == std::string_view::npos) {
+            fields.push_back(rest.substr(pos));
+            break;
+        }
+        fields.push_back(rest.substr(pos, end - pos));
+        pos = end + 1;
+    }
+    if (fields.size() <= 19)
+        return std::nullopt;
+    if (outPpid) {
+        if (auto p = parseUint32(fields[1]))
+            *outPpid = *p;
+    }
+    return parseUint64(fields[19]);
+}
+
+std::optional<std::string> readProcSymlink(const std::string& linkPath)
+{
+    char buf[4096];
+    ssize_t n = readlink(linkPath.c_str(), buf, sizeof(buf) - 1);
+    if (n <= 0)
+        return std::nullopt;
+    buf[n] = '\0';
+    std::string s(buf, static_cast<std::size_t>(n));
+    constexpr std::string_view kDeleted = " (deleted)";
+    if (s.ends_with(kDeleted))
+        s.resize(s.size() - kDeleted.size());
+    return s;
+}
+
+LocksBackend makeLinuxLocksBackend()
+{
+    LocksBackend b;
+    b.ps.selfPid = []() -> std::uint32_t { return static_cast<std::uint32_t>(getpid()); };
+    b.ps.sleepMs = [](std::uint64_t ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); };
+    b.ps.snapshot = [](const PsSnapshotRequest& req) -> std::expected<PsSnapshot, std::string> {
+        PsSnapshot snap;
+        DIR* procDir = opendir("/proc");
+        if (!procDir)
+            return std::unexpected("cannot open /proc: " + std::string(std::strerror(errno)));
+        while (dirent* ent = readdir(procDir)) {
+            auto pidOpt = parseUint32(ent->d_name);
+            if (!pidOpt || *pidOpt == 0)
+                continue;
+            std::uint32_t pid = *pidOpt;
+            std::uint32_t ppid = 0;
+            std::string comm;
+            auto startTicks = readLinuxProcStartTicks(pid, &ppid, &comm);
+            if (!startTicks)
+                continue;
+            PsProcess p;
+            p.pid = pid;
+            p.ppid = ppid;
+            p.name = std::move(comm);
+            p.createTime = *startTicks;
+            std::string base = "/proc/" + std::to_string(pid);
+            p.exe = readProcSymlink(base + "/exe");
+            if (req.includeCwd)
+                p.cwd = readProcSymlink(base + "/cwd");
+            std::ifstream cmdFile(base + "/cmdline", std::ios::binary);
+            if (cmdFile) {
+                std::string raw((std::istreambuf_iterator<char>(cmdFile)), std::istreambuf_iterator<char>());
+                if (!raw.empty()) {
+                    for (char& c : raw)
+                        if (c == '\0')
+                            c = ' ';
+                    while (!raw.empty() && raw.back() == ' ')
+                        raw.pop_back();
+                    p.commandLine = std::move(raw);
+                }
+            }
+            snap.processes.push_back(std::move(p));
+        }
+        closedir(procDir);
+        return snap;
+    };
+    b.ps.kill = [](const PsProcess& target, bool graceful, bool force, std::uint64_t timeoutMs,
+                   std::optional<std::uint64_t> expectedCreateTime) -> PsActionResult {
+        auto curTicks = readLinuxProcStartTicks(target.pid);
+        if (!curTicks)
+            return PsActionResult{ target.pid, target.ppid, target.name, target.createTime, "already_exited",
+                                   "process no longer exists" };
+        if (expectedCreateTime && *curTicks != *expectedCreateTime)
+            return PsActionResult{ target.pid, target.ppid, target.name, *curTicks, "pid_reused",
+                                   "process creation time changed before action" };
+
+        auto waitExit = [&](std::uint64_t maxMs) -> bool {
+            auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(maxMs);
+            while (std::chrono::steady_clock::now() < deadline) {
+                auto t = readLinuxProcStartTicks(target.pid);
+                if (!t || (expectedCreateTime && *t != *expectedCreateTime))
+                    return true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            }
+            auto t = readLinuxProcStartTicks(target.pid);
+            return !t || (expectedCreateTime && *t != *expectedCreateTime);
+        };
+
+        if (graceful) {
+            if (::kill(static_cast<pid_t>(target.pid), SIGTERM) != 0) {
+                if (errno == ESRCH)
+                    return PsActionResult{ target.pid, target.ppid, target.name, *curTicks, "already_exited", "" };
+                if (errno == EPERM)
+                    return PsActionResult{ target.pid, target.ppid, target.name, *curTicks, "access_denied",
+                                           std::strerror(errno) };
+                return PsActionResult{ target.pid, target.ppid, target.name, *curTicks, "error",
+                                       std::strerror(errno) };
+            }
+            if (waitExit(std::min<std::uint64_t>(timeoutMs, 600000)))
+                return PsActionResult{ target.pid, target.ppid, target.name, *curTicks, "ok", "terminated via SIGTERM" };
+            if (!force)
+                return PsActionResult{ target.pid, target.ppid, target.name, *curTicks, "timed_out",
+                                       "did not exit within timeout after SIGTERM" };
+        }
+        if (force) {
+            auto recheck = readLinuxProcStartTicks(target.pid);
+            if (!recheck)
+                return PsActionResult{ target.pid, target.ppid, target.name, *curTicks, "ok", "exited" };
+            if (expectedCreateTime && *recheck != *expectedCreateTime)
+                return PsActionResult{ target.pid, target.ppid, target.name, *recheck, "pid_reused",
+                                       "process creation time changed before SIGKILL" };
+            if (::kill(static_cast<pid_t>(target.pid), SIGKILL) != 0) {
+                if (errno == ESRCH)
+                    return PsActionResult{ target.pid, target.ppid, target.name, *curTicks, "ok", "exited" };
+                return PsActionResult{ target.pid, target.ppid, target.name, *curTicks,
+                                       errno == EPERM ? "access_denied" : "error", std::strerror(errno) };
+            }
+            waitExit(1000);
+            return PsActionResult{ target.pid, target.ppid, target.name, *curTicks, "ok", "killed via SIGKILL" };
+        }
+        return PsActionResult{ target.pid, target.ppid, target.name, *curTicks, "error", "no kill mode selected" };
+    };
+    b.probePath = [](std::string_view rawPath, const PsSnapshot& snap) -> std::expected<LocksProbeResult, std::string> {
+        std::error_code ec;
+        std::filesystem::path canon = std::filesystem::weakly_canonical(pathFromUtf8(rawPath), ec);
+        if (ec)
+            return std::unexpected("cannot resolve '" + std::string(rawPath) + "': " + ec.message());
+        std::string targetUtf8 = pathToUtf8(canon);
+        struct stat targetSt{};
+        if (stat(targetUtf8.c_str(), &targetSt) != 0)
+            return std::unexpected("cannot inspect '" + std::string(rawPath) + "': " + std::strerror(errno));
+
+        LocksProbeResult res;
+        res.targetPath = targetUtf8;
+        res.isDirectory = S_ISDIR(targetSt.st_mode);
+        std::string prefix = targetUtf8.ends_with('/') ? targetUtf8 : (targetUtf8 + "/");
+        const std::uint32_t selfPid = static_cast<std::uint32_t>(getpid());
+
+        auto matchesPathOrIno = [&](const std::string& pStr, const struct stat* stOpt) -> bool {
+            if (!res.isDirectory && stOpt && stOpt->st_dev == targetSt.st_dev && stOpt->st_ino == targetSt.st_ino)
+                return true;
+            if (pStr == targetUtf8)
+                return true;
+            return res.isDirectory && pStr.starts_with(prefix);
+        };
+
+        for (const PsProcess& p : snap.processes) {
+            if (p.pid == 0 || p.pid == selfPid)
+                continue;
+            if (p.exe && (p.exe == targetUtf8 || (res.isDirectory && p.exe->starts_with(prefix))))
+                res.hits.push_back({ p.pid, p.createTime, p.name, "image", *p.exe });
+            if (p.cwd && (p.cwd == targetUtf8 || (res.isDirectory && p.cwd->starts_with(prefix))))
+                res.hits.push_back({ p.pid, p.createTime, p.name, "cwd", *p.cwd });
+
+            std::string fdDirPath = "/proc/" + std::to_string(p.pid) + "/fd";
+            if (DIR* fdDir = opendir(fdDirPath.c_str())) {
+                while (dirent* fent = readdir(fdDir)) {
+                    if (fent->d_name[0] == '.')
+                        continue;
+                    std::string fdLink = fdDirPath + "/" + fent->d_name;
+                    struct stat fdSt{};
+                    bool hasStat = (stat(fdLink.c_str(), &fdSt) == 0);
+                    auto target = readProcSymlink(fdLink);
+                    std::string tStr = target.value_or(res.targetPath);
+                    if (matchesPathOrIno(tStr, hasStat ? &fdSt : nullptr))
+                        res.hits.push_back({ p.pid, p.createTime, p.name, "handle", tStr });
+                }
+                closedir(fdDir);
+            }
+
+            std::ifstream maps("/proc/" + std::to_string(p.pid) + "/maps");
+            std::string line;
+            while (std::getline(maps, line)) {
+                std::size_t slashPos = line.find('/');
+                if (slashPos == std::string::npos)
+                    continue;
+                std::string mappedPath = line.substr(slashPos);
+                constexpr std::string_view kDel = " (deleted)";
+                if (mappedPath.ends_with(kDel))
+                    mappedPath.resize(mappedPath.size() - kDel.size());
+                if (mappedPath == targetUtf8 || (res.isDirectory && mappedPath.starts_with(prefix)))
+                    res.hits.push_back({ p.pid, p.createTime, p.name, "mapped", std::move(mappedPath) });
+            }
+        }
+        return res;
+    };
+    return b;
+}
+#endif
+
+} // namespace
+
+int runLocksWithBackend(std::span<const std::string_view> args, Sink out, Sink err, const LocksBackend& backend)
+{
+    bool wantKill = false;
+    bool gracefulFlag = false;
+    bool forceFlag = false;
+    std::uint64_t timeoutMs = 3000;
+    bool dryRun = false;
+    bool yes = false;
+    bool textMode = false;
+    bool endOfFlags = false;
+    std::vector<std::string_view> paths;
+
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        std::string_view a = args[i];
+        if (!endOfFlags && (a == "--help" || a == "-h")) {
+            sayHelp(out, locksUsage());
+            return 0;
+        }
+        if (!endOfFlags && a == "--") {
+            endOfFlags = true;
+            continue;
+        }
+        if (!endOfFlags && a.size() > 1 && a.front() == '-') {
+            if (a == "--kill") {
+                wantKill = true;
+            } else if (a == "--force") {
+                forceFlag = true;
+            } else if (a == "--graceful") {
+                gracefulFlag = true;
+            } else if (a == "--dry-run") {
+                dryRun = true;
+            } else if (a == "--yes") {
+                yes = true;
+            } else if (a == "--text") {
+                textMode = true;
+            } else if (a == "--timeout") {
+                if (i + 1 >= args.size()) {
+                    say(err, "forge locks: --timeout requires a value\n");
+                    return 2;
+                }
+                auto ms = parseUint64(args[++i]);
+                if (!ms || *ms > 600000) {
+                    say(err, "forge locks: invalid --timeout (expected 0..600000 ms)\n");
+                    return 2;
+                }
+                timeoutMs = *ms;
+            } else {
+                say(err, "forge locks: unknown option '" + std::string(a) + "'\n");
+                return 2;
+            }
+            continue;
+        }
+        paths.push_back(a);
+    }
+
+    if (!wantKill && (forceFlag || gracefulFlag || dryRun || yes)) {
+        say(err, "forge locks: --force, --graceful, --dry-run, and --yes require --kill\n");
+        return 2;
+    }
+    if (paths.empty()) {
+        say(err, "forge locks: give at least one file or directory path\n");
+        return 2;
+    }
+
+    auto snapExp = backend.ps.snapshot(PsSnapshotRequest{ false, true });
+    if (!snapExp) {
+        say(err, "forge locks: " + snapExp.error() + "\n");
+        return 1;
+    }
+    const PsSnapshot& snap = *snapExp;
+    auto byPid = indexByPid(snap.processes);
+    const std::uint32_t selfPid = backend.ps.selfPid ? backend.ps.selfPid() : 0u;
+
+    struct HolderEntry {
+        std::uint32_t pid = 0;
+        std::uint32_t ppid = 0;
+        std::uint64_t createTime = 0;
+        std::string name;
+        std::optional<std::string> user;
+        std::optional<std::string> exe;
+        std::optional<std::string> commandLine;
+        std::optional<std::string> cwd;
+        std::set<std::string> reasons;
+        std::set<std::string> lockedPaths;
+        const PsProcess* snapProc = nullptr;
+    };
+
+    std::vector<LocksProbeResult> targets;
+    targets.reserve(paths.size());
+    std::map<std::pair<std::uint32_t, std::uint64_t>, HolderEntry> holderMap;
+
+    for (std::string_view p : paths) {
+        auto probed = backend.probePath(p, snap);
+        if (!probed) {
+            say(err, "forge locks: " + probed.error() + "\n");
+            return 1;
+        }
+        for (const RawLockHit& hit : probed->hits) {
+            if (hit.pid == 0 || hit.pid == selfPid)
+                continue;
+            const PsProcess* sp = nullptr;
+            if (auto it = byPid.find(hit.pid); it != byPid.end()) {
+                if (hit.createTime == 0 || it->second->createTime == 0 || it->second->createTime == hit.createTime)
+                    sp = it->second;
+            }
+            std::uint64_t ct = hit.createTime != 0 ? hit.createTime : (sp ? sp->createTime : 0);
+            auto& entry = holderMap[{ hit.pid, ct }];
+            entry.pid = hit.pid;
+            entry.createTime = ct;
+            if (sp) {
+                entry.snapProc = sp;
+                entry.ppid = sp->ppid;
+                if (!sp->name.empty())
+                    entry.name = sp->name;
+                entry.user = sp->user;
+                entry.exe = sp->exe;
+                entry.commandLine = sp->commandLine;
+                entry.cwd = sp->cwd;
+            }
+            if (entry.name.empty() && !hit.name.empty())
+                entry.name = hit.name;
+            if (!hit.reason.empty())
+                entry.reasons.insert(hit.reason);
+            if (!hit.lockedPath.empty())
+                entry.lockedPaths.insert(slashes(hit.lockedPath));
+        }
+        targets.push_back(std::move(*probed));
+    }
+
+    std::vector<HolderEntry> holders;
+    holders.reserve(holderMap.size());
+    for (auto& [key, h] : holderMap) {
+        (void)key;
+        holders.push_back(std::move(h));
+    }
+
+    std::vector<PsActionResult> killResults;
+    int exitCode = 0;
+
+    if (wantKill && !holders.empty()) {
+        bool doGraceful = gracefulFlag || !forceFlag;
+        bool doForce = forceFlag;
+
+        std::unordered_set<std::uint32_t> protectedPids = { 0u, 4u };
+        if (selfPid != 0) {
+            protectedPids.insert(selfPid);
+            auto anc = collectAncestors(selfPid, byPid);
+            protectedPids.insert(anc.begin(), anc.end());
+        }
+        auto protectedReason = [&](std::uint32_t pid) -> std::string {
+            if (pid == 0 || pid == 4)
+                return "refused: critical system process (pid " + std::to_string(pid) + ")";
+            if (pid == selfPid)
+                return "refused: current forge process";
+            return "refused: ancestor of current forge process";
+        };
+
+        bool needsConfirm = holders.size() > 1 && !yes && !dryRun;
+        if (needsConfirm) {
+            say(err, "forge locks: --kill matched " + std::to_string(holders.size()) +
+                         " processes; pass --yes to confirm or --dry-run to preview\n");
+            exitCode = 2;
+        }
+
+        for (const HolderEntry& h : holders) {
+            if (protectedPids.contains(h.pid)) {
+                killResults.push_back(
+                    PsActionResult{ h.pid, h.ppid, h.name, h.createTime, "refused", protectedReason(h.pid) });
+                if (exitCode == 0)
+                    exitCode = 1;
+                continue;
+            }
+            if (needsConfirm) {
+                killResults.push_back(PsActionResult{ h.pid, h.ppid, h.name, h.createTime, "confirmation_required",
+                                                      "pass --yes to act on multiple lock holders" });
+                continue;
+            }
+            if (dryRun) {
+                killResults.push_back(PsActionResult{ h.pid, h.ppid, h.name, h.createTime, "would_act",
+                                                      doForce ? "would force-kill" : "would graceful-kill" });
+                continue;
+            }
+            PsProcess synth;
+            synth.pid = h.pid;
+            synth.ppid = h.ppid;
+            synth.name = h.name;
+            synth.createTime = h.createTime;
+            const PsProcess& targetProc = h.snapProc ? *h.snapProc : synth;
+            std::optional<std::uint64_t> expectedCt = h.createTime != 0 ? std::optional<std::uint64_t>(h.createTime)
+                                                                        : std::nullopt;
+            PsActionResult kr = backend.ps.kill(targetProc, doGraceful, doForce, timeoutMs, expectedCt);
+            if (kr.status != "ok" && kr.status != "already_exited" && exitCode == 0)
+                exitCode = 1;
+            killResults.push_back(std::move(kr));
+        }
+    }
+
+    if (textMode) {
+        std::string t;
+        for (const LocksProbeResult& tr : targets)
+            t += "target: " + tr.targetPath + (tr.isDirectory ? " (directory)\n" : " (file)\n");
+        if (holders.empty()) {
+            t += "unlocked (0 holding processes)\n";
+        } else {
+            t += "holders: " + std::to_string(holders.size()) + "\n";
+            for (const HolderEntry& h : holders) {
+                t += "  PID " + std::to_string(h.pid) + "  " + (h.name.empty() ? "<unknown>" : h.name) + "  [";
+                bool first = true;
+                for (const std::string& r : h.reasons) {
+                    if (!first)
+                        t += ',';
+                    first = false;
+                    t += r;
+                }
+                t += ']';
+                if (h.commandLine && !h.commandLine->empty())
+                    t += "  " + *h.commandLine;
+                t += '\n';
+            }
+        }
+        for (const PsActionResult& kr : killResults)
+            t += "  kill PID " + std::to_string(kr.pid) + ": " + kr.status +
+                 (kr.detail.empty() ? "\n" : " (" + kr.detail + ")\n");
+        say(out, t);
+        return exitCode;
+    }
+
+    JsonWriter jw;
+    jw.beginObject();
+    jw.key("locked").boolean(!holders.empty());
+    jw.key("holderCount").integer(holders.size());
+    jw.key("targets").beginArray();
+    for (const LocksProbeResult& tr : targets) {
+        jw.beginObject()
+            .key("path")
+            .string(slashes(tr.targetPath))
+            .key("kind")
+            .string(tr.isDirectory ? "directory" : "file")
+            .endObject();
+    }
+    jw.endArray();
+    jw.key("holders").beginArray();
+    for (const HolderEntry& h : holders) {
+        jw.beginObject();
+        jw.key("pid").integer(h.pid);
+        jw.key("ppid").integer(h.ppid);
+        jw.key("name").string(h.name);
+        jw.key("createTime").integer(h.createTime);
+        jw.key("reasons").beginArray();
+        for (const std::string& r : h.reasons)
+            jw.string(r);
+        jw.endArray();
+        jw.key("lockedPaths").beginArray();
+        for (const std::string& lp : h.lockedPaths)
+            jw.string(lp);
+        jw.endArray();
+        jw.key("exe");
+        if (h.exe)
+            jw.string(slashes(*h.exe));
+        else
+            jw.null();
+        jw.key("cwd");
+        if (h.cwd)
+            jw.string(slashes(*h.cwd));
+        else
+            jw.null();
+        jw.key("commandLine");
+        if (h.commandLine)
+            jw.string(*h.commandLine);
+        else
+            jw.null();
+        jw.key("user");
+        if (h.user)
+            jw.string(*h.user);
+        else
+            jw.null();
+        jw.endObject();
+    }
+    jw.endArray();
+    if (wantKill) {
+        jw.key("killResults").beginArray();
+        for (const PsActionResult& kr : killResults) {
+            jw.beginObject()
+                .key("pid")
+                .integer(kr.pid)
+                .key("ppid")
+                .integer(kr.ppid)
+                .key("name")
+                .string(kr.name)
+                .key("createTime")
+                .integer(kr.createTime)
+                .key("status")
+                .string(kr.status)
+                .key("detail")
+                .string(kr.detail)
+                .endObject();
+        }
+        jw.endArray();
+    }
+    jw.endObject();
+    say(out, jw.text() + "\n");
+    return exitCode;
+}
+
+int locksCommand(std::span<const std::string_view> args, Sink out, Sink err)
+{
+    if (!args.empty() && (args[0] == "--help" || args[0] == "-h")) {
+        sayHelp(out, locksUsage());
+        return 0;
+    }
+#ifdef _WIN32
+    return runLocksWithBackend(args, out, err, makeNativeLocksBackend());
+#else
+    return runLocksWithBackend(args, out, err, makeLinuxLocksBackend());
+#endif
+}
 
 int psCommand(std::span<const std::string_view> args, Sink out, Sink err)
 {
@@ -2948,6 +3756,61 @@ int psNativeTests(Sink err)
         check(rc == 0 && e.empty() && out.find("forge ps top") != std::string::npos &&
                   out.find("System") != std::string::npos,
               "live top --once renders system header and processes");
+    }
+
+    // 9. Live `forge locks` detects exclusive file handle + directory CWD on a child process, then unlocks with --kill
+    {
+        wchar_t tmpBuf[MAX_PATH]{};
+        DWORD tmpLen = GetTempPathW(MAX_PATH, tmpBuf);
+        std::wstring lockDir = std::wstring(tmpBuf, tmpLen) + L"forge-locks-native-" + std::to_wstring(selfPid);
+        CreateDirectoryW(lockDir.c_str(), nullptr);
+        std::wstring lockFile = lockDir + L"\\held.bin";
+
+        SECURITY_ATTRIBUTES inheritable{ sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE };
+        HANDLE held = CreateFileW(lockFile.c_str(), GENERIC_READ | GENERIC_WRITE, 0, &inheritable, CREATE_ALWAYS,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(held != INVALID_HANDLE_VALUE, "created exclusively locked temp file");
+        if (held != INVALID_HANDLE_VALUE) {
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            PROCESS_INFORMATION pi{};
+            wchar_t cmd[] = L"ping.exe -n 30 127.0.0.1";
+            if (CreateProcessW(nullptr, cmd, nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, lockDir.c_str(), &si,
+                               &pi)) {
+                // Close parent copy so ONLY child holds the exclusive (dwShareMode=0) handle!
+                CloseHandle(held);
+                held = INVALID_HANDLE_VALUE;
+
+                std::string lockFileUtf8 = utf16ToUtf8(lockFile);
+                std::string lockDirUtf8 = utf16ToUtf8(lockDir);
+
+                std::string o1, e1;
+                std::vector<std::string_view> a1{ lockFileUtf8 };
+                int rc1 = locksCommand(a1, Sink{ &o1, appendStr }, Sink{ &e1, appendStr });
+                auto doc1 = parseJson(o1);
+                check(rc1 == 0 && doc1 && doc1->get("locked")->boolOr() &&
+                          doc1->get("holders")->arrVal.size() == 1 &&
+                          doc1->get("holders")->arrVal[0].get("pid")->intOr() ==
+                              static_cast<std::int64_t>(pi.dwProcessId),
+                      "live forge locks detects child holding exclusive dwShareMode=0 file handle");
+
+                std::string o2, e2;
+                std::vector<std::string_view> a2{ lockDirUtf8, "--kill", "--force" };
+                int rc2 = locksCommand(a2, Sink{ &o2, appendStr }, Sink{ &e2, appendStr });
+                auto doc2 = parseJson(o2);
+                check(rc2 == 0 && doc2 && doc2->get("locked")->boolOr() &&
+                          WaitForSingleObject(pi.hProcess, 3000) == WAIT_OBJECT_0,
+                      "live forge locks on directory detects child CWD/file lock and --kill --force unlocks it");
+
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            } else {
+                CloseHandle(held);
+                check(false, "CreateProcessW for locks test failed");
+            }
+        }
+        DeleteFileW(lockFile.c_str());
+        RemoveDirectoryW(lockDir.c_str());
     }
 
     return failed;

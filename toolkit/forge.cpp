@@ -573,14 +573,22 @@ std::string usage()
            "  spell <path>...     check comment spelling in the named files\n"
            "  claims              explain conditional claims in comments or plain text; forge claims --help\n"
            "  inspect <path>...   read PE and ELF files, or every one under a directory, and print their\n"
-           "                      needed libraries, exports and imports as JSON\n"
+           "                      needed libraries, exports and imports as JSON (also --resolve, --path)\n"
            "  hardware            inspect local hardware (CPU, RAM/DIMMs, storage/SMART, GPU, displays, net, PCI/USB, power); forge hardware --help (Windows)\n"
            "  ps                  list, filter, inspect, manage, wait on, or watch processes; forge ps --help (Windows)\n"
+           "  locks               find processes locking files or build directories, with guarded --kill; forge locks --help\n"
            "  json                query, shape, format, validate, diff, and atomically edit JSON; forge json --help\n"
-           "  plan                DAG validation, waves, critical path, diff, cuts, scheduling, and optimization; forge plan --help\n"
+           "  plan                DAG validation, waves, critical path, diff, cuts, scheduling, optimize, and whatif; forge plan --help\n"
            "  deps                polyglot source dependency graph, cycles, lock groups, and --emit-plan; forge deps --help\n"
            "  impact              change blast radius, affected tests/targets, and --emit-plan from git/paths; forge impact --help\n"
            "  sort                sort, unique and count lines: numeric, human, version, keys, --top, --freq; forge sort --help\n"
+           "  clean               stream-audit and clean AI training data (UTF-8, quality, PII, MinHash dedup, eval contamination); forge clean --help\n"
+           "  pack                split JSONL by group and pack records into token windows; forge pack --help\n"
+           "  eval                compare paired JSONL evaluation runs with cluster bootstrap CI and gate; forge eval --help\n"
+           "  shrink              minimize a failing text, JSONL, or binary input with cached ddmin; forge shrink --help\n"
+           "  shake               rerun a command across perturbed worktrees to find hidden nondeterminism; forge shake --help\n"
+           "  watch               monitor long HPC/training runs (process/GPU/Slurm, log metrics, NaN/spike/stall/leak alerts); forge watch --help\n"
+           "  bench               benchmark two interleaved commands with a regression gate; forge bench --help\n"
            "  grep                fast recursive text search: regex or fixed, .gitignore aware, context, --json; forge grep --help\n"
            "  du                  fast parallel disk usage: largest directories, files and extensions; forge du --help (Windows)\n"
            "  seek                indexed fuzzy filename search; forge seek --help (Windows)\n"
@@ -859,29 +867,11 @@ int runSpell(std::span<const std::string_view> rest, Sink out, Sink err)
     return spellFiles(*targets, out, err);
 }
 
-// Implements `forge inspect` (inspect design, "5. forge inspect", "Command"): --help/-h among rest
-// prints the help; with no path, a named error. Otherwise inspectPaths does the reading. rest: the
-// arguments after "inspect".
+// Implements `forge inspect` (inspect design, "5. forge inspect", "Command") plus `--resolve` and
+// `--path`. rest: the arguments after "inspect".
 int runInspect(std::span<const std::string_view> rest, Sink out, Sink err)
 {
-    for (std::string_view arg : rest)
-    {
-        if (arg == "--help" || arg == "-h")
-        {
-            sayHelp(out, usage());
-            return 0;
-        }
-    }
-    if (rest.empty())
-    {
-        say(err, "forge inspect: give at least one file or directory\n");
-        return 2;
-    }
-    std::vector<std::string> paths;
-    paths.reserve(rest.size());
-    for (std::string_view arg : rest)
-        paths.push_back(std::string(arg));
-    return inspectPaths(paths, out, err);
+    return inspectCommand(rest, out, err, usage());
 }
 } // namespace
 
@@ -927,6 +917,8 @@ int run(std::span<const std::string_view> args, Sink out, Sink err)
         return seekCommand(args.subspan(1), out, err);
     if (args[0] == "ps")
         return psCommand(args.subspan(1), out, err);
+    if (args[0] == "locks")
+        return locksCommand(args.subspan(1), out, err);
     if (args[0] == "json")
         return jsonCommand(args.subspan(1), out, err);
     if (args[0] == "plan")
@@ -939,6 +931,20 @@ int run(std::span<const std::string_view> args, Sink out, Sink err)
         return duCommand(args.subspan(1), out, err);
     if (args[0] == "sort")
         return sortCommand(args.subspan(1), out, err);
+    if (args[0] == "clean")
+        return cleanCommand(args.subspan(1), out, err);
+    if (args[0] == "pack")
+        return packCommand(args.subspan(1), out, err);
+    if (args[0] == "eval")
+        return evalCommand(args.subspan(1), out, err);
+    if (args[0] == "shrink")
+        return shrinkCommand(args.subspan(1), out, err);
+    if (args[0] == "shake")
+        return shakeCommand(args.subspan(1), out, err);
+    if (args[0] == "watch")
+        return watchCommand(args.subspan(1), out, err);
+    if (args[0] == "bench")
+        return benchCommand(args.subspan(1), out, err);
     if (args[0] == "grep")
         return grepCommand(args.subspan(1), out, err);
     if (args[0] == "keys")
@@ -1125,6 +1131,53 @@ std::string startError(std::string_view program, int code)
     return "cannot start " + std::string(program) + ": " + std::strerror(code);
 }
 
+// posix_spawnp takes mutable argv pointers but does not write to the argument strings.
+std::expected<pid_t, int> spawnProgram(std::string_view program, std::span<const std::string> arguments,
+                                       const posix_spawn_file_actions_t& actions,
+                                       std::span<const std::pair<std::string, std::string>> envOverrides = {})
+{
+    const std::string programOwned(program);
+    std::vector<char*> argv;
+    argv.reserve(arguments.size() + 2);
+    argv.push_back(const_cast<char*>(programOwned.c_str()));
+    for (const auto& argument : arguments)
+        argv.push_back(const_cast<char*>(argument.c_str()));
+    argv.push_back(nullptr);
+
+    std::vector<std::string> envOwned;
+    std::vector<char*> envPtrs;
+    char** childEnv = environ;
+    if (!envOverrides.empty()) {
+        if (environ) {
+            for (char** p = environ; *p != nullptr; ++p)
+                envOwned.emplace_back(*p);
+        }
+        for (const auto& [key, val] : envOverrides) {
+            std::string entry = key + "=" + val;
+            bool replaced = false;
+            for (std::string& existing : envOwned) {
+                if (existing.size() > key.size() && existing.starts_with(key) && existing[key.size()] == '=') {
+                    existing = entry;
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced)
+                envOwned.push_back(std::move(entry));
+        }
+        envPtrs.reserve(envOwned.size() + 1);
+        for (std::string& s : envOwned)
+            envPtrs.push_back(s.data());
+        envPtrs.push_back(nullptr);
+        childEnv = envPtrs.data();
+    }
+
+    pid_t pid = 0;
+    if (int error = posix_spawnp(&pid, programOwned.c_str(), &actions, nullptr, argv.data(), childEnv))
+        return std::unexpected(error);
+    return pid;
+}
+
 // Reads fd to end of file, appending every byte read to out. Runs on its own thread for stdout and
 // stderr so a child that fills one pipe before reading its stdin cannot deadlock the parent.
 void readAll(int fd, std::string& out)
@@ -1247,8 +1300,10 @@ std::expected<LoadedCliInput, std::pair<int, std::string>> loadCliInput(std::str
     return in;
 }
 
-std::expected<ProcessResult, std::string> runProcess(std::string_view program, std::span<const std::string> arguments,
-                                                     std::string_view input, std::string_view workingDirectory)
+std::expected<ProcessResult, std::string>
+runProcess(std::string_view program, std::span<const std::string> arguments, std::string_view input,
+           std::string_view workingDirectory,
+           std::span<const std::pair<std::string, std::string>> envOverrides)
 {
 #ifdef _WIN32
     // Pipes are created one at a time so a failure reports its own error and closes only what exists.
@@ -1272,6 +1327,64 @@ std::expected<ProcessResult, std::string> runProcess(std::string_view program, s
     std::wstring commandLine = buildCommandLine(utf8ToUtf16(program), arguments);
     std::wstring cwd = workingDirectory.empty() ? std::wstring() : utf8ToUtf16(workingDirectory);
 
+    std::wstring envBlock;
+    DWORD creationFlags = CREATE_NO_WINDOW;
+    if (!envOverrides.empty()) {
+        std::vector<std::wstring> entries;
+        if (LPWCH rawEnv = GetEnvironmentStringsW()) {
+            const wchar_t* cur = rawEnv;
+            while (*cur != L'\0') {
+                std::size_t len = std::wcslen(cur);
+                entries.emplace_back(cur, len);
+                cur += len + 1;
+            }
+            FreeEnvironmentStringsW(rawEnv);
+        }
+        auto keyEqualsCi = [](std::wstring_view entry, std::wstring_view key) {
+            if (entry.size() <= key.size() || entry[key.size()] != L'=')
+                return false;
+            for (std::size_t i = 0; i < key.size(); ++i) {
+                if (std::towlower(entry[i]) != std::towlower(key[i]))
+                    return false;
+            }
+            return true;
+        };
+        for (const auto& [k, v] : envOverrides) {
+            std::wstring wk = utf8ToUtf16(k);
+            std::wstring wEntry = wk + L"=" + utf8ToUtf16(v);
+            bool replaced = false;
+            for (std::wstring& existing : entries) {
+                if (!existing.empty() && existing[0] != L'=' && keyEqualsCi(existing, wk)) {
+                    existing = wEntry;
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced)
+                entries.push_back(std::move(wEntry));
+        }
+        std::sort(entries.begin(), entries.end(), [](const std::wstring& a, const std::wstring& b) {
+            std::size_t eqA = a.find(L'=', 1);
+            std::size_t eqB = b.find(L'=', 1);
+            std::wstring_view ka = eqA == std::wstring::npos ? std::wstring_view(a) : std::wstring_view(a).substr(0, eqA);
+            std::wstring_view kb = eqB == std::wstring::npos ? std::wstring_view(b) : std::wstring_view(b).substr(0, eqB);
+            const std::size_t minLen = std::min(ka.size(), kb.size());
+            for (std::size_t i = 0; i < minLen; ++i) {
+                wchar_t ca = static_cast<wchar_t>(std::towlower(ka[i]));
+                wchar_t cb = static_cast<wchar_t>(std::towlower(kb[i]));
+                if (ca != cb)
+                    return ca < cb;
+            }
+            return ka.size() < kb.size();
+        });
+        for (const std::wstring& e : entries) {
+            envBlock += e;
+            envBlock.push_back(L'\0');
+        }
+        envBlock.push_back(L'\0');
+        creationFlags |= CREATE_UNICODE_ENVIRONMENT;
+    }
+
     STARTUPINFOW startupInfo{};
     startupInfo.cb = sizeof(startupInfo);
     startupInfo.dwFlags = STARTF_USESTDHANDLES;
@@ -1280,7 +1393,8 @@ std::expected<ProcessResult, std::string> runProcess(std::string_view program, s
     startupInfo.hStdError = stderrPipe->child;
     PROCESS_INFORMATION processInfo{};
 
-    BOOL started = CreateProcessW(nullptr, commandLine.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
+    BOOL started = CreateProcessW(nullptr, commandLine.data(), nullptr, nullptr, TRUE, creationFlags,
+                                  envBlock.empty() ? nullptr : envBlock.data(),
                                   cwd.empty() ? nullptr : cwd.c_str(), &startupInfo, &processInfo);
     DWORD startCode = started ? 0 : GetLastError();
 
@@ -1351,16 +1465,7 @@ std::expected<ProcessResult, std::string> runProcess(std::string_view program, s
     posix_spawn_file_actions_adddup2(&actions, stdoutFds[1], 1);
     posix_spawn_file_actions_adddup2(&actions, stderrFds[1], 2);
 
-    std::string programOwned(program);
-    std::vector<char*> argv;
-    argv.push_back(programOwned.data());
-    std::vector<std::string> argumentsOwned(arguments.begin(), arguments.end());
-    for (std::string& argument : argumentsOwned)
-        argv.push_back(argument.data());
-    argv.push_back(nullptr);
-
-    pid_t pid = 0;
-    int spawnError = posix_spawnp(&pid, programOwned.c_str(), &actions, nullptr, argv.data(), environ);
+    auto started = spawnProgram(program, arguments, actions, envOverrides);
     posix_spawn_file_actions_destroy(&actions);
 
     // The child's ends are only needed by the child; close them in the parent right after the call
@@ -1369,12 +1474,11 @@ std::expected<ProcessResult, std::string> runProcess(std::string_view program, s
     close(stdoutFds[1]);
     close(stderrFds[1]);
 
-    if (spawnError != 0)
-    {
+    if (!started) {
         close(stdinFds[1]);
         close(stdoutFds[0]);
         close(stderrFds[0]);
-        return std::unexpected(startError(program, spawnError));
+        return std::unexpected(startError(program, started.error()));
     }
 
     ProcessResult result{};
@@ -1388,11 +1492,61 @@ std::expected<ProcessResult, std::string> runProcess(std::string_view program, s
     close(stderrFds[0]);
 
     int status = 0;
-    waitpid(pid, &status, 0);
+    waitpid(*started, &status, 0);
     // The shell's convention for a signalled child (design "Processes"), since ProcessResult has no
     // separate field for "killed by a signal": callers only compare exitCode to 0.
     result.exitCode = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
     return result;
+#endif
+}
+
+std::expected<int, std::string> runProcessQuiet(std::string_view program, std::span<const std::string> arguments)
+{
+#ifdef _WIN32
+    SECURITY_ATTRIBUTES inheritable{ sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE };
+    Handle nullDevice(CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                  &inheritable, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!nullDevice)
+        return std::unexpected("cannot open NUL: Windows error " + std::to_string(GetLastError()));
+
+    std::wstring commandLine = buildCommandLine(utf8ToUtf16(program), arguments);
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = startup.hStdOutput = startup.hStdError = nullDevice.value;
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(nullptr, commandLine.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
+                        nullptr, &startup, &process))
+        return std::unexpected(startError(program, GetLastError()));
+    Handle child(process.hProcess);
+    Handle thread(process.hThread);
+    DWORD code = 0;
+    if (WaitForSingleObject(child.value, INFINITE) != WAIT_OBJECT_0 || !GetExitCodeProcess(child.value, &code))
+        return std::unexpected("cannot wait for " + std::string(program) + ": Windows error " + std::to_string(GetLastError()));
+    return static_cast<int>(code);
+#else
+    posix_spawn_file_actions_t actions;
+    int error = posix_spawn_file_actions_init(&actions);
+    if (error != 0)
+        return std::unexpected(startError(program, error));
+    error = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    if (error == 0)
+        error = posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    if (error == 0)
+        error = posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO);
+    auto started = error == 0 ? spawnProgram(program, arguments, actions) : std::unexpected(error);
+    posix_spawn_file_actions_destroy(&actions);
+    if (!started)
+        return std::unexpected(startError(program, started.error()));
+
+    int status = 0;
+    pid_t waited = 0;
+    do {
+        waited = waitpid(*started, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (waited < 0)
+        return std::unexpected("cannot wait for " + std::string(program) + ": " + std::strerror(errno));
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 #endif
 }
 
@@ -2209,7 +2363,7 @@ int wmain(int argc, wchar_t** argv)
     // Binary mode: stdout carries file paths for other tools, so "\n" must not become "\r\n".
     _setmode(_fileno(stdout), _O_BINARY);
     _setmode(_fileno(stderr), _O_BINARY);
-    if (argc >= 2 && (std::wstring_view(argv[1]) == L"claims" || std::wstring_view(argv[1]) == L"json" || std::wstring_view(argv[1]) == L"plan" || std::wstring_view(argv[1]) == L"deps" || std::wstring_view(argv[1]) == L"impact" || std::wstring_view(argv[1]) == L"sort" || std::wstring_view(argv[1]) == L"grep"))
+    if (argc >= 2 && (std::wstring_view(argv[1]) == L"claims" || std::wstring_view(argv[1]) == L"json" || std::wstring_view(argv[1]) == L"plan" || std::wstring_view(argv[1]) == L"deps" || std::wstring_view(argv[1]) == L"impact" || std::wstring_view(argv[1]) == L"sort" || std::wstring_view(argv[1]) == L"grep" || std::wstring_view(argv[1]) == L"pack" || std::wstring_view(argv[1]) == L"eval"))
         _setmode(_fileno(stdin), _O_BINARY);
     SetConsoleOutputCP(CP_UTF8);
     if (argc >= 2 && std::wstring_view(argv[1]) == L"memory")

@@ -147,6 +147,33 @@ PowerShell `Get-CimInstance Win32_Process` 676.2 ms, and `tasklist /v /fo csv` 2
 absent on Windows 11 26200). On Linux, `forge ps` exits 1 with a named error; its pure logic is
 compiled and tested on both platforms (`bash toolkit/build.sh --ps`).
 
+## forge locks
+
+Cross-platform unelevated file and build-directory lock inspector with guarded `--kill`:
+
+```
+forge locks <path>... [--kill [--force] [--graceful] [--timeout <ms>] [--dry-run] [--yes]] [--text]
+```
+
+Mechanism: on Windows, combines `PsSnapshot` (`exe` and `cwd` prefix matching),
+`NtQueryInformationFile(FileProcessIdsUsingFileInformation)` (kernel handle-table lookup on files
+and directory handles), and batched Windows Restart Manager (`RmStartSession` / `RmRegisterResources`
+/ `RmGetList`) so exclusive `dwShareMode = 0` locks, shared handles, memory-mapped DLL/EXE images,
+and terminals `cd`'d into a directory are all reported without Administrator elevation. On Linux,
+scans `/proc/<pid>/{exe,cwd,fd,maps}` by `(st_dev, st_ino)` and directory prefix.
+
+Holders are deduplicated by `(pid, createTime)` with merged `reasons` (`cwd`, `handle`, `image`,
+`mapped`) and `lockedPaths`. `--kill` shares `forge ps kill`'s exact safety invariants: PID 0, PID 4,
+`forge` itself, and `forge`'s ancestor chain are always refused (`"status":"refused"`); matching more
+than one holder requires `--yes` or `--dry-run` (exit 2 `"confirmation_required"`); and `createTime`
+is verified right before signaling to prevent PID-reuse kills.
+
+Exit 0 on success (including unlocked paths, which emit `"locked":false`), 1 on missing path or kill
+failure, and 2 on invalid arguments or unconfirmed multi-process `--kill`. Benchmark (i5-1035G4,
+Windows 11 26200, unelevated, 5 cold-spawn rounds, minima, 2026-12-01): single file 142.9 ms;
+740-file `toolkit/build` directory 234.8 ms. Test selectors: `bash toolkit/build.sh --locks` and
+`--ps`.
+
 ## forge json
 
 Fast cross-platform JSON query, structure summary, formatting, validation, semantic diff, and
@@ -212,6 +239,7 @@ forge plan diff     [--schedule] [-j N] [--pin <id>:<start>...] [--text] <old-fi
 forge plan cut      [--vertex|--edge] [--weight unit|duration|cost] [--from <id>...] [--to <id>...] [--include-endpoints] [--text|--mermaid] [file|-]
 forge plan schedule [-j N] [--deadline T] [--pin <id>:<start>...] [--exact-limit N] [--max-nodes N] [--reach <id>...] [--group <name>] [--width N] [--text|--mermaid] [file|-]
 forge plan optimize (--deadline T | --budget B | --pareto [--deadline T] [--budget B] [--max-points N]) [--max-states N] [--max-nodes N] [--reach <id>...] [--emit-plan|--text] [file|-]
+forge plan whatif   [-j N] [--pin <id>:<start>...] [--trace <file>] [--scale <id>:<pct>...] [--set <id>:<dur>...] [--drop-lock <name>...] [--drop-edge <u->v>...] [--workers-to <N|unbounded>] [--sweep-workers <list>] [--top N] [--reach <id>...] [--text] [file|-]
 ```
 
 Schema & arithmetic: strict 64-bit integer durations, costs, workers, capacities, and paired
@@ -245,6 +273,13 @@ report-only filter on full-graph results.
   Series–Parallel poset DP (`sp-dp`, `--max-states`), bounded exact branch-and-bound (`dtctp-bnb`,
   `--max-nodes`), `--pareto` time-vs-cost frontier (`--max-points` separate from search budgets),
   and `--emit-plan` for piping concrete plans into `forge plan schedule`.
+- `whatif`: overlays optional measured task durations (`--trace <file>` JSON or JSONL), reconstructs
+  the baseline `limitingChain` (distinguishing DAG `"dependency"`, `"resource"` lock handoffs,
+  `"workers"` saturation, and `"pinned"` starts) and `idleWorkerTime`, replays explicit scenarios
+  (`--scale`, `--set`, `--drop-lock`, `--drop-edge`, `--workers-to`), ranks tasks by halved/zeroed
+  makespan saved while flagging `falseBottleneck: true` tasks whose optimization saves 0 wall time,
+  ranks shared locks (`lockLeverage`), and sweeps worker counts (`workerSweep`; 32.2 ms on a 50-task
+  locked DAG, i5-1035G4, Windows 11).
 
 Benchmark (Windows 11, 5 cold-spawn rounds, minima, 2026-11-28): 10,000-task sparse DAG `check`
 59.9 ms / `waves` 64.9 ms / `critical` 73.7 ms; 1,000-task dense DAG (10k edges + bitset reduction/
@@ -308,6 +343,188 @@ Agrees byte for byte with Git Bash `sort` (`LC_ALL=C`) on 42 of 42 cross-checks.
 4,026 ms; `--freq --top 10` 76 ms vs PowerShell 7 `Group-Object` 2,633 ms. forge is not faster
 than Git Bash `sort` for `-n` on 30,000 lines (67 vs 63 ms) and is slower on a 600,000-line file
 (531 vs 325 ms; single-threaded). Test selector: `bash toolkit/build.sh --sort`.
+
+## forge clean
+
+Cross-platform streaming AI training data auditor and cleaner over memory-mapped or stdin
+`jsonl`, `text`, and `csv` inputs.
+
+```
+forge clean [options] [file...]
+```
+
+Validates UTF-8 (drop or `--fix-utf8` U+FFFD repair), parses JSONL and checks `--require-field`,
+normalizes whitespace (`--normalize-ws`), filters by length (`--min-chars`, `--max-chars`,
+`--min-words`), symbol ratio (`--max-symbol-ratio`), 4-word/line repetition (`--max-rep-ratio`),
+and `--drop-regex`. Scans for PII/secrets (`--pii off|redact|drop` for email, IPv4, `sk-`/`ghp_`/
+`gho_`/`AKIA`/`xoxb-`/PEM headers), deduplicates via exact FNV-1a+splitmix64 or 64-hash MinHash LSH
+with exact 5-char shingle Jaccard verification (`--dedup minhash` / `--near-dedup <0..1>`), and
+checks train/eval contamination against `--eval <path>`. Writes surviving rows to `--out` (`-`
+for stdout), dropped rows with reason codes to `--quarantine`, and a compact JSON audit summary
+(`inputRecords`, `keptRecords`, `droppedRecords`, `approxTokensKept`, `contaminationHits`,
+`reasons`, `lengthStats`). Exit 0 ok, 1 runtime/IO error, 2 bad arguments. Test selector:
+`bash toolkit/build.sh --clean`.
+
+## forge pack
+
+Split JSONL records without separating members of the same group, pack by token count, or
+do both in one run on Windows or Linux:
+
+```text
+forge pack --group document_id --ratios 80:10:10 clean.jsonl
+forge pack --ctx 4096 --length-field token_count clean.jsonl
+forge pack --group document_id --ctx 4096 --length-field token_count clean.jsonl > windows.jsonl
+```
+
+`--group` names a top-level ID field. Nonempty strings and signed 64-bit JSON integer
+literals are supported; `1` and `"1"` are distinct. Decoded strings compare bytewise
+(no case folding or Unicode normalization). Forge hashes `s:` plus the decoded string,
+or `i:` plus the canonical decimal integer, with FNV-1a followed by SplitMix64, then
+takes the result modulo 100. Groups stay in the same split when records are reordered
+or added, for the same key and ratios.
+`--ratios` takes three whole percentages summing to 100 (train:val:test, default
+80:10:10). These are hash bucket shares, not guaranteed record counts: large groups can
+skew the actual sizes. The guarantee applies to the provided ID, not to duplicates
+under different IDs.
+
+`--ctx` uses first-fit decreasing: largest records first, ties in input order, each
+record placed in the earliest window with room. `--length-field` defaults to `tokens`.
+Supply integer token counts from the target tokenizer, including any per-record separator
+or formatting overhead. Sizes must be from 1 to `--ctx`; Forge does not tokenize, truncate,
+concatenate, or insert padding. Combined mode packs each split separately.
+
+Split-only output is JSONL `{"split":"train","record":{...}}` in input order. Packed
+output is JSONL `{"tokens":3900,"padding":196,"records":[...]}` in window creation order,
+with a `split` field and train/val/test order in combined mode. `padding` is unused
+capacity. The source record JSON is preserved except for surrounding whitespace.
+
+Input must be UTF-8 JSONL objects (one file or stdin; blank lines and an initial BOM are
+accepted). Files are memory-mapped; piped input is held in memory. All records are
+validated before output; missing, duplicate, or invalid selected fields produce a
+source/line error. Exit 0 complete, 1 invalid/unreadable input,
+2 bad arguments. Progress and totals go to stderr. Test selector: `bash toolkit/build.sh --pack`.
+
+## forge watch
+
+Cross-platform long HPC, training, and solver run monitor.
+
+```
+forge watch [options] [-- <cmd...>]
+```
+
+Monitors an existing PID (`--pid`, optional `--tree`), tails a log file (`--log`, handling
+not-yet-created files, partial lines, and log rotation/truncation), or launches and monitors a
+child command (`-- <cmd...>`). Polls CPU and RSS/working-set (Win32 `GetProcessTimes`/
+`K32GetProcessMemoryInfo` on Windows; `/proc` on Linux), optional NVIDIA GPU stats (`--gpu` via
+`nvidia-smi`), and optional Slurm job state (`--slurm` via `squeue`). Extracts built-in
+training metrics (`step`, `epoch`, `loss`, `lr`, `grad_norm`, `tok/s`, `val_loss`) and custom
+`--metric <name>=<pattern>` values; computes ETA (`--total-steps`); and raises structured alerts
+for `NaN`/`Inf` (`nan_inf`), rolling-median metric spikes (`--spike-factor`), log/step stalls
+(`--stall-timeout`), RSS linear-regression leak slopes or thresholds (`--mem-leak-window`,
+`--mem-warn-mb`), and fatal/OOM log patterns (`--detect-oom`, `--fail-pattern`). Writes JSONL
+events to `--out` and/or stdout (`--json`), supports `--once` and `--on-alert <cmd>`, and exits
+3 under `--strict` if any critical alert fired (0 ok, 1 runtime/IO error, 2 bad arguments). Test
+selector: `bash toolkit/build.sh --watch`.
+
+## forge bench
+
+Compare two non-interactive commands on Windows or Linux, including process startup:
+
+```text
+forge bench [--runs N] [--warmup N] [--max-regression PERCENT] -- A [args...] --vs B [args...]
+forge bench --runs 20 --max-regression 5 -- git status --short --vs git status --short --untracked-files=no
+```
+
+Each measured pair runs both commands, alternating `A B`, `B A` to balance order effects and
+reduce sensitivity to gradual drift. `--runs` is measured pairs (default 20, range 2–1000);
+`--warmup` is untimed pairs first (default 2, range 0–1000). Commands inherit the current
+directory and environment, receive EOF on stdin, and have stdout/stderr discarded. Forge
+launches executables directly; pass a shell explicitly for shell syntax. `--vs` is reserved.
+Commands must finish on their own; there is no timeout.
+
+Stdout is one JSON report. `a` and `b` contain `argv`, paired `samples_ms` in pair order, and
+`min_ms`, `median_ms`, and nearest-rank `p95_ms`. `comparison.median_change_pct` is the
+median of `100 * (B - A) / A` across pairs; positive means B is slower.
+`comparison.ci95_pct` is the two-sided percentile interval from 2,000 fixed-seed bootstrap
+resamples of whole pairs. The resampling is repeatable for the same samples; elapsed times
+are not. Few pairs give weak evidence, and interleaving does not remove all machine noise.
+
+With `--max-regression PERCENT` (a finite nonnegative number), exit **3** and set
+`comparison.regression` to `true` only if the interval's lower bound exceeds the threshold.
+Exit **0** otherwise; a passing gate does not prove equivalence. With no threshold,
+`comparison.regression` is `null`. Exit **1** on a launch, wait, or child exit failure
+(no partial report), and **2** on bad arguments. Progress and diagnostics go to stderr.
+Test selector: `bash toolkit/build.sh --bench`.
+
+## forge eval
+
+Paired JSONL evaluation comparison, slice breakdown, cluster bootstrap confidence interval, and
+regression gate on Windows or Linux:
+
+```text
+forge eval [diff] [--id FIELD] [--score FIELD] [--group FIELD] [--slice FIELD]
+                  [--higher-is-better | --lower-is-better] [--tie-eps EPS]
+                  [--max-regression DELTA] [--max-drop-pct PERCENT] [--limit N] [--text]
+                  <baseline.jsonl|-> <candidate.jsonl|->
+```
+
+Joins `<baseline>` and `<candidate>` by exact example ID (nonempty string or signed 64-bit integer;
+`1` and `"1"` stay distinct, matching `forge pack`). Duplicate, missing, or extra IDs—or mismatched
+`--group` / `--slice` labels between runs—fail with exit **1** and no partial stdout. Candidate row
+order does not affect output or bootstrap draws.
+
+Reports wins, losses, ties, exact two-sided binomial `signTestPValue`, `baselineMean`,
+`candidateMean`, `meanDelta`, optional `--slice` breakdowns, top regressed and improved IDs, and
+2,000 fixed-seed paired bootstrap draws (`ci95` and `regressionLossCi95`). With `--group FIELD`,
+whole groups (documents, authors, suites) are resampled together as clusters. With
+`--max-regression DELTA` or `--max-drop-pct PERCENT`, exits **3** when the lower 95% confidence
+bound of regression loss exceeds the threshold, **0** otherwise, **1** on data/IO error, and **2**
+on bad arguments. Benchmark (i5-1035G4, Windows 11 26200, 5 cold-spawn rounds, minima, 2026-12-01):
+10,000 paired JSONL rows across 1,000 `--group` clusters with 2,000 bootstrap draws in 65.6 ms.
+Test selector: `bash toolkit/build.sh --eval`.
+
+## forge shrink
+
+Content-cached Zeller `ddmin` failing-input minimizer over lines, JSONL records, or bytes:
+
+```text
+forge shrink [--mode auto|lines|jsonl|bytes] [--out FILE | --in-place]
+             [--exit-code N] [--grep SUBSTR] [--out-grep SUBSTR] [--err-grep SUBSTR]
+             [--max-runs N] [--text] <input-file> -- <cmd> [args...]
+```
+
+Verifies that `<input-file>` fails first, locking onto `--exit-code N` (or the initial run's exact
+nonzero exit code) plus all required `--grep` / `--out-grep` / `--err-grep` substrings so syntax
+errors in reduced candidates are not mistaken for the target failure. If any argument after `--`
+contains `{}`, candidates are written to a temporary file with `<input-file>`'s extension and
+substituted for `{}`; otherwise candidate bytes are piped on stdin.
+
+`ddmin` tests empty input, multi-chunk subsets (`n > 2`), and single-chunk complements down to a
+1-minimal fixed point—retaining multiple non-adjacent records when they only fail together—while
+caching outcomes by 128-bit content hash so identical candidates never rerun. Exit **0** complete,
+**1** if initial input did not match the failure predicate or a process/IO error occurred, and **2**
+on bad arguments. Test selector: `bash toolkit/build.sh --shrink`.
+
+## forge shake
+
+One-factor-at-a-time nondeterminism detector across isolated temporary worktrees:
+
+```text
+forge shake [--in PATH...] [--out RELPATH...] [--factors LIST]
+            [--threads-var NAME] [--repeats N] [--allow-nonzero] [--text]
+            -- <cmd> [args...]
+```
+
+Stages declared relative `--in` paths into disposable worktrees, runs a baseline (`TZ=UTC0`,
+`LC_ALL=C`, thread vars `=1`, ascending file creation order), and varies one factor at a time
+(`repeat`, nested worktree `path`, reverse file creation/mtime `order`, `tz`, `locale`, and
+`threads` `1` vs `4` including `--threads-var`). Compares child exit code, stdout, and `--out`
+(or all created/modified worktree files) byte for byte, emitting the first minimal configuration
+pair and byte offset that differed. Requires baseline exit 0 unless `--allow-nonzero` is passed so
+broken commands cannot pass as deterministic. Exit **0** byte-identical across all tested factors,
+**3** nondeterminism detected, **1** process/IO/baseline error, **2** bad arguments (6 factors in
+333.9 ms cold spawn on fast native child, i5-1035G4, Windows 11). Test selector:
+`bash toolkit/build.sh --shake`.
 
 ## forge grep
 
@@ -816,6 +1033,28 @@ Windows.
 - stderr: each error as it is met, then `<R> read, <S> skipped, <E> errors`.
 - Exit 0 when every path was read, 2 when any could not be or is not supported; there is no exit 1,
   since inspect checks nothing.
+
+Live machine diagnostics (`--resolve` and `--path`, explicitly opt-in so bare `forge inspect` stays
+machine-independent):
+
+```
+forge inspect --resolve [--search-dir <dir>...] [--follow-system] [--text] <binary>...
+forge inspect --path [--text] [<name>...]
+```
+
+- `--resolve` walks the live PE/ELF loader search order (`appDir`, `--search-dir`, Windows
+  `System32`/`Windows` + `PATH`, or ELF `DT_RPATH` / `LD_LIBRARY_PATH` / `DT_RUNPATH` + system lib
+  dirs) to diagnose missing transitive libraries (`STATUS_DLL_NOT_FOUND` `0xC0000135`, separating
+  advisory `missingDelayLoads`), 32-vs-64-bit collisions (`STATUS_INVALID_IMAGE_FORMAT` `0xC000007B`,
+  noting any valid copy shadowed later in `PATH`), missing imported symbols or PE ordinals
+  (`STATUS_ENTRYPOINT_NOT_FOUND` `0xC0000139`), missing ELF `.gnu.version_r` versions, and shadowed
+  libraries (147.9 ms on `forge.exe`, i5-1035G4, Windows 11). System libraries are verified as leaf
+  providers unless `--follow-system` is passed. Exit 0 clean, 1 findings, 2 bad args/unreadable root.
+- `--path` audits `PATH` directories (`missing`, `not_directory`, `duplicateOf`, and Windows `setx`
+  1,024-char truncation warning) and locates named tools/DLLs or scans all `PATH` directories for
+  shadowed executables with PE/ELF architecture tags (138.7 ms single query, 196.0 ms full 40-dir
+  `PATH` audit, i5-1035G4, Windows 11). Exit 0 ok, 1 named target not found, 2 bad args. Test
+  selector: `bash toolkit/build.sh --inspect`.
 
 ## forge similar
 

@@ -9,15 +9,22 @@
 #else
 #include <dirent.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #endif
 
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <filesystem>
+#include <map>
+#include <queue>
+#include <set>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace
@@ -264,61 +271,64 @@ std::expected<ExportDirectoryResult, std::string> readExports(std::span<const Se
 
     // Each table's whole extent is checked, with a 64-bit length, before any of its vectors is
     // allocated: NumberOfFunctions or NumberOfNames of 0xFFFFFFFF from a crafted file must give the
-    // usual "not in the file" error, not an attempt at a many-GB allocation (32-bit length * 4 would
-    // itself overflow first).
-    auto addressTableExtent = resolveRva(sections, *addressOfFunctions, 4ull * *numberOfFunctions, "export address table", path);
-    if (!addressTableExtent)
-        return std::unexpected(addressTableExtent.error());
-    std::vector<std::uint32_t> addressTable(*numberOfFunctions);
-    for (std::uint32_t i = 0; i < *numberOfFunctions; ++i)
-    {
-        auto entryOffset = resolveRva(sections, static_cast<std::uint64_t>(*addressOfFunctions) + 4ull * i, 4,
-                                      "export address table", path);
-        if (!entryOffset)
-            return std::unexpected(entryOffset.error());
-        auto value = readLe<std::uint32_t>(bytes, *entryOffset, "export address table", path);
-        if (!value)
-            return std::unexpected(value.error());
-        addressTable[i] = *value;
+    // usual "not in the file" error, not an attempt at a many-GB allocation (32-bit length * 4
+    // would itself overflow first).
+    std::vector<std::uint32_t> addressTable;
+    if (*numberOfFunctions > 0) {
+        auto addressTableExtent = resolveRva(sections, *addressOfFunctions, 4ull * *numberOfFunctions, "export address table", path);
+        if (!addressTableExtent)
+            return std::unexpected(addressTableExtent.error());
+        addressTable.resize(*numberOfFunctions);
+        for (std::uint32_t i = 0; i < *numberOfFunctions; ++i) {
+            auto entryOffset = resolveRva(sections, static_cast<std::uint64_t>(*addressOfFunctions) + 4ull * i, 4,
+                                          "export address table", path);
+            if (!entryOffset)
+                return std::unexpected(entryOffset.error());
+            auto value = readLe<std::uint32_t>(bytes, *entryOffset, "export address table", path);
+            if (!value)
+                return std::unexpected(value.error());
+            addressTable[i] = *value;
+        }
     }
 
-    auto nameTableExtent = resolveRva(sections, *addressOfNames, 4ull * *numberOfNames, "export name table", path);
-    if (!nameTableExtent)
-        return std::unexpected(nameTableExtent.error());
-    std::vector<std::string> names(*numberOfNames);
-    for (std::uint32_t j = 0; j < *numberOfNames; ++j)
-    {
-        auto entryOffset = resolveRva(sections, static_cast<std::uint64_t>(*addressOfNames) + 4ull * j, 4, "export name table", path);
-        if (!entryOffset)
-            return std::unexpected(entryOffset.error());
-        auto rva = readLe<std::uint32_t>(bytes, *entryOffset, "export name table", path);
-        if (!rva)
-            return std::unexpected(rva.error());
-        auto name = readName(sections, bytes, *rva, path);
-        if (!name)
-            return std::unexpected(name.error());
-        names[j] = std::move(*name);
+    std::vector<std::string> names;
+    std::vector<std::uint16_t> ordinalTable;
+    if (*numberOfNames > 0) {
+        auto nameTableExtent = resolveRva(sections, *addressOfNames, 4ull * *numberOfNames, "export name table", path);
+        if (!nameTableExtent)
+            return std::unexpected(nameTableExtent.error());
+        names.resize(*numberOfNames);
+        for (std::uint32_t j = 0; j < *numberOfNames; ++j) {
+            auto entryOffset = resolveRva(sections, static_cast<std::uint64_t>(*addressOfNames) + 4ull * j, 4, "export name table", path);
+            if (!entryOffset)
+                return std::unexpected(entryOffset.error());
+            auto rva = readLe<std::uint32_t>(bytes, *entryOffset, "export name table", path);
+            if (!rva)
+                return std::unexpected(rva.error());
+            auto name = readName(sections, bytes, *rva, path);
+            if (!name)
+                return std::unexpected(name.error());
+            names[j] = std::move(*name);
+        }
+
+        auto ordinalTableExtent =
+            resolveRva(sections, *addressOfNameOrdinals, 2ull * *numberOfNames, "export ordinal table", path);
+        if (!ordinalTableExtent)
+            return std::unexpected(ordinalTableExtent.error());
+        ordinalTable.resize(*numberOfNames);
+        for (std::uint32_t j = 0; j < *numberOfNames; ++j) {
+            auto entryOffset = resolveRva(sections, static_cast<std::uint64_t>(*addressOfNameOrdinals) + 2ull * j, 2,
+                                          "export ordinal table", path);
+            if (!entryOffset)
+                return std::unexpected(entryOffset.error());
+            auto value = readLe<std::uint16_t>(bytes, *entryOffset, "export ordinal table", path);
+            if (!value)
+                return std::unexpected(value.error());
+            ordinalTable[j] = *value;
+        }
     }
 
-    auto ordinalTableExtent =
-        resolveRva(sections, *addressOfNameOrdinals, 2ull * *numberOfNames, "export ordinal table", path);
-    if (!ordinalTableExtent)
-        return std::unexpected(ordinalTableExtent.error());
-    std::vector<std::uint16_t> ordinalTable(*numberOfNames);
-    for (std::uint32_t j = 0; j < *numberOfNames; ++j)
-    {
-        auto entryOffset = resolveRva(sections, static_cast<std::uint64_t>(*addressOfNameOrdinals) + 2ull * j, 2,
-                                      "export ordinal table", path);
-        if (!entryOffset)
-            return std::unexpected(entryOffset.error());
-        auto value = readLe<std::uint16_t>(bytes, *entryOffset, "export ordinal table", path);
-        if (!value)
-            return std::unexpected(value.error());
-        ordinalTable[j] = *value;
-    }
-
-    for (std::uint32_t i = 0; i < *numberOfFunctions; ++i)
-    {
+    for (std::uint32_t i = 0; i < *numberOfFunctions; ++i) {
         std::uint32_t address = addressTable[i];
         if (address == 0)
             continue;
@@ -1612,4 +1622,1125 @@ int inspectPaths(std::span<const std::string> paths, Sink out, Sink err)
     say(err, "forge inspect: " + std::to_string(readCount) + " read, " + std::to_string(skipCount) + " skipped, " +
                 std::to_string(errorCount) + " errors\n");
     return errorCount == 0 ? 0 : 2;
+}
+
+namespace {
+
+constexpr std::string_view inspectResolveUsage =
+    "usage: forge inspect --resolve [--search-dir <dir>...] [--follow-system] [--text] <binary>...\n"
+    "\n"
+    "Trace live PE/ELF loader search order across transitive needed libraries, checking\n"
+    "missing libraries (0xC0000135), 32/64-bit architecture mismatches (0xC000007B),\n"
+    "missing imported symbols/ordinals (0xC0000139), ELF symbol versions, and shadowed DLLs.\n"
+    "System libraries are verified as leaf providers unless --follow-system is passed.\n"
+    "Exit 0 all eager dependencies and symbols resolved, 1 findings, 2 bad args/unreadable root.\n";
+
+constexpr std::string_view inspectPathUsage =
+    "usage: forge inspect --path [--text] [<name>...]\n"
+    "\n"
+    "Audit PATH directories (missing, non-directory, duplicate entries, Windows 1024-char\n"
+    "setx truncation warning) and locate or find shadowed executables/libraries on PATH.\n"
+    "Exit 0 ok (or all named targets found), 1 named target missing, 2 bad args.\n";
+
+struct BinaryArchPeek {
+    std::string format;  // "pe" or "elf"
+    std::string machine; // "x86-64", "x86", "aarch64", "arm", "unknown"
+};
+
+// Lightweight header peek that recognizes 32-bit x86/ARM PE32 and ELF32 in addition to 64-bit, so
+// --resolve diagnoses 32-vs-64-bit loader collisions (0xC000007B) instead of skipping them.
+std::optional<BinaryArchPeek> peekBinaryArch(std::string_view bytes)
+{
+    if (bytes.size() >= 0x40 && bytes[0] == 'M' && bytes[1] == 'Z') {
+        auto lfanew = readLe<std::uint32_t>(bytes, 0x3C, "DOS", "");
+        if (!lfanew || static_cast<std::size_t>(*lfanew) + 6 > bytes.size())
+            return std::nullopt;
+        auto sig = readLe<std::uint32_t>(bytes, *lfanew, "PE", "");
+        auto mach = readLe<std::uint16_t>(bytes, static_cast<std::size_t>(*lfanew) + 4, "COFF", "");
+        if (!sig || *sig != 0x00004550u || !mach)
+            return std::nullopt;
+        std::string m = "unknown";
+        if (*mach == 0x8664)
+            m = "x86-64";
+        else if (*mach == 0x014C)
+            m = "x86";
+        else if (*mach == 0xAA64)
+            m = "aarch64";
+        else if (*mach == 0x01C0 || *mach == 0x01C4)
+            m = "arm";
+        return BinaryArchPeek{ "pe", std::move(m) };
+    }
+    if (bytes.size() >= 20 && bytes[0] == '\x7F' && bytes[1] == 'E' && bytes[2] == 'L' && bytes[3] == 'F') {
+        auto mach = readLe<std::uint16_t>(bytes, 18, "ELF", "");
+        if (!mach)
+            return std::nullopt;
+        std::string m = "unknown";
+        if (*mach == 62)
+            m = "x86-64";
+        else if (*mach == 3)
+            m = "x86";
+        else if (*mach == 183)
+            m = "aarch64";
+        else if (*mach == 40)
+            m = "arm";
+        return BinaryArchPeek{ "elf", std::move(m) };
+    }
+    return std::nullopt;
+}
+
+std::vector<std::string> splitSearchList(std::string_view raw, char sep)
+{
+    std::vector<std::string> out;
+    if (raw.empty())
+        return out;
+    std::size_t start = 0;
+    while (start <= raw.size()) {
+        std::size_t p = raw.find(sep, start);
+        std::string_view item = p == std::string_view::npos ? raw.substr(start) : raw.substr(start, p - start);
+        if (item.size() >= 2 && item.front() == '"' && item.back() == '"')
+            item = item.substr(1, item.size() - 2);
+        if (!item.empty())
+            out.emplace_back(item);
+        if (p == std::string_view::npos)
+            break;
+        start = p + 1;
+    }
+    return out;
+}
+
+std::string normalizeFsKey(std::string_view p, bool caseInsensitive)
+{
+    std::error_code ec;
+    std::filesystem::path norm = std::filesystem::weakly_canonical(pathFromUtf8(p), ec);
+    std::string s = ec ? slashes(pathToUtf8(pathFromUtf8(p).lexically_normal())) : pathToUtf8(norm);
+    while (s.size() > 1 && s.back() == '/') {
+        if (s.size() == 3 && s[1] == ':')
+            break;
+        s.pop_back();
+    }
+    if (caseInsensitive)
+        s = lowered(s);
+    return s;
+}
+
+std::optional<std::string> findFileInDir(std::string_view dirUtf8, std::string_view fileName, bool caseInsensitive)
+{
+    std::error_code ec;
+    std::filesystem::path dirPath = pathFromUtf8(dirUtf8);
+    if (!caseInsensitive) {
+        std::filesystem::path cand = dirPath / pathFromUtf8(fileName);
+        auto st = std::filesystem::status(cand, ec);
+        if (!ec && std::filesystem::is_regular_file(st))
+            return pathToUtf8(cand);
+        return std::nullopt;
+    }
+    // Try direct OS open/status first (fast on Windows file systems), then case-insensitive
+    // directory scan so PE resolution tests also work on case-sensitive Linux filesystems!
+    {
+        std::filesystem::path cand = dirPath / pathFromUtf8(fileName);
+        auto st = std::filesystem::status(cand, ec);
+        if (!ec && std::filesystem::is_regular_file(st))
+            return pathToUtf8(cand);
+    }
+    std::string wantLower = lowered(fileName);
+    for (std::filesystem::directory_iterator it(dirPath, ec), end; !ec && it != end; it.increment(ec)) {
+        if (!it->is_regular_file(ec))
+            continue;
+        std::string entryName = pathToUtf8(it->path().filename());
+        if (lowered(entryName) == wantLower)
+            return pathToUtf8(it->path());
+    }
+    return std::nullopt;
+}
+
+InspectEnv makeNativeInspectEnv()
+{
+    InspectEnv env;
+#ifdef _WIN32
+    auto getWideEnv = [](const wchar_t* name) -> std::string {
+        DWORD needed = GetEnvironmentVariableW(name, nullptr, 0);
+        if (needed == 0)
+            return {};
+        std::wstring buf(needed, L'\0');
+        DWORD written = GetEnvironmentVariableW(name, buf.data(), needed);
+        buf.resize(written);
+        return utf16ToUtf8(buf);
+    };
+    env.pathEnv = getWideEnv(L"PATH");
+    env.pathextEnv = getWideEnv(L"PATHEXT");
+    if (env.pathextEnv.empty())
+        env.pathextEnv = ".COM;.EXE;.BAT;.CMD";
+    env.listSeparator = ';';
+    env.caseInsensitiveFs = true;
+
+    wchar_t sysBuf[MAX_PATH]{};
+    if (UINT n = GetSystemDirectoryW(sysBuf, MAX_PATH); n > 0 && n < MAX_PATH)
+        env.systemDirs.push_back(slashes(utf16ToUtf8(std::wstring_view(sysBuf, n))));
+    wchar_t winBuf[MAX_PATH]{};
+    if (UINT n = GetWindowsDirectoryW(winBuf, MAX_PATH); n > 0 && n < MAX_PATH) {
+        std::string winDir = slashes(utf16ToUtf8(std::wstring_view(winBuf, n)));
+        env.systemDirs.push_back(winDir + "/System");
+        env.systemDirs.push_back(winDir);
+    }
+#else
+    if (const char* p = std::getenv("PATH"))
+        env.pathEnv = p;
+    if (const char* ld = std::getenv("LD_LIBRARY_PATH"))
+        env.ldLibraryPath = ld;
+    env.listSeparator = ':';
+    env.caseInsensitiveFs = false;
+    env.systemDirs = { "/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu", "/lib/aarch64-linux-gnu",
+                       "/usr/lib/aarch64-linux-gnu", "/lib64", "/usr/lib64", "/lib", "/usr/lib" };
+#endif
+    return env;
+}
+
+// Collects every valid `#<ordinal>` exported by a PE32+ image (including slots that also carry a
+// symbolic name, since import libraries like WS2_32.lib and OLEAUT32.lib import named exports by
+// ordinal).
+void addPeExportedOrdinals(std::string_view bytes, std::unordered_set<std::string>& outSet)
+{
+    if (bytes.size() < 0x40 || bytes[0] != 'M' || bytes[1] != 'Z')
+        return;
+    auto lfanew = readLe<std::uint32_t>(bytes, 0x3C, "DOS", "");
+    if (!lfanew)
+        return;
+    std::size_t coff = static_cast<std::size_t>(*lfanew) + 4;
+    auto numSec = readLe<std::uint16_t>(bytes, coff + 2, "PE", "");
+    auto optSize = readLe<std::uint16_t>(bytes, coff + 16, "PE", "");
+    std::size_t optOff = coff + 20;
+    auto magic = readLe<std::uint16_t>(bytes, optOff, "opt", "");
+    auto numDirs = readLe<std::uint32_t>(bytes, optOff + 108, "opt", "");
+    if (!numSec || !optSize || !magic || *magic != 0x20B || !numDirs || *numDirs < 1)
+        return;
+    auto expRva = readLe<std::uint32_t>(bytes, optOff + 112, "opt", "");
+    auto expSz = readLe<std::uint32_t>(bytes, optOff + 116, "opt", "");
+    auto sections = readSectionTable(bytes, optOff + *optSize, *numSec, "");
+    if (!expRva || !expSz || *expRva == 0 || *expSz == 0 || !sections)
+        return;
+    auto dirOff = resolveRva(*sections, *expRva, 40, "exp", "");
+    if (!dirOff)
+        return;
+    auto ordBase = readLe<std::uint32_t>(bytes, *dirOff + 16, "exp", "");
+    auto numFuncs = readLe<std::uint32_t>(bytes, *dirOff + 20, "exp", "");
+    auto addrFuncs = readLe<std::uint32_t>(bytes, *dirOff + 28, "exp", "");
+    if (!ordBase || !numFuncs || !addrFuncs || *numFuncs == 0)
+        return;
+    if (!resolveRva(*sections, *addrFuncs, 4ull * *numFuncs, "eat", ""))
+        return;
+    for (std::uint32_t i = 0; i < *numFuncs; ++i) {
+        auto off = resolveRva(*sections, static_cast<std::uint64_t>(*addrFuncs) + 4ull * i, 4, "eat", "");
+        if (!off)
+            break;
+        auto val = readLe<std::uint32_t>(bytes, *off, "eat", "");
+        if (val && *val != 0)
+            outSet.insert("#" + std::to_string(*ordBase + i));
+    }
+}
+
+} // namespace
+
+int runInspectResolve(std::span<const std::string_view> args, Sink out, Sink err, const InspectEnv& env)
+{
+    std::vector<std::string> extraDirs;
+    std::vector<std::string> roots;
+    bool followSystem = false;
+    bool textMode = false;
+    bool endOfFlags = false;
+
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        std::string_view a = args[i];
+        if (!endOfFlags && (a == "--help" || a == "-h")) {
+            sayHelp(out, inspectResolveUsage);
+            return 0;
+        }
+        if (!endOfFlags && a == "--") {
+            endOfFlags = true;
+            continue;
+        }
+        if (!endOfFlags && a == "--resolve")
+            continue;
+        if (!endOfFlags && a.size() > 1 && a.front() == '-') {
+            if (a == "--text") {
+                textMode = true;
+                continue;
+            }
+            if (a == "--follow-system") {
+                followSystem = true;
+                continue;
+            }
+            if (a == "--search-dir") {
+                if (i + 1 >= args.size() || args[i + 1].empty()) {
+                    say(err, "forge inspect: missing value for --search-dir\n");
+                    return 2;
+                }
+                extraDirs.push_back(slashes(std::string(args[++i])));
+                continue;
+            }
+            say(err, "forge inspect: unknown option '" + std::string(a) + "' for --resolve\n");
+            return 2;
+        }
+        roots.emplace_back(a);
+    }
+
+    if (roots.empty()) {
+        say(err, "forge inspect: --resolve requires at least one binary path\n");
+        return 2;
+    }
+
+    auto readBinaryAt = [&](const std::string& pathStr) -> std::expected<BinaryReport, std::string> {
+        auto mapped = mapFile(pathStr);
+        if (!mapped)
+            return std::unexpected(mapped.error());
+        std::string_view bytes = mapped->bytes();
+        std::string repPath = slashes(pathStr);
+        if (bytes.size() >= 2 && bytes[0] == 'M' && bytes[1] == 'Z')
+            return readPe(repPath, bytes);
+        if (bytes.size() >= 4 && bytes[0] == '\x7F' && bytes[1] == 'E' && bytes[2] == 'L' && bytes[3] == 'F')
+            return readElf(repPath, bytes);
+        return std::unexpected("not a PE or ELF file: " + repPath);
+    };
+
+    std::unordered_map<std::string, BinaryReport> parsedCache; // fsKey -> BinaryReport
+    std::unordered_map<std::string, std::unordered_set<std::string>> peOrdinalCache;
+    std::unordered_set<std::string> normSystemDirs;
+    for (const std::string& sd : env.systemDirs)
+        normSystemDirs.insert(normalizeFsKey(sd, env.caseInsensitiveFs));
+
+    auto isSystemLibraryPath = [&](const std::string& fileUtf8) -> bool {
+        if (normSystemDirs.empty())
+            return false;
+        std::size_t slash = fileUtf8.find_last_of('/');
+        if (slash == std::string::npos)
+            return false;
+        std::string parentNorm = normalizeFsKey(fileUtf8.substr(0, slash), env.caseInsensitiveFs);
+        return normSystemDirs.contains(parentNorm);
+    };
+
+    struct MissingLibFinding {
+        std::string importer;
+        std::string library;
+        bool delayLoad = false;
+    };
+    struct ArchMismatchFinding {
+        std::string importer;
+        std::string library;
+        std::string candidatePath;
+        std::string expectedMachine;
+        std::string actualMachine;
+        std::optional<std::string> shadowedValidPath;
+    };
+    struct ShadowedLibFinding {
+        std::string importer;
+        std::string library;
+        std::string winnerPath;
+        std::vector<std::string> shadowedPaths;
+    };
+    struct MissingSymFinding {
+        std::string importer;
+        std::string library;
+        std::string symbol;
+        std::optional<std::string> version;
+        std::string providerPath;
+    };
+    struct MissingVerFinding {
+        std::string importer;
+        std::string library;
+        std::string version;
+        std::string providerPath;
+    };
+
+    struct ResolvedEdge {
+        std::string name;
+        bool delayLoad = false;
+        bool apiSet = false;
+        std::string status; // "resolved", "api_set", "missing", "missing_delay_load", "machine_mismatch"
+        std::optional<std::string> resolvedPath;
+    };
+    struct LoadedNode {
+        std::string path;
+        std::string format;
+        std::string machine;
+        std::string kind;
+        std::vector<ResolvedEdge> dependencies;
+    };
+
+    std::vector<MissingLibFinding> missingEager;
+    std::vector<MissingLibFinding> missingDelay;
+    std::vector<ArchMismatchFinding> archMismatches;
+    std::vector<ShadowedLibFinding> shadowedLibs;
+    std::vector<MissingSymFinding> missingSymbols;
+    std::vector<MissingVerFinding> missingVersions;
+    std::vector<LoadedNode> allNodes;
+
+    const auto pathDirs = splitSearchList(env.pathEnv, env.listSeparator);
+    const auto ldDirs = splitSearchList(env.ldLibraryPath, ':');
+
+    auto dirOf = [](std::string_view p) -> std::string {
+        std::size_t s = p.find_last_of('/');
+        return s == std::string_view::npos ? "." : std::string(p.substr(0, s));
+    };
+
+    for (const std::string& rawRoot : roots) {
+        std::string rootPath = slashes(rawRoot);
+        auto rootRepExp = readBinaryAt(rootPath);
+        if (!rootRepExp) {
+            say(err, "forge inspect: " + rootRepExp.error() + "\n");
+            return 2;
+        }
+        std::string rootKey = normalizeFsKey(rootPath, env.caseInsensitiveFs);
+        parsedCache.try_emplace(rootKey, *rootRepExp);
+        const std::string rootDir = dirOf(rootRepExp->path);
+
+        std::queue<std::string> bfs;
+        std::unordered_set<std::string> visitedInClosure;
+        std::vector<std::string> closureKeys;
+        visitedInClosure.insert(rootKey);
+        bfs.push(rootKey);
+
+        bool anyMissingEagerInRoot = false;
+
+        while (!bfs.empty()) {
+            std::string curKey = bfs.front();
+            bfs.pop();
+            closureKeys.push_back(curKey);
+            const BinaryReport importer = parsedCache.at(curKey);
+            const std::string impDir = dirOf(importer.path);
+
+            LoadedNode node;
+            node.path = importer.path;
+            node.format = importer.format;
+            node.machine = importer.machine;
+            node.kind = importer.kind;
+
+            // Map lowercased (PE) or exact (ELF) needed library name -> resolved fsKey for symbol
+            // checks.
+            std::unordered_map<std::string, std::string> providerKeyByLibName;
+
+            for (const NeededLibrary& lib : importer.needed) {
+                ResolvedEdge edge;
+                edge.name = lib.name;
+                edge.delayLoad = lib.delayLoad;
+                edge.apiSet = lib.apiSet;
+
+                if (lib.apiSet) {
+                    edge.status = "api_set";
+                    node.dependencies.push_back(std::move(edge));
+                    continue;
+                }
+
+                std::vector<std::string> searchDirs;
+                bool caseInsensitiveLib = (importer.format == "pe") && env.caseInsensitiveFs;
+                // Even on Linux testing PE fixtures, Windows DLL names are matched
+                // case-insensitively!
+                if (importer.format == "pe")
+                    caseInsensitiveLib = true;
+
+                std::vector<std::string> candidateFiles;
+                std::unordered_set<std::string> seenCandKeys;
+                auto pushCand = [&](const std::string& fileUtf8) {
+                    std::string fk = normalizeFsKey(fileUtf8, env.caseInsensitiveFs);
+                    if (seenCandKeys.insert(fk).second)
+                        candidateFiles.push_back(slashes(fileUtf8));
+                };
+
+                if (importer.format == "pe") {
+                    searchDirs.push_back(rootDir);
+                    if (impDir != rootDir)
+                        searchDirs.push_back(impDir);
+                    for (const std::string& d : extraDirs)
+                        searchDirs.push_back(d);
+                    for (const std::string& d : env.systemDirs)
+                        searchDirs.push_back(d);
+                    for (const std::string& d : pathDirs)
+                        searchDirs.push_back(slashes(d));
+
+                    for (const std::string& d : searchDirs) {
+                        if (auto hit = findFileInDir(d, lib.name, caseInsensitiveLib))
+                            pushCand(*hit);
+                    }
+                } else {
+                    if (lib.name.find('/') != std::string::npos) {
+                        std::error_code ec;
+                        if (std::filesystem::is_regular_file(pathFromUtf8(lib.name), ec))
+                            pushCand(lib.name);
+                    } else {
+                        auto addExpandedDirs = [&](const std::vector<std::string>& rawList) {
+                            for (const std::string& rawD : rawList) {
+                                std::string exp = rawD;
+                                for (std::string_view tok : { std::string_view("$ORIGIN"), std::string_view("${ORIGIN}") }) {
+                                    for (std::size_t pos = 0; (pos = exp.find(tok, pos)) != std::string::npos;) {
+                                        exp.replace(pos, tok.size(), impDir);
+                                        pos += impDir.size();
+                                    }
+                                }
+                                searchDirs.push_back(slashes(exp));
+                            }
+                        };
+                        if (importer.runpath.empty())
+                            addExpandedDirs(importer.rpath);
+                        for (const std::string& d : ldDirs)
+                            searchDirs.push_back(slashes(d));
+                        addExpandedDirs(importer.runpath);
+                        for (const std::string& d : extraDirs)
+                            searchDirs.push_back(d);
+                        for (const std::string& d : env.systemDirs)
+                            searchDirs.push_back(d);
+
+                        for (const std::string& d : searchDirs) {
+                            if (auto hit = findFileInDir(d, lib.name, false))
+                                pushCand(*hit);
+                        }
+                    }
+                }
+
+                if (candidateFiles.empty()) {
+                    if (lib.delayLoad) {
+                        edge.status = "missing_delay_load";
+                        missingDelay.push_back({ importer.path, lib.name, true });
+                    } else {
+                        edge.status = "missing";
+                        missingEager.push_back({ importer.path, lib.name, false });
+                        anyMissingEagerInRoot = true;
+                    }
+                    node.dependencies.push_back(std::move(edge));
+                    continue;
+                }
+
+                const std::string& firstFile = candidateFiles.front();
+                auto firstMapped = mapFile(firstFile);
+                std::optional<BinaryArchPeek> peeked;
+                if (firstMapped)
+                    peeked = peekBinaryArch(firstMapped->bytes());
+
+                if (!peeked || peeked->format != importer.format || peeked->machine != importer.machine) {
+                    edge.status = "machine_mismatch";
+                    std::optional<std::string> laterValid;
+                    for (std::size_t k = 1; k < candidateFiles.size(); ++k) {
+                        if (auto m2 = mapFile(candidateFiles[k])) {
+                            if (auto p2 = peekBinaryArch(m2->bytes());
+                                p2 && p2->format == importer.format && p2->machine == importer.machine) {
+                                laterValid = candidateFiles[k];
+                                break;
+                            }
+                        }
+                    }
+                    archMismatches.push_back({ importer.path, lib.name, firstFile, importer.machine,
+                                               peeked ? peeked->machine : "unrecognized", laterValid });
+                    anyMissingEagerInRoot = true;
+                    node.dependencies.push_back(std::move(edge));
+                    continue;
+                }
+
+                std::string winKey = normalizeFsKey(firstFile, env.caseInsensitiveFs);
+                if (!parsedCache.contains(winKey)) {
+                    auto repExp = (importer.format == "pe") ? readPe(firstFile, firstMapped->bytes())
+                                                            : readElf(firstFile, firstMapped->bytes());
+                    if (!repExp) {
+                        if (lib.delayLoad) {
+                            edge.status = "missing_delay_load";
+                            missingDelay.push_back({ importer.path, lib.name, true });
+                        } else {
+                            edge.status = "missing";
+                            missingEager.push_back({ importer.path, lib.name, false });
+                            anyMissingEagerInRoot = true;
+                        }
+                        node.dependencies.push_back(std::move(edge));
+                        continue;
+                    }
+                    if (importer.format == "pe") {
+                        std::unordered_set<std::string> ords;
+                        addPeExportedOrdinals(firstMapped->bytes(), ords);
+                        peOrdinalCache.emplace(winKey, std::move(ords));
+                    }
+                    parsedCache.emplace(winKey, std::move(*repExp));
+                }
+
+                edge.status = "resolved";
+                edge.resolvedPath = firstFile;
+                providerKeyByLibName[importer.format == "pe" ? lowered(lib.name) : lib.name] = winKey;
+
+                if (candidateFiles.size() > 1) {
+                    std::vector<std::string> rest(candidateFiles.begin() + 1, candidateFiles.end());
+                    shadowedLibs.push_back({ importer.path, lib.name, firstFile, std::move(rest) });
+                }
+
+                if ((followSystem || !isSystemLibraryPath(firstFile)) && visitedInClosure.insert(winKey).second)
+                    bfs.push(winKey);
+
+                node.dependencies.push_back(std::move(edge));
+            }
+
+            // PE per-library symbol verification (names, ordinals, and forwarder stubs in
+            // exports[]).
+            if (importer.format == "pe") {
+                std::unordered_map<std::string, std::unordered_set<std::string>> exportCache;
+                for (const ImportedSymbol& sym : importer.imports) {
+                    if (!sym.library)
+                        continue;
+                    std::string libKey = lowered(*sym.library);
+                    auto pit = providerKeyByLibName.find(libKey);
+                    if (pit == providerKeyByLibName.end())
+                        continue; // API set or already reported as missing DLL
+                    const std::string& provFsKey = pit->second;
+                    const BinaryReport& prov = parsedCache.at(provFsKey);
+                    auto [eit, inserted] = exportCache.try_emplace(provFsKey);
+                    if (inserted) {
+                        for (const ExportedSymbol& ex : prov.exports)
+                            eit->second.insert(ex.name);
+                        if (auto oit = peOrdinalCache.find(provFsKey); oit != peOrdinalCache.end())
+                            eit->second.insert(oit->second.begin(), oit->second.end());
+                    }
+                    if (!eit->second.contains(sym.name))
+                        missingSymbols.push_back({ importer.path, *sym.library, sym.name, std::nullopt, prov.path });
+                }
+            } else {
+                // ELF .gnu.version_r verification against each directly needed provider.
+                for (const RequiredVersion& rv : importer.requiredVersions) {
+                    auto pit = providerKeyByLibName.find(rv.library);
+                    if (pit == providerKeyByLibName.end())
+                        continue;
+                    const BinaryReport& prov = parsedCache.at(pit->second);
+                    bool verFound = (prov.name && *prov.name == rv.version);
+                    if (!verFound) {
+                        for (const ExportedSymbol& ex : prov.exports) {
+                            if (ex.version && *ex.version == rv.version) {
+                                verFound = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!verFound)
+                        missingVersions.push_back({ importer.path, rv.library, rv.version, prov.path });
+                }
+            }
+
+            allNodes.push_back(std::move(node));
+        }
+
+        // ELF global symbol scope check when all eager DT_NEEDED libraries in the closure resolved.
+        const BinaryReport& rootRep = parsedCache.at(rootKey);
+        if (rootRep.format == "elf" && !anyMissingEagerInRoot) {
+            std::unordered_set<std::string> globalExports;
+            for (const std::string& k : closureKeys) {
+                const BinaryReport& r = parsedCache.at(k);
+                for (const ExportedSymbol& ex : r.exports)
+                    globalExports.insert(ex.name);
+            }
+            // Only check the root binary's imports against the loaded closure (system libc/ld-linux
+            // share private GLIBC_PRIVATE loader symbols when ld-linux is implicit).
+            for (const ImportedSymbol& imp : rootRep.imports) {
+                if (!globalExports.contains(imp.name)) {
+                    missingSymbols.push_back(
+                        { rootRep.path, imp.library.value_or("<global>"), imp.name, imp.version, "<closure>" });
+                }
+            }
+        }
+    }
+
+    const bool ok = missingEager.empty() && archMismatches.empty() && missingSymbols.empty() && missingVersions.empty();
+
+    if (textMode) {
+        std::string t = std::string("status: ") + (ok ? "ok" : "unresolved") +
+                        " | binariesLoaded: " + std::to_string(allNodes.size()) +
+                        " | missingLibraries: " + std::to_string(missingEager.size()) +
+                        " | archMismatches: " + std::to_string(archMismatches.size()) +
+                        " | missingSymbols: " + std::to_string(missingSymbols.size()) + "\n";
+        for (const auto& m : missingEager)
+            t += "  MISSING LIB: " + m.library + " (needed by " + m.importer + ")\n";
+        for (const auto& mm : archMismatches) {
+            t += "  ARCH MISMATCH: " + mm.library + " -> " + mm.candidatePath + " is " + mm.actualMachine +
+                 ", expected " + mm.expectedMachine + " (needed by " + mm.importer + ")";
+            if (mm.shadowedValidPath)
+                t += " [valid copy shadowed at " + *mm.shadowedValidPath + "]";
+            t += '\n';
+        }
+        for (const auto& ms : missingSymbols)
+            t += "  MISSING SYMBOL: " + ms.symbol + " in " + ms.library + " (" + ms.providerPath +
+                 ", needed by " + ms.importer + ")\n";
+        for (const auto& mv : missingVersions)
+            t += "  MISSING VERSION: " + mv.version + " in " + mv.library + " (" + mv.providerPath +
+                 ", needed by " + mv.importer + ")\n";
+        for (const auto& sh : shadowedLibs)
+            t += "  SHADOWED: " + sh.library + " -> " + sh.winnerPath + " shadows " + sh.shadowedPaths.front() + "\n";
+        say(out, t);
+        return ok ? 0 : 1;
+    }
+
+    JsonWriter jw;
+    jw.beginObject();
+    jw.key("ok").boolean(ok);
+    jw.key("loadedCount").integer(allNodes.size());
+    jw.key("missingLibraries").beginArray();
+    for (const auto& m : missingEager) {
+        jw.beginObject().key("importer").string(m.importer).key("library").string(m.library).endObject();
+    }
+    jw.endArray();
+    jw.key("missingDelayLoads").beginArray();
+    for (const auto& m : missingDelay) {
+        jw.beginObject().key("importer").string(m.importer).key("library").string(m.library).endObject();
+    }
+    jw.endArray();
+    jw.key("machineMismatches").beginArray();
+    for (const auto& mm : archMismatches) {
+        jw.beginObject()
+            .key("importer")
+            .string(mm.importer)
+            .key("library")
+            .string(mm.library)
+            .key("candidatePath")
+            .string(mm.candidatePath)
+            .key("expectedMachine")
+            .string(mm.expectedMachine)
+            .key("actualMachine")
+            .string(mm.actualMachine)
+            .key("shadowedValidPath");
+        if (mm.shadowedValidPath)
+            jw.string(*mm.shadowedValidPath);
+        else
+            jw.null();
+        jw.endObject();
+    }
+    jw.endArray();
+    jw.key("missingSymbols").beginArray();
+    for (const auto& ms : missingSymbols) {
+        jw.beginObject()
+            .key("importer")
+            .string(ms.importer)
+            .key("library")
+            .string(ms.library)
+            .key("symbol")
+            .string(ms.symbol)
+            .key("version");
+        if (ms.version)
+            jw.string(*ms.version);
+        else
+            jw.null();
+        jw.key("providerPath").string(ms.providerPath);
+        jw.endObject();
+    }
+    jw.endArray();
+    jw.key("missingVersions").beginArray();
+    for (const auto& mv : missingVersions) {
+        jw.beginObject()
+            .key("importer")
+            .string(mv.importer)
+            .key("library")
+            .string(mv.library)
+            .key("version")
+            .string(mv.version)
+            .key("providerPath")
+            .string(mv.providerPath)
+            .endObject();
+    }
+    jw.endArray();
+    jw.key("shadowedLibraries").beginArray();
+    for (const auto& sh : shadowedLibs) {
+        jw.beginObject()
+            .key("importer")
+            .string(sh.importer)
+            .key("library")
+            .string(sh.library)
+            .key("winnerPath")
+            .string(sh.winnerPath)
+            .key("shadowedPaths")
+            .beginArray();
+        for (const std::string& sp : sh.shadowedPaths)
+            jw.string(sp);
+        jw.endArray().endObject();
+    }
+    jw.endArray();
+    jw.key("binaries").beginArray();
+    for (const LoadedNode& n : allNodes) {
+        jw.beginObject()
+            .key("path")
+            .string(n.path)
+            .key("format")
+            .string(n.format)
+            .key("machine")
+            .string(n.machine)
+            .key("kind")
+            .string(n.kind)
+            .key("dependencies")
+            .beginArray();
+        for (const ResolvedEdge& d : n.dependencies) {
+            jw.beginObject()
+                .key("name")
+                .string(d.name)
+                .key("delayLoad")
+                .boolean(d.delayLoad)
+                .key("apiSet")
+                .boolean(d.apiSet)
+                .key("status")
+                .string(d.status)
+                .key("resolvedPath");
+            if (d.resolvedPath)
+                jw.string(*d.resolvedPath);
+            else
+                jw.null();
+            jw.endObject();
+        }
+        jw.endArray().endObject();
+    }
+    jw.endArray();
+    jw.endObject();
+    say(out, jw.text() + "\n");
+    return ok ? 0 : 1;
+}
+
+int runInspectPath(std::span<const std::string_view> args, Sink out, Sink err, const InspectEnv& env)
+{
+    bool textMode = false;
+    bool endOfFlags = false;
+    std::vector<std::string> queries;
+
+    for (std::string_view a : args) {
+        if (!endOfFlags && (a == "--help" || a == "-h")) {
+            sayHelp(out, inspectPathUsage);
+            return 0;
+        }
+        if (!endOfFlags && a == "--") {
+            endOfFlags = true;
+            continue;
+        }
+        if (!endOfFlags && a == "--path")
+            continue;
+        if (!endOfFlags && a.size() > 1 && a.front() == '-') {
+            if (a == "--text") {
+                textMode = true;
+                continue;
+            }
+            say(err, "forge inspect: unknown option '" + std::string(a) + "' for --path\n");
+            return 2;
+        }
+        queries.emplace_back(a);
+    }
+
+    const auto rawDirs = splitSearchList(env.pathEnv, env.listSeparator);
+    struct PathDirEntry {
+        std::size_t index = 0;
+        std::string raw;
+        std::string normalized;
+        std::string status; // "ok", "missing", "not_directory"
+        std::optional<std::size_t> duplicateOf;
+    };
+    std::vector<PathDirEntry> entries;
+    entries.reserve(rawDirs.size());
+    std::unordered_map<std::string, std::size_t> firstSeenByNorm;
+    std::size_t missingDirs = 0;
+    std::size_t duplicateDirs = 0;
+
+    for (std::size_t idx = 0; idx < rawDirs.size(); ++idx) {
+        PathDirEntry e;
+        e.index = idx;
+        e.raw = slashes(rawDirs[idx]);
+        std::error_code ec;
+        std::filesystem::path fp = pathFromUtf8(rawDirs[idx]);
+        auto st = std::filesystem::status(fp, ec);
+        if (ec || !std::filesystem::exists(st)) {
+            e.status = "missing";
+            e.normalized = e.raw;
+            ++missingDirs;
+        } else if (!std::filesystem::is_directory(st)) {
+            e.status = "not_directory";
+            e.normalized = e.raw;
+            ++missingDirs;
+        } else {
+            e.status = "ok";
+            e.normalized = normalizeFsKey(rawDirs[idx], env.caseInsensitiveFs);
+            auto [it, inserted] = firstSeenByNorm.emplace(e.normalized, idx);
+            if (!inserted) {
+                e.duplicateOf = it->second;
+                ++duplicateDirs;
+            }
+        }
+        entries.push_back(std::move(e));
+    }
+
+    const bool nearSetxLimit =
+        (env.listSeparator == ';' && env.pathEnv.size() >= 1023 && env.pathEnv.size() <= 1025);
+
+    std::vector<std::string> pathexts;
+    if (env.caseInsensitiveFs) {
+        for (std::string& ext : splitSearchList(env.pathextEnv.empty() ? ".COM;.EXE;.BAT;.CMD" : env.pathextEnv, ';'))
+            pathexts.push_back(lowered(ext));
+    }
+
+    struct ResolvedMatch {
+        std::string path;
+        std::optional<std::string> machine;
+        std::uint64_t sizeBytes = 0;
+    };
+    auto inspectMatchFile = [&](const std::string& pStr) -> ResolvedMatch {
+        ResolvedMatch m;
+        m.path = slashes(pStr);
+        std::error_code ec;
+        auto sz = std::filesystem::file_size(pathFromUtf8(pStr), ec);
+        if (!ec)
+            m.sizeBytes = sz;
+        if (auto mapped = mapFile(pStr)) {
+            if (auto pk = peekBinaryArch(mapped->bytes()))
+                m.machine = pk->machine;
+        }
+        return m;
+    };
+
+    struct QueryResult {
+        std::string query;
+        bool found = false;
+        std::optional<ResolvedMatch> winner;
+        std::vector<ResolvedMatch> shadowed;
+    };
+    std::vector<QueryResult> queryResults;
+    bool allFound = true;
+
+    struct ShadowGroup {
+        std::string command;
+        ResolvedMatch winner;
+        std::vector<ResolvedMatch> shadowed;
+    };
+    std::vector<ShadowGroup> shadowedCommands;
+    bool shadowedTruncated = false;
+
+    if (!queries.empty()) {
+        for (const std::string& q : queries) {
+            QueryResult qr;
+            qr.query = q;
+            bool hasExt = q.find('.') != std::string::npos;
+            std::vector<std::string> matches;
+            std::unordered_set<std::string> seenFiles;
+
+            for (const PathDirEntry& de : entries) {
+                if (de.status != "ok" || de.duplicateOf.has_value())
+                    continue;
+                if (env.caseInsensitiveFs) {
+                    if (hasExt) {
+                        if (auto hit = findFileInDir(de.raw, q, true)) {
+                            if (seenFiles.insert(normalizeFsKey(*hit, true)).second)
+                                matches.push_back(*hit);
+                        }
+                    } else {
+                        for (const std::string& ext : pathexts) {
+                            if (auto hit = findFileInDir(de.raw, q + ext, true)) {
+                                if (seenFiles.insert(normalizeFsKey(*hit, true)).second)
+                                    matches.push_back(*hit);
+                            }
+                        }
+                    }
+                } else {
+                    if (auto hit = findFileInDir(de.raw, q, false)) {
+#ifndef _WIN32
+                        bool okExec = hasExt || (access(hit->c_str(), X_OK) == 0);
+#else
+                        bool okExec = true;
+#endif
+                        if (okExec && seenFiles.insert(normalizeFsKey(*hit, false)).second)
+                            matches.push_back(*hit);
+                    }
+                }
+            }
+
+            if (!matches.empty()) {
+                qr.found = true;
+                qr.winner = inspectMatchFile(matches.front());
+                for (std::size_t k = 1; k < matches.size(); ++k)
+                    qr.shadowed.push_back(inspectMatchFile(matches[k]));
+            } else {
+                allFound = false;
+            }
+            queryResults.push_back(std::move(qr));
+        }
+    } else {
+        std::map<std::string, std::vector<std::string>> byCommand;
+        std::map<std::string, std::unordered_set<std::string>> seenPerCommand;
+
+        for (const PathDirEntry& de : entries) {
+            if (de.status != "ok" || de.duplicateOf.has_value())
+                continue;
+            std::error_code ec;
+            for (std::filesystem::directory_iterator it(pathFromUtf8(de.raw), ec), end; !ec && it != end;
+                 it.increment(ec)) {
+                if (!it->is_regular_file(ec))
+                    continue;
+                std::string fname = pathToUtf8(it->path().filename());
+                std::string fullP = pathToUtf8(it->path());
+                if (env.caseInsensitiveFs) {
+                    std::string low = lowered(fname);
+                    bool matchedExt = false;
+                    std::string stem = low;
+                    for (const std::string& ext : pathexts) {
+                        if (low.size() > ext.size() && low.ends_with(ext)) {
+                            matchedExt = true;
+                            stem = low.substr(0, low.size() - ext.size());
+                            break;
+                        }
+                    }
+                    if (!matchedExt)
+                        continue;
+                    if (seenPerCommand[stem].insert(normalizeFsKey(fullP, true)).second)
+                        byCommand[stem].push_back(fullP);
+                } else {
+#ifndef _WIN32
+                    if (access(fullP.c_str(), X_OK) != 0)
+                        continue;
+#endif
+                    if (seenPerCommand[fname].insert(normalizeFsKey(fullP, false)).second)
+                        byCommand[fname].push_back(fullP);
+                }
+            }
+        }
+
+        for (auto& [cmd, paths] : byCommand) {
+            if (paths.size() < 2)
+                continue;
+            ShadowGroup sg;
+            sg.command = cmd;
+            sg.winner = inspectMatchFile(paths.front());
+            for (std::size_t k = 1; k < paths.size(); ++k)
+                sg.shadowed.push_back(inspectMatchFile(paths[k]));
+            shadowedCommands.push_back(std::move(sg));
+        }
+        if (shadowedCommands.size() > 100) {
+            shadowedCommands.resize(100);
+            shadowedTruncated = true;
+        }
+    }
+
+    int exitCode = (!queries.empty() && !allFound) ? 1 : 0;
+
+    if (textMode) {
+        std::string t = "pathLength: " + std::to_string(env.pathEnv.size()) +
+                        " | entries: " + std::to_string(entries.size()) +
+                        " | missingDirs: " + std::to_string(missingDirs) +
+                        " | duplicateDirs: " + std::to_string(duplicateDirs);
+        if (nearSetxLimit)
+            t += " | WARNING: PATH length near 1024-char Windows setx truncation limit";
+        t += '\n';
+        for (const auto& de : entries) {
+            if (de.status != "ok")
+                t += "  [" + std::to_string(de.index) + "] " + de.status + ": " + de.raw + "\n";
+            else if (de.duplicateOf)
+                t += "  [" + std::to_string(de.index) + "] duplicate of [" + std::to_string(*de.duplicateOf) +
+                     "]: " + de.raw + "\n";
+        }
+        for (const auto& qr : queryResults) {
+            if (!qr.found) {
+                t += "  " + qr.query + ": NOT FOUND\n";
+            } else {
+                t += "  " + qr.query + ": " + qr.winner->path +
+                     (qr.winner->machine ? " (" + *qr.winner->machine + ")" : "") + "\n";
+                for (const auto& sh : qr.shadowed)
+                    t += "    shadowed: " + sh.path + (sh.machine ? " (" + *sh.machine + ")" : "") + "\n";
+            }
+        }
+        for (const auto& sg : shadowedCommands) {
+            t += "  shadowed '" + sg.command + "': " + sg.winner.path + " -> " + sg.shadowed.front().path + "\n";
+        }
+        say(out, t);
+        return exitCode;
+    }
+
+    auto writeMatchJson = [&](JsonWriter& jw, const ResolvedMatch& m) {
+        jw.beginObject().key("path").string(m.path).key("machine");
+        if (m.machine)
+            jw.string(*m.machine);
+        else
+            jw.null();
+        jw.key("sizeBytes").integer(m.sizeBytes).endObject();
+    };
+
+    JsonWriter jw;
+    jw.beginObject();
+    jw.key("pathLength").integer(env.pathEnv.size());
+    jw.key("nearSetxTruncationLimit").boolean(nearSetxLimit);
+    jw.key("entryCount").integer(entries.size());
+    jw.key("missingDirCount").integer(missingDirs);
+    jw.key("duplicateDirCount").integer(duplicateDirs);
+    jw.key("entries").beginArray();
+    for (const auto& de : entries) {
+        jw.beginObject()
+            .key("index")
+            .integer(de.index)
+            .key("path")
+            .string(de.raw)
+            .key("status")
+            .string(de.status)
+            .key("duplicateOf");
+        if (de.duplicateOf)
+            jw.integer(*de.duplicateOf);
+        else
+            jw.null();
+        jw.endObject();
+    }
+    jw.endArray();
+
+    if (!queries.empty()) {
+        jw.key("queries").beginArray();
+        for (const auto& qr : queryResults) {
+            jw.beginObject().key("query").string(qr.query).key("found").boolean(qr.found).key("winner");
+            if (qr.winner)
+                writeMatchJson(jw, *qr.winner);
+            else
+                jw.null();
+            jw.key("shadowed").beginArray();
+            for (const auto& sh : qr.shadowed)
+                writeMatchJson(jw, sh);
+            jw.endArray().endObject();
+        }
+        jw.endArray();
+    } else {
+        jw.key("shadowedTruncated").boolean(shadowedTruncated);
+        jw.key("shadowedCommands").beginArray();
+        for (const auto& sg : shadowedCommands) {
+            jw.beginObject().key("command").string(sg.command).key("winner");
+            writeMatchJson(jw, sg.winner);
+            jw.key("shadowed").beginArray();
+            for (const auto& sh : sg.shadowed)
+                writeMatchJson(jw, sh);
+            jw.endArray().endObject();
+        }
+        jw.endArray();
+    }
+
+    jw.endObject();
+    say(out, jw.text() + "\n");
+    return exitCode;
+}
+
+int inspectCommand(std::span<const std::string_view> args, Sink out, Sink err, std::string_view topHelpText)
+{
+    bool wantResolve = false;
+    bool wantPath = false;
+    bool wantHelp = false;
+    for (std::string_view a : args) {
+        if (a == "--")
+            break;
+        if (a == "--resolve")
+            wantResolve = true;
+        else if (a == "--path")
+            wantPath = true;
+        else if (a == "--help" || a == "-h")
+            wantHelp = true;
+    }
+    if (wantResolve && wantPath) {
+        say(err, "forge inspect: cannot combine --resolve and --path\n");
+        return 2;
+    }
+    if (wantResolve)
+        return runInspectResolve(args, out, err, makeNativeInspectEnv());
+    if (wantPath)
+        return runInspectPath(args, out, err, makeNativeInspectEnv());
+    if (wantHelp) {
+        sayHelp(out, topHelpText);
+        return 0;
+    }
+    if (args.empty()) {
+        say(err, "forge inspect: give at least one file or directory\n");
+        return 2;
+    }
+    std::vector<std::string> paths;
+    paths.reserve(args.size());
+    for (std::string_view a : args)
+        paths.emplace_back(a);
+    return inspectPaths(paths, out, err);
 }

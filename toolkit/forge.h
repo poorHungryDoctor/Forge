@@ -410,16 +410,42 @@ struct ProcessResult
 // Runs program with arguments, writes input to its stdin and closes it, and captures stdout and
 // stderr. program: path of the executable, UTF-8. arguments: those after the program name.
 // input: the bytes for stdin. workingDirectory: optional UTF-8 working directory for the child
-// (empty inherits the caller's working directory). Returns the result, or a named error if the
-// process cannot start.
-std::expected<ProcessResult, std::string> runProcess(std::string_view program, std::span<const std::string> arguments,
-                                                     std::string_view input, std::string_view workingDirectory = {});
+// (empty inherits the caller's working directory). envOverrides: optional (NAME, VALUE) overrides
+// layered onto the caller's environment without mutating global process state.
+std::expected<ProcessResult, std::string>
+runProcess(std::string_view program, std::span<const std::string> arguments, std::string_view input,
+           std::string_view workingDirectory = {},
+           std::span<const std::pair<std::string, std::string>> envOverrides = {});
+
+// Runs program with arguments (UTF-8) and all three standard streams redirected to the null device.
+// Returns the exit code with runProcess's signal convention, or a launch/wait error.
+std::expected<int, std::string> runProcessQuiet(std::string_view program, std::span<const std::string> arguments);
 
 // Appends Unicode code point cp encoded as UTF-8 to out (ignores values above U+10FFFF).
 void appendUtf8(std::string& out, std::uint32_t cp);
 
 // Parses an unsigned base-10 integer (ASCII digits only, no sign or whitespace).
 std::optional<std::uint64_t> parseUnsignedInt64(std::string_view text);
+
+// SplitMix64 mixing step, also used to distribute the FNV-1a hash across buckets.
+inline std::uint64_t splitmix64(std::uint64_t x)
+{
+    x += 0x9e3779b97f4a7c15ull;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+    return x ^ (x >> 31);
+}
+
+// Stable FNV-1a over bytes, followed by SplitMix64.
+inline std::uint64_t fnv1a64(std::string_view bytes)
+{
+    std::uint64_t h = 14695981039346656037ull;
+    for (unsigned char c : bytes) {
+        h ^= c;
+        h *= 1099511628211ull;
+    }
+    return splitmix64(h);
+}
 
 // Returns path in generic UTF-8 form ('/' separators).
 std::string pathToUtf8(const std::filesystem::path& path);
@@ -679,6 +705,19 @@ int runSortWithIo(std::span<const std::string_view> args, Sink out, Sink err, co
 
 // Implements `forge sort`. args: arguments after "sort".
 int sortCommand(std::span<const std::string_view> args, Sink out, Sink err);
+
+// Implements `forge clean`. args: arguments after "clean".
+int cleanCommand(std::span<const std::string_view> args, Sink out, Sink err);
+
+// Implements `forge pack`. args: arguments after "pack", with injectable stdin for tests.
+int runPackWithIo(std::span<const std::string_view> args, Sink out, Sink err, const JsonIo& io);
+int packCommand(std::span<const std::string_view> args, Sink out, Sink err);
+
+// Implements `forge watch`. args: arguments after "watch".
+int watchCommand(std::span<const std::string_view> args, Sink out, Sink err);
+
+// Implements `forge bench`. args: arguments after "bench".
+int benchCommand(std::span<const std::string_view> args, Sink out, Sink err);
 
 // --- forge grep: fast recursive text search ---
 
@@ -1459,6 +1498,30 @@ std::string inspectJson(std::span<const BinaryReport> reports);
 // error as it is met, then "<R> read, <S> skipped, <E> errors". Returns 0 with no errors, else 2.
 int inspectPaths(std::span<const std::string> paths, Sink out, Sink err);
 
+// Injectable loader/environment configuration for `forge inspect --resolve` and `--path`.
+struct InspectEnv {
+    std::string pathEnv;
+    char listSeparator =
+#ifdef _WIN32
+        ';';
+#else
+        ':';
+#endif
+    bool caseInsensitiveFs =
+#ifdef _WIN32
+        true;
+#else
+        false;
+#endif
+    std::string pathextEnv;
+    std::string ldLibraryPath;
+    std::vector<std::string> systemDirs;
+};
+
+int runInspectResolve(std::span<const std::string_view> args, Sink out, Sink err, const InspectEnv& env);
+int runInspectPath(std::span<const std::string_view> args, Sink out, Sink err, const InspectEnv& env);
+int inspectCommand(std::span<const std::string_view> args, Sink out, Sink err, std::string_view topHelpText);
+
 // One translation unit from compile_commands.json.
 struct CompileCommand {
     std::string directory;
@@ -2145,6 +2208,37 @@ int runPsWithBackend(std::span<const std::string_view> args, Sink out, Sink err,
 
 // Implements `forge ps` using the native OS backend. args: the arguments after "ps".
 int psCommand(std::span<const std::string_view> args, Sink out, Sink err);
+
+// --- forge locks: cross-platform file and directory lock inspector + safe kill ---
+
+struct RawLockHit {
+    std::uint32_t pid = 0;
+    std::uint64_t createTime = 0;
+    std::string name;
+    std::string reason;     // "handle", "image", "cwd", "mapped"
+    std::string lockedPath; // '/' normalized
+};
+
+struct LocksProbeResult {
+    std::string targetPath;
+    bool isDirectory = false;
+    std::vector<RawLockHit> hits;
+};
+
+struct LocksBackend {
+    PsBackend ps;
+    std::function<std::expected<LocksProbeResult, std::string>(std::string_view path, const PsSnapshot& snap)> probePath;
+};
+
+int runLocksWithBackend(std::span<const std::string_view> args, Sink out, Sink err, const LocksBackend& backend);
+int locksCommand(std::span<const std::string_view> args, Sink out, Sink err);
+
+// --- forge eval, forge shrink, and forge shake ---
+
+int runEvalWithIo(std::span<const std::string_view> args, Sink out, Sink err, const JsonIo& io);
+int evalCommand(std::span<const std::string_view> args, Sink out, Sink err);
+int shrinkCommand(std::span<const std::string_view> args, Sink out, Sink err);
+int shakeCommand(std::span<const std::string_view> args, Sink out, Sink err);
 
 #if defined(FORGE_TESTS) && defined(_WIN32)
 int psNativeTests(Sink err);

@@ -105,9 +105,10 @@ std::string planUsage()
            "  schedule   Worker/lock/resource-constrained schedule (-j N, --pin <id>:<start>, serial SGS + exact BnB)\n"
            "  optimize   Precedence-only optimization: modes, unit-step crashing (mcf-crash), --pareto, --emit-plan\n"
            "  diff       Compare two plans: structural diff, CPM impact, and optional scheduled diff (--schedule/-j/--pin)\n"
+           "  whatif     Counterfactual replay: --trace, task/lock leverage ranking, worker sweep, and scenario edits\n"
            "\n"
            "shared options:\n"
-           "  --reach <id>     Restrict to predecessor closure of <id> (repeatable; waves/critical/schedule/optimize)\n"
+           "  --reach <id>     Restrict to predecessor closure of <id> (repeatable; waves/critical/schedule/optimize/whatif)\n"
            "  --group <name>   Report filter only on full-graph results (waves/critical/schedule)\n"
            "  --text           Human-readable tables / ASCII Gantt instead of compact JSON\n"
            "  --mermaid        Mermaid diagram output (waves/critical/cut/schedule)\n"
@@ -6860,6 +6861,1155 @@ int cmdOptimize(std::span<const std::string_view> args, Sink out, Sink err, cons
     return 0;
 }
 
+// --- 5.9 whatif (Counterfactual replay, bottleneck chain, and leverage ranking) ---
+
+struct LimitingStep {
+    std::string id;
+    std::int64_t start = 0;
+    std::int64_t end = 0;
+    std::int64_t duration = 0;
+    std::string blockedBy = "none"; // "none", "pinned", "dependency", "resource", "workers", "ready"
+    std::optional<std::string> afterTask;
+    std::optional<std::string> resource;
+};
+
+std::vector<LimitingStep> traceLimitingChain(const PlanGraph& g, const ScheduleCoreResult& res)
+{
+    std::vector<LimitingStep> rev;
+    if (!res.sol || g.n == 0 || res.sol->makespan <= 0)
+        return rev;
+
+    const auto& starts = res.sol->starts;
+    const auto& ends = res.sol->ends;
+    const auto& dur = res.inst.dur;
+
+    std::optional<std::size_t> curOpt;
+    for (std::size_t v = 0; v < g.n; ++v) {
+        if (dur[v] > 0 && ends[v] == res.sol->makespan) {
+            curOpt = v;
+            break;
+        }
+    }
+    if (!curOpt)
+        return rev;
+
+    auto sharesResource = [&](std::size_t u, std::size_t v, bool wantWorkers, std::string& outName) -> bool {
+        for (const auto& [rIdxV, amtV] : res.inst.taskRes[v]) {
+            (void)amtV;
+            const auto& rInfo = res.inst.resources[rIdxV];
+            if (rInfo.isWorkers != wantWorkers)
+                continue;
+            for (const auto& [rIdxU, amtU] : res.inst.taskRes[u]) {
+                (void)amtU;
+                if (rIdxU == rIdxV) {
+                    outName = rInfo.name;
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    // Transitive predecessor lookup across zero-duration milestones ending at `targetTime`.
+    auto findDepEndingAt = [&](std::size_t v, std::int64_t targetTime) -> std::optional<std::size_t> {
+        for (std::size_t u : g.preds[v]) {
+            if (dur[u] > 0 && ends[u] == targetTime)
+                return u;
+        }
+        std::queue<std::size_t> q;
+        std::vector<bool> seen(g.n, false);
+        for (std::size_t u : g.preds[v]) {
+            if (dur[u] == 0 && ends[u] == targetTime && !seen[u]) {
+                seen[u] = true;
+                q.push(u);
+            }
+        }
+        while (!q.empty()) {
+            std::size_t m = q.front();
+            q.pop();
+            for (std::size_t u : g.preds[m]) {
+                if (dur[u] > 0 && ends[u] == targetTime)
+                    return u;
+                if (dur[u] == 0 && ends[u] == targetTime && !seen[u]) {
+                    seen[u] = true;
+                    q.push(u);
+                }
+            }
+        }
+        return std::nullopt;
+    };
+
+    std::vector<bool> visited(g.n, false);
+    std::size_t cur = *curOpt;
+    while (!visited[cur]) {
+        visited[cur] = true;
+        LimitingStep step;
+        step.id = g.taskPtr[cur]->id;
+        step.start = starts[cur];
+        step.end = ends[cur];
+        step.duration = dur[cur];
+
+        std::int64_t t = starts[cur];
+        if (t == 0) {
+            step.blockedBy = "none";
+            rev.push_back(std::move(step));
+            break;
+        }
+        if (res.pins.hasPins && res.pins.pinStart[cur].has_value() && *res.pins.pinStart[cur] == t) {
+            step.blockedBy = "pinned";
+            rev.push_back(std::move(step));
+            break;
+        }
+        if (auto depPred = findDepEndingAt(cur, t)) {
+            step.blockedBy = "dependency";
+            step.afterTask = g.taskPtr[*depPred]->id;
+            rev.push_back(std::move(step));
+            cur = *depPred;
+            continue;
+        }
+
+        std::optional<std::size_t> lockPred;
+        std::string lockName;
+        for (std::size_t u = 0; u < g.n; ++u) {
+            if (u != cur && dur[u] > 0 && ends[u] == t && sharesResource(u, cur, false, lockName)) {
+                lockPred = u;
+                break;
+            }
+        }
+        if (lockPred) {
+            step.blockedBy = "resource";
+            step.afterTask = g.taskPtr[*lockPred]->id;
+            step.resource = lockName;
+            rev.push_back(std::move(step));
+            cur = *lockPred;
+            continue;
+        }
+
+        std::optional<std::size_t> workerPred;
+        std::string workerResName;
+        for (std::size_t u = 0; u < g.n; ++u) {
+            if (u != cur && dur[u] > 0 && ends[u] == t && sharesResource(u, cur, true, workerResName)) {
+                workerPred = u;
+                break;
+            }
+        }
+        if (workerPred) {
+            step.blockedBy = "workers";
+            step.afterTask = g.taskPtr[*workerPred]->id;
+            step.resource = "workers";
+            rev.push_back(std::move(step));
+            cur = *workerPred;
+            continue;
+        }
+
+        step.blockedBy = "ready";
+        rev.push_back(std::move(step));
+        break;
+    }
+
+    std::reverse(rev.begin(), rev.end());
+    return rev;
+}
+
+void setTaskBaseDuration(PlanTask& t, std::int64_t d)
+{
+    if (t.hasModes && !t.modes.empty()) {
+        t.modes[0].duration = d;
+        if (d == 0) {
+            t.modes[0].locks.clear();
+            t.modes[0].uses.clear();
+        }
+    } else {
+        t.duration = d;
+        t.hasDuration = true;
+        if (d == 0) {
+            t.locks.clear();
+            t.uses.clear();
+            t.hasLocks = false;
+            t.hasUses = false;
+        }
+    }
+}
+
+void removeResourceFromDocument(PlanDocument& doc, std::string_view resName)
+{
+    doc.capacities.erase(std::string(resName));
+    auto eraseFromVec = [&](std::vector<std::string>& v) {
+        v.erase(std::remove_if(v.begin(), v.end(), [&](const std::string& s) { return s == resName; }), v.end());
+    };
+    for (PlanTask& t : doc.tasks) {
+        eraseFromVec(t.locks);
+        t.uses.erase(std::string(resName));
+        for (PlanMode& m : t.modes) {
+            eraseFromVec(m.locks);
+            m.uses.erase(std::string(resName));
+        }
+    }
+}
+
+std::expected<std::unordered_map<std::string, std::int64_t>, std::pair<int, std::string>>
+loadTraceDurations(std::string_view tracePath)
+{
+    auto mapped = mapFile(tracePath);
+    if (!mapped)
+        return std::unexpected(std::make_pair(1, "forge plan whatif: " + mapped.error() + "\n"));
+    std::string_view bytes = mapped->bytes();
+    if (bytes.starts_with("\xEF\xBB\xBF"))
+        bytes.remove_prefix(3);
+    if (auto valid = validateUtf8(bytes); !valid)
+        return std::unexpected(
+            std::make_pair(2, "forge plan whatif: " + std::string(tracePath) + ": " + valid.error() + "\n"));
+
+    std::unordered_map<std::string, std::int64_t> out;
+    auto recordEntry = [&](const std::string& id, const JsonValue& durVal, std::string_view where) -> std::string {
+        if (id.empty())
+            return std::string(where) + ": task id must not be empty";
+        auto d = parseStrictInt64(durVal, std::string(where) + " duration", 0);
+        if (!d)
+            return d.error();
+        if (!out.emplace(id, *d).second)
+            return std::string(where) + ": duplicate duration for task '" + id + "'";
+        return {};
+    };
+
+    std::string_view trimmed = trim(bytes);
+    if (trimmed.empty())
+        return std::unexpected(
+            std::make_pair(2, "forge plan whatif: trace file '" + std::string(tracePath) + "' is empty\n"));
+
+    // Try single JSON document first (`{"durations":{...}}` or `{"entries":[...]}` /
+    // `{"tasks":[...]}`).
+    if (auto doc = parseJsonDetailed(trimmed); doc && doc->isObject()) {
+        const JsonValue* durObj = doc->get("durations");
+        const JsonValue* arrObj = doc->get("entries");
+        if (!arrObj)
+            arrObj = doc->get("tasks");
+        if (durObj || arrObj) {
+            if (durObj) {
+                if (!durObj->isObject())
+                    return std::unexpected(std::make_pair(
+                        2, "forge plan whatif: " + std::string(tracePath) + ": 'durations' must be an object\n"));
+                std::unordered_set<std::string_view> seen;
+                for (std::size_t i = 0; i < durObj->objKeys.size(); ++i) {
+                    if (!seen.insert(durObj->objKeys[i]).second) {
+                        return std::unexpected(std::make_pair(2, "forge plan whatif: " + std::string(tracePath) +
+                                                                     ": duplicate key '" + durObj->objKeys[i] +
+                                                                     "' in durations\n"));
+                    }
+                    std::string errMsg = recordEntry(durObj->objKeys[i], durObj->objVals[i], tracePath);
+                    if (!errMsg.empty())
+                        return std::unexpected(std::make_pair(2, "forge plan whatif: " + errMsg + "\n"));
+                }
+            }
+            if (arrObj) {
+                if (!arrObj->isArray())
+                    return std::unexpected(std::make_pair(2, "forge plan whatif: " + std::string(tracePath) +
+                                                                 ": trace task list must be an array\n"));
+                for (std::size_t i = 0; i < arrObj->arrVal.size(); ++i) {
+                    const JsonValue& item = arrObj->arrVal[i];
+                    std::string ctx = std::string(tracePath) + "[" + std::to_string(i) + "]";
+                    if (!item.isObject())
+                        return std::unexpected(
+                            std::make_pair(2, "forge plan whatif: " + ctx + ": expected object\n"));
+                    const JsonValue* idV = item.get("id");
+                    const JsonValue* dV = item.get("duration");
+                    if (!idV || !idV->isString() || !dV)
+                        return std::unexpected(std::make_pair(
+                            2, "forge plan whatif: " + ctx + ": expected string 'id' and integer 'duration'\n"));
+                    std::string errMsg = recordEntry(idV->strVal, *dV, ctx);
+                    if (!errMsg.empty())
+                        return std::unexpected(std::make_pair(2, "forge plan whatif: " + errMsg + "\n"));
+                }
+            }
+            return out;
+        }
+    }
+
+    // Otherwise parse as JSONL: one `{"id":"...","duration":N}` object per non-blank line.
+    auto lines = splitLines(bytes);
+    for (std::size_t idx = 0; idx < lines.size(); ++idx) {
+        std::string_view line = trim(lines[idx]);
+        if (line.empty())
+            continue;
+        std::string ctx = std::string(tracePath) + ":" + std::to_string(idx + 1);
+        auto row = parseJsonDetailed(line);
+        if (!row || !row->isObject())
+            return std::unexpected(
+                std::make_pair(2, "forge plan whatif: " + ctx + ": expected JSON object with 'id' and 'duration'\n"));
+        const JsonValue* idV = nullptr;
+        const JsonValue* dV = nullptr;
+        for (std::size_t k = 0; k < row->objKeys.size(); ++k) {
+            if (row->objKeys[k] == "id") {
+                if (idV)
+                    return std::unexpected(std::make_pair(2, "forge plan whatif: " + ctx + ": duplicate key 'id'\n"));
+                idV = &row->objVals[k];
+            } else if (row->objKeys[k] == "duration") {
+                if (dV)
+                    return std::unexpected(
+                        std::make_pair(2, "forge plan whatif: " + ctx + ": duplicate key 'duration'\n"));
+                dV = &row->objVals[k];
+            }
+        }
+        if (!idV || !idV->isString() || !dV)
+            return std::unexpected(
+                std::make_pair(2, "forge plan whatif: " + ctx + ": expected string 'id' and integer 'duration'\n"));
+        std::string errMsg = recordEntry(idV->strVal, *dV, ctx);
+        if (!errMsg.empty())
+            return std::unexpected(std::make_pair(2, "forge plan whatif: " + errMsg + "\n"));
+    }
+    if (out.empty())
+        return std::unexpected(
+            std::make_pair(2, "forge plan whatif: trace file '" + std::string(tracePath) + "' has no durations\n"));
+    return out;
+}
+
+std::optional<std::int64_t> computeIdleWorkerTime(const ScheduleCoreResult& res)
+{
+    if (!res.effWorkers || !res.sol)
+        return std::nullopt;
+    i128 prod = static_cast<i128>(*res.effWorkers) * static_cast<i128>(res.sol->makespan);
+    if (prod > kI64Max || prod < 0)
+        return std::nullopt;
+    std::int64_t cap = static_cast<std::int64_t>(prod);
+    return cap > res.totalWork ? (cap - res.totalWork) : 0;
+}
+
+void writeLimitingChainJson(JsonWriter& jw, const std::vector<LimitingStep>& chain)
+{
+    jw.beginArray();
+    for (const LimitingStep& s : chain) {
+        jw.beginObject()
+            .key("id")
+            .string(s.id)
+            .key("start")
+            .integer(s.start)
+            .key("end")
+            .integer(s.end)
+            .key("duration")
+            .integer(s.duration)
+            .key("blockedBy")
+            .string(s.blockedBy);
+        if (s.afterTask)
+            jw.key("afterTask").string(*s.afterTask);
+        if (s.resource)
+            jw.key("resource").string(*s.resource);
+        jw.endObject();
+    }
+    jw.endArray();
+}
+
+int cmdWhatif(std::span<const std::string_view> args, Sink out, Sink err, const JsonIo& io)
+{
+    std::optional<std::int64_t> cliWorkers;
+    std::optional<bool> scenarioUnboundedWorkers;
+    std::optional<std::int64_t> scenarioWorkers;
+    std::vector<std::pair<std::string, std::int64_t>> rawPins;
+    std::optional<std::string> tracePath;
+    std::vector<std::pair<std::string, std::int64_t>> scaleEdits;
+    std::vector<std::pair<std::string, std::int64_t>> setEdits;
+    std::vector<std::string> dropLocks;
+    std::vector<std::pair<std::string, std::string>> dropEdges;
+    std::vector<std::optional<std::int64_t>> customWorkerSweep;
+    bool hasCustomSweep = false;
+    std::int64_t topLimit = 20;
+    std::int64_t exactLimit = 24;
+    std::int64_t maxNodes = 200000;
+    std::vector<std::string> reachIds;
+    bool flagText = false;
+    std::optional<std::string_view> fileArg;
+    bool endOfFlags = false;
+
+    auto parseTaskNumPair = [&](std::string_view spec, std::string_view flag,
+                                std::int64_t minNum, std::int64_t maxNum)
+        -> std::expected<std::pair<std::string, std::int64_t>, std::string> {
+        std::size_t colon = spec.rfind(':');
+        if (colon == std::string_view::npos || colon == 0 || colon + 1 >= spec.size())
+            return std::unexpected("invalid " + std::string(flag) + " '" + std::string(spec) +
+                                   "': expected <id>:<integer>");
+        auto num = parseCliInt64(spec.substr(colon + 1), flag, minNum);
+        if (!num)
+            return std::unexpected(num.error());
+        if (*num > maxNum)
+            return std::unexpected(std::string(flag) + " must be <= " + std::to_string(maxNum));
+        return std::make_pair(std::string(spec.substr(0, colon)), *num);
+    };
+
+    auto parseEdgePair = [&](std::string_view spec) -> std::expected<std::pair<std::string, std::string>, std::string> {
+        std::size_t arrow = spec.find("->");
+        if (arrow != std::string_view::npos) {
+            std::string_view u = spec.substr(0, arrow);
+            std::string_view v = spec.substr(arrow + 2);
+            if (!u.empty() && !v.empty())
+                return std::make_pair(std::string(u), std::string(v));
+        } else {
+            std::size_t colon = spec.find(':');
+            if (colon != std::string_view::npos && colon > 0 && colon + 1 < spec.size() &&
+                spec.find(':', colon + 1) == std::string_view::npos) {
+                return std::make_pair(std::string(spec.substr(0, colon)), std::string(spec.substr(colon + 1)));
+            }
+        }
+        return std::unexpected("invalid --drop-edge '" + std::string(spec) + "': expected <pred>-><succ> or <pred>:<succ>");
+    };
+
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        std::string_view a = args[i];
+        if (!endOfFlags && (a == "--help" || a == "-h")) {
+            sayHelp(out,
+                    "usage: forge plan whatif [-j N] [--pin <id>:<start>...] [--trace <file>]\n"
+                    "                         [--scale <id>:<pct>...] [--set <id>:<dur>...]\n"
+                    "                         [--drop-lock <name>...] [--drop-edge <pred>-><succ>...]\n"
+                    "                         [--workers-to <N|unbounded>] [--sweep-workers <w1,w2,...>]\n"
+                    "                         [--top N] [--exact-limit N] [--max-nodes N]\n"
+                    "                         [--reach <id>...] [--text] [file|-]\n"
+                    "\n"
+                    "Replay counterfactual changes on a plan DAG (with optional measured durations)\n"
+                    "to rank tasks, locks, and worker counts by actual makespan saved.\n"
+                    "  --trace <file>             Overlay measured durations from JSON or JSONL\n"
+                    "  --scale <id>:<pct>         Scale task duration to floor(dur * pct / 100) (0..10000)\n"
+                    "  --set <id>:<dur>           Override task duration to exact integer >= 0\n"
+                    "  --drop-lock <name>         Remove lock/resource constraint in scenario\n"
+                    "  --drop-edge <pred>-><succ> Remove dependency edge in scenario\n"
+                    "  --workers-to <N|unbounded> Change worker limit in scenario\n"
+                    "  --sweep-workers <list>     Comma-separated worker counts or 'unbounded'\n"
+                    "  --top N                    Max ranked tasks in taskLeverage (default 20; 0 skips auto-ranking)\n");
+            return 0;
+        }
+        if (!endOfFlags && a == "--") {
+            endOfFlags = true;
+            continue;
+        }
+        if (!endOfFlags && a.starts_with("-") && a != "-") {
+            std::string_view val;
+            std::string ferr;
+            if (a == "-j") {
+                if (i + 1 >= args.size()) {
+                    say(err, "forge plan whatif: missing value for -j\n");
+                    return 2;
+                }
+                auto w = parseCliInt64(args[++i], "-j", 1);
+                if (!w) {
+                    say(err, "forge plan whatif: " + w.error() + "\n");
+                    return 2;
+                }
+                cliWorkers = *w;
+            } else if (a.size() > 2 && a.starts_with("-j")) {
+                auto w = parseCliInt64(a.substr(2), "-j", 1);
+                if (!w) {
+                    say(err, "forge plan whatif: " + w.error() + "\n");
+                    return 2;
+                }
+                cliWorkers = *w;
+            } else if (matchFlagValue(args, i, "--workers", val, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan whatif: " + ferr + "\n");
+                    return 2;
+                }
+                auto w = parseCliInt64(val, "--workers", 1);
+                if (!w) {
+                    say(err, "forge plan whatif: " + w.error() + "\n");
+                    return 2;
+                }
+                cliWorkers = *w;
+            } else if (matchFlagValue(args, i, "--pin", val, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan whatif: " + ferr + "\n");
+                    return 2;
+                }
+                auto p = parsePinSpec(val);
+                if (!p) {
+                    say(err, "forge plan whatif: " + p.error() + "\n");
+                    return 2;
+                }
+                rawPins.push_back(std::move(*p));
+            } else if (matchFlagValue(args, i, "--trace", val, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan whatif: " + ferr + "\n");
+                    return 2;
+                }
+                tracePath = std::string(val);
+            } else if (matchFlagValue(args, i, "--scale", val, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan whatif: " + ferr + "\n");
+                    return 2;
+                }
+                auto p = parseTaskNumPair(val, "--scale", 0, 10000);
+                if (!p) {
+                    say(err, "forge plan whatif: " + p.error() + "\n");
+                    return 2;
+                }
+                scaleEdits.push_back(std::move(*p));
+            } else if (matchFlagValue(args, i, "--set", val, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan whatif: " + ferr + "\n");
+                    return 2;
+                }
+                auto p = parseTaskNumPair(val, "--set", 0, kI64Max);
+                if (!p) {
+                    say(err, "forge plan whatif: " + p.error() + "\n");
+                    return 2;
+                }
+                setEdits.push_back(std::move(*p));
+            } else if (matchFlagValue(args, i, "--drop-lock", val, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan whatif: " + ferr + "\n");
+                    return 2;
+                }
+                if (val.empty()) {
+                    say(err, "forge plan whatif: --drop-lock must not be empty\n");
+                    return 2;
+                }
+                dropLocks.emplace_back(val);
+            } else if (matchFlagValue(args, i, "--drop-edge", val, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan whatif: " + ferr + "\n");
+                    return 2;
+                }
+                auto e = parseEdgePair(val);
+                if (!e) {
+                    say(err, "forge plan whatif: " + e.error() + "\n");
+                    return 2;
+                }
+                dropEdges.push_back(std::move(*e));
+            } else if (matchFlagValue(args, i, "--workers-to", val, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan whatif: " + ferr + "\n");
+                    return 2;
+                }
+                if (val == "unbounded") {
+                    scenarioUnboundedWorkers = true;
+                    scenarioWorkers.reset();
+                } else {
+                    auto w = parseCliInt64(val, "--workers-to", 1);
+                    if (!w) {
+                        say(err, "forge plan whatif: " + w.error() + "\n");
+                        return 2;
+                    }
+                    scenarioUnboundedWorkers = false;
+                    scenarioWorkers = *w;
+                }
+            } else if (matchFlagValue(args, i, "--sweep-workers", val, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan whatif: " + ferr + "\n");
+                    return 2;
+                }
+                if (val.empty()) {
+                    say(err, "forge plan whatif: --sweep-workers must not be empty\n");
+                    return 2;
+                }
+                hasCustomSweep = true;
+                customWorkerSweep.clear();
+                std::size_t pos = 0;
+                while (pos <= val.size()) {
+                    std::size_t comma = val.find(',', pos);
+                    std::string_view part = comma == std::string_view::npos ? val.substr(pos) : val.substr(pos, comma - pos);
+                    if (part == "unbounded") {
+                        customWorkerSweep.push_back(std::nullopt);
+                    } else {
+                        auto w = parseCliInt64(part, "--sweep-workers", 1);
+                        if (!w) {
+                            say(err, "forge plan whatif: " + w.error() + "\n");
+                            return 2;
+                        }
+                        customWorkerSweep.push_back(*w);
+                    }
+                    if (comma == std::string_view::npos)
+                        break;
+                    pos = comma + 1;
+                }
+            } else if (std::int64_t parsed = 0; matchIntFlag(args, i, "--top", 0, parsed, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan whatif: " + ferr + "\n");
+                    return 2;
+                }
+                topLimit = parsed;
+            } else if (std::int64_t parsed = 0; matchIntFlag(args, i, "--exact-limit", 0, parsed, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan whatif: " + ferr + "\n");
+                    return 2;
+                }
+                exactLimit = parsed;
+            } else if (std::int64_t parsed = 0; matchIntFlag(args, i, "--max-nodes", 1, parsed, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan whatif: " + ferr + "\n");
+                    return 2;
+                }
+                maxNodes = parsed;
+            } else if (matchFlagValue(args, i, "--reach", val, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan whatif: " + ferr + "\n");
+                    return 2;
+                }
+                reachIds.emplace_back(val);
+            } else if (a == "--text") {
+                flagText = true;
+            } else {
+                say(err, "forge plan whatif: unknown option '" + std::string(a) + "'\n");
+                return 2;
+            }
+            continue;
+        }
+        if (fileArg) {
+            say(err, "forge plan whatif: unexpected extra argument '" + std::string(a) + "'\n");
+            return 2;
+        }
+        fileArg = a;
+    }
+
+    // Load full validated DAG before --reach so --trace can validate task IDs against the full
+    // plan.
+    auto fullLoaded = loadValidatedPlan(fileArg, io, true);
+    if (!fullLoaded) {
+        say(err, fullLoaded.error().second);
+        return fullLoaded.error().first;
+    }
+
+    std::size_t traceAppliedCount = 0;
+    if (tracePath) {
+        auto traceMap = loadTraceDurations(*tracePath);
+        if (!traceMap) {
+            say(err, traceMap.error().second);
+            return traceMap.error().first;
+        }
+        std::unordered_map<std::string, std::size_t> fullIdx;
+        for (std::size_t idx = 0; idx < fullLoaded->doc.tasks.size(); ++idx)
+            fullIdx.emplace(fullLoaded->doc.tasks[idx].id, idx);
+        for (const auto& [tid, dur] : *traceMap) {
+            auto it = fullIdx.find(tid);
+            if (it == fullIdx.end()) {
+                say(err, "forge plan whatif: trace references unknown task '" + tid + "'\n");
+                return 2;
+            }
+            setTaskBaseDuration(fullLoaded->doc.tasks[it->second], dur);
+        }
+        fullLoaded->graph = buildGraph(fullLoaded->doc);
+    }
+
+    PlanDocument baseDoc = std::move(fullLoaded->doc);
+    PlanGraph baseG = std::move(fullLoaded->graph);
+    if (!reachIds.empty()) {
+        auto subDoc = applyReachFilter(baseDoc, baseG, reachIds);
+        if (!subDoc) {
+            say(err, "forge plan whatif: " + subDoc.error() + "\n");
+            return 2;
+        }
+        baseDoc = std::move(*subDoc);
+        baseG = buildGraph(baseDoc);
+    }
+    if (tracePath) {
+        // Count how many active tasks in baseDoc exist (all active tasks carry valid durations).
+        traceAppliedCount = baseDoc.tasks.size();
+    }
+
+    auto baseExp = solveScheduleCore(baseDoc, baseG, cliWorkers, std::nullopt, rawPins, exactLimit, maxNodes);
+    if (!baseExp) {
+        say(err, "forge plan whatif: " + baseExp.error().second + "\n");
+        return baseExp.error().first;
+    }
+    const ScheduleCoreResult& baseRes = *baseExp;
+    if (baseRes.status != "optimal" && baseRes.status != "feasible") {
+        say(err, "forge plan whatif: baseline schedule is " + baseRes.status +
+                     (baseRes.infeasibleReason ? " (" + *baseRes.infeasibleReason + ")" : "") + "\n");
+        return 1;
+    }
+    const std::int64_t baseMakespan = baseRes.sol->makespan;
+    auto baseCpmExp = computeCpm(baseG, baseRes.inst.dur);
+    if (!baseCpmExp) {
+        say(err, "forge plan whatif: " + baseCpmExp.error() + "\n");
+        return 1;
+    }
+    const std::int64_t baseCpmMakespan = baseCpmExp->makespan;
+    const std::int64_t baseContentionDelay =
+        baseMakespan > baseCpmMakespan ? (baseMakespan - baseCpmMakespan) : 0;
+    const auto baseIdle = computeIdleWorkerTime(baseRes);
+    const auto baseChain = traceLimitingChain(baseG, baseRes);
+
+    // Collect distinct non-worker resources present in baseDoc.
+    std::set<std::string> knownResources;
+    for (const auto& [k, v] : baseDoc.capacities) {
+        (void)v;
+        knownResources.insert(k);
+    }
+    for (const PlanTask& t : baseDoc.tasks) {
+        for (const std::string& lk : t.baseLocks())
+            knownResources.insert(lk);
+        for (const auto& [rName, amt] : t.baseUses()) {
+            (void)amt;
+            knownResources.insert(rName);
+        }
+    }
+
+    const bool hasScenario = !scaleEdits.empty() || !setEdits.empty() || !dropLocks.empty() ||
+                             !dropEdges.empty() || scenarioUnboundedWorkers.has_value();
+
+    struct ShiftedTask {
+        std::string id;
+        std::int64_t baseStart = 0;
+        std::int64_t scenStart = 0;
+        std::int64_t baseEnd = 0;
+        std::int64_t scenEnd = 0;
+    };
+    struct ScenarioSummary {
+        ScheduleCoreResult res;
+        std::int64_t cpmMakespan = 0;
+        std::int64_t contentionDelay = 0;
+        std::int64_t makespanSaved = 0;
+        double savedPercent = 0.0;
+        std::optional<std::int64_t> idleWorkerTime;
+        std::vector<LimitingStep> chain;
+        std::vector<ShiftedTask> shifted;
+    };
+    std::optional<ScenarioSummary> scenarioOut;
+
+    if (hasScenario) {
+        PlanDocument scenDoc = baseDoc;
+        std::unordered_map<std::string, std::size_t> docIdx;
+        for (std::size_t idx = 0; idx < scenDoc.tasks.size(); ++idx)
+            docIdx.emplace(scenDoc.tasks[idx].id, idx);
+
+        for (const auto& [tid, pct] : scaleEdits) {
+            auto it = docIdx.find(tid);
+            if (it == docIdx.end()) {
+                say(err, "forge plan whatif: --scale references unknown task '" + tid + "'\n");
+                return 2;
+            }
+            std::int64_t curDur = scenDoc.tasks[it->second].baseDuration();
+            u128 scaled = u128DivU64(static_cast<u128>(curDur) * static_cast<u128>(pct), 100);
+            if (scaled > static_cast<u128>(kI64Max)) {
+                say(err, "forge plan whatif: integer overflow scaling task '" + tid + "'\n");
+                return 1;
+            }
+            setTaskBaseDuration(scenDoc.tasks[it->second], static_cast<std::int64_t>(scaled));
+        }
+        for (const auto& [tid, dur] : setEdits) {
+            auto it = docIdx.find(tid);
+            if (it == docIdx.end()) {
+                say(err, "forge plan whatif: --set references unknown task '" + tid + "'\n");
+                return 2;
+            }
+            setTaskBaseDuration(scenDoc.tasks[it->second], dur);
+        }
+        for (const std::string& lk : dropLocks) {
+            if (!knownResources.contains(lk)) {
+                say(err, "forge plan whatif: --drop-lock references unknown lock/resource '" + lk + "'\n");
+                return 2;
+            }
+            removeResourceFromDocument(scenDoc, lk);
+        }
+        for (const auto& [pred, succ] : dropEdges) {
+            if (!docIdx.contains(pred)) {
+                say(err, "forge plan whatif: --drop-edge references unknown predecessor '" + pred + "'\n");
+                return 2;
+            }
+            auto sit = docIdx.find(succ);
+            if (sit == docIdx.end()) {
+                say(err, "forge plan whatif: --drop-edge references unknown successor '" + succ + "'\n");
+                return 2;
+            }
+            auto& afterVec = scenDoc.tasks[sit->second].after;
+            auto eit = std::find(afterVec.begin(), afterVec.end(), pred);
+            if (eit == afterVec.end()) {
+                say(err, "forge plan whatif: edge '" + pred + " -> " + succ + "' does not exist\n");
+                return 2;
+            }
+            afterVec.erase(eit);
+        }
+        std::optional<std::int64_t> scenCliWorkers = cliWorkers;
+        if (scenarioUnboundedWorkers.has_value()) {
+            if (*scenarioUnboundedWorkers) {
+                scenDoc.workers.reset();
+                scenCliWorkers.reset();
+            } else {
+                scenCliWorkers = scenarioWorkers;
+            }
+        }
+
+        PlanGraph scenG = buildGraph(scenDoc);
+        auto scenExp = solveScheduleCore(scenDoc, scenG, scenCliWorkers, std::nullopt, rawPins, exactLimit, maxNodes);
+        if (!scenExp) {
+            say(err, "forge plan whatif: " + scenExp.error().second + "\n");
+            return scenExp.error().first;
+        }
+        if (scenExp->status != "optimal" && scenExp->status != "feasible") {
+            say(err, "forge plan whatif: scenario schedule is " + scenExp->status +
+                         (scenExp->infeasibleReason ? " (" + *scenExp->infeasibleReason + ")" : "") + "\n");
+            return 1;
+        }
+        auto scenCpm = computeCpm(scenG, scenExp->inst.dur);
+        if (!scenCpm) {
+            say(err, "forge plan whatif: " + scenCpm.error() + "\n");
+            return 1;
+        }
+        ScenarioSummary sum;
+        sum.cpmMakespan = scenCpm->makespan;
+        sum.makespanSaved = baseMakespan - scenExp->sol->makespan;
+        sum.savedPercent =
+            baseMakespan > 0 ? (100.0 * static_cast<double>(sum.makespanSaved) / static_cast<double>(baseMakespan)) : 0.0;
+        sum.contentionDelay =
+            scenExp->sol->makespan > sum.cpmMakespan ? (scenExp->sol->makespan - sum.cpmMakespan) : 0;
+        sum.idleWorkerTime = computeIdleWorkerTime(*scenExp);
+        sum.chain = traceLimitingChain(scenG, *scenExp);
+        for (std::size_t v = 0; v < baseG.n; ++v) {
+            std::int64_t bs = baseRes.sol->starts[v];
+            std::int64_t be = baseRes.sol->ends[v];
+            std::int64_t ss = scenExp->sol->starts[v];
+            std::int64_t se = scenExp->sol->ends[v];
+            if (bs != ss || be != se)
+                sum.shifted.push_back({ baseG.taskPtr[v]->id, bs, ss, be, se });
+        }
+        sum.res = std::move(*scenExp);
+        scenarioOut = std::move(sum);
+    }
+
+    struct TaskLeverageRow {
+        std::string id;
+        std::int64_t duration = 0;
+        std::int64_t halveDuration = 0;
+        std::int64_t halveMakespan = 0;
+        std::int64_t halveSaved = 0;
+        std::int64_t zeroMakespan = 0;
+        std::int64_t zeroSaved = 0;
+        bool falseBottleneck = false;
+    };
+    std::vector<TaskLeverageRow> taskLeverage;
+    bool taskLeverageTruncated = false;
+
+    struct LockLeverageRow {
+        std::string name;
+        std::int64_t capacity = 1;
+        std::int64_t holderTasks = 0;
+        std::int64_t makespanWithout = 0;
+        std::int64_t makespanSaved = 0;
+    };
+    std::vector<LockLeverageRow> lockLeverage;
+
+    if (topLimit > 0) {
+        PlanDocument probeDoc = baseDoc;
+        std::unordered_map<std::string, std::size_t> docIdx;
+        for (std::size_t idx = 0; idx < probeDoc.tasks.size(); ++idx)
+            docIdx.emplace(probeDoc.tasks[idx].id, idx);
+
+        for (std::size_t v = 0; v < baseG.n; ++v) {
+            std::int64_t origDur = baseRes.inst.dur[v];
+            if (origDur <= 0)
+                continue;
+            const std::string& tid = baseG.taskPtr[v]->id;
+            std::size_t dIdx = docIdx.at(tid);
+            PlanTask savedTask = probeDoc.tasks[dIdx];
+
+            std::int64_t halfDur = origDur / 2;
+            setTaskBaseDuration(probeDoc.tasks[dIdx], halfDur);
+            PlanGraph gHalf = buildGraph(probeDoc);
+            auto rHalf = solveScheduleCore(probeDoc, gHalf, cliWorkers, std::nullopt, rawPins, exactLimit, maxNodes);
+
+            std::int64_t zeroMakespan = baseMakespan;
+            if (halfDur == 0 && rHalf && rHalf->sol) {
+                zeroMakespan = rHalf->sol->makespan;
+            } else {
+                setTaskBaseDuration(probeDoc.tasks[dIdx], 0);
+                PlanGraph gZero = buildGraph(probeDoc);
+                auto rZero = solveScheduleCore(probeDoc, gZero, cliWorkers, std::nullopt, rawPins, exactLimit, maxNodes);
+                if (rZero && rZero->sol)
+                    zeroMakespan = rZero->sol->makespan;
+            }
+            probeDoc.tasks[dIdx] = std::move(savedTask);
+
+            std::int64_t halveMakespan = (rHalf && rHalf->sol) ? rHalf->sol->makespan : baseMakespan;
+            TaskLeverageRow row;
+            row.id = tid;
+            row.duration = origDur;
+            row.halveDuration = halfDur;
+            row.halveMakespan = halveMakespan;
+            row.halveSaved = baseMakespan - halveMakespan;
+            row.zeroMakespan = zeroMakespan;
+            row.zeroSaved = baseMakespan - zeroMakespan;
+            row.falseBottleneck = (row.halveSaved <= 0 && row.zeroSaved <= 0);
+            taskLeverage.push_back(std::move(row));
+        }
+
+        std::sort(taskLeverage.begin(), taskLeverage.end(), [](const TaskLeverageRow& a, const TaskLeverageRow& b) {
+            if (a.halveSaved != b.halveSaved)
+                return a.halveSaved > b.halveSaved;
+            if (a.zeroSaved != b.zeroSaved)
+                return a.zeroSaved > b.zeroSaved;
+            if (a.duration != b.duration)
+                return a.duration > b.duration;
+            return a.id < b.id;
+        });
+        if (taskLeverage.size() > static_cast<std::size_t>(topLimit)) {
+            taskLeverage.resize(static_cast<std::size_t>(topLimit));
+            taskLeverageTruncated = true;
+        }
+
+        for (const std::string& rName : knownResources) {
+            std::int64_t holders = 0;
+            for (std::size_t v = 0; v < baseG.n; ++v) {
+                if (baseRes.inst.dur[v] <= 0)
+                    continue;
+                const auto& lks = baseG.taskPtr[v]->baseLocks();
+                const auto& us = baseG.taskPtr[v]->baseUses();
+                if (std::find(lks.begin(), lks.end(), rName) != lks.end() || us.contains(rName))
+                    ++holders;
+            }
+            std::int64_t cap = 1;
+            if (auto it = baseDoc.capacities.find(rName); it != baseDoc.capacities.end())
+                cap = it->second;
+            // A resource held by at most `cap` tasks in the entire graph can never serialize two
+            // tasks.
+            if (holders <= cap)
+                continue;
+
+            PlanDocument noLockDoc = baseDoc;
+            removeResourceFromDocument(noLockDoc, rName);
+            PlanGraph noLockG = buildGraph(noLockDoc);
+            auto rNoLock =
+                solveScheduleCore(noLockDoc, noLockG, cliWorkers, std::nullopt, rawPins, exactLimit, maxNodes);
+            std::int64_t mWithout = (rNoLock && rNoLock->sol) ? rNoLock->sol->makespan : baseMakespan;
+            lockLeverage.push_back({ rName, cap, holders, mWithout, baseMakespan - mWithout });
+        }
+        std::sort(lockLeverage.begin(), lockLeverage.end(), [](const LockLeverageRow& a, const LockLeverageRow& b) {
+            if (a.makespanSaved != b.makespanSaved)
+                return a.makespanSaved > b.makespanSaved;
+            return a.name < b.name;
+        });
+    }
+
+    struct WorkerSweepRow {
+        std::optional<std::int64_t> workers;
+        std::int64_t makespan = 0;
+        std::int64_t makespanSaved = 0;
+        double utilization = 0.0;
+        std::optional<std::int64_t> idleWorkerTime;
+        std::optional<std::string> bottleneck;
+    };
+    std::vector<WorkerSweepRow> workerSweep;
+    {
+        std::vector<std::optional<std::int64_t>> candidates;
+        if (hasCustomSweep) {
+            candidates = customWorkerSweep;
+        } else if (baseG.n > 0) {
+            std::int64_t maxFinite = std::max<std::int64_t>(
+                static_cast<std::int64_t>(baseG.n), baseRes.effWorkers.value_or(1));
+            std::set<std::int64_t> finiteSet;
+            for (std::int64_t w : { std::int64_t{ 1 }, std::int64_t{ 2 }, std::int64_t{ 4 }, std::int64_t{ 8 }, std::int64_t{ 16 } }) {
+                if (w <= maxFinite)
+                    finiteSet.insert(w);
+            }
+            if (baseRes.effWorkers)
+                finiteSet.insert(*baseRes.effWorkers);
+            for (std::int64_t w : finiteSet)
+                candidates.push_back(w);
+            candidates.push_back(std::nullopt);
+        }
+
+        for (const auto& wOpt : candidates) {
+            PlanDocument wDoc = baseDoc;
+            std::optional<std::int64_t> wCli = wOpt;
+            if (!wOpt)
+                wDoc.workers.reset();
+            auto rW = solveScheduleCore(wDoc, baseG, wCli, std::nullopt, rawPins, exactLimit, maxNodes);
+            if (!rW || !rW->sol)
+                continue;
+            WorkerSweepRow row;
+            row.workers = wOpt;
+            row.makespan = rW->sol->makespan;
+            row.makespanSaved = baseMakespan - rW->sol->makespan;
+            row.utilization = rW->utilization;
+            row.idleWorkerTime = computeIdleWorkerTime(*rW);
+            row.bottleneck = rW->bottleneck;
+            workerSweep.push_back(std::move(row));
+        }
+    }
+
+    if (flagText) {
+        std::ostringstream oss;
+        oss << "baseline: makespan=" << baseMakespan << " cpm=" << baseCpmMakespan
+            << " contentionDelay=" << baseContentionDelay << " totalWork=" << baseRes.totalWork;
+        if (baseRes.effWorkers)
+            oss << " workers=" << *baseRes.effWorkers;
+        else
+            oss << " workers=unbounded";
+        if (baseIdle)
+            oss << " idleWorkerTime=" << *baseIdle;
+        if (baseRes.bottleneck)
+            oss << " bottleneck=" << *baseRes.bottleneck;
+        oss << "\n";
+
+        if (!baseChain.empty()) {
+            oss << "limitingChain: ";
+            for (std::size_t i = 0; i < baseChain.size(); ++i) {
+                if (i)
+                    oss << " -> ";
+                oss << baseChain[i].id << "[" << baseChain[i].start << ".." << baseChain[i].end << "]";
+                if (baseChain[i].blockedBy == "resource" && baseChain[i].resource)
+                    oss << "(lock:" << *baseChain[i].resource << ")";
+                else if (baseChain[i].blockedBy == "workers")
+                    oss << "(workers)";
+            }
+            oss << "\n";
+        }
+        if (scenarioOut) {
+            oss << "scenario: makespan=" << scenarioOut->res.sol->makespan
+                << " saved=" << scenarioOut->makespanSaved << "\n";
+        }
+        if (!taskLeverage.empty()) {
+            oss << "TASK\tDUR\tHALVE_SAVED\tZERO_SAVED\tFALSE_BOTTLENECK\n";
+            for (const auto& r : taskLeverage) {
+                oss << r.id << "\t" << r.duration << "\t" << r.halveSaved << "\t" << r.zeroSaved << "\t"
+                    << (r.falseBottleneck ? "yes" : "no") << "\n";
+            }
+        }
+        if (!lockLeverage.empty()) {
+            oss << "LOCK\tCAP\tHOLDERS\tSAVED_IF_REMOVED\n";
+            for (const auto& r : lockLeverage)
+                oss << r.name << "\t" << r.capacity << "\t" << r.holderTasks << "\t" << r.makespanSaved << "\n";
+        }
+        say(out, oss.str());
+        return 0;
+    }
+
+    JsonWriter jw;
+    jw.beginObject();
+    jw.key("baseline").beginObject();
+    jw.key("status").string(baseRes.status);
+    jw.key("method").string(baseRes.method);
+    jw.key("makespan").integer(baseMakespan);
+    jw.key("cpmMakespan").integer(baseCpmMakespan);
+    jw.key("contentionDelay").integer(baseContentionDelay);
+    jw.key("totalWork").integer(baseRes.totalWork);
+    if (baseRes.effWorkers)
+        jw.key("workers").integer(*baseRes.effWorkers);
+    else
+        jw.key("workers").null();
+    jw.key("utilization").number(baseRes.utilization, 4);
+    if (baseIdle)
+        jw.key("idleWorkerTime").integer(*baseIdle);
+    else
+        jw.key("idleWorkerTime").null();
+    if (baseRes.bottleneck)
+        jw.key("bottleneckResource").string(*baseRes.bottleneck);
+    else
+        jw.key("bottleneckResource").null();
+    if (tracePath)
+        jw.key("traceTasks").integer(static_cast<std::int64_t>(traceAppliedCount));
+    jw.key("limitingChain");
+    writeLimitingChainJson(jw, baseChain);
+    jw.endObject();
+
+    if (scenarioOut) {
+        jw.key("scenario").beginObject();
+        jw.key("status").string(scenarioOut->res.status);
+        jw.key("method").string(scenarioOut->res.method);
+        jw.key("makespan").integer(scenarioOut->res.sol->makespan);
+        jw.key("makespanSaved").integer(scenarioOut->makespanSaved);
+        jw.key("savedPercent").number(scenarioOut->savedPercent, 2);
+        jw.key("cpmMakespan").integer(scenarioOut->cpmMakespan);
+        jw.key("contentionDelay").integer(scenarioOut->contentionDelay);
+        if (scenarioOut->res.effWorkers)
+            jw.key("workers").integer(*scenarioOut->res.effWorkers);
+        else
+            jw.key("workers").null();
+        jw.key("utilization").number(scenarioOut->res.utilization, 4);
+        if (scenarioOut->idleWorkerTime)
+            jw.key("idleWorkerTime").integer(*scenarioOut->idleWorkerTime);
+        else
+            jw.key("idleWorkerTime").null();
+        if (scenarioOut->res.bottleneck)
+            jw.key("bottleneckResource").string(*scenarioOut->res.bottleneck);
+        else
+            jw.key("bottleneckResource").null();
+        jw.key("limitingChain");
+        writeLimitingChainJson(jw, scenarioOut->chain);
+        jw.key("shiftedTasks").beginArray();
+        for (const ShiftedTask& st : scenarioOut->shifted) {
+            jw.beginObject()
+                .key("id")
+                .string(st.id)
+                .key("baselineStart")
+                .integer(st.baseStart)
+                .key("scenarioStart")
+                .integer(st.scenStart)
+                .key("deltaStart")
+                .integer(st.scenStart - st.baseStart)
+                .key("baselineEnd")
+                .integer(st.baseEnd)
+                .key("scenarioEnd")
+                .integer(st.scenEnd)
+                .endObject();
+        }
+        jw.endArray();
+        jw.endObject();
+    } else {
+        jw.key("scenario").null();
+    }
+
+    jw.key("taskLeverageTruncated").boolean(taskLeverageTruncated);
+    jw.key("taskLeverage").beginArray();
+    for (const TaskLeverageRow& r : taskLeverage) {
+        jw.beginObject()
+            .key("id")
+            .string(r.id)
+            .key("duration")
+            .integer(r.duration)
+            .key("halveDuration")
+            .integer(r.halveDuration)
+            .key("halveMakespan")
+            .integer(r.halveMakespan)
+            .key("halveSaved")
+            .integer(r.halveSaved)
+            .key("zeroMakespan")
+            .integer(r.zeroMakespan)
+            .key("zeroSaved")
+            .integer(r.zeroSaved)
+            .key("falseBottleneck")
+            .boolean(r.falseBottleneck)
+            .endObject();
+    }
+    jw.endArray();
+
+    jw.key("lockLeverage").beginArray();
+    for (const LockLeverageRow& r : lockLeverage) {
+        jw.beginObject()
+            .key("name")
+            .string(r.name)
+            .key("capacity")
+            .integer(r.capacity)
+            .key("holderTasks")
+            .integer(r.holderTasks)
+            .key("makespanWithout")
+            .integer(r.makespanWithout)
+            .key("makespanSaved")
+            .integer(r.makespanSaved)
+            .endObject();
+    }
+    jw.endArray();
+
+    jw.key("workerSweep").beginArray();
+    for (const WorkerSweepRow& r : workerSweep) {
+        jw.beginObject();
+        if (r.workers)
+            jw.key("workers").integer(*r.workers);
+        else
+            jw.key("workers").null();
+        jw.key("makespan").integer(r.makespan);
+        jw.key("makespanSaved").integer(r.makespanSaved);
+        jw.key("utilization").number(r.utilization, 4);
+        if (r.idleWorkerTime)
+            jw.key("idleWorkerTime").integer(*r.idleWorkerTime);
+        else
+            jw.key("idleWorkerTime").null();
+        if (r.bottleneck)
+            jw.key("bottleneckResource").string(*r.bottleneck);
+        else
+            jw.key("bottleneckResource").null();
+        jw.endObject();
+    }
+    jw.endArray();
+
+    jw.endObject();
+    say(out, jw.text() + "\n");
+    return 0;
+}
+
 } // namespace
 
 int runPlanWithIo(std::span<const std::string_view> args, Sink out, Sink err, const JsonIo& io)
@@ -6888,6 +8038,8 @@ int runPlanWithIo(std::span<const std::string_view> args, Sink out, Sink err, co
         return cmdOptimize(rest, out, err, io);
     if (sub == "diff")
         return cmdDiff(rest, out, err, io);
+    if (sub == "whatif")
+        return cmdWhatif(rest, out, err, io);
     say(err, "forge plan: unknown subcommand '" + std::string(sub) + "'\n");
     sayHelp(err, planUsage());
     return 2;

@@ -23,6 +23,7 @@ Ruppert
 Schoen
 Shewchuk
 Shi
+Zeller
 Zipf
 
 # Tools, libraries, hardware, formats and data sets

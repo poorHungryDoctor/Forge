@@ -48,6 +48,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -105,8 +106,7 @@ void helpPrintsUsageToStdoutAndSucceeds()
 
 void helpStylingChangesOnlyPresentation()
 {
-    for (const auto& args : std::vector<std::vector<std::string_view>>{ { "help" }, { "seek", "--help" }, { "retro", "--help" },
-                                                                        { "tidy", "--help" }, { "opt", "--help" }
+    for (const auto& args : std::vector<std::vector<std::string_view>>{ { "help" }, { "seek", "--help" }, { "retro", "--help" }, { "tidy", "--help" }, { "opt", "--help" }, { "locks", "--help" }, { "eval", "--help" }, { "shrink", "--help" }, { "shake", "--help" }
 #ifdef _WIN32
                                                                         ,
                                                                         { "memory", "--help" }
@@ -722,6 +722,8 @@ private:
 // stderr. Mode "guard": reads one byte past the end of a GuardedBuffer, proving it crashes (design
 // "Tests" item 4) rather than exiting 0. args: this process's own arguments; args[0] is "--child",
 // args[1] the mode.
+std::optional<std::string> getEnvVar(const char* name);
+
 int runChildMode(const std::vector<std::string>& args)
 {
     std::string mode = args.size() > 1 ? args[1] : std::string();
@@ -747,6 +749,20 @@ int runChildMode(const std::vector<std::string>& args)
         while ((n = std::fread(buffer, 1, sizeof(buffer), stdin)) > 0)
             total += n;
         std::fprintf(stderr, "%zu", total);
+        return 0;
+    }
+    if (mode == "bench" && (args.size() == 5 || args.size() == 6)) {
+        int delay = std::atoi(args[4].c_str());
+        if (args.size() == 6 && readFile(args[2]).value_or("").find(args[3]) == std::string::npos)
+            delay = std::atoi(args[5].c_str());
+        std::ofstream log(pathFromUtf8(args[2]), std::ios::app | std::ios::binary);
+        log << args[3];
+        log.close();
+        if (!log || std::getchar() != EOF)
+            return 9;
+        std::puts("child stdout");
+        std::fputs("child stderr", stderr);
+        std::this_thread::sleep_for(std::chrono::milliseconds(delay));
         return 0;
     }
     if (mode == "guard") {
@@ -783,6 +799,67 @@ int runChildMode(const std::vector<std::string>& args)
         // file" 2).
         std::fputs("fail: pretend clang-format failure\n", stderr);
         return 3;
+    }
+    if (mode == "shrink-bug") {
+        std::string input;
+        if (args.size() > 2 && !args[2].empty()) {
+            auto r = readFile(args[2]);
+            if (!r)
+                return 4;
+            input = std::move(*r);
+        } else {
+            char buffer[65536];
+            std::size_t n;
+            while ((n = std::fread(buffer, 1, sizeof(buffer), stdin)) > 0)
+                input.append(buffer, n);
+        }
+        if (input.find("SYNTAX_ERR") != std::string::npos) {
+            std::fputs("parse error: malformed candidate\n", stderr);
+            return 2;
+        }
+        if (input.find("TRIGGER_ALPHA") != std::string::npos && input.find("TRIGGER_BETA") != std::string::npos) {
+            std::fputs("Assertion failed: alpha+beta interaction\n", stderr);
+            return 42;
+        }
+        return 0;
+    }
+    if (mode == "shake-probe" && args.size() > 2) {
+        std::string kind = args[2];
+        std::error_code ec;
+        std::filesystem::create_directories("out", ec);
+        std::string payload = "deterministic-base\n";
+        if (kind == "pure") {
+            std::vector<std::string> rels;
+            if (std::filesystem::exists("in", ec)) {
+                for (std::filesystem::recursive_directory_iterator it("in", ec), end; !ec && it != end; it.increment(ec)) {
+                    if (it->is_regular_file(ec)) {
+                        std::string rel = pathToUtf8(std::filesystem::relative(it->path(), ".", ec));
+                        rels.push_back(rel + "=" + readFile(pathToUtf8(it->path())).value_or(""));
+                    }
+                }
+            }
+            std::sort(rels.begin(), rels.end());
+            for (const std::string& r : rels)
+                payload += r + ";";
+        } else if (kind == "tz") {
+            payload += std::string("TZ=") + getEnvVar("TZ").value_or("<unset>") + "\n";
+        } else if (kind == "path") {
+            payload += pathToUtf8(std::filesystem::current_path(ec)) + "\n";
+        } else if (kind == "order") {
+            // Sensitive to input file modification timestamp ordering staged by --in.
+            auto ta = std::filesystem::last_write_time("in/a.txt", ec);
+            auto tb = std::filesystem::last_write_time("in/b.txt", ec);
+            payload += (ta < tb ? "a_older\n" : (tb < ta ? "b_older\n" : "tied\n"));
+        } else if (kind == "threads") {
+            std::string tv = getEnvVar("FORGE_TEST_THREADS").value_or("1");
+            std::fwrite(tv.data(), 1, tv.size(), stdout);
+            payload += "threads=" + tv + "\n";
+        }
+        std::ofstream ofs("out/artifact.txt", std::ios::binary | std::ios::trunc);
+        ofs.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+        ofs.close();
+        std::fputs("ok\n", stdout);
+        return ofs ? 0 : 5;
     }
     std::fprintf(stderr, "unknown --child mode '%s'\n", mode.c_str());
     return 1;
@@ -14465,6 +14542,107 @@ void planParetoTests()
     }
 }
 
+void planWhatifTests()
+{
+    // 1. False bottleneck vs true lock-serialized bottleneck + limitingChain resource handoff
+    const std::string plan = R"({
+        "workers": 2,
+        "tasks": [
+            {"id": "decoy", "duration": 50},
+            {"id": "trainA", "duration": 30, "locks": ["gpu"]},
+            {"id": "trainB", "duration": 30, "locks": ["gpu"]}
+        ]
+    })";
+    {
+        auto r = runPlan({ "whatif" }, plan);
+        auto j = parseJson(r.out);
+        CHECK(r.code == 0 && r.err.empty() && j.has_value());
+        if (j) {
+            const auto* base = j->get("baseline");
+            CHECK(base && base->get("makespan")->intOr() == 60);
+            CHECK(base && base->get("cpmMakespan")->intOr() == 50);
+            CHECK(base && base->get("contentionDelay")->intOr() == 10);
+            CHECK(base && base->get("idleWorkerTime")->intOr() == 10); // 2*60 - 110 = 10
+
+            const auto* chain = base ? base->get("limitingChain") : nullptr;
+            CHECK(chain && chain->isArray() && chain->arrVal.size() == 2);
+            if (chain && chain->arrVal.size() == 2) {
+                CHECK(chain->arrVal[1].get("blockedBy")->strOr() == "resource");
+                CHECK(chain->arrVal[1].get("resource")->strOr() == "gpu");
+            }
+
+            const auto* tl = j->get("taskLeverage");
+            CHECK(tl && tl->isArray() && tl->arrVal.size() == 3);
+            if (tl && tl->arrVal.size() == 3) {
+                // trainA and trainB save 10 when halved (60 -> 50); decoy (longest task at 50!)
+                // saves 0 even when zeroed!
+                CHECK(tl->arrVal[0].get("halveSaved")->intOr() == 10);
+                CHECK(tl->arrVal[1].get("halveSaved")->intOr() == 10);
+                CHECK(tl->arrVal[2].get("id")->strOr() == "decoy");
+                CHECK(tl->arrVal[2].get("halveSaved")->intOr() == 0);
+                CHECK(tl->arrVal[2].get("zeroSaved")->intOr() == 0);
+                CHECK(tl->arrVal[2].get("falseBottleneck")->boolOr() == true);
+            }
+
+            const auto* ll = j->get("lockLeverage");
+            CHECK(ll && ll->isArray() && ll->arrVal.size() == 1);
+            if (ll && ll->arrVal.size() == 1) {
+                CHECK(ll->arrVal[0].get("name")->strOr() == "gpu");
+                // With workers=2, decoy(50) + trainA(30) saturate both workers during [0,30), so
+                // trainB(30) still finishes at 60 even without the gpu lock!
+                CHECK(ll->arrVal[0].get("makespanSaved")->intOr() == 0);
+            }
+        }
+        // With -j 3 workers, removing the gpu lock lets trainA and trainB run in parallel -> saves
+        // 10 (60 -> 50)!
+        auto r3 = runPlan({ "whatif", "-j", "3" }, plan);
+        auto j3 = parseJson(r3.out);
+        CHECK(r3.code == 0 && j3 && j3->get("lockLeverage")->arrVal.size() == 1 &&
+              j3->get("lockLeverage")->arrVal[0].get("makespanSaved")->intOr() == 10);
+    }
+
+    // 2. --trace JSONL overlay + explicit scenario (--drop-lock + --scale + --drop-edge + --workers-to) + validation
+    {
+        const std::string dir = makeTempDir();
+        const std::string traceFile = dir + "trace.jsonl";
+        writeFixture(traceFile, "{\"id\":\"a\",\"duration\":10}\n{\"id\":\"b\",\"duration\":40}\n{\"id\":\"c\",\"duration\":20}\n");
+
+        const std::string dag = R"({
+            "workers": 1,
+            "tasks": [
+                {"id": "a", "duration": 1},
+                {"id": "b", "after": ["a"], "duration": 1, "locks": ["io"]},
+                {"id": "c", "after": ["a"], "duration": 1, "locks": ["io"]}
+            ]
+        })";
+
+        auto r = runPlan({ "whatif", "--trace", traceFile, "--workers-to", "2", "--drop-lock", "io", "--scale", "b:50" }, dag);
+        auto j = parseJson(r.out);
+        CHECK(r.code == 0 && j.has_value());
+        if (j) {
+            // Baseline (-j 1 with trace 10+40+20): makespan = 70
+            CHECK(j->get("baseline")->get("makespan")->intOr() == 70);
+            // Scenario (workers=2, no io lock, b scaled 50% -> 20): a(10) + max(b(20), c(20)) = 30
+            // -> saved 40!
+            const auto* sc = j->get("scenario");
+            CHECK(sc && sc->isObject());
+            if (sc && sc->isObject()) {
+                CHECK(sc->get("makespan")->intOr() == 30);
+                CHECK(sc->get("makespanSaved")->intOr() == 40);
+            }
+        }
+
+        // Unknown IDs / missing edges / bad locks fail loudly with exit 2
+        CHECK(runPlan({ "whatif", "--scale", "missing:50" }, dag).code == 2);
+        CHECK(runPlan({ "whatif", "--drop-lock", "nonexistent" }, dag).code == 2);
+        CHECK(runPlan({ "whatif", "--drop-edge", "b->c" }, dag).code == 2);
+        CHECK(runPlan({ "whatif", "--help" }).code == 0);
+        CHECK(runPlan({ "whatif", "--text" }, plan).code == 0);
+
+        removeAll(dir);
+    }
+}
+
 } // namespace
 
 int runPlanTests()
@@ -14479,6 +14657,7 @@ int runPlanTests()
     planDiffTests();
     planMcfCrashTests();
     planParetoTests();
+    planWhatifTests();
     std::fprintf(stderr, "plan: %d checks, %d failures\n", checks - before, failures - failedBefore);
     return failures == failedBefore ? 0 : 1;
 }
@@ -15234,6 +15413,594 @@ int runLlvmCommandTests(std::string_view command)
     return failures == before ? 0 : 1;
 }
 
+#include "testsClean.inc"
+#include "testsWatch.inc"
+
+int runCleanTests()
+{
+    int before = failures;
+    runCleanTestSuite();
+    return failures == before ? 0 : 1;
+}
+
+int runWatchTests()
+{
+    int before = failures;
+    runWatchTestSuite();
+    return failures == before ? 0 : 1;
+}
+
+void benchAlternatesPairsAndGatesOnTheInterval()
+{
+    const std::string dir = makeTempDir();
+    const std::string log = dir + "bench order.txt";
+    const std::string worker = testExecutablePath();
+    auto compare = [&](std::string_view a, std::string_view b) {
+        return runForge({ "bench", "--runs", "4", "--warmup", "1", "--max-regression", "10",
+                          "--", worker, "--child", "bench", log, "A", a,
+                          "--vs", worker, "--child", "bench", log, "B", b });
+    };
+    auto checkReport = [&](const Result& result, bool regression, bool medianOverThreshold) {
+        CHECK(result.code == (regression ? 3 : 0));
+        CHECK(result.err.find("child stderr") == std::string::npos);
+        auto report = parseJson(result.out);
+        CHECK(report);
+        if (!report)
+            return;
+        const auto* comparison = report->get("comparison");
+        const auto* ci = comparison ? comparison->get("ci95_pct") : nullptr;
+        const auto* gate = comparison ? comparison->get("regression") : nullptr;
+        CHECK(gate && gate->isBool() && gate->boolVal == regression);
+        CHECK(ci && ci->isArray() && ci->arrVal.size() == 2);
+        if (ci && ci->arrVal.size() == 2) {
+            double low = ci->arrVal.front().doubleOr();
+            double high = ci->arrVal.back().doubleOr();
+            const auto* estimate = comparison->get("median_change_pct");
+            CHECK(estimate && low <= estimate->doubleOr() && estimate->doubleOr() <= high);
+            CHECK(estimate && (estimate->doubleOr() > 10) == medianOverThreshold);
+            CHECK((low > 10) == regression);
+        }
+        for (auto side : { "a", "b" }) {
+            const auto* summary = report->get(side);
+            const auto* samples = summary ? summary->get("samples_ms") : nullptr;
+            CHECK(samples && samples->isArray() && samples->arrVal.size() == 4);
+            if (!samples || samples->arrVal.size() != 4)
+                continue;
+            std::vector<double> sorted;
+            for (const auto& sample : samples->arrVal)
+                sorted.push_back(sample.doubleOr());
+            std::sort(sorted.begin(), sorted.end());
+            const auto* min = summary->get("min_ms");
+            const auto* median = summary->get("median_ms");
+            const auto* p95 = summary->get("p95_ms");
+            CHECK(min && min->doubleOr() == sorted.front() && sorted.front() > 0);
+            CHECK(median && median->doubleOr() == (sorted[1] + sorted[2]) / 2);
+            CHECK(p95 && p95->doubleOr() == sorted.back());
+        }
+    };
+    checkReport(compare("0", "180"), true, true);
+    CHECK(readFile(log) == "ABABBAABBA");
+    checkReport(compare("180", "0"), false, false);
+    CHECK(readFile(log) == "ABABBAABBAABABBAABBA");
+    const std::string mixed = dir + "bench mixed.txt";
+    auto overlap = runForge({ "bench", "--runs", "4", "--warmup", "0", "--max-regression", "10",
+                              "--", worker, "--child", "bench", mixed, "A", "0", "180",
+                              "--vs", worker, "--child", "bench", mixed, "B", "180", "0" });
+    checkReport(overlap, false, true);
+    removeAll(dir);
+}
+
+void benchRejectsInvalidInputsAndStopsOnChildFailure()
+{
+    const std::string worker = testExecutablePath();
+    const std::string dir = makeTempDir();
+    const std::string missing = dir + "missing benchmark binary";
+    for (auto args : std::vector<std::vector<std::string_view>>{
+             { "bench", "--runs", "1", "--", worker, "--vs", worker },
+             { "bench", "--max-regression", "nan", "--", worker, "--vs", worker },
+             { "bench", "--", worker, "--vs" },
+             { "bench", "--", worker, "--vs", worker, "--vs", worker } }) {
+        auto bad = runForge(args);
+        CHECK(bad.code == 2 && bad.out.empty() && bad.err.starts_with("forge bench:"));
+    }
+    auto failed = runForge({ "bench", "--warmup", "0", "--", worker, "--child", "echo", "7",
+                             "--vs", missing });
+    CHECK(failed.code == 1 && failed.out.empty() && failed.err.find("A exited with code 7") != std::string::npos);
+    CHECK(failed.err.find("cannot start") == std::string::npos);
+    auto noProgram = runForge({ "bench", "--warmup", "0", "--", missing, "--vs", worker });
+    CHECK(noProgram.code == 1 && noProgram.out.empty() && noProgram.err.find("cannot start") != std::string::npos);
+    removeAll(dir);
+}
+
+int runBenchTests()
+{
+    int before = failures;
+    benchAlternatesPairsAndGatesOnTheInterval();
+    benchRejectsInvalidInputsAndStopsOnChildFailure();
+    return failures == before ? 0 : 1;
+}
+
+Result runPackFixture(std::vector<std::string_view> args, std::string_view input)
+{
+    Result result;
+    JsonIo io{ [=] { return std::string(input); }, [] { return false; } };
+    result.code = runPackWithIo(args, Sink{ &result.out, writeString }, Sink{ &result.err, writeString }, io);
+    return result;
+}
+
+void packKeepsGroupAssignmentsAcrossReorderedAndAddedRows()
+{
+    const std::string_view x = R"({"g":"x","id":1})";
+    const std::string_view y = R"({"g":"y","id":2})";
+    const std::string_view z = R"({"g":"z","id":3})";
+    const std::string_view escaped = R"({"g":"\u0078","id":4})";
+    const std::string_view numeric = R"({"g":1,"id":5})";
+    const std::string_view text = R"({"g":"1","id":6})";
+    const std::string argsText = "\xEF\xBB\xBF" + std::string(x) + "\r\n\r\n" + std::string(y) + "\n" + std::string(z);
+    auto first = runPackFixture({ "--group", "g", "--ratios", "60:20:20" }, argsText);
+    CHECK(first.code == 0);
+    auto expected = [](std::string_view split, std::string_view record) {
+        return "{\"split\":\"" + std::string(split) + "\",\"record\":" + std::string(record) + "}\n";
+    };
+    CHECK(first.out == expected("val", x) + expected("test", y) + expected("train", z));
+    auto more = runPackFixture({ "--group", "g", "--ratios", "60:20:20" },
+                               std::string(y) + "\n" + std::string(escaped) + "\n" + std::string(text) + "\n" + std::string(x) + "\n" + std::string(numeric) + "\n" + std::string(z));
+    CHECK(more.code == 0);
+    CHECK(more.out == expected("test", y) + expected("val", escaped) + expected("train", text) + expected("val", x) + expected("val", numeric) + expected("train", z));
+}
+
+void packUsesFirstFittingWindowAndDoesNotMixSplits()
+{
+    auto result = runPackFixture({ "--group", "g", "--ctx", "10", "--length-field", "n" },
+                                 R"({"g":"z","n":2,"id":"first small"})"
+                                 "\n"
+                                 R"({"g":"z","n":8})"
+                                 "\n"
+                                 R"({"g":"y","n":1})"
+                                 "\n"
+                                 R"({"g":"z","n":7})"
+                                 "\n"
+                                 R"({"g":"z","n":4})"
+                                 "\n"
+                                 R"({"g":"z","n":2,"id":"second small"})"
+                                 "\n"
+                                 R"({"g":"z","n":5})"
+                                 "\n");
+    CHECK(result.code == 0);
+    CHECK(result.out ==
+          R"({"split":"train","tokens":10,"padding":0,"records":[{"g":"z","n":8},{"g":"z","n":2,"id":"first small"}]})"
+          "\n"
+          R"({"split":"train","tokens":9,"padding":1,"records":[{"g":"z","n":7},{"g":"z","n":2,"id":"second small"}]})"
+          "\n"
+          R"({"split":"train","tokens":9,"padding":1,"records":[{"g":"z","n":5},{"g":"z","n":4}]})"
+          "\n"
+          R"({"split":"val","tokens":1,"padding":9,"records":[{"g":"y","n":1}]})"
+          "\n");
+    auto single = runPackFixture({ "--ctx", "10" }, R"({"tokens":10,"id":9007199254740993})");
+    CHECK(single.code == 0);
+    CHECK(single.out == R"({"tokens":10,"padding":0,"records":[{"tokens":10,"id":9007199254740993}]})"
+                        "\n");
+}
+
+void packRejectsInvalidRecordsWithoutPartialOutput()
+{
+    for (std::string_view invalid : { R"({"tokens":11,"g":"x"})", R"({"tokens":2.5,"g":"x"})",
+                                      R"({"tokens":2,"g":"x","g":"y"})", R"({"tokens":2})", "{" }) {
+        auto result = runPackFixture({ "--ctx", "10", "--group", "g" },
+                                     "{\"tokens\":2,\"g\":\"x\"}\n\n" + std::string(invalid));
+        CHECK(result.code == 1 && result.out.empty() && result.err.find("<stdin>:3:") != std::string::npos);
+    }
+    auto badRatio = runPackFixture({ "--group", "g", "--ratios", "80:10:9" }, "");
+    CHECK(badRatio.code == 2 && badRatio.out.empty() && badRatio.err.find("--ratios") != std::string::npos);
+}
+
+int runPackTests()
+{
+    const int before = failures;
+    packKeepsGroupAssignmentsAcrossReorderedAndAddedRows();
+    packUsesFirstFittingWindowAndDoesNotMixSplits();
+    packRejectsInvalidRecordsWithoutPartialOutput();
+#ifdef _WIN32
+    const auto exe = testExecutablePath();
+    const auto forge = exe.substr(0, exe.find_last_of("/\\") + 1) + "forge.exe";
+    auto piped = runProcess(forge, std::vector<std::string>{ "pack", "--ctx", "10" }, "{\"tokens\":2}\n\x1a\n");
+    CHECK(piped && piped->exitCode == 1 && piped->out.empty() && piped->err.find("<stdin>:2:") != std::string::npos);
+#endif
+    return failures == before ? 0 : 1;
+}
+
+int runEvalTests()
+{
+    const int before = failures;
+    const std::string dir = makeTempDir();
+    const std::string basePath = dir + "base.jsonl";
+    const std::string candPath = dir + "cand.jsonl";
+    const std::string candShuffledPath = dir + "cand_shuffled.jsonl";
+
+    const std::string baseJsonl =
+        "{\"id\":\"q1\",\"doc\":\"d1\",\"cat\":\"math\",\"score\":1.0}\n"
+        "{\"id\":\"q2\",\"doc\":\"d1\",\"cat\":\"math\",\"score\":1.0}\n"
+        "{\"id\":\"q3\",\"doc\":\"d2\",\"cat\":\"code\",\"score\":1.0}\n"
+        "{\"id\":4,\"doc\":\"d2\",\"cat\":\"code\",\"score\":1.0}\n"
+        "{\"id\":\"4\",\"doc\":\"d3\",\"cat\":\"code\",\"score\":0.5}\n";
+
+    // Candidate regresses across every cluster -> deterministic bootstrap CI strictly shows
+    // regression
+    const std::string candJsonl =
+        "{\"id\":\"q1\",\"doc\":\"d1\",\"cat\":\"math\",\"score\":0.2}\n"
+        "{\"id\":\"q2\",\"doc\":\"d1\",\"cat\":\"math\",\"score\":0.2}\n"
+        "{\"id\":\"q3\",\"doc\":\"d2\",\"cat\":\"code\",\"score\":0.3}\n"
+        "{\"id\":4,\"doc\":\"d2\",\"cat\":\"code\",\"score\":0.3}\n"
+        "{\"id\":\"4\",\"doc\":\"d3\",\"cat\":\"code\",\"score\":0.1}\n";
+
+    const std::string candShuffled =
+        "{\"id\":\"4\",\"score\":0.1}\n"
+        "{\"id\":4,\"score\":0.3}\n"
+        "{\"id\":\"q2\",\"score\":0.2}\n"
+        "{\"id\":\"q3\",\"score\":0.3}\n"
+        "{\"id\":\"q1\",\"score\":0.2}\n";
+
+    writeFixture(basePath, baseJsonl);
+    writeFixture(candPath, candJsonl);
+    writeFixture(candShuffledPath, candShuffled);
+
+    // 1. Regression gate triggers exit 3, and candidate row reordering produces byte-identical JSON
+    auto gatedFail = runForge({ "eval", "diff", "--group", "doc", "--slice", "cat", "--max-regression", "0.1",
+                                basePath, candPath });
+    CHECK(gatedFail.code == 3);
+    auto reordered = runForge({ "eval", "--group", "doc", "--slice", "cat", "--max-regression", "0.1",
+                                basePath, candShuffledPath });
+    CHECK(reordered.code == 3 && reordered.out == gatedFail.out);
+    if (auto j = parseJson(gatedFail.out)) {
+        CHECK(j->get("examples")->intOr() == 5);
+        CHECK(j->get("clusters")->intOr() == 3);
+        CHECK(j->get("losses")->intOr() == 5 && j->get("wins")->intOr() == 0);
+        CHECK(j->get("gate")->get("regression")->boolOr() == true);
+        CHECK(j->get("slices")->arrVal.size() == 2);
+        CHECK(j->get("regressions")->arrVal.size() == 5);
+    }
+
+    // 2. With --lower-is-better (e.g., loss/error), lower candidate scores are wins -> gate passes (exit 0)!
+    auto lowerWins = runForge({ "eval", "--lower-is-better", "--max-regression", "0.05", basePath, candPath });
+    CHECK(lowerWins.code == 0);
+    if (auto j = parseJson(lowerWins.out)) {
+        CHECK(j->get("wins")->intOr() == 5 && j->get("losses")->intOr() == 0);
+        CHECK(j->get("gate")->get("regression")->boolOr() == false);
+    }
+
+    // 3. Reject missing ID, extra ID, duplicate ID, and mismatched group without partial stdout
+    const std::string missingPath = dir + "missing.jsonl";
+    writeFixture(missingPath, "{\"id\":\"q1\",\"score\":1.0}\n");
+    auto missRes = runForge({ "eval", basePath, missingPath });
+    CHECK(missRes.code == 1 && missRes.out.empty() && missRes.err.find("ID mismatch") != std::string::npos);
+
+    const std::string dupPath = dir + "dup.jsonl";
+    writeFixture(dupPath, "{\"id\":\"q1\",\"score\":1.0}\n{\"id\":\"q1\",\"score\":0.5}\n");
+    auto dupRes = runForge({ "eval", dupPath, missingPath });
+    CHECK(dupRes.code == 1 && dupRes.out.empty() && dupRes.err.find("duplicate id") != std::string::npos);
+
+    const std::string badGroupPath = dir + "bad_group.jsonl";
+    writeFixture(badGroupPath,
+                 "{\"id\":\"q1\",\"doc\":\"WRONG\",\"score\":0.2}\n"
+                 "{\"id\":\"q2\",\"doc\":\"d1\",\"score\":0.2}\n"
+                 "{\"id\":\"q3\",\"doc\":\"d2\",\"score\":0.3}\n"
+                 "{\"id\":4,\"doc\":\"d2\",\"score\":0.3}\n"
+                 "{\"id\":\"4\",\"doc\":\"d3\",\"score\":0.1}\n");
+    auto grpRes = runForge({ "eval", "--group", "doc", basePath, badGroupPath });
+    CHECK(grpRes.code == 1 && grpRes.out.empty() && grpRes.err.find("group mismatch") != std::string::npos);
+
+    removeAll(dir);
+    return failures == before ? 0 : 1;
+}
+
+int runShrinkTests()
+{
+    const int before = failures;
+    const std::string dir = makeTempDir();
+    const std::string worker = testExecutablePath();
+
+    // 1. Retains two non-adjacent JSONL records that only fail together while avoiding syntax-error exit code
+    const std::string jsonlIn = dir + "failing.jsonl";
+    const std::string jsonlOut = dir + "min.jsonl";
+    std::string content;
+    for (int i = 0; i < 24; ++i) {
+        if (i == 4)
+            content += "{\"idx\":4,\"tag\":\"TRIGGER_ALPHA\"}\n";
+        else if (i == 19)
+            content += "{\"idx\":19,\"tag\":\"TRIGGER_BETA\"}\n";
+        else
+            content += "{\"idx\":0,\"noise\":\"same_repeated_row\"}\n";
+    }
+    writeFixture(jsonlIn, content);
+
+    auto shrunk = runForge({ "shrink", "--out", jsonlOut, "--err-grep", "alpha+beta", jsonlIn, "--",
+                             worker, "--child", "shrink-bug", "{}" });
+    CHECK(shrunk.code == 0);
+    if (auto j = parseJson(shrunk.out)) {
+        CHECK(j->get("mode")->strOr() == "jsonl");
+        CHECK(j->get("targetExitCode")->intOr() == 42);
+        CHECK(j->get("originalUnits")->intOr() == 24);
+        CHECK(j->get("minimizedUnits")->intOr() == 2);
+        CHECK(j->get("oneMinimal")->boolOr() == true);
+        const auto* kept = j->get("keptIndices");
+        CHECK(kept && kept->arrVal.size() == 2 && kept->arrVal[0].intOr() == 4 && kept->arrVal[1].intOr() == 19);
+    }
+    auto minText = readFile(jsonlOut);
+    CHECK(minText && minText->find("TRIGGER_ALPHA") != std::string::npos &&
+          minText->find("TRIGGER_BETA") != std::string::npos && minText->find("same_repeated_row") == std::string::npos);
+
+    // 2. Stdin delivery + --in-place atomic replacement + exit 1 when initial input does not fail
+    const std::string textIn = dir + "lines.txt";
+    writeFixture(textIn, "noise\nTRIGGER_ALPHA\nmiddle\nTRIGGER_BETA\ntail\n");
+    auto inPlace = runForge({ "shrink", "--in-place", textIn, "--", worker, "--child", "shrink-bug" });
+    CHECK(inPlace.code == 0);
+    CHECK(readFile(textIn) == "TRIGGER_ALPHA\nTRIGGER_BETA\n");
+
+    const std::string passingIn = dir + "passing.txt";
+    writeFixture(passingIn, "harmless line\n");
+    auto noFail = runForge({ "shrink", passingIn, "--", worker, "--child", "shrink-bug" });
+    CHECK(noFail.code == 1 && noFail.out.empty());
+
+    removeAll(dir);
+    return failures == before ? 0 : 1;
+}
+
+int runShakeTests()
+{
+    const int before = failures;
+    const std::string dir = makeTempDir();
+    const std::string worker = testExecutablePath();
+
+    withCurrentDirectory(dir, [&] {
+        std::error_code ec;
+        std::filesystem::create_directories("in", ec);
+        writeFixture("in/a.txt", "alpha");
+        writeFixture("in/b.txt", "beta");
+
+        // 1. Deterministic command passes all factors (exit 0)
+        auto pure = runForge({ "shake", "--in", "in", "--out", "out", "--", worker, "--child", "shake-probe", "pure" });
+        CHECK(pure.code == 0);
+        if (auto j = parseJson(pure.out)) {
+            CHECK(j->get("deterministic")->boolOr() == true);
+            CHECK(j->get("differingFactors")->arrVal.empty());
+            CHECK(j->get("minimalDiffPair")->isNull());
+        }
+
+        // 2. Timezone-sensitive command caught by 'tz' factor (exit 3)
+        auto tz = runForge({ "shake", "--factors", "repeat,tz", "--out", "out", "--", worker, "--child", "shake-probe", "tz" });
+        CHECK(tz.code == 3);
+        if (auto j = parseJson(tz.out)) {
+            CHECK(j->get("deterministic")->boolOr() == false);
+            CHECK(j->get("differingFactors")->arrVal.size() == 1 &&
+                  j->get("differingFactors")->arrVal[0].strOr() == "tz");
+            CHECK(j->get("minimalDiffPair")->get("factor")->strOr() == "tz");
+        }
+
+        // 3. Input creation/mtime order sensitivity caught by 'order' factor, and thread sensitivity by 'threads'
+        auto ord = runForge({ "shake", "--in", "in", "--factors", "order", "--", worker, "--child", "shake-probe", "order" });
+        CHECK(ord.code == 3);
+
+        auto thr = runForge({ "shake", "--factors", "threads", "--threads-var", "FORGE_TEST_THREADS", "--",
+                              worker, "--child", "shake-probe", "threads" });
+        CHECK(thr.code == 3);
+
+        // 4. Failing baseline command rejected with exit 1 instead of false-positive determinism
+        auto badBase = runForge({ "shake", "--factors", "repeat", "--", worker, "--child", "fail" });
+        CHECK(badBase.code == 1 && badBase.out.empty());
+    });
+
+    removeAll(dir);
+    return failures == before ? 0 : 1;
+}
+
+int runLocksTests()
+{
+    const int before = failures;
+
+    // Pure cross-platform LocksBackend checks: self exclusion, reason/path dedup, ancestor
+    // protection, multi-holder confirmation gate, PID reuse guard, and --yes execution.
+    PsSnapshot snap;
+    PsProcess parentP;
+    parentP.pid = 100;
+    parentP.ppid = 1;
+    parentP.name = "shell";
+    parentP.createTime = 1000;
+    PsProcess selfP;
+    selfP.pid = 200;
+    selfP.ppid = 100;
+    selfP.name = "forge";
+    selfP.createTime = 2000;
+    PsProcess holderA;
+    holderA.pid = 301;
+    holderA.ppid = 1;
+    holderA.name = "stale-app";
+    holderA.createTime = 3000;
+    holderA.exe = "C:/work/build/stale-app.exe";
+    PsProcess holderB;
+    holderB.pid = 302;
+    holderB.ppid = 1;
+    holderB.name = "worker";
+    holderB.createTime = 3500;
+    snap.processes = { parentP, selfP, holderA, holderB };
+
+    std::vector<std::uint32_t> killedPids;
+    LocksBackend backend;
+    backend.ps.selfPid = []() -> std::uint32_t { return 200; };
+    backend.ps.snapshot = [&](const PsSnapshotRequest&) -> std::expected<PsSnapshot, std::string> { return snap; };
+    backend.ps.kill = [&](const PsProcess& target, bool, bool, std::uint64_t,
+                          std::optional<std::uint64_t> expectedCt) -> PsActionResult {
+        if (expectedCt && *expectedCt != target.createTime)
+            return PsActionResult{ target.pid, target.ppid, target.name, target.createTime, "pid_reused", "reused" };
+        killedPids.push_back(target.pid);
+        return PsActionResult{ target.pid, target.ppid, target.name, target.createTime, "ok", "terminated" };
+    };
+    backend.probePath = [&](std::string_view p, const PsSnapshot&) -> std::expected<LocksProbeResult, std::string> {
+        if (p == "missing")
+            return std::unexpected("cannot inspect 'missing': path does not exist");
+        LocksProbeResult r;
+        r.targetPath = "C:/work/build";
+        r.isDirectory = true;
+        if (p == "protected") {
+            // Ancestor PID 100 + self PID 200
+            r.hits = { { 100, 1000, "shell", "cwd", "C:/work/build" },
+                       { 200, 2000, "forge", "handle", "C:/work/build" } };
+        } else if (p == "multi") {
+            r.hits = { { 301, 3000, "stale-app", "image", "C:/work/build/stale-app.exe" },
+                       { 301, 3000, "stale-app", "handle", "C:/work/build/out.pdb" },
+                       { 302, 3500, "worker", "cwd", "C:/work/build" } };
+        }
+        return r;
+    };
+
+    auto runWith = [&](std::initializer_list<std::string_view> a) {
+        Result res;
+        std::vector<std::string_view> v(a.begin(), a.end());
+        res.code = runLocksWithBackend(v, Sink{ &res.out, writeString }, Sink{ &res.err, writeString }, backend);
+        return res;
+    };
+
+    // Unlocked path returns 0 with locked: false
+    auto unlocked = runWith({ "clean-dir" });
+    CHECK(unlocked.code == 0 && parseJson(unlocked.out)->get("locked")->boolOr(true) == false);
+
+    // Missing path returns 1
+    CHECK(runWith({ "missing" }).code == 1);
+
+    // Self PID 200 is excluded, and ancestor PID 100 is refused under --kill!
+    auto prot = runWith({ "protected", "--kill", "--force" });
+    CHECK(prot.code == 1 && killedPids.empty());
+    if (auto j = parseJson(prot.out)) {
+        CHECK(j->get("holderCount")->intOr() == 1);
+        CHECK(j->get("holders")->arrVal[0].get("pid")->intOr() == 100);
+        CHECK(j->get("killResults")->arrVal[0].get("status")->strOr() == "refused");
+    }
+
+    // Multiple holders merge reasons per PID, require --yes on --kill (exit 2), and succeed with
+    // --yes!
+    auto multiNoYes = runWith({ "multi", "--kill", "--force" });
+    CHECK(multiNoYes.code == 2 && killedPids.empty());
+    if (auto j = parseJson(multiNoYes.out)) {
+        CHECK(j->get("holderCount")->intOr() == 2);
+        CHECK(j->get("holders")->arrVal[0].get("reasons")->arrVal.size() == 2);
+        CHECK(j->get("killResults")->arrVal[0].get("status")->strOr() == "confirmation_required");
+    }
+
+    auto multiYes = runWith({ "multi", "--kill", "--force", "--yes" });
+    CHECK(multiYes.code == 0 && killedPids == (std::vector<std::uint32_t>{ 301, 302 }));
+
+    return failures == before ? 0 : 1;
+}
+
+int runInspectTests()
+{
+    const int before = failures;
+    const std::string fixtures = fixturesDirectory();
+    const std::string dir = makeTempDir();
+
+    auto copyBin = [&](const std::string& src, const std::string& dst) {
+        auto bytes = readFile(src);
+        CHECK(bytes.has_value());
+        if (bytes)
+            writeFixture(dst, *bytes);
+    };
+
+    std::error_code ec;
+    std::filesystem::create_directories(pathFromUtf8(dir + "app"), ec);
+    std::filesystem::create_directories(pathFromUtf8(dir + "path1"), ec);
+    std::filesystem::create_directories(pathFromUtf8(dir + "path2"), ec);
+
+    copyBin(fixtures + "peX64/main.dll", dir + "app/main.dll");
+
+    auto runResolve = [&](const InspectEnv& env, std::initializer_list<std::string_view> args) {
+        Result res;
+        std::vector<std::string_view> v(args.begin(), args.end());
+        res.code = runInspectResolve(v, Sink{ &res.out, writeString }, Sink{ &res.err, writeString }, env);
+        return res;
+    };
+    auto runPath = [&](const InspectEnv& env, std::initializer_list<std::string_view> args) {
+        Result res;
+        std::vector<std::string_view> v(args.begin(), args.end());
+        res.code = runInspectPath(v, Sink{ &res.out, writeString }, Sink{ &res.err, writeString }, env);
+        return res;
+    };
+
+    InspectEnv env;
+    env.listSeparator = ';';
+    env.caseInsensitiveFs = true;
+    env.pathextEnv = ".EXE;.DLL";
+    env.pathEnv = dir + "path1;" + dir + "path2;" + dir + "missing_dir;" + dir + "path1";
+
+    // 1. Missing eager DLL -> exit 1
+    {
+        auto r = runResolve(env, { "--resolve", dir + "app/main.dll" });
+        auto j = parseJson(r.out);
+        CHECK(r.code == 1 && j && !j->get("ok")->boolOr(true));
+        CHECK(j && j->get("missingLibraries")->arrVal.size() == 1 &&
+              j->get("missingLibraries")->arrVal[0].get("library")->strOr() == "dep.dll");
+        // lazy.dll is delay-load -> listed in missingDelayLoads, not missingLibraries
+        CHECK(j && j->get("missingDelayLoads")->arrVal.size() == 1 &&
+              j->get("missingDelayLoads")->arrVal[0].get("library")->strOr() == "lazy.dll");
+    }
+
+    // 2. Architecture mismatch (aarch64 DLL earlier in PATH shadowing valid x86-64 DLL in path2!) -> exit 1
+    copyBin(fixtures + "peArm64/dep.dll", dir + "path1/dep.dll");
+    copyBin(fixtures + "peX64/dep.dll", dir + "path2/dep.dll");
+    {
+        auto r = runResolve(env, { "--resolve", dir + "app/main.dll" });
+        auto j = parseJson(r.out);
+        CHECK(r.code == 1 && j && j->get("machineMismatches")->arrVal.size() == 1);
+        if (j && j->get("machineMismatches")->arrVal.size() == 1) {
+            const auto& mm = j->get("machineMismatches")->arrVal[0];
+            CHECK(mm.get("expectedMachine")->strOr() == "x86-64");
+            CHECK(mm.get("actualMachine")->strOr() == "aarch64");
+            CHECK(mm.get("shadowedValidPath")->strOr().find("path2/dep.dll") != std::string_view::npos);
+        }
+    }
+
+    // 3. Missing symbol (x86-64 DLL without dep's exports) -> exit 1
+    copyBin(fixtures + "peX64/lazy.dll", dir + "path1/dep.dll");
+    {
+        auto r = runResolve(env, { "--resolve", dir + "app/main.dll" });
+        auto j = parseJson(r.out);
+        CHECK(r.code == 1 && j && !j->get("missingSymbols")->arrVal.empty());
+    }
+
+    // 4. Valid x86-64 dep.dll in path1 (shadowing path2/dep.dll) -> exit 0, reports shadowedLibraries!
+    copyBin(fixtures + "peX64/dep.dll", dir + "path1/dep.dll");
+    {
+        auto r = runResolve(env, { "--resolve", dir + "app/main.dll" });
+        auto j = parseJson(r.out);
+        CHECK(r.code == 0 && j && j->get("ok")->boolOr() == true);
+        CHECK(j && j->get("shadowedLibraries")->arrVal.size() == 1);
+    }
+
+    // 5. --path audits missing dirs, duplicate dirs, setx 1024-char warning, and shadowed binaries
+    {
+        auto rAll = runPath(env, { "--path" });
+        auto jAll = parseJson(rAll.out);
+        CHECK(rAll.code == 0 && jAll);
+        if (jAll) {
+            CHECK(jAll->get("missingDirCount")->intOr() == 1);
+            CHECK(jAll->get("duplicateDirCount")->intOr() == 1);
+            CHECK(jAll->get("shadowedCommands")->arrVal.size() == 1);
+            CHECK(jAll->get("shadowedCommands")->arrVal[0].get("command")->strOr() == "dep");
+        }
+
+        auto rFound = runPath(env, { "--path", "dep" });
+        CHECK(rFound.code == 0);
+        auto rMiss = runPath(env, { "--path", "nonexistent_tool" });
+        CHECK(rMiss.code == 1);
+
+        InspectEnv truncEnv = env;
+        truncEnv.pathEnv.resize(1024, 'x');
+        auto rTrunc = runPath(truncEnv, { "--path" });
+        CHECK(rTrunc.code == 0 && parseJson(rTrunc.out)->get("nearSetxTruncationLimit")->boolOr() == true);
+    }
+
+    removeAll(dir);
+    return failures == before ? 0 : 1;
+}
+
 int runAllTests()
 {
     isolateFromCallersRepository();
@@ -15428,11 +16195,20 @@ int runAllTests()
 #endif
     runSeekTests();
     runPsTests();
+    runLocksTests();
+    runInspectTests();
     runJsonTests();
     runPlanTests();
     runDepsTests();
     runDuTests();
     runSortTests();
+    runCleanTests();
+    runPackTests();
+    runEvalTests();
+    runShrinkTests();
+    runShakeTests();
+    runWatchTests();
+    runBenchTests();
     runGrepTests();
     runLlvmCommandTests("tidy");
     runLlvmCommandTests("opt");
@@ -15607,12 +16383,21 @@ int wmain(int argc, wchar_t** argv)
     if (args == std::vector<std::string>{ "--claims" }) return runClaimsTests();
     if (args == std::vector<std::string>{ "--bounds" }) return runBoundsTests();
     if (args == std::vector<std::string>{ "--ps" }) return runPsTests();
+    if (args == std::vector<std::string>{ "--locks" }) return runLocksTests();
+    if (args == std::vector<std::string>{ "--inspect" }) return runInspectTests();
     if (args == std::vector<std::string>{ "--hardware" }) return runHardwareTests();
     if (args == std::vector<std::string>{ "--json" }) return runJsonTests();
     if (args == std::vector<std::string>{ "--plan" }) return runPlanTests();
     if (args == std::vector<std::string>{ "--deps" }) return runDepsTests();
     if (args == std::vector<std::string>{ "--du" }) return runDuTests();
     if (args == std::vector<std::string>{ "--sort" }) return runSortTests();
+    if (args == std::vector<std::string>{ "--clean" }) return runCleanTests();
+    if (args == std::vector<std::string>{ "--pack" }) return runPackTests();
+    if (args == std::vector<std::string>{ "--eval" }) return runEvalTests();
+    if (args == std::vector<std::string>{ "--shrink" }) return runShrinkTests();
+    if (args == std::vector<std::string>{ "--shake" }) return runShakeTests();
+    if (args == std::vector<std::string>{ "--watch" }) return runWatchTests();
+    if (args == std::vector<std::string>{ "--bench" }) return runBenchTests();
     if (args == std::vector<std::string>{ "--grep" }) return runGrepTests();
     if (args == std::vector<std::string>{ "--similar" }) return runSimilarTests();
     if (args == std::vector<std::string>{ "--tidy" }) return runLlvmCommandTests("tidy");
@@ -15634,12 +16419,21 @@ int main(int argc, char** argv)
     if (args == std::vector<std::string>{ "--claims" }) return runClaimsTests();
     if (args == std::vector<std::string>{ "--bounds" }) return runBoundsTests();
     if (args == std::vector<std::string>{ "--ps" }) return runPsTests();
+    if (args == std::vector<std::string>{ "--locks" }) return runLocksTests();
+    if (args == std::vector<std::string>{ "--inspect" }) return runInspectTests();
     if (args == std::vector<std::string>{ "--hardware" }) return runHardwareTests();
     if (args == std::vector<std::string>{ "--json" }) return runJsonTests();
     if (args == std::vector<std::string>{ "--plan" }) return runPlanTests();
     if (args == std::vector<std::string>{ "--deps" }) return runDepsTests();
     if (args == std::vector<std::string>{ "--du" }) return runDuTests();
     if (args == std::vector<std::string>{ "--sort" }) return runSortTests();
+    if (args == std::vector<std::string>{ "--clean" }) return runCleanTests();
+    if (args == std::vector<std::string>{ "--pack" }) return runPackTests();
+    if (args == std::vector<std::string>{ "--eval" }) return runEvalTests();
+    if (args == std::vector<std::string>{ "--shrink" }) return runShrinkTests();
+    if (args == std::vector<std::string>{ "--shake" }) return runShakeTests();
+    if (args == std::vector<std::string>{ "--watch" }) return runWatchTests();
+    if (args == std::vector<std::string>{ "--bench" }) return runBenchTests();
     if (args == std::vector<std::string>{ "--grep" }) return runGrepTests();
     if (args == std::vector<std::string>{ "--similar" }) return runSimilarTests();
     if (args == std::vector<std::string>{ "--tidy" }) return runLlvmCommandTests("tidy");
