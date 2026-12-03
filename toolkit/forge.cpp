@@ -2544,6 +2544,17 @@ std::expected<void, std::string> replaceFileContents(std::string_view path, std:
 #endif
 }
 
+std::expected<void, std::string> replaceFileContentsIfUnchanged(std::string_view path, std::string_view expected,
+                                                                std::string_view bytes)
+{
+    auto current = readFile(path);
+    if (!current)
+        return std::unexpected(current.error());
+    if (*current != expected)
+        return std::unexpected(std::string(path) + " changed on disk after it was read; not written");
+    return replaceFileContents(path, bytes);
+}
+
 #ifndef FORGE_TESTS
 namespace
 {

@@ -39,6 +39,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <map>
 #include <optional>
@@ -12226,6 +12227,291 @@ void grepStdinAndArguments()
     }
 }
 
+// The spans find reports for pattern in line from offset from (empty when nothing matches).
+std::vector<std::size_t> grepSpans(std::string_view pattern, std::string_view line, std::size_t from = 0, GrepPatternOptions options = {})
+{
+    options.captures = true;
+    auto matcher = compileGrepPattern(pattern, options);
+    CHECK(matcher.has_value());
+    std::vector<std::size_t> spans;
+    if (!matcher || !matcher->find(line, from, spans))
+        return {};
+    return spans;
+}
+
+void grepCaptureSpans()
+{
+    const std::size_t no = std::string_view::npos;
+    using Spans = std::vector<std::size_t>;
+    // Groups number by their '(' from the left; (?:..) does not count; an unused group is unset
+    CHECK((grepSpans("(\\w+)=(\\d+)", "x key=42;") == Spans{ 2, 8, 2, 5, 6, 8 }));
+    CHECK((grepSpans("a(?:b)(c)", "abc") == Spans{ 0, 3, 2, 3 }));
+    CHECK((grepSpans("((a)b)", "ab") == Spans{ 0, 2, 0, 2, 0, 1 }));
+    CHECK((grepSpans("(a)|(b)", "b") == Spans{ 0, 1, no, no, 0, 1 }));
+    CHECK((grepSpans("(\\d)+", "x123") == Spans{ 1, 4, 3, 4 }));
+    // Leftmost-first: the earlier alternative wins, greedy takes most, lazy least
+    CHECK((grepSpans("(a|ab)(c|bcd)", "abcd") == Spans{ 0, 4, 0, 1, 1, 4 }));
+    CHECK((grepSpans("a.*b", "a1b2b") == Spans{ 0, 5 }) && (grepSpans("a.*?b", "a1b2b") == Spans{ 0, 3 }));
+    CHECK((grepSpans("a{1,3}?", "aaa") == Spans{ 0, 1 }) && (grepSpans("a{1,3}", "aaa") == Spans{ 0, 3 }));
+    CHECK((grepSpans("x*", "abc", 1) == Spans{ 1, 1 }) && grepSpans("zz", "abc").empty());
+    // From an offset, anchors and \b still see the whole line
+    CHECK(grepSpans("^a", "aa", 1).empty() && (grepSpans("\\bb", "ab b", 1) == Spans{ 3, 4 }));
+    // -i, -w and -F
+    GrepPatternOptions folded;
+    folded.ignoreCase = true;
+    CHECK((grepSpans("(É)", "café", 0, folded) == Spans{ 3, 5, 3, 5 }));
+    GrepPatternOptions word;
+    word.wholeWord = true;
+    CHECK((grepSpans("foo", "foobar foo", 0, word) == Spans{ 7, 10 }));
+    GrepPatternOptions fixed;
+    fixed.fixed = true;
+    CHECK((grepSpans("(a)", "x(a)", 0, fixed) == Spans{ 1, 4 }));
+    GrepPatternOptions captures;
+    captures.captures = true;
+    CHECK(compileGrepPattern("(a)(?:b)(c)", captures)->groupCount() == 2 && compileGrepPattern("(a)(c)", {})->groupCount() == 0);
+
+    // find's start agrees with the leftmost column matchLine reports on every line of a deterministic
+    // sweep
+    std::uint32_t state = 777;
+    auto next = [&] {
+        state = state * 1664525u + 1013904223u;
+        return state >> 16;
+    };
+    int disagreements = 0;
+    for (std::string_view pattern : { "a+b", "(a|b)*c", "a?b?c", "[ab]{2,3}", "\\bab", "(a|ab)(c|bcd)", "a.*?b", "b+$", "^a*", "(ab|a)(bc)?" }) {
+        GrepPatternOptions plain;
+        GrepPatternOptions withCaptures;
+        withCaptures.captures = true;
+        auto search = compileGrepPattern(pattern, plain);
+        auto capture = compileGrepPattern(pattern, withCaptures);
+        for (int trial = 0; trial < 300; ++trial) {
+            std::string line(next() % 12, 'a');
+            for (char& c : line)
+                c = "abcd "[next() % 5];
+            std::size_t column = 0;
+            bool matched = search->matchLine(line, &column);
+            std::vector<std::size_t> spans;
+            bool found = capture->find(line, 0, spans);
+            if (matched != found || (found && spans[0] != column))
+                ++disagreements;
+        }
+    }
+    CHECK(disagreements == 0);
+}
+
+// grepReplaceBuffer for pattern and template on bytes; configure adjusts the spec and the pattern
+// options.
+GrepReplaceResult grepReplace(std::string_view pattern, std::string_view replacement, std::string_view bytes,
+                              const std::function<void(GrepReplaceSpec&)>& configure = {}, GrepPatternOptions options = {})
+{
+    options.captures = true;
+    auto matcher = compileGrepPattern(pattern, options);
+    CHECK(matcher.has_value());
+    if (!matcher)
+        return {};
+    auto parsed = parseGrepReplaceTemplate(replacement, options.fixed, matcher->groupCount());
+    CHECK(parsed.has_value());
+    if (!parsed)
+        return {};
+    GrepReplaceSpec spec;
+    spec.matcher = &*matcher;
+    spec.replacement = *parsed;
+    if (configure)
+        configure(spec);
+    return grepReplaceBuffer(bytes, spec);
+}
+
+// The buffer after the replacement, or "(unchanged)" when nothing was replaced.
+std::string grepReplaced(std::string_view pattern, std::string_view replacement, std::string_view bytes,
+                         const std::function<void(GrepReplaceSpec&)>& configure = {}, GrepPatternOptions options = {})
+{
+    GrepReplaceResult r = grepReplace(pattern, replacement, bytes, configure, options);
+    return r.replacements == 0 ? std::string("(unchanged)") : r.text;
+}
+
+void grepReplaceTemplatesAndBuffers()
+{
+    // Group references, $0, $$, ${N} next to a digit
+    CHECK(grepReplaced("(\\w+)\\.size\\(\\)", "std::size($1)", "a.size() + b.size()\nnone\n") == "std::size(a) + std::size(b)\nnone\n");
+    CHECK(grepReplace("(\\w+)\\.size\\(\\)", "std::size($1)", "a.size() + b.size()\nnone\n").replacements == 2);
+    CHECK(grepReplaced("(\\w)(\\w)", "$2$1", "ab cd\n") == "ba dc\n");
+    CHECK(grepReplaced("(x)", "${1}0 $0 $$1", "x\n") == "x0 x $1\n");
+    CHECK(grepReplaced("(a)|(b)", "[$1$2]", "ab\n") == "[a][b]\n");
+    // -F: the pattern and the template are both literal
+    GrepPatternOptions fixed;
+    fixed.fixed = true;
+    CHECK(grepReplaced("a.b", "$1$$", "x a.b axb\n", {}, fixed) == "x $1$$ axb\n");
+    // Bad templates are named errors
+    for (std::string_view bad : { "$", "a$", "$x", "${1", "${}", "${x}" }) {
+        auto r = parseGrepReplaceTemplate(bad, false, 2);
+        CHECK(!r && r.error().find("'$'") != std::string::npos);
+    }
+    auto missing = parseGrepReplaceTemplate("$3", false, 2);
+    CHECK(!missing && missing.error() == "--replace: $3 refers to group 3, but the pattern has 2 capture groups");
+    CHECK(!parseGrepReplaceTemplate("${2}", false, 1) && parseGrepReplaceTemplate("${1}", false, 1));
+    CHECK(!parseGrepReplaceTemplate("a\nb", false, 0) && !parseGrepReplaceTemplate("a\rb", true, 0) && !parseGrepReplaceTemplate("\xFF", true, 0));
+
+    // A byte-order mark is not part of line 1 and is kept; CRLF, LF, mixed endings and a missing
+    // last LF stay
+    CHECK(grepReplaced("^foo", "baz", "\xEF\xBB\xBF"
+                                      "foo\r\nfoo x\r\nlast foo") == "\xEF\xBB\xBF"
+                                                                     "baz\r\nbaz x\r\nlast foo");
+    CHECK(grepReplaced("foo$", "bar", "a foo\r\nb foo\nc foo") == "a bar\r\nb bar\nc bar");
+    CHECK(grepReplaced("a", "b", "a1\r\na2\na3\r\n\r\na4") == "b1\r\nb2\nb3\r\n\r\nb4");
+    CHECK(grepReplaced("é", "e", "\xEF\xBB\xBF"
+                                 "café\r\n") == "\xEF\xBB\xBF"
+                                                "cafe\r\n");
+    CHECK(grepReplaced("zz", "y", "\xEF\xBB\xBF"
+                                  "a\r\n") == "(unchanged)");
+
+    // Matches do not overlap; an empty match where the last one ended is skipped
+    CHECK(grepReplaced("aa", "b", "aaa\n") == "ba\n");
+    CHECK(grepReplaced("x*", "-", "abc") == "-a-b-c-");
+    CHECK(grepReplaced("a*", "-", "baaac") == "-b-c-");
+    CHECK(grepReplaced("$", ";", "a\r\nb\n") == "a;\r\nb;\n");
+
+    // Line guards: every --when must match, any --unless excludes
+    std::string guarded = "x keep\nx\nx keep skip\nx keep too\n";
+    CHECK(grepReplaced("x", "y", guarded, [&](GrepReplaceSpec& s) {
+              s.whenLine.push_back(*compileGrepPattern("keep", {}));
+              s.unlessLine.push_back(*compileGrepPattern("skip", {}));
+          }) == "y keep\nx\nx keep skip\ny keep too\n");
+    CHECK(grepReplaced("x", "y", guarded, [&](GrepReplaceSpec& s) {
+              s.whenLine.push_back(*compileGrepPattern("keep", {}));
+              s.whenLine.push_back(*compileGrepPattern("too", {}));
+          }) == "x keep\nx\nx keep skip\ny keep too\n");
+    // File guards look at every line of the buffer
+    CHECK(grepReplaced("x", "y", guarded, [&](GrepReplaceSpec& s) { s.whenFile.push_back(*compileGrepPattern("^#include", {})); }) == "(unchanged)");
+    CHECK(grepReplaced("x", "y", "#include <a>\nx\n", [&](GrepReplaceSpec& s) { s.whenFile.push_back(*compileGrepPattern("^#include", {})); }) ==
+          "#include <a>\ny\n");
+    CHECK(grepReplaced("x", "y", guarded, [&](GrepReplaceSpec& s) { s.unlessFile.push_back(*compileGrepPattern("skip", {})); }) == "(unchanged)");
+    // Line ranges are 1-based and inclusive, counted with the byte-order mark ignored
+    CHECK(grepReplaced("x", "y", "\xEF\xBB\xBFx\nx\nx\nx\n", [](GrepReplaceSpec& s) {
+              s.firstLine = 2;
+              s.lastLine = 3;
+          }) == "\xEF\xBB\xBFx\ny\ny\nx\n");
+    CHECK(grepReplaced("x", "y", "x\nx\n", [](GrepReplaceSpec& s) { s.firstLine = 3; }) == "(unchanged)");
+}
+
+// A text of the lines 1 to 20, each replaced by changes[line] where given.
+std::string grepNumberedLines(const std::map<int, std::string>& changes = {})
+{
+    std::string text;
+    for (int i = 1; i <= 20; ++i)
+        text += (changes.count(i) ? changes.at(i) : std::to_string(i)) + "\n";
+    return text;
+}
+
+// unifiedDiff against goldens produced by git diff --no-index -c core.autocrlf=false (git 2.x,
+// 2026-12-03).
+void grepUnifiedDiffMatchesGitGoldens()
+{
+    std::string head = "--- a/old\n+++ b/new\n";
+    auto diff = [](std::string_view oldText, std::string_view newText) { return unifiedDiff("a/old", "b/new", oldText, newText); };
+    // Two changes with 7 unchanged lines between them: two hunks
+    CHECK(diff(grepNumberedLines(), grepNumberedLines({ { 3, "three" }, { 11, "eleven" } })) ==
+          head + "@@ -1,6 +1,6 @@\n 1\n 2\n-3\n+three\n 4\n 5\n 6\n@@ -8,7 +8,7 @@\n 8\n 9\n 10\n-11\n+eleven\n 12\n 13\n 14\n");
+    // 6 unchanged lines between: one hunk; then a separate hunk near the end
+    CHECK(diff(grepNumberedLines(), grepNumberedLines({ { 3, "three" }, { 10, "ten" }, { 19, "eighteen" } })) ==
+          head + "@@ -1,13 +1,13 @@\n 1\n 2\n-3\n+three\n 4\n 5\n 6\n 7\n 8\n 9\n-10\n+ten\n 11\n 12\n 13\n" +
+              "@@ -16,5 +16,5 @@\n 16\n 17\n 18\n-19\n+eighteen\n 20\n");
+    // A CR is part of its line; a last line without LF is marked
+    CHECK(diff("a\r\nb\r\nc", "a\r\nB\nc\n") == head + "@@ -1,3 +1,3 @@\n a\r\n-b\r\n-c\n\\ No newline at end of file\n+B\n+c\n");
+    CHECK(diff("a\nb\n", "a\nb") == head + "@@ -1,2 +1,2 @@\n a\n-b\n+b\n\\ No newline at end of file\n");
+    // Empty sides and single lines
+    CHECK(diff("", "x\ny\n") == head + "@@ -0,0 +1,2 @@\n+x\n+y\n");
+    CHECK(diff("x\ny\n", "") == head + "@@ -1,2 +0,0 @@\n-x\n-y\n");
+    CHECK(diff("a\n", "b\n") == head + "@@ -1 +1 @@\n-a\n+b\n");
+    CHECK(diff("same\n", "same\n").empty());
+}
+
+void grepReplaceRefusesAFileChangedSinceRead()
+{
+    std::string dir = makeTempDir();
+    std::string path = dir + "f.txt";
+    grepWriteFile(dir, "f.txt", "old\n");
+    auto read = readFile(path);
+    CHECK(read && *read == "old\n");
+    grepWriteFile(dir, "f.txt", "edited elsewhere\n");
+    auto stale = replaceFileContentsIfUnchanged(path, *read, "new\n");
+    CHECK(!stale && stale.error().find("changed on disk") != std::string::npos);
+    CHECK(readFile(path).value_or("") == "edited elsewhere\n");
+    CHECK(replaceFileContentsIfUnchanged(path, "edited elsewhere\n", "new\n") && readFile(path).value_or("") == "new\n");
+    removeAll(dir);
+}
+
+void grepReplaceCommand()
+{
+    std::string dir = makeTempDir();
+    std::string shown = dir;
+    for (char& c : shown)
+        if (c == '\\')
+            c = '/';
+    const std::string bomCrlf = "\xEF\xBB\xBF"
+                                "int foo;\r\nfoo();\r\n";
+    grepWriteFile(dir, "a.txt", "one foo\ntwo\nthree foo\n");
+    grepWriteFile(dir, "sub/b.cpp", bomCrlf);
+    grepWriteFile(dir, "c.txt", "nothing\n");
+    grepWriteFile(dir, "bin.dat", std::string_view("x\0y\n", 4));
+    auto content = [&](std::string_view name) { return readFile(dir + std::string(name)).value_or("(unreadable)"); };
+
+    // The preview is a unified diff and writes nothing
+    std::string expected = "--- a/" + shown + "a.txt\n+++ b/" + shown + "a.txt\n@@ -1,3 +1,3 @@\n-one foo\n+one bar\n two\n-three foo\n+three bar\n" +
+                           "--- a/" + shown + "sub/b.cpp\n+++ b/" + shown + "sub/b.cpp\n@@ -1,2 +1,2 @@\n" +
+                           "-\xEF\xBB\xBFint foo;\r\n-foo();\r\n+\xEF\xBB\xBFint bar;\r\n+bar();\r\n";
+    auto preview = runGrep({ "--replace", "bar", "foo", dir });
+    CHECK(preview.code == 0 && preview.out == expected && preview.err.find("4 replacements in 2 files (preview") != std::string::npos);
+    CHECK(content("a.txt") == "one foo\ntwo\nthree foo\n" && content("sub/b.cpp") == bomCrlf);
+    CHECK(runGrep({ "--replace", "bar", "--threads", "1", "foo", dir }).out == runGrep({ "--replace", "bar", "--threads", "4", "foo", dir }).out);
+    auto json = parseJson(runGrep({ "--json", "--replace", "bar", "foo", dir }).out);
+    CHECK(json && !json->get("applied")->boolOr() && json->get("filesScanned")->intOr() == 3 && json->get("filesChanged")->intOr() == 2 &&
+          json->get("replacements")->intOr() == 4 && json->get("skippedBinary")->intOr() == 1 && json->get("skipped")->arrVal.empty());
+    if (json && json->get("files")->arrVal.size() == 2)
+        CHECK(json->get("files")->arrVal[0].get("path")->strVal == shown + "a.txt" && json->get("files")->arrVal[0].get("replacements")->intOr() == 2);
+
+    // Guards through the command line
+    auto guarded = runGrep({ "--replace", "bar", "--unless", "three", "--lines", "1:2", "foo", dir + "a.txt" });
+    CHECK(guarded.code == 0 && guarded.out.find("+one bar\n") != std::string::npos && guarded.out.find("three bar") == std::string::npos);
+    CHECK(runGrep({ "--replace", "bar", "--when-file", "int", "foo", dir }).out.find("a.txt") == std::string::npos);
+
+    // --apply writes, keeping the byte-order mark and CRLF; a second run has nothing to do
+    auto applied = runGrep({ "--replace", "bar", "--apply", "foo", dir });
+    CHECK(applied.code == 0 && applied.out.empty() && applied.err.find("4 replacements written in 2 files") != std::string::npos);
+    CHECK(content("a.txt") == "one bar\ntwo\nthree bar\n" &&
+          content("sub/b.cpp") == "\xEF\xBB\xBF"
+                                  "int bar;\r\nbar();\r\n");
+    CHECK(content("bin.dat") == std::string("x\0y\n", 4));
+    auto again = runGrep({ "--replace", "bar", "--apply", "foo", dir });
+    CHECK(again.code == 1 && again.out.empty());
+
+    // A binary or invalid UTF-8 file that would change is refused by name, and then nothing is
+    // written
+    grepWriteFile(dir, "bin2.dat", std::string_view("bar\0\n", 5));
+    grepWriteFile(dir, "latin1.txt", "bar caf\xE9\n");
+    auto refused = runGrep({ "--json", "--replace", "baz", "--apply", "bar", dir });
+    auto refusedDoc = parseJson(refused.out);
+    CHECK(refused.code == 2 && refusedDoc && !refusedDoc->get("applied")->boolOr() && refusedDoc->get("skipped")->arrVal.size() == 2);
+    if (refusedDoc && refusedDoc->get("skipped")->arrVal.size() == 2) {
+        CHECK(refusedDoc->get("skipped")->arrVal[0].get("path")->strVal == shown + "bin2.dat" &&
+              refusedDoc->get("skipped")->arrVal[0].get("reason")->strVal.find("binary") != std::string::npos);
+        CHECK(refusedDoc->get("skipped")->arrVal[1].get("reason")->strVal.find("UTF-8") != std::string::npos);
+    }
+    CHECK(content("a.txt") == "one bar\ntwo\nthree bar\n" && content("latin1.txt") == "bar caf\xE9\n");
+    auto refusedText = runGrep({ "--replace", "baz", "bar", dir });
+    CHECK(refusedText.code == 2 && refusedText.err.find(shown + "bin2.dat: binary") != std::string::npos);
+
+    // Bad combinations are named errors, exit 2, nothing on stdout
+    for (const std::vector<std::string_view>& bad : std::vector<std::vector<std::string_view>>{ { "--apply", "x", "p" }, { "--when", "y", "x", "p" }, { "--lines", "1:2", "x", "p" }, { "--replace", "y", "-v", "x", "p" }, { "--replace", "y", "-c", "x", "p" }, { "--replace", "y", "-C", "2", "x", "p" }, { "--replace", "y", "x" }, { "--replace", "y", "x", "-" }, { "--replace", "y", "--lines", "3:1", "x", "p" }, { "--replace", "y", "--lines", "0:1", "x", "p" }, { "--replace", "y", "--lines", "a", "x", "p" } }) {
+        auto r = runGrep(bad, "x\n");
+        CHECK(r.code == 2 && r.out.empty() && r.err.find("forge grep:") == 0);
+    }
+    auto noGroup = runGrep({ "--replace", "$2", "(o)", dir + "a.txt" });
+    CHECK(noGroup.code == 2 && noGroup.err.find("refers to group 2, but the pattern has 1 capture group") != std::string::npos);
+    auto badGuard = runGrep({ "--replace", "y", "--when", "(", "o", dir + "a.txt" });
+    CHECK(badGuard.code == 2 && badGuard.err.find("invalid pattern") != std::string::npos);
+    removeAll(dir);
+}
+
 #ifdef _WIN32
 void grepRealStdinIsBinaryAndNulIsEmptyInput()
 {
@@ -12299,6 +12585,11 @@ int runGrepTests()
     grepIgnoreRules();
     grepCommandOnATree();
     grepStdinAndArguments();
+    grepCaptureSpans();
+    grepReplaceTemplatesAndBuffers();
+    grepUnifiedDiffMatchesGitGoldens();
+    grepReplaceRefusesAFileChangedSinceRead();
+    grepReplaceCommand();
     std::fprintf(stderr, "grep: %d checks, %d failures\n", checks - before, failures - failedBefore);
     return failures == failedBefore ? 0 : 1;
 }

@@ -726,6 +726,7 @@ struct GrepPatternOptions
     bool fixed = false;
     bool ignoreCase = false;
     bool wholeWord = false;
+    bool captures = false; // number the '( )' groups so GrepMatcher::find reports their spans (--replace)
 };
 
 // One line that matched. start: offset of the line's first byte. end: offset of its '\n' (or the
@@ -757,6 +758,17 @@ public:
     // Whether finding requiredLiteral() already proves the line matches (no NFA run needed).
     bool isPureLiteral() const;
 
+    // The leftmost-first match in line (no '\n') that starts at or after from, a code point
+    // boundary: of the matches starting there, the one Perl would pick (an earlier alternative
+    // wins, a greedy repeat takes as much as it can, a lazy one as little). Anchors and \b look at
+    // the whole line. spans receives 2 * (groupCount() + 1) byte offsets into line: [0], [1] the
+    // whole match, [2k], [2k + 1] group k's last span, both npos for a group that took no part.
+    // Returns false, spans untouched, when nothing matches.
+    bool find(std::string_view line, std::size_t from, std::vector<std::size_t>& spans) const;
+
+    // The number of capturing '( )' groups when compiled with GrepPatternOptions::captures, else 0.
+    std::size_t groupCount() const;
+
 private:
     struct Impl;
     std::shared_ptr<const Impl> impl_;
@@ -765,7 +777,8 @@ private:
 
 // Compiles pattern (UTF-8, no line break). Regex syntax: literals, '.', [classes] with ranges,
 // negation and [:alpha:]-style names, \d \w \s \D \W \S \b \B \t, ^ $, (..) and (?:..), '|',
-// * + ? {m} {m,} {m,n} (counts up to 1000, a trailing '?' accepted and ignored). Backreferences,
+// * + ? {m} {m,} {m,n} (counts up to 1000; a trailing '?' makes a repeat lazy, which changes the
+// span find reports but never which lines match). Backreferences,
 // lookaround, named groups, inline flags, possessive/nested quantifiers and unknown escapes are
 // rejected with a named error, never approximated. Returns the matcher or "invalid pattern: ...".
 std::expected<GrepMatcher, std::string> compileGrepPattern(std::string_view pattern, GrepPatternOptions options);
@@ -811,6 +824,46 @@ struct GrepFileHits
 // Searches bytes line by line (lines end at '\n'; a final line needs no '\n'; an empty buffer has no lines).
 GrepFileHits searchGrepBuffer(std::string_view bytes, const GrepMatcher& matcher, const GrepSearchOptions& options);
 
+// A parsed --replace template: literal text and group references (0: the whole match), in order.
+struct GrepReplaceTemplate {
+    struct Piece {
+        std::string text; // used when group is -1
+        int group = -1;
+    };
+    std::vector<Piece> pieces;
+};
+
+// Parses a --replace template. literal (-F): text is used as it stands. Otherwise "$$" is one '$',
+// "$N" (the longest run of digits) and "${N}" insert group N, $0 the whole match, and any other '$'
+// is an error. groups: the pattern's group count; a reference past it is a named error, as is a
+// line break or invalid UTF-8 in text.
+std::expected<GrepReplaceTemplate, std::string> parseGrepReplaceTemplate(std::string_view text, bool literal, std::size_t groups);
+
+// What --replace does to one buffer. A line is rewritten only when it lies in [firstLine, lastLine]
+// (1-based), matches every whenLine pattern and no unlessLine pattern; the buffer is touched at all
+// only when each whenFile pattern matches some line and no unlessFile pattern matches any.
+struct GrepReplaceSpec {
+    const GrepMatcher* matcher = nullptr; // compiled with captures
+    GrepReplaceTemplate replacement;
+    std::vector<GrepMatcher> whenLine;
+    std::vector<GrepMatcher> unlessLine;
+    std::vector<GrepMatcher> whenFile;
+    std::vector<GrepMatcher> unlessFile;
+    std::uint64_t firstLine = 1;
+    std::uint64_t lastLine = UINT64_MAX;
+};
+
+// The buffer after replacing every match on its selected lines (text, valid only when replacements
+// is not 0) and how many matches were replaced. Matches on a line do not overlap; an empty match
+// where the previous match ended is skipped. Lines are matched without their '\n' or '\r\n', and a
+// leading UTF-8 byte-order mark is not part of line 1; every byte outside a replaced match, line
+// endings and the mark included, is kept as it was.
+struct GrepReplaceResult {
+    std::string text;
+    std::uint64_t replacements = 0;
+};
+GrepReplaceResult grepReplaceBuffer(std::string_view bytes, const GrepReplaceSpec& spec);
+
 // One .gitignore line, parsed. segments: the pattern split at '/', a "**" segment meaning any number
 // of directories. anchored: the pattern held a '/' (other than a trailing one), so it matches from
 // the .gitignore's own directory; otherwise it matches a name at any depth.
@@ -836,7 +889,8 @@ std::optional<bool> grepIgnoreDecision(std::span<const GrepIgnoreRule> rules, st
 // Runs `forge grep` with injectable stdin (JsonIo, shared with json); used by tests and grepCommand.
 int runGrepWithIo(std::span<const std::string_view> args, Sink out, Sink err, const JsonIo& io);
 
-// Implements `forge grep`. args: arguments after "grep". Exit 0: a match; 1: none; 2: bad arguments.
+// Implements `forge grep`. args: arguments after "grep". Exit 0: a match (with --replace: something
+// to replace); 1: none; 2: bad arguments (with --replace: also a file refused or not written).
 int grepCommand(std::span<const std::string_view> args, Sink out, Sink err);
 
 // --- forge plan: DAG validation, critical path, graph cuts, scheduling, and cost optimization ---
@@ -1023,6 +1077,14 @@ std::expected<std::string, std::string> readFile(std::string_view path);
 // error with the file untouched.
 std::expected<void, std::string> replaceFileContents(std::string_view path, std::string_view bytes);
 
+// replaceFileContents, but only while the file still holds expected: it is read again and compared
+// byte for byte just before the replace, and a difference is a named error with the file untouched
+// (forge grep --apply: a file edited since it was read is never clobbered). A writer that changes
+// the file between that comparison and the rename is not detected. path, bytes: as
+// replaceFileContents. expected: the contents the new bytes were computed from.
+std::expected<void, std::string> replaceFileContentsIfUnchanged(std::string_view path, std::string_view expected,
+                                                                std::string_view bytes);
+
 // How a file ended its lines when read.
 enum class LineEndings
 {
@@ -1063,6 +1125,17 @@ struct LineRange
 // section 4b: find the middle snake, recurse on both halves); design "Linear-space diff" says why.
 // base: the HEAD version, or empty for a whole file. current: the text now.
 std::vector<LineRange> changedLines(std::string_view base, std::string_view current);
+
+// The unified diff (the hunk format of diff -u and git diff) that turns oldText into newText, or
+// empty when they are equal. A line ends after each LF and lines compare byte for byte, line ending
+// included, so CRLF against LF is a change and a CR is printed as is; a last line without an LF is
+// followed by "\ No newline at end of file". The alignment is a minimal one from the same Myers
+// diff as changedLines (git's heuristics can align ambiguous changes differently). Each hunk keeps
+// context unchanged lines on either side; hunks with at most 2 * context unchanged lines between
+// them merge, as in GNU diff and git. Output: "--- oldLabel", "+++ newLabel", then the hunks, each
+// line ending in LF.
+std::string unifiedDiff(std::string_view oldLabel, std::string_view newLabel, std::string_view oldText, std::string_view newText,
+                        std::size_t context = 3);
 
 // Which lexical form a comment took: `//` to end of line, or `/* */`.
 enum class CommentKind
