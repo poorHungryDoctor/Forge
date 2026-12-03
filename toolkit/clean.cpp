@@ -351,7 +351,8 @@ InputFormat resolveFormat(InputFormat explicitFormat, std::span<const std::strin
     return detected.value_or(InputFormat::jsonl);
 }
 
-// Sanitizes invalid UTF-8 byte sequences to U+FFFD (EF BF BD), preserving valid UTF-8.
+} // namespace
+
 std::string sanitizeUtf8(std::string_view bytes)
 {
     std::string out;
@@ -412,6 +413,8 @@ std::string sanitizeUtf8(std::string_view bytes)
     }
     return out;
 }
+
+namespace {
 
 std::string normalizeWhitespace(std::string_view text)
 {

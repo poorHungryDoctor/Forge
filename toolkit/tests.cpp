@@ -6096,6 +6096,7 @@ void mapFileGivesTheBytesAndEmptyAndMissingFiles()
 // Every test, in order, shared by wmain (Windows) and main (POSIX) so the list of calls (and any
 // future addition to it) exists once. Returns the process exit code: 1 if any check failed.
 void retroAggregatesMultiHostCostsSkillsAndSubagents();
+void retroToolsEmitsOneRecordPerCallWithCommandHeads();
 
 int runSeekTests()
 {
@@ -6108,6 +6109,7 @@ int runSeekTests()
     seekSnapshotsRejectMalformedInputAndHaveStableParallelTopK();
     seekCommandHelpErrorsAndSnapshotQueries();
     retroAggregatesMultiHostCostsSkillsAndSubagents();
+    retroToolsEmitsOneRecordPerCallWithCommandHeads();
     std::fprintf(stderr, "seek: %d checks, %d total failures\n", checks - before, failures);
     return failures ? 1 : 0;
 }
@@ -6421,6 +6423,274 @@ void retroAggregatesMultiHostCostsSkillsAndSubagents()
     CHECK(liveBytes.has_value());
     if (liveBytes)
         CHECK(*liveBytes == rw.out);
+
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+}
+
+// forge retro --tools: one JSONL record per tool call from each host's transcript shape (measured
+// on this machine's Claude Code, Copilot CLI and VS Code Chat files), with command heads for shell
+// tools.
+void retroToolsEmitsOneRecordPerCallWithCommandHeads()
+{
+    auto quote = [](std::string_view s) {
+        JsonWriter w;
+        w.string(s);
+        return w.text();
+    };
+    std::string tmp = makeTempDir();
+    std::string repoDir = tmp + "ToolProj";
+    std::filesystem::create_directories(repoDir);
+
+    // Claude Code: Bash and PowerShell tool_use blocks, their tool_result blocks (is_error, "Exit
+    // code N"), a non-shell tool, an out-of-window call, invalid UTF-8, and a subagent transcript.
+    std::string encoded;
+    for (unsigned char c : repoDir)
+        encoded.push_back(((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) ? static_cast<char>(c) : '-');
+    std::string claudeRoot = tmp + "claude";
+    std::string claudeSession = claudeRoot + "/" + encoded + "/tools-cc1";
+    std::filesystem::create_directories(claudeSession + "/subagents");
+    auto ccLine = [&](std::string_view role, std::string_view ts, std::string_view content) {
+        return "{\"type\":\"" + std::string(role) + "\",\"sessionId\":\"tools-cc1\",\"cwd\":" + quote(repoDir) +
+               ",\"timestamp\":\"" + std::string(ts) + "\",\"message\":{\"role\":\"" + std::string(role) +
+               "\",\"content\":" + std::string(content) + "}}\n";
+    };
+    auto use = [&](std::string_view id, std::string_view name, std::string_view input) {
+        return "[{\"type\":\"tool_use\",\"id\":\"" + std::string(id) + "\",\"name\":\"" + std::string(name) +
+               "\",\"input\":" + std::string(input) + "}]";
+    };
+    auto shell = [&](std::string_view command) { return "{\"command\":" + quote(command) + ",\"description\":\"d\"}"; };
+    auto result = [&](std::string_view id, bool isError, std::string_view text) {
+        return "[{\"tool_use_id\":\"" + std::string(id) + "\",\"type\":\"tool_result\",\"content\":" + quote(text) +
+               ",\"is_error\":" + (isError ? "true" : "false") + "}]";
+    };
+    std::string cc;
+    cc += ccLine("user", "2026-10-15T09:59:00.000Z", "\"go\"");
+    cc += ccLine("assistant", "2026-10-15T09:59:30.000Z", use("t0", "Bash", shell("early")));
+    cc += ccLine("assistant", "2026-10-15T10:00:01.000Z", use("t1", "Bash", shell("cd a && git status | head -5")));
+    cc += ccLine("user", "2026-10-15T10:00:02.000Z", result("t1", true, "Exit code 2\nfatal"));
+    cc += ccLine("assistant", "2026-10-15T10:00:03.000Z", use("t2", "Bash", shell("FOO=1 make")));
+    cc += ccLine("user", "2026-10-15T10:00:04.000Z", result("t2", false, "ok"));
+    cc += ccLine("assistant", "2026-10-15T10:00:05.000Z", use("t3", "Bash", shell("grep \"a|b\" x.txt | wc -l")));
+    cc += ccLine("assistant", "2026-10-15T10:00:06.000Z",
+                 use("t4", "Bash", shell("cat > s.py <<'EOF'\nrm -rf x | y\nEOF\npython -I s.py 2>&1; sudo env A=1 ls -la")));
+    cc += ccLine("assistant", "2026-10-15T10:00:07.000Z", use("p1", "PowerShell", shell("Get-Content x | Select-Object -First 5")));
+    cc += ccLine("assistant", "2026-10-15T10:00:08.000Z",
+                 use("p2", "PowerShell", shell("$env:X = 'a|b'; Set-Location 'C:\\w'; & \"C:\\Program Files\\Git\\bin\\bash.exe\" build.sh")));
+    const std::string psKeywords = "if($LASTEXITCODE -ne 0){ exit 1 }; $h = @{Old='x';New='y'}; if (-not (Test-Path x)) { exit 2 }";
+    cc += ccLine("assistant", "2026-10-15T10:00:08.500Z", use("p3", "PowerShell", shell(psKeywords)));
+    cc += ccLine("assistant", "2026-10-15T10:00:09.000Z", use("r1", "Read", "{\"file_path\":\"a.cpp\"}"));
+    // A raw 0xFF byte and an unpaired surrogate escape: the record must still be valid UTF-8.
+    cc += ccLine("assistant", "2026-10-15T10:00:10.000Z",
+                 "[{\"type\":\"tool_use\",\"id\":\"t9\",\"name\":\"Bash\",\"input\":{\"command\":\"echo \xff\\ud800 done\"}}]");
+    writeFixture(claudeSession + ".jsonl", cc);
+    writeFixture(claudeSession + "/subagents/agent-s1.meta.json", "{\"agentType\":\"Explore\"}\n");
+    writeFixture(claudeSession + "/subagents/agent-s1.jsonl",
+                 "{\"type\":\"assistant\",\"isSidechain\":true,\"sessionId\":\"tools-cc1\",\"timestamp\":\"2026-10-15T10:00:11.000Z\","
+                 "\"message\":{\"role\":\"assistant\",\"content\":" +
+                     use("s1", "Bash", shell("ls -la")) + "}}\n");
+
+    // Copilot CLI: execution_start / execution_complete pairs by toolCallId; success stays true for
+    // a non-zero shellExecution.exitCode (measured), a subagent's calls carry a top-level agentId.
+    std::string copRoot = tmp + "copilot";
+    auto copSession = [&](std::string_view id, std::string_view cwd, std::string_view events) {
+        std::filesystem::create_directories(copRoot + "/session-state/" + std::string(id));
+        writeFixture(copRoot + "/session-state/" + std::string(id) + "/events.jsonl",
+                     "{\"type\":\"session.start\",\"timestamp\":\"2026-10-15T12:00:00.000Z\",\"data\":{\"sessionId\":\"" +
+                         std::string(id) + "\",\"context\":{\"cwd\":" + quote(cwd) + "}}}\n" + std::string(events));
+    };
+    copSession("cop-tools1", repoDir,
+               "{\"type\":\"user.message\",\"timestamp\":\"2026-10-15T12:00:01.000Z\",\"data\":{\"content\":\"go\"}}\n"
+               "{\"type\":\"tool.execution_start\",\"timestamp\":\"2026-10-15T12:00:02.000Z\",\"data\":{\"toolCallId\":\"p1\",\"toolName\":\"powershell\","
+               "\"arguments\":{\"command\":\"git log | Select-Object -First 3\",\"description\":\"d\"},\"turnId\":\"0\"}}\n"
+               "{\"type\":\"tool.execution_complete\",\"timestamp\":\"2026-10-15T12:00:03.000Z\",\"data\":{\"toolCallId\":\"p1\",\"success\":true,"
+               "\"result\":{\"content\":\"x\"},\"shellExecution\":{\"exitCode\":1}}}\n"
+               "{\"type\":\"tool.execution_start\",\"timestamp\":\"2026-10-15T12:00:04.000Z\",\"data\":{\"toolCallId\":\"p2\",\"toolName\":\"view\",\"arguments\":{\"path\":\"a.cpp\"}}}\n"
+               "{\"type\":\"tool.execution_complete\",\"timestamp\":\"2026-10-15T12:00:05.000Z\",\"data\":{\"toolCallId\":\"p2\",\"success\":false,"
+               "\"error\":{\"code\":\"failure\",\"message\":\"m\"}}}\n"
+               "{\"type\":\"tool.execution_start\",\"agentId\":\"sub1\",\"timestamp\":\"2026-10-15T12:00:06.000Z\",\"data\":{\"toolCallId\":\"p3\","
+               "\"toolName\":\"powershell\",\"arguments\":{\"command\":\"Get-ChildItem\"}}}\n"
+               "{\"type\":\"assistant.message\",\"timestamp\":\"2026-10-15T12:00:07.000Z\",\"data\":{\"model\":\"m1\"}}\n");
+    copSession("cop-elsewhere", tmp + "Elsewhere",
+               "{\"type\":\"tool.execution_start\",\"timestamp\":\"2026-10-15T12:00:02.000Z\",\"data\":{\"toolCallId\":\"q1\",\"toolName\":\"view\",\"arguments\":{}}}\n");
+
+    // VS Code Chat: result.metadata.toolCallRounds ids are the response parts' toolCallId plus
+    // "__vscode-<n>"; terminal exit codes and subagent calls exist only in the response parts.
+    std::string vscRoot = tmp + "vscode";
+    std::filesystem::create_directories(vscRoot + "/ws1/chatSessions");
+    {
+        std::string uri = slashes((repoDir.starts_with("/") ? "file://" : "file:///") + repoDir);
+        writeFixture(vscRoot + "/ws1/workspace.json", "{\"folder\":" + quote(uri) + "}\n");
+        std::string chat;
+        chat += "{\"kind\":0,\"v\":{\"sessionId\":\"vsc-tools1\",\"creationDate\":1792065600000,\"requests\":[]}}\n";
+        chat += "{\"kind\":2,\"k\":[\"requests\"],\"v\":[{\"requestId\":\"r0\",\"timestamp\":1792065600000,\"modelId\":\"m\"}]}\n";
+        chat += "{\"kind\":2,\"k\":[\"requests\",0,\"response\"],\"v\":[{\"kind\":\"toolInvocationSerialized\",\"toolCallId\":\"call_A\","
+                "\"toolId\":\"run_in_terminal\",\"toolSpecificData\":{\"kind\":\"terminal\",\"language\":\"pwsh\",\"commandLine\":{\"original\":" +
+                quote("npm test; Get-Content log | Select-Object -Last 2") +
+                "},\"terminalCommandState\":{\"exitCode\":1}}},"
+                "{\"kind\":\"toolInvocationSerialized\",\"toolCallId\":\"toolu_S\",\"toolId\":\"copilot_listDirectory\",\"subAgentInvocationId\":\"call_X\"}]}\n";
+        chat += "{\"kind\":1,\"k\":[\"requests\",0,\"result\"],\"v\":{\"metadata\":{\"toolCallRounds\":[{\"toolCalls\":["
+                "{\"id\":\"call_A__vscode-1\",\"name\":\"run_in_terminal\",\"arguments\":" +
+                quote("{\"command\":\"npm test\"}") + "},"
+                                                      "{\"id\":\"call_B__vscode-2\",\"name\":\"read_file\",\"arguments\":" +
+                quote("{\"filePath\":\"a.cpp\"}") + "}]}]}}}\n";
+        writeFixture(vscRoot + "/ws1/chatSessions/vsc-tools1.jsonl", chat);
+    }
+
+    std::vector<std::string_view> base = { "retro", "--tools", "--project", repoDir, "--since", "2026-10-15T10:00:00",
+                                           "--until", "2026-12-31", "--claude-projects-dir", claudeRoot,
+                                           "--copilot-dir", copRoot, "--vscode-storage-dir", vscRoot };
+    auto withArgs = [&](std::initializer_list<std::string_view> extra) {
+        std::vector<std::string_view> args = base;
+        args.insert(args.end(), extra.begin(), extra.end());
+        return runForge(args);
+    };
+    auto records = [](const Result& r) {
+        std::vector<JsonValue> out;
+        for (std::string_view line : splitLines(r.out)) {
+            CHECK(validateUtf8(line).has_value());
+            auto parsed = parseJson(line);
+            CHECK(parsed && parsed->isObject());
+            if (parsed)
+                out.push_back(std::move(*parsed));
+        }
+        return out;
+    };
+    auto find = [](const std::vector<JsonValue>& rs, std::string_view key, std::string_view value) -> const JsonValue* {
+        for (const auto& r : rs)
+            if (auto* v = r.get(key); v && v->isString() && v->strVal == value)
+                return &r;
+        return nullptr;
+    };
+    auto heads = [](const JsonValue* r) {
+        std::vector<std::string> out;
+        if (auto* h = r ? r->get("heads") : nullptr; h && h->isArray())
+            for (const auto& e : h->arrVal)
+                out.push_back(e.strVal);
+        return out;
+    };
+    using Heads = std::vector<std::string>;
+
+    Result r = withArgs({});
+    CHECK(r.code == 0);
+    auto rs = records(r);
+    // 9 Claude main (t0 is before --since) + 1 subagent + 3 Copilot (cop-elsewhere is another
+    // project) + 3 VS Code.
+    CHECK(rs.size() == 16);
+
+    // Claude: heads drop cd, assignments, sudo/env and here-document bodies; quoted pipes do not
+    // split.
+    const JsonValue* t1 = find(rs, "command", "cd a && git status | head -5");
+    CHECK(t1 != nullptr);
+    if (t1) {
+        CHECK(t1->get("host")->strVal == "claude");
+        CHECK(t1->get("sessionId")->strVal == "tools-cc1");
+        CHECK(t1->get("timestamp")->strVal == "2026-10-15T10:00:01.000Z");
+        CHECK(t1->get("project")->strVal == "ToolProj");
+        CHECK(t1->get("projectPath")->strVal == repoDir);
+        CHECK(t1->get("tool")->strVal == "Bash");
+        CHECK(!t1->get("isSubagent")->boolOr(true));
+        CHECK(t1->get("isShell")->boolOr(false));
+        CHECK(t1->get("head")->strVal == "git");
+        CHECK(t1->get("exitCode")->intOr() == 2);
+        CHECK(t1->get("error")->boolOr(false));
+    }
+    CHECK(heads(t1) == Heads({ "git", "head" }));
+    const JsonValue* t2 = find(rs, "command", "FOO=1 make");
+    CHECK(heads(t2) == Heads({ "make" }));
+    CHECK(t2 && t2->get("exitCode")->isNull() && !t2->get("error")->boolOr(true));
+    const JsonValue* t3 = find(rs, "command", "grep \"a|b\" x.txt | wc -l");
+    CHECK(heads(t3) == Heads({ "grep", "wc" }));
+    CHECK(t3 && t3->get("error")->isNull());
+    CHECK(heads(find(rs, "command", "cat > s.py <<'EOF'\nrm -rf x | y\nEOF\npython -I s.py 2>&1; sudo env A=1 ls -la")) ==
+          Heads({ "cat", "python", "ls" }));
+    CHECK(heads(find(rs, "command", "Get-Content x | Select-Object -First 5")) == Heads({ "Get-Content", "Select-Object" }));
+    CHECK(heads(find(rs, "command", "$env:X = 'a|b'; Set-Location 'C:\\w'; & \"C:\\Program Files\\Git\\bin\\bash.exe\" build.sh")) ==
+          Heads({ "bash" }));
+    // Glued keywords, hash-table literal ; and -operators: these produced if($LASTEXITCODE, Old and
+    // -not heads on this machine's transcripts before the rules covered them.
+    CHECK(heads(find(rs, "command", psKeywords)) == Heads({ "Test-Path" }));
+    const JsonValue* read = find(rs, "tool", "Read");
+    CHECK(read && !read->get("isShell")->boolOr(true) && read->get("command")->isNull() && read->get("head")->isNull() &&
+          read->get("heads")->isNull());
+    CHECK(find(rs, "command", "early") == nullptr);
+    const JsonValue* bad = nullptr;
+    for (const auto& rec : rs)
+        if (auto* c = rec.get("command"); c && c->isString() && c->strVal.starts_with("echo "))
+            bad = &rec;
+    CHECK(bad && bad->get("command")->strVal.find("\xEF\xBF\xBD") != std::string::npos && heads(bad) == Heads({ "echo" }));
+    const JsonValue* sub = find(rs, "command", "ls -la");
+    CHECK(sub && sub->get("isSubagent")->boolOr(false) && sub->get("sessionId")->strVal == "tools-cc1");
+
+    // Copilot: exit code from shellExecution, error from success, subagent from agentId.
+    const JsonValue* p1 = find(rs, "command", "git log | Select-Object -First 3");
+    CHECK(p1 && p1->get("host")->strVal == "copilot" && p1->get("tool")->strVal == "powershell" &&
+          p1->get("exitCode")->intOr() == 1 && !p1->get("error")->boolOr(true) && !p1->get("isSubagent")->boolOr(true));
+    CHECK(heads(p1) == Heads({ "git", "Select-Object" }));
+    const JsonValue* view = find(rs, "tool", "view");
+    CHECK(view && view->get("error")->boolOr(false) && view->get("sessionId")->strVal == "cop-tools1");
+    const JsonValue* p3 = find(rs, "command", "Get-ChildItem");
+    CHECK(p3 && p3->get("isSubagent")->boolOr(false));
+
+    // VS Code: the response part supplies the run command and exit code; a call only in
+    // toolCallRounds and a subagent call only in the response parts both appear.
+    const JsonValue* term = find(rs, "tool", "run_in_terminal");
+    CHECK(term && term->get("host")->strVal == "vscode" && term->get("exitCode")->intOr() == 1 &&
+          term->get("timestamp")->strVal == "2026-10-15T12:00:00.000Z" && term->get("project")->strVal == "ToolProj");
+    CHECK(heads(term) == Heads({ "npm", "Get-Content", "Select-Object" }));
+    CHECK(find(rs, "tool", "read_file") != nullptr);
+    const JsonValue* listDir = find(rs, "tool", "copilot_listDirectory");
+    CHECK(listDir && listDir->get("isSubagent")->boolOr(false));
+
+    // --all-projects adds the other project's session; --no-commands keeps heads, drops text.
+    CHECK(records(withArgs({ "--all-projects" })).size() == 17);
+    Result quiet = withArgs({ "--no-commands" });
+    CHECK(quiet.code == 0 && quiet.out.find("git status") == std::string::npos);
+    auto quietRs = records(quiet);
+    CHECK(quietRs.size() == 16);
+    bool anyCommand = false;
+    for (const auto& rec : quietRs)
+        anyCommand = anyCommand || !rec.get("command")->isNull();
+    CHECK(!anyCommand);
+    CHECK(find(quietRs, "head", "npm") != nullptr);
+
+    // --summary: calls by host and tool, then heads over every pipeline segment.
+    Result summary = withArgs({ "--summary" });
+    CHECK(summary.code == 0);
+    auto hasRow = [&](std::vector<std::string_view> cells) {
+        for (std::string_view line : splitLines(summary.out)) {
+            std::vector<std::string_view> words;
+            for (std::size_t i = 0; i < line.size();) {
+                std::size_t j = line.find(' ', i);
+                if (j == std::string_view::npos)
+                    j = line.size();
+                if (j > i)
+                    words.push_back(line.substr(i, j - i));
+                i = j + 1;
+            }
+            if (words == cells)
+                return true;
+        }
+        return false;
+    };
+    CHECK(hasRow({ "claude", "Bash", "6" }));
+    CHECK(hasRow({ "claude", "PowerShell", "3" }));
+    CHECK(hasRow({ "copilot", "powershell", "2" }));
+    CHECK(hasRow({ "vscode", "run_in_terminal", "1" }));
+    CHECK(hasRow({ "Select-Object", "3" }));
+    CHECK(hasRow({ "git", "2" }));
+
+    // Relative --since; flags that only apply to --tools, and report flags, are named errors.
+    CHECK(records(runForge({ "retro", "--tools", "--all-projects", "--since", "10000d", "--claude-projects-dir", claudeRoot,
+                             "--copilot-dir", copRoot, "--vscode-storage-dir", vscRoot }))
+              .size() == 18);
+    CHECK(records(runForge({ "retro", "--tools", "--all-projects", "--since", "1d", "--claude-projects-dir", claudeRoot,
+                             "--copilot-dir", copRoot, "--vscode-storage-dir", vscRoot }))
+              .empty());
+    Result orphan = runForge({ "retro", "--summary" });
+    CHECK(orphan.code == 2 && orphan.err == "forge retro: --summary, --no-commands and --all-projects need --tools\n");
+    Result mixed = runForge({ "retro", "--tools", "--json" });
+    CHECK(mixed.code == 2 && mixed.err == "forge retro: --tools writes JSONL to stdout; --json, --stdout, --watch, --threshold and --live-path do not apply\n");
 
     std::error_code ec;
     std::filesystem::remove_all(tmp, ec);

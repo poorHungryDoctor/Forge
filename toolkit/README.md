@@ -1619,6 +1619,7 @@ that does not reach a `properties` object.
 forge retro [--project <path>] [--since <date>] [--until <date>] [--branch <name>] [--session <id>]
 forge retro --source all|claude|copilot|vscode [--stdout] [--json]
 forge retro --watch [--watch-once] [--live-path <path>]
+forge retro --tools [--summary] [--no-commands] [--all-projects] [--top <n>]
 ```
 
 Correlates a repository's git history with AI session transcripts across **Claude Code**
@@ -1654,4 +1655,56 @@ Correlates a repository's git history with AI session transcripts across **Claud
 - `--watch` monitors the three transcript directories in the background (`ReadDirectoryChangesW`
   on Windows) and atomically updates `~/.forge/retros/live.json` (or `--live-path <path>`) as
   turns, skills, and subagents land on disk.
+- `--since` and `--until` take an ISO date or timestamp, or `<n>d` for n days before now.
 - Exit 0 on success, 2 on argument or runtime error.
+
+### Tool-call records (`--tools`)
+
+`--tools` skips git and the report and prints one JSON line per tool call in the selected
+sessions (the same `--project`, `--since`, `--until`, `--branch`, `--session`, `--source` and
+directory overrides; `--all-projects` reads every project's sessions). A call with a timestamp
+outside the window is dropped even when its session is inside it. Keys are flat and always present,
+null when they do not apply, so the records feed `forge table` directly:
+
+```
+forge retro --tools --all-projects --since 30d | forge table --group-by tool --count
+forge retro --tools --all-projects --since 30d | forge table --group-by host,head --count
+forge retro --tools --summary --all-projects --since 30d --top 20
+```
+
+| key | value |
+|---|---|
+| `host` | `claude`, `copilot` (Copilot CLI and VS Code Agent Host, both in `~/.copilot`), `vscode` (VS Code Chat) |
+| `sessionId`, `timestamp` | the session, and the call's ISO time (VS Code: its request's time) |
+| `project`, `projectPath` | the directory the host tied the session to (Claude `cwd`, Copilot git root or `cwd`, VS Code workspace folder) and its last component |
+| `tool` | the host's tool name; VS Code uses the response part's `toolId` when the call has one |
+| `isSubagent` | Claude `subagents/agent-*.jsonl`, Copilot events with an `agentId`, VS Code parts with a `subAgentInvocationId` |
+| `isShell`, `command` | shell tools: Claude `Bash` and `PowerShell`, Copilot `powershell` (and `bash`), VS Code `run_in_terminal` (the part's `commandLine.original`) |
+| `head`, `heads` | the program each pipeline segment starts, and the first of them |
+| `exitCode` | Claude: the `Exit code N` an error result starts with (success states none); Copilot `shellExecution.exitCode`; VS Code `terminalCommandState.exitCode` |
+| `error` | the host's own failure flag: Claude `is_error`, Copilot `!success` (true only when the tool itself failed: a command exiting non-zero keeps `success`), VS Code none |
+
+**Records contain the command text by default, which can include secrets.** `--no-commands` writes
+it as null and keeps the heads. Nothing is uploaded or sent anywhere. Invalid UTF-8 in a
+transcript (raw bytes, unpaired `\ud800` escapes) is written as U+FFFD, so every line is valid JSON.
+
+Heads are a heuristic word split, not a shell parse, so counts are directional: a segment ends at
+an unquoted `|`, `||`, `&&`, `;`, newline, or a `&` that is neither a redirection (`2>&1`, `&>`) nor
+PowerShell's leading call operator; quotes, `\` (POSIX) or `` ` `` (PowerShell) escapes, `$( )`,
+PowerShell `@( )` and `@{ }`, and POSIX backticks stay inside one word, so `grep "a|b"` is one
+segment; POSIX here-document bodies, PowerShell here-strings and `#` comments are skipped. In each
+segment leading `(`/`{`, `NAME=value`, words starting with `-` (PowerShell operators such as
+`-not`), `sudo`/`env`/`nice` (with their options), `time`, `nohup`, `exec`, `command`, `builtin`
+and the keywords `! if elif elseif then else do while until switch try catch finally` (also glued,
+as in `if($x)`) are skipped; a segment that starts with a PowerShell `$`, `@` or `[` expression,
+changes directory (`cd`, `pushd`, `popd`, `chdir`, `Set-Location`, `sl`), opens or closes a loop
+(`for`, `foreach`, `done`, `fi`, `esac`, `case`) or is control flow or a definition (`exit`,
+`return`, `break`, `continue`, `throw`, `function`, `export`) has no head. The head loses trailing
+`)`/`}`, its directory and a `.exe` suffix: `cd a && git status | head -5` gives `git`, `head`;
+`FOO=1 make` gives `make`; `& "C:\Git\bin\bash.exe" x` gives `bash`. A first run over this machine's
+27,141 calls listed `if($LASTEXITCODE`, `@{`, `Old`/`New` (hashtable keys) and `-not` among the
+top heads, which is why the glued-keyword, literal and operator rules exist.
+
+`--summary` prints the calls by host and tool, then the `--top` (default 15) command heads counted
+over every pipeline segment (`forge table --group-by head` counts only each command's first head).
+VS Code `chatSessions/*.json` (the older whole-document form) is not read; this machine has none.
