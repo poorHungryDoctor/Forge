@@ -402,17 +402,34 @@ struct ProcessResult
     int exitCode;
     std::string out;
     std::string err;
+    bool timedOut = false; // ProcessControl::timeoutMs elapsed and the child's process tree was killed
+};
+
+// Optional controls for runProcess. timeoutMs (1..4294967294, the longest finite single Win32
+// wait): once the child has run this long, kill it and every process it started (a Job Object on
+// Windows; on POSIX the child's own process group, which a descendant leaves only through setsid()
+// or setpgid()) and set ProcessResult::timedOut. The deadline covers the child's own exit; while
+// capturing, a descendant that outlives the child and holds its output open still delays the
+// return. outputPath: send the child's stdout and stderr, interleaved in write order, to this file
+// (UTF-8, created or truncated, relative to forge's working directory) instead of capturing them;
+// ProcessResult::out and err then stay empty.
+struct ProcessControl {
+    std::optional<std::uint64_t> timeoutMs;
+    std::string_view outputPath;
 };
 
 // Runs program with arguments, writes input to its stdin and closes it, and captures stdout and
 // stderr. program: path of the executable, UTF-8. arguments: those after the program name.
 // input: the bytes for stdin. workingDirectory: optional UTF-8 working directory for the child
 // (empty inherits the caller's working directory). envOverrides: optional (NAME, VALUE) overrides
-// layered onto the caller's environment without mutating global process state.
+// layered onto the caller's environment without mutating global process state. control: timeout and
+// output redirection. Safe to call from several threads at once: on Windows the child inherits only
+// its own three standard handles, never another concurrent child's pipes or log file.
 std::expected<ProcessResult, std::string>
 runProcess(std::string_view program, std::span<const std::string> arguments, std::string_view input,
            std::string_view workingDirectory = {},
-           std::span<const std::pair<std::string, std::string>> envOverrides = {});
+           std::span<const std::pair<std::string, std::string>> envOverrides = {},
+           const ProcessControl& control = {});
 
 // Runs program with arguments (UTF-8) and all three standard streams redirected to the null device.
 // Returns the exit code with runProcess's signal convention, or a launch/wait error.
@@ -1022,6 +1039,10 @@ std::expected<std::string, std::string> readFile(std::string_view path);
 // otherwise). path: an existing file, UTF-8. bytes: the new contents. Returns nothing, or a named
 // error with the file untouched.
 std::expected<void, std::string> replaceFileContents(std::string_view path, std::string_view bytes);
+
+// Writes bytes to path atomically, creating the file first when it does not exist (opening for
+// append never truncates one), then replacing it with replaceFileContents. path: UTF-8.
+std::expected<void, std::string> writeFileAtomically(std::string_view path, std::string_view bytes);
 
 // How a file ended its lines when read.
 enum class LineEndings

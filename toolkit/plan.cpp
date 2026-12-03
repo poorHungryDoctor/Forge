@@ -4,13 +4,17 @@
 #include <algorithm>
 #include <bit>
 #include <charconv>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <expected>
+#include <filesystem>
 #include <functional>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <queue>
@@ -19,6 +23,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -106,6 +111,7 @@ std::string planUsage()
            "  optimize   Precedence-only optimization: modes, unit-step crashing (mcf-crash), --pareto, --emit-plan\n"
            "  diff       Compare two plans: structural diff, CPM impact, and optional scheduled diff (--schedule/-j/--pin)\n"
            "  whatif     Counterfactual replay: --trace, task/lock leverage ranking, worker sweep, and scenario edits\n"
+           "  run        Execute each task's \"run\" argv: -j N, locks, content-hash skips, timeouts, --dry-run, --trace\n"
            "\n"
            "shared options:\n"
            "  --reach <id>     Restrict to predecessor closure of <id> (repeatable; waves/critical/schedule/optimize/whatif)\n"
@@ -185,6 +191,13 @@ struct PlanTask {
     std::vector<PlanMode> modes;
     std::string group;
     std::optional<JsonValue> meta;
+    // Read only by `plan run`; every other subcommand ignores them (and --reduce/--emit-plan copy
+    // them).
+    std::vector<std::string> run; // argv, no shell; empty: no command, so run treats the task as a no-op
+    bool hasIo = false;           // inputs and outputs declared (always both or neither)
+    std::vector<std::string> inputs;
+    std::vector<std::string> outputs;
+    std::optional<std::int64_t> timeoutMs;
 
     bool isCrashable() const { return hasMinDuration; }
 
@@ -302,11 +315,62 @@ std::expected<void, std::string> parseLocksAndUses(const JsonValue& obj, std::st
     return {};
 }
 
+// Parses the task fields only `plan run` reads: run (argv array, no shell), inputs and outputs
+// (path or glob arrays, declared together because content-hash skipping needs both), and timeoutMs
+// (1..4294967294, runProcess's range). Each of the last three needs run.
+std::expected<void, std::string> parseRunFields(const JsonValue& tv, const std::string& ctx, PlanTask& task)
+{
+    if (const JsonValue* runVal = tv.get("run")) {
+        if (!runVal->isArray() || runVal->arrVal.empty())
+            return std::unexpected(ctx + ".run must be a non-empty array of strings (argv, run without a shell)");
+        for (std::size_t j = 0; j < runVal->arrVal.size(); ++j) {
+            if (!runVal->arrVal[j].isString())
+                return std::unexpected(ctx + ".run[" + std::to_string(j) + "] must be a string");
+            task.run.push_back(runVal->arrVal[j].strVal);
+        }
+        if (task.run[0].empty())
+            return std::unexpected(ctx + ".run[0] (the program) must not be empty");
+    }
+    auto parsePaths = [&](const JsonValue& v, std::string_view key, std::vector<std::string>& out) -> std::string {
+        if (!v.isArray())
+            return ctx + "." + std::string(key) + " must be an array of non-empty path or glob strings";
+        for (std::size_t j = 0; j < v.arrVal.size(); ++j) {
+            if (!v.arrVal[j].isString() || v.arrVal[j].strVal.empty())
+                return ctx + "." + std::string(key) + "[" + std::to_string(j) + "] must be a non-empty string";
+            out.push_back(v.arrVal[j].strVal);
+        }
+        return {};
+    };
+    const JsonValue* inVal = tv.get("inputs");
+    const JsonValue* outVal = tv.get("outputs");
+    if ((inVal != nullptr) != (outVal != nullptr))
+        return std::unexpected(ctx + " must declare both 'inputs' and 'outputs' (content-hash skipping needs both)");
+    if (inVal) {
+        task.hasIo = true;
+        if (std::string e = parsePaths(*inVal, "inputs", task.inputs); !e.empty())
+            return std::unexpected(e);
+        if (std::string e = parsePaths(*outVal, "outputs", task.outputs); !e.empty())
+            return std::unexpected(e);
+    }
+    if (const JsonValue* tVal = tv.get("timeoutMs")) {
+        auto t = parseStrictInt64(*tVal, ctx + ".timeoutMs", 1);
+        if (!t)
+            return std::unexpected(t.error());
+        if (*t > 4294967294)
+            return std::unexpected(ctx + ".timeoutMs must be <= 4294967294");
+        task.timeoutMs = *t;
+    }
+    if (task.run.empty() && (task.hasIo || task.timeoutMs))
+        return std::unexpected(ctx + " declares inputs, outputs or timeoutMs without 'run'");
+    return {};
+}
+
 std::expected<PlanDocument, std::string> parsePlanDocument(const JsonValue& root)
 {
     static constexpr std::string_view kTopKeys[] = { "capacities", "workers", "tasks", "meta" };
-    static constexpr std::string_view kTaskKeys[] = { "id",     "after", "duration",         "cost",  "minDuration",
-                                                      "crashCostPerUnit", "modes", "locks", "uses", "group", "meta" };
+    static constexpr std::string_view kTaskKeys[] = { "id", "after", "duration", "cost", "minDuration",
+                                                      "crashCostPerUnit", "modes", "locks", "uses", "group",
+                                                      "meta", "run", "inputs", "outputs", "timeoutMs" };
     static constexpr std::string_view kModeKeys[] = { "name", "duration", "cost", "locks", "uses" };
 
     auto topOk = validateObjectKeys(root, "plan", kTopKeys);
@@ -391,6 +455,9 @@ std::expected<PlanDocument, std::string> parsePlanDocument(const JsonValue& root
                 return std::unexpected(ctx + ".meta must be a JSON object");
             task.meta = *metaVal;
         }
+
+        if (auto runOk = parseRunFields(tv, ctx, task); !runOk)
+            return std::unexpected(runOk.error());
 
         const JsonValue* modesVal = tv.get("modes");
         if (modesVal) {
@@ -893,12 +960,12 @@ JsonValue makeStringJson(std::string s)
     return j;
 }
 
-JsonValue makeLocksJson(const std::vector<std::string>& locks)
+JsonValue makeStringArrayJson(const std::vector<std::string>& items)
 {
     JsonValue arr;
     arr.kind = JsonValue::Kind::array;
-    for (const std::string& lk : locks)
-        arr.arrVal.push_back(makeStringJson(lk));
+    for (const std::string& item : items)
+        arr.arrVal.push_back(makeStringJson(item));
     return arr;
 }
 
@@ -971,7 +1038,7 @@ JsonValue buildPlanJson(const PlanDocument& doc,
             if (c != 0 || t.hasCost || t.hasModes || t.isCrashable())
                 tj.setKey("cost", makeIntJson(c));
             if (!lks->empty())
-                tj.setKey("locks", makeLocksJson(*lks));
+                tj.setKey("locks", makeStringArrayJson(*lks));
             if (!us->empty())
                 tj.setKey("uses", makeUsesJson(*us));
         } else if (t.hasModes) {
@@ -984,7 +1051,7 @@ JsonValue buildPlanJson(const PlanDocument& doc,
                 mj.setKey("duration", makeIntJson(m.duration));
                 mj.setKey("cost", makeIntJson(m.cost));
                 if (!m.locks.empty())
-                    mj.setKey("locks", makeLocksJson(m.locks));
+                    mj.setKey("locks", makeStringArrayJson(m.locks));
                 if (!m.uses.empty())
                     mj.setKey("uses", makeUsesJson(m.uses));
                 modesArr.arrVal.push_back(std::move(mj));
@@ -1000,7 +1067,7 @@ JsonValue buildPlanJson(const PlanDocument& doc,
             if (t.hasCrashCostPerUnit)
                 tj.setKey("crashCostPerUnit", makeIntJson(t.crashCostPerUnit));
             if (!t.locks.empty())
-                tj.setKey("locks", makeLocksJson(t.locks));
+                tj.setKey("locks", makeStringArrayJson(t.locks));
             if (!t.uses.empty())
                 tj.setKey("uses", makeUsesJson(t.uses));
         }
@@ -1009,6 +1076,14 @@ JsonValue buildPlanJson(const PlanDocument& doc,
             tj.setKey("group", makeStringJson(t.group));
         if (t.meta)
             tj.setKey("meta", *t.meta);
+        if (!t.run.empty())
+            tj.setKey("run", makeStringArrayJson(t.run));
+        if (t.hasIo) {
+            tj.setKey("inputs", makeStringArrayJson(t.inputs));
+            tj.setKey("outputs", makeStringArrayJson(t.outputs));
+        }
+        if (t.timeoutMs)
+            tj.setKey("timeoutMs", makeIntJson(*t.timeoutMs));
         tasksArr.arrVal.push_back(std::move(tj));
     }
     root.setKey("tasks", std::move(tasksArr));
@@ -1151,6 +1226,57 @@ std::string mermaidLabel(std::string_view id)
             out.push_back(c);
     }
     return out;
+}
+
+// The tasks not done in canonical Kahn order (ready tasks by ascending id), each one's wave
+// (longest chain of not-done predecessors), and the waves' members in id order. Shared by waves and
+// run.
+struct WaveLayout {
+    std::vector<std::size_t> topo;
+    std::vector<std::size_t> waveOf;
+    std::vector<std::vector<std::size_t>> waves;
+};
+
+WaveLayout computeWaves(const PlanGraph& g, const std::vector<bool>& isDone)
+{
+    std::vector<std::size_t> indeg(g.n, 0);
+    std::priority_queue<std::size_t, std::vector<std::size_t>, std::greater<std::size_t>> pq;
+    for (std::size_t v = 0; v < g.n; ++v) {
+        if (isDone[v])
+            continue;
+        for (std::size_t p : g.preds[v]) {
+            if (!isDone[p])
+                ++indeg[v];
+        }
+        if (indeg[v] == 0)
+            pq.push(v);
+    }
+
+    WaveLayout layout;
+    layout.waveOf.assign(g.n, 0);
+    std::size_t maxWave = 0;
+    while (!pq.empty()) {
+        std::size_t u = pq.top();
+        pq.pop();
+        layout.topo.push_back(u);
+        maxWave = std::max(maxWave, layout.waveOf[u]);
+        for (std::size_t v : g.succs[u]) {
+            if (isDone[v])
+                continue;
+            layout.waveOf[v] = std::max(layout.waveOf[v], layout.waveOf[u] + 1);
+            if (--indeg[v] == 0)
+                pq.push(v);
+        }
+    }
+
+    if (!layout.topo.empty()) {
+        layout.waves.resize(maxWave + 1);
+        for (std::size_t v = 0; v < g.n; ++v) {
+            if (!isDone[v])
+                layout.waves[layout.waveOf[v]].push_back(v);
+        }
+    }
+    return layout;
 }
 
 // --- 5.1 check ---
@@ -1426,47 +1552,10 @@ int cmdWaves(std::span<const std::string_view> args, Sink out, Sink err, const J
         }
     }
 
-    // Remaining graph Kahn topological order & waves.
-    std::vector<std::size_t> indeg(g.n, 0);
-    std::priority_queue<std::size_t, std::vector<std::size_t>, std::greater<std::size_t>> pq;
-    for (std::size_t v = 0; v < g.n; ++v) {
-        if (isDone[v])
-            continue;
-        for (std::size_t p : g.preds[v]) {
-            if (!isDone[p])
-                ++indeg[v];
-        }
-        if (indeg[v] == 0)
-            pq.push(v);
-    }
-
-    std::vector<std::size_t> remTopo;
-    std::vector<std::size_t> waveOf(g.n, 0);
-    std::size_t maxWave = 0;
-    bool hasRem = false;
-    while (!pq.empty()) {
-        std::size_t u = pq.top();
-        pq.pop();
-        hasRem = true;
-        remTopo.push_back(u);
-        maxWave = std::max(maxWave, waveOf[u]);
-        for (std::size_t v : g.succs[u]) {
-            if (isDone[v])
-                continue;
-            waveOf[v] = std::max(waveOf[v], waveOf[u] + 1);
-            if (--indeg[v] == 0)
-                pq.push(v);
-        }
-    }
-
-    std::vector<std::vector<std::size_t>> fullWaves;
-    if (hasRem) {
-        fullWaves.resize(maxWave + 1);
-        for (std::size_t v = 0; v < g.n; ++v) {
-            if (!isDone[v])
-                fullWaves[waveOf[v]].push_back(v);
-        }
-    }
+    WaveLayout layout = computeWaves(g, isDone);
+    const std::vector<std::size_t>& remTopo = layout.topo;
+    const std::vector<std::size_t>& waveOf = layout.waveOf;
+    const std::vector<std::vector<std::size_t>>& fullWaves = layout.waves;
 
     auto matchesGroup = [&](std::size_t v) { return !groupFilter || g.taskPtr[v]->group == *groupFilter; };
 
@@ -3614,41 +3703,26 @@ struct ScheduleCoreResult {
     std::optional<std::string> bottleneck;
 };
 
-std::expected<ScheduleCoreResult, std::pair<int, std::string>> solveScheduleCore(
-    const PlanDocument& doc, const PlanGraph& g, std::optional<std::int64_t> cliWorkers,
-    std::optional<std::int64_t> deadline, std::span<const std::pair<std::string, std::int64_t>> rawPins,
-    std::int64_t exactLimit, std::int64_t maxNodes)
+// Fills inst.resources (workers first when given, then every lock and uses name in sorted order,
+// with its plan.capacities value or 1) and inst.taskRes (what each task holds while it runs: one
+// worker, each lock once, each uses amount). Tasks with holds[v] false hold nothing. Shared by
+// schedule (holds: positive duration) and run (holds: has a command).
+void fillResourceModel(ScheduleInstance& inst, const PlanDocument& doc, const PlanGraph& g,
+                       std::optional<std::int64_t> workers, const std::vector<bool>& holds)
 {
     const std::size_t n = g.n;
-    ScheduleCoreResult res;
-    res.effWorkers = cliWorkers ? cliWorkers : doc.workers;
-
-    ScheduleInstance& inst = res.inst;
-    inst.g = &g;
-    inst.dur.resize(n);
-    inst.taskRes.resize(n);
+    inst.taskRes.assign(n, {});
     std::set<std::string> usedResNames;
-    bool anyLocksOrUses = false;
-
     for (std::size_t v = 0; v < n; ++v) {
-        inst.dur[v] = g.taskPtr[v]->baseDuration();
-        if (!checkedAdd(res.totalWork, inst.dur[v], res.totalWork))
-            return std::unexpected(std::make_pair(1, "integer overflow computing totalWork"));
-        for (const std::string& lk : g.taskPtr[v]->baseLocks()) {
+        for (const std::string& lk : g.taskPtr[v]->baseLocks())
             usedResNames.insert(lk);
-            anyLocksOrUses = true;
-        }
-        for (const auto& [rName, amt] : g.taskPtr[v]->baseUses()) {
-            (void)amt;
+        for (const auto& [rName, amt] : g.taskPtr[v]->baseUses())
             usedResNames.insert(rName);
-            anyLocksOrUses = true;
-        }
     }
-
-    if (res.effWorkers) {
-        inst.resources.push_back({ "workers", *res.effWorkers, true });
+    if (workers) {
+        inst.resources.push_back({ "workers", *workers, true });
         for (std::size_t v = 0; v < n; ++v) {
-            if (inst.dur[v] > 0)
+            if (holds[v])
                 inst.taskRes[v].emplace_back(0, 1);
         }
     }
@@ -3662,14 +3736,37 @@ std::expected<ScheduleCoreResult, std::pair<int, std::string>> solveScheduleCore
         inst.resources.push_back({ rName, cap, false });
     }
     for (std::size_t v = 0; v < n; ++v) {
-        if (inst.dur[v] == 0)
+        if (!holds[v])
             continue;
         for (const std::string& lk : g.taskPtr[v]->baseLocks())
             inst.taskRes[v].emplace_back(resToIdx.at(lk), 1);
         for (const auto& [rName, amt] : g.taskPtr[v]->baseUses())
             inst.taskRes[v].emplace_back(resToIdx.at(rName), amt);
     }
-    inst.constrained = res.effWorkers.has_value() || anyLocksOrUses;
+}
+
+std::expected<ScheduleCoreResult, std::pair<int, std::string>> solveScheduleCore(
+    const PlanDocument& doc, const PlanGraph& g, std::optional<std::int64_t> cliWorkers,
+    std::optional<std::int64_t> deadline, std::span<const std::pair<std::string, std::int64_t>> rawPins,
+    std::int64_t exactLimit, std::int64_t maxNodes)
+{
+    const std::size_t n = g.n;
+    ScheduleCoreResult res;
+    res.effWorkers = cliWorkers ? cliWorkers : doc.workers;
+
+    ScheduleInstance& inst = res.inst;
+    inst.g = &g;
+    inst.dur.resize(n);
+    inst.taskRes.resize(n);
+    std::vector<bool> holds(n);
+    for (std::size_t v = 0; v < n; ++v) {
+        inst.dur[v] = g.taskPtr[v]->baseDuration();
+        if (!checkedAdd(res.totalWork, inst.dur[v], res.totalWork))
+            return std::unexpected(std::make_pair(1, "integer overflow computing totalWork"));
+        holds[v] = inst.dur[v] > 0;
+    }
+    fillResourceModel(inst, doc, g, res.effWorkers, holds);
+    inst.constrained = !inst.resources.empty();
 
     auto cpmExp = computeCpm(g, inst.dur);
     if (!cpmExp)
@@ -8010,6 +8107,743 @@ int cmdWhatif(std::span<const std::string_view> args, Sink out, Sink err, const 
     return 0;
 }
 
+// --- run: execute each task's command in dependency order ---
+
+constexpr std::string_view kRunUsage =
+    "usage: forge plan run [-j N] [--keep-going] [--dry-run] [--trace <file>] [--json]\n"
+    "                      [--state-dir <dir>] [--reach <id>...] [file|-]\n"
+    "\n"
+    "Run each task's \"run\" argv (no shell) in the plan file's directory, in dependency order.\n"
+    "  -j N               at most N tasks at once (default: plan.workers, else the logical CPU count)\n"
+    "  --keep-going       after a failure, still run every task that does not depend on it\n"
+    "  --dry-run          print dispatch order, waves and skip decisions; run and write nothing\n"
+    "  --trace <file>     write observed durations in ms as JSONL, read by 'forge plan whatif --trace'\n"
+    "  --json             JSON summary on stdout: status, exitCode, durationMs, log, reason per task\n"
+    "  --state-dir <dir>  skip state and logs (default: <plan file>.run; required for stdin)\n"
+    "  --reach <id>       run only <id> and its predecessors (repeatable)\n"
+    "\n"
+    "Task fields only run reads: \"run\": [argv...]; \"timeoutMs\": N kills the task's whole process\n"
+    "tree after N ms; \"inputs\" and \"outputs\": [path or glob...], both or neither, relative to the\n"
+    "plan's directory (* ? [set] within a segment, ** across segments, a directory means every file\n"
+    "below it). Such a task is skipped when a hash of its argv, its input and output patterns, and\n"
+    "each matched input file's path and bytes equals the hash stored after its last successful run,\n"
+    "and every output pattern matches a file. A task without \"run\" is a no-op. Locks, uses and\n"
+    "capacities bind as in schedule. Ready tasks start by least CPM latest start (declared\n"
+    "durations), then task id. One status line per task goes to stderr; a task's stdout and stderr\n"
+    "go to <state-dir>/logs/<id>-<hash>.log.\n"
+    "Statuses: ok, failed, timeout, skipped, noop, blocked (a predecessor failed), not-run (stopped).\n"
+    "exit codes: 0 every task ok, skipped or noop; 1 invalid graph or I/O error; 2 invalid arguments\n"
+    "            or schema; 3 a task failed, timed out, was blocked or was not run.\n";
+
+// The stored result of a task's last successful run with inputs and outputs: its content key and
+// how long it took.
+struct RunStateEntry {
+    std::string key;
+    std::int64_t durationMs = 0;
+};
+using RunState = std::map<std::string, RunStateEntry>;
+
+// Reads <state-dir>/state.json ({"version":1,"tasks":{id:{"key","durationMs"}}}); a missing file is
+// an empty state, a malformed one a named error.
+std::expected<RunState, std::string> loadRunState(const std::string& path)
+{
+    RunState state;
+    std::error_code ec;
+    if (!std::filesystem::exists(pathFromUtf8(path), ec))
+        return state;
+    auto bytes = readFile(path);
+    if (!bytes)
+        return std::unexpected(bytes.error());
+    auto bad = [&](const std::string& why) {
+        return std::unexpected(path + ": " + why + " (delete it to run every task again)");
+    };
+    auto root = parseJsonDetailed(*bytes);
+    if (!root || !root->isObject())
+        return bad("not a JSON object");
+    const JsonValue* version = root->get("version");
+    if (!version || !version->isNumber() || version->intOr(0) != 1)
+        return bad("unknown state version");
+    const JsonValue* tasks = root->get("tasks");
+    if (!tasks || !tasks->isObject())
+        return bad("'tasks' must be an object");
+    for (std::size_t i = 0; i < tasks->objKeys.size(); ++i) {
+        const JsonValue& entry = tasks->objVals[i];
+        const JsonValue* key = entry.isObject() ? entry.get("key") : nullptr;
+        const JsonValue* duration = entry.isObject() ? entry.get("durationMs") : nullptr;
+        if (!key || !key->isString() || !duration || !duration->isNumber())
+            return bad("malformed entry for task '" + tasks->objKeys[i] + "'");
+        state[tasks->objKeys[i]] = { key->strVal, duration->intOr(0) };
+    }
+    return state;
+}
+
+std::expected<void, std::string> saveRunState(const std::string& path, const RunState& state)
+{
+    JsonWriter jw;
+    jw.beginObject().key("version").integer(1).key("tasks").beginObject();
+    for (const auto& [id, entry] : state)
+        jw.key(id).beginObject().key("key").string(entry.key).key("durationMs").integer(entry.durationMs).endObject();
+    jw.endObject().endObject();
+    return writeFileAtomically(path, jw.text() + "\n");
+}
+
+std::string resolveRunPath(std::string_view base, std::string_view path)
+{
+    return isAbsolutePath(path) ? std::string(path) : joinPath(base, path);
+}
+
+// Every regular file a path or glob names, as the pattern's literal leading segments followed by
+// the path below them, sorted bytewise. A pattern without * ? [ names a file, or every file below a
+// directory; otherwise the segments from the first one holding a glob character on are matched
+// (anchored, ** across segments) against every file below the literal prefix. Directories behind a
+// symbolic link are not followed. Nothing matched is an empty list; a listing failure is an error.
+std::expected<std::vector<std::string>, std::string> expandRunPattern(std::string_view base, std::string_view pattern)
+{
+    namespace fs = std::filesystem;
+    std::size_t cut = 0;
+    bool glob = false;
+    for (std::size_t pos = 0;;) {
+        std::size_t slash = pattern.find('/', pos);
+        std::size_t end = slash == std::string_view::npos ? pattern.size() : slash;
+        if (pattern.substr(pos, end - pos).find_first_of("*?[") != std::string_view::npos) {
+            glob = true;
+            break;
+        }
+        if (slash == std::string_view::npos)
+            break;
+        pos = cut = slash + 1;
+    }
+    std::vector<std::string> found;
+    std::string_view prefix = glob ? pattern.substr(0, cut) : pattern;
+    fs::path root = pathFromUtf8(prefix.empty() ? std::string(base) : resolveRunPath(base, prefix));
+    std::error_code ec;
+    fs::file_status status = fs::status(root, ec);
+    if (!glob && fs::is_regular_file(status))
+        return std::vector<std::string>{ std::string(pattern) };
+    if (!fs::is_directory(status))
+        return found;
+
+    GrepIgnoreRule rule;
+    rule.anchored = true;
+    for (std::size_t pos = cut; glob && pos < pattern.size();) {
+        std::size_t slash = pattern.find('/', pos);
+        std::size_t end = slash == std::string_view::npos ? pattern.size() : slash;
+        if (end > pos)
+            rule.segments.emplace_back(pattern.substr(pos, end - pos));
+        pos = end + 1;
+    }
+    std::string shown(prefix);
+    if (!shown.empty() && shown.back() != '/' && shown.back() != '\\')
+        shown += '/';
+    for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
+         !ec && it != end; it.increment(ec)) {
+        std::error_code fileEc;
+        if (!it->is_regular_file(fileEc))
+            continue;
+        std::string rel = pathToUtf8(it->path().lexically_relative(root));
+        if (glob && grepIgnoreDecision(std::span<const GrepIgnoreRule>(&rule, 1), rel, false) != true)
+            continue;
+        found.push_back(shown + rel);
+    }
+    if (ec)
+        return std::unexpected("cannot list " + pathToUtf8(root) + ": " + ec.message());
+    std::sort(found.begin(), found.end());
+    return found;
+}
+
+// A task's content key: Hasher (FNV-1a 64) over a format tag, the argv, the input and output
+// patterns, and for each input pattern its matched files' paths (as expandRunPattern shows them,
+// relative when the pattern is) and bytes. The working directory, environment and the program's own
+// binary are not hashed unless listed as inputs. An input pattern that matches no file is an error:
+// a mistyped input would otherwise never invalidate the skip.
+std::expected<std::string, std::string> runTaskKey(std::string_view base, const PlanTask& t)
+{
+    Hasher h;
+    auto addList = [&](const std::vector<std::string>& items) {
+        h.add(static_cast<std::uint64_t>(items.size()));
+        for (const std::string& item : items)
+            h.add(std::string_view(item));
+    };
+    h.add(std::string_view("forge plan run key 1"));
+    addList(t.run);
+    addList(t.inputs);
+    addList(t.outputs);
+    for (const std::string& pattern : t.inputs) {
+        auto files = expandRunPattern(base, pattern);
+        if (!files)
+            return std::unexpected(files.error());
+        if (files->empty())
+            return std::unexpected("input '" + pattern + "' matches no file");
+        addList(*files);
+        for (const std::string& file : *files) {
+            auto mapped = mapFile(resolveRunPath(base, file));
+            if (!mapped)
+                return std::unexpected("cannot read input '" + file + "': " + mapped.error());
+            h.add(mapped->bytes());
+        }
+    }
+    return h.hex();
+}
+
+// The first output pattern that matches no file; empty when every one matches.
+std::expected<std::string, std::string> missingRunOutput(std::string_view base, const PlanTask& t)
+{
+    for (const std::string& pattern : t.outputs) {
+        auto files = expandRunPattern(base, pattern);
+        if (!files)
+            return std::unexpected(files.error());
+        if (files->empty())
+            return pattern;
+    }
+    return std::string();
+}
+
+// <id, unsafe bytes as '_', first 48 bytes>-<Hasher of the whole id>.log: distinct for distinct ids
+// even where the file system folds case, and never a reserved device name such as con or nul.
+std::string runLogName(std::string_view id)
+{
+    std::string name;
+    for (char c : id.substr(0, 48)) {
+        bool safe = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' ||
+                    c == '_' || c == '.';
+        name += safe ? c : '_';
+    }
+    Hasher h;
+    h.add(id);
+    return name + "-" + h.hex() + ".log";
+}
+
+struct RunOutcome {
+    std::string status; // empty until decided
+    std::optional<int> exitCode;
+    std::optional<std::int64_t> durationMs;
+    std::string reason;
+    std::string key; // content key computed this run; empty without inputs/outputs
+    bool hasLog = false;
+};
+
+// One task on its worker thread: skip it when its content key matches stored and its outputs exist,
+// else run its argv with stdout and stderr going to logPath. Durations are wall time from spawn to
+// exit, rounded up to whole ms. base: the plan's directory, also the child's working directory; a
+// relative program path holding a separator is resolved against it (CreateProcessW and posix_spawnp
+// would otherwise disagree on what it is relative to).
+RunOutcome executeRunTask(const PlanTask& t, const std::string& base, const std::optional<RunStateEntry>& stored,
+                          const std::string& logPath)
+{
+    RunOutcome o;
+    std::error_code ec;
+    if (t.hasIo) {
+        auto key = runTaskKey(base, t);
+        if (!key) {
+            o.status = "failed";
+            o.reason = key.error();
+            return o;
+        }
+        o.key = *key;
+        if (stored && stored->key == o.key) {
+            auto missing = missingRunOutput(base, t);
+            if (!missing) {
+                o.status = "failed";
+                o.reason = missing.error();
+                return o;
+            }
+            if (missing->empty()) {
+                o.status = "skipped";
+                o.reason = "argv, inputs and outputs unchanged";
+                o.durationMs = stored->durationMs;
+                o.hasLog = std::filesystem::exists(pathFromUtf8(logPath), ec);
+                return o;
+            }
+        }
+    }
+
+    std::string program = t.run[0];
+    if (program.find_first_of("/\\") != std::string::npos && !isAbsolutePath(program))
+        program = joinPath(base, program);
+    ProcessControl control;
+    control.outputPath = logPath;
+    if (t.timeoutMs)
+        control.timeoutMs = static_cast<std::uint64_t>(*t.timeoutMs);
+    auto start = std::chrono::steady_clock::now();
+    auto result = runProcess(program, std::span<const std::string>(t.run).subspan(1), {}, base, {}, control);
+    auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
+    o.durationMs = (us + 999) / 1000;
+    o.hasLog = std::filesystem::exists(pathFromUtf8(logPath), ec);
+    if (!result) {
+        o.status = "failed";
+        o.reason = result.error();
+        return o;
+    }
+    if (result->timedOut) {
+        o.status = "timeout";
+        o.reason = "process tree killed after timeoutMs " + std::to_string(*t.timeoutMs);
+        return o;
+    }
+    o.exitCode = result->exitCode;
+    if (result->exitCode != 0) {
+        o.status = "failed";
+        o.reason = "exit code " + std::to_string(result->exitCode);
+        return o;
+    }
+    if (t.hasIo) {
+        auto missing = missingRunOutput(base, t);
+        if (!missing || !missing->empty()) {
+            o.status = "failed";
+            o.reason = missing ? "declared output '" + *missing + "' matches no file after the run" : missing.error();
+            return o;
+        }
+    }
+    o.status = "ok";
+    return o;
+}
+
+bool runSucceeded(const RunOutcome& o)
+{
+    return o.status == "ok" || o.status == "skipped" || o.status == "noop";
+}
+
+// --dry-run: the serial dispatch order (the exact start order at -j 1 when every task succeeds),
+// the waves, and each task's skip decision from the files as they are now: run, skip, noop, error,
+// or pending (it has a stored run but a predecessor will run first and may change its inputs).
+int runPlanDry(const PlanGraph& g, const std::vector<std::size_t>& order, const std::string& base,
+               const RunState& state, bool json, Sink out)
+{
+    const std::size_t n = g.n;
+    std::vector<std::string> decision(n);
+    std::vector<std::string> reason(n);
+    for (std::size_t v : g.topoOrder) {
+        const PlanTask& t = *g.taskPtr[v];
+        if (t.run.empty()) {
+            decision[v] = "noop";
+            continue;
+        }
+        if (!t.hasIo) {
+            decision[v] = "run";
+            reason[v] = "no inputs/outputs declared";
+            continue;
+        }
+        std::optional<std::size_t> upstream;
+        for (std::size_t p : g.preds[v]) {
+            if (decision[p] != "skip" && decision[p] != "noop") {
+                upstream = p;
+                break;
+            }
+        }
+        auto stored = state.find(t.id);
+        if (stored == state.end()) {
+            decision[v] = "run";
+            reason[v] = "no previous successful run";
+        } else if (upstream) {
+            decision[v] = "pending";
+            reason[v] = "decided after predecessor '" + g.taskPtr[*upstream]->id + "' runs";
+        } else if (auto key = runTaskKey(base, t); !key) {
+            decision[v] = "error";
+            reason[v] = key.error();
+        } else if (*key != stored->second.key) {
+            decision[v] = "run";
+            reason[v] = "argv or inputs changed since the last successful run";
+        } else if (auto missing = missingRunOutput(base, t); !missing) {
+            decision[v] = "error";
+            reason[v] = missing.error();
+        } else if (!missing->empty()) {
+            decision[v] = "run";
+            reason[v] = "output '" + *missing + "' matches no file";
+        } else {
+            decision[v] = "skip";
+            reason[v] = "argv, inputs and outputs unchanged";
+        }
+    }
+    WaveLayout layout = computeWaves(g, std::vector<bool>(n, false));
+
+    if (!json) {
+        std::string text = "order:";
+        for (std::size_t v : order)
+            text += " " + g.taskPtr[v]->id;
+        text += "\n";
+        for (std::size_t w = 0; w < layout.waves.size(); ++w) {
+            text += "wave " + std::to_string(w) + ":";
+            for (std::size_t v : layout.waves[w])
+                text += " " + g.taskPtr[v]->id;
+            text += "\n";
+        }
+        for (std::size_t v : order)
+            text += g.taskPtr[v]->id + "  " + decision[v] + (reason[v].empty() ? "" : "  " + reason[v]) + "\n";
+        say(out, text);
+        return 0;
+    }
+    JsonWriter jw;
+    jw.beginObject().key("dryRun").boolean(true).key("order").beginArray();
+    for (std::size_t v : order)
+        jw.string(g.taskPtr[v]->id);
+    jw.endArray().key("waves").beginArray();
+    for (const auto& wave : layout.waves) {
+        jw.beginArray();
+        for (std::size_t v : wave)
+            jw.string(g.taskPtr[v]->id);
+        jw.endArray();
+    }
+    jw.endArray().key("tasks").beginArray();
+    for (std::size_t v : order)
+        jw.beginObject().key("id").string(g.taskPtr[v]->id).key("decision").string(decision[v]).key("reason").string(reason[v]).endObject();
+    jw.endArray().endObject();
+    say(out, jw.text() + "\n");
+    return 0;
+}
+
+int cmdRun(std::span<const std::string_view> args, Sink out, Sink err, const JsonIo& io)
+{
+    std::optional<std::int64_t> cliJobs;
+    bool keepGoing = false;
+    bool dryRun = false;
+    bool json = false;
+    std::optional<std::string> tracePath;
+    std::optional<std::string> stateDirArg;
+    std::vector<std::string> reachIds;
+    std::optional<std::string_view> fileArg;
+    bool endOfFlags = false;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        std::string_view a = args[i];
+        if (!endOfFlags && (a == "--help" || a == "-h")) {
+            sayHelp(out, std::string(kRunUsage));
+            return 0;
+        }
+        if (!endOfFlags && a == "--") {
+            endOfFlags = true;
+            continue;
+        }
+        if (!endOfFlags && a.starts_with("-") && a != "-") {
+            std::string_view val;
+            std::string ferr;
+            if (a == "-j" || (a.size() > 2 && a.starts_with("-j"))) {
+                if (a == "-j" && i + 1 >= args.size()) {
+                    say(err, "forge plan run: missing value for -j\n");
+                    return 2;
+                }
+                auto j = parseCliInt64(a == "-j" ? args[++i] : a.substr(2), "-j", 1);
+                if (!j) {
+                    say(err, "forge plan run: " + j.error() + "\n");
+                    return 2;
+                }
+                cliJobs = *j;
+            } else if (a == "--keep-going") {
+                keepGoing = true;
+            } else if (a == "--dry-run") {
+                dryRun = true;
+            } else if (a == "--json") {
+                json = true;
+            } else if (matchFlagValue(args, i, "--trace", val, ferr) ||
+                       matchFlagValue(args, i, "--state-dir", val, ferr) || matchFlagValue(args, i, "--reach", val, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan run: " + ferr + "\n");
+                    return 2;
+                }
+                if (val.empty()) {
+                    say(err, "forge plan run: empty value for " + std::string(a.substr(0, a.find('='))) + "\n");
+                    return 2;
+                }
+                if (a.starts_with("--trace"))
+                    tracePath = std::string(val);
+                else if (a.starts_with("--state-dir"))
+                    stateDirArg = std::string(val);
+                else
+                    reachIds.emplace_back(val);
+            } else {
+                say(err, "forge plan run: unknown option '" + std::string(a) + "'\n");
+                return 2;
+            }
+            continue;
+        }
+        if (fileArg) {
+            say(err, "forge plan run: unexpected extra argument '" + std::string(a) + "'\n");
+            return 2;
+        }
+        fileArg = a;
+    }
+    const bool fromStdin = !fileArg || *fileArg == "-";
+    if (fromStdin && !stateDirArg) {
+        say(err, "forge plan run: a plan read from stdin needs --state-dir\n");
+        return 2;
+    }
+
+    auto loaded = loadValidatedPlan(fileArg, io, true, reachIds);
+    if (!loaded) {
+        say(err, loaded.error().second);
+        return loaded.error().first;
+    }
+    const PlanDocument& doc = loaded->doc;
+    const PlanGraph& g = loaded->graph;
+    const std::size_t n = g.n;
+
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const std::string base = fromStdin ? pathToUtf8(fs::current_path(ec))
+                                       : pathToUtf8(fs::absolute(pathFromUtf8(*fileArg), ec).parent_path());
+    if (ec) {
+        say(err, "forge plan run: cannot resolve the plan's directory: " + ec.message() + "\n");
+        return 1;
+    }
+    const std::string stateDir = stateDirArg ? *stateDirArg : std::string(*fileArg) + ".run";
+    const std::string statePath = joinPath(stateDir, "state.json");
+    const std::string logDir = joinPath(stateDir, "logs");
+    auto state = loadRunState(statePath);
+    if (!state) {
+        say(err, "forge plan run: " + state.error() + "\n");
+        return 1;
+    }
+    const std::int64_t jobs =
+        cliJobs ? *cliJobs : doc.workers ? *doc.workers
+                                         : static_cast<std::int64_t>(std::max(1u, std::thread::hardware_concurrency()));
+
+    // Dispatch priority among ready tasks: least CPM latest start from the declared durations (the
+    // task with the least slack before it delays the whole plan), then canonical index (task id).
+    std::vector<std::int64_t> declared(n);
+    for (std::size_t v = 0; v < n; ++v)
+        declared[v] = g.taskPtr[v]->baseDuration();
+    auto cpm = computeCpm(g, declared);
+    if (!cpm) {
+        say(err, "forge plan run: " + cpm.error() + "\n");
+        return 1;
+    }
+    auto before = [&](std::size_t a, std::size_t b) { return std::tie(cpm->ls[a], a) < std::tie(cpm->ls[b], b); };
+    std::vector<std::size_t> remPreds(n);
+    std::set<std::size_t, decltype(before)> ready(before);
+    auto resetReady = [&] {
+        ready.clear();
+        for (std::size_t v = 0; v < n; ++v) {
+            remPreds[v] = g.preds[v].size();
+            if (remPreds[v] == 0)
+                ready.insert(v);
+        }
+    };
+
+    if (dryRun) {
+        resetReady();
+        std::vector<std::size_t> order;
+        while (!ready.empty()) {
+            std::size_t v = *ready.begin();
+            ready.erase(ready.begin());
+            order.push_back(v);
+            for (std::size_t w : g.succs[v]) {
+                if (--remPreds[w] == 0)
+                    ready.insert(w);
+            }
+        }
+        return runPlanDry(g, order, base, *state, json, out);
+    }
+
+    fs::create_directories(pathFromUtf8(logDir), ec);
+    if (ec) {
+        say(err, "forge plan run: cannot create " + logDir + ": " + ec.message() + "\n");
+        return 1;
+    }
+
+    ScheduleInstance model;
+    model.g = &g;
+    std::vector<bool> holds(n);
+    for (std::size_t v = 0; v < n; ++v)
+        holds[v] = !g.taskPtr[v]->run.empty();
+    fillResourceModel(model, doc, g, jobs, holds);
+    std::vector<std::int64_t> inUse(model.resources.size(), 0);
+    auto fits = [&](std::size_t v) {
+        for (auto [r, req] : model.taskRes[v]) {
+            if (inUse[r] + req > model.resources[r].cap)
+                return false;
+        }
+        return true;
+    };
+    auto take = [&](std::size_t v, std::int64_t sign) {
+        for (auto [r, req] : model.taskRes[v])
+            inUse[r] += sign * req;
+    };
+
+    std::vector<RunOutcome> outcome(n);
+    std::vector<std::string> logPath(n);
+    for (std::size_t v = 0; v < n; ++v)
+        logPath[v] = joinPath(logDir, runLogName(g.taskPtr[v]->id));
+    std::mutex mutex;
+    std::condition_variable finishedChanged;
+    std::vector<std::pair<std::size_t, RunOutcome>> finished;
+    std::vector<std::thread> threads(n);
+    std::size_t running = 0;
+    std::size_t completed = 0;
+    bool stop = false;
+    std::string stateError;
+    const auto wallStart = std::chrono::steady_clock::now();
+
+    auto report = [&](std::size_t v) {
+        const RunOutcome& o = outcome[v];
+        std::string details = o.reason;
+        if (o.durationMs && o.status != "skipped" && o.status != "noop")
+            details += (details.empty() ? "" : ", ") + std::to_string(*o.durationMs) + " ms";
+        std::string line = "forge plan run: [" + std::to_string(completed) + "/" + std::to_string(n) + "] " + o.status +
+                           " " + g.taskPtr[v]->id + (details.empty() ? "" : " (" + details + ")");
+        if ((o.status == "failed" || o.status == "timeout") && o.hasLog)
+            line += "; log: " + logPath[v];
+        say(err, line + "\n");
+    };
+    auto complete = [&](std::size_t v, RunOutcome o) {
+        if (threads[v].joinable())
+            threads[v].join();
+        if (holds[v])
+            take(v, -1);
+        const PlanTask& t = *g.taskPtr[v];
+        const bool success = runSucceeded(o);
+        bool stateChanged = false;
+        if (o.status == "ok" && t.hasIo) {
+            (*state)[t.id] = { o.key, *o.durationMs };
+            stateChanged = true;
+        } else if (!success) {
+            stateChanged = state->erase(t.id) > 0;
+        }
+        if (stateChanged) {
+            if (auto saved = saveRunState(statePath, *state); !saved && stateError.empty())
+                stateError = saved.error();
+        }
+        outcome[v] = std::move(o);
+        ++completed;
+        report(v);
+        if (success) {
+            for (std::size_t w : g.succs[v]) {
+                if (--remPreds[w] == 0 && outcome[w].status.empty())
+                    ready.insert(w);
+            }
+            return;
+        }
+        if (!keepGoing)
+            stop = true;
+        std::vector<std::size_t> pending(g.succs[v].begin(), g.succs[v].end());
+        while (!pending.empty()) {
+            std::size_t w = pending.back();
+            pending.pop_back();
+            if (!outcome[w].status.empty())
+                continue;
+            outcome[w].status = "blocked";
+            outcome[w].reason = "after failed '" + t.id + "'";
+            ++completed;
+            report(w);
+            pending.insert(pending.end(), g.succs[w].begin(), g.succs[w].end());
+        }
+    };
+
+    resetReady();
+    while (true) {
+        // Start ready tasks in priority order while their worker slot, locks and uses fit; a task
+        // without a command completes at once. Scan again from the front after each start, since a
+        // completed no-op can make a higher-priority task ready.
+        bool started = true;
+        while (!stop && started) {
+            started = false;
+            for (auto it = ready.begin(); it != ready.end(); ++it) {
+                std::size_t v = *it;
+                if (holds[v] && !fits(v))
+                    continue;
+                ready.erase(it);
+                started = true;
+                if (!holds[v]) {
+                    RunOutcome o;
+                    o.status = "noop";
+                    o.durationMs = 0;
+                    complete(v, std::move(o));
+                    break;
+                }
+                take(v, 1);
+                ++running;
+                std::optional<RunStateEntry> stored;
+                if (auto s = state->find(g.taskPtr[v]->id); s != state->end())
+                    stored = s->second;
+                threads[v] = std::thread([&, v, stored] {
+                    RunOutcome o = executeRunTask(*g.taskPtr[v], base, stored, logPath[v]);
+                    {
+                        std::lock_guard lock(mutex);
+                        finished.emplace_back(v, std::move(o));
+                    }
+                    finishedChanged.notify_one();
+                });
+                break;
+            }
+        }
+        if (running == 0)
+            break;
+        std::vector<std::pair<std::size_t, RunOutcome>> batch;
+        {
+            std::unique_lock lock(mutex);
+            finishedChanged.wait(lock, [&] { return !finished.empty(); });
+            batch.swap(finished);
+        }
+        for (auto& [v, o] : batch) {
+            --running;
+            complete(v, std::move(o));
+        }
+    }
+    const std::int64_t wallMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - wallStart).count();
+
+    std::map<std::string, std::size_t> counts;
+    bool allOk = true;
+    for (std::size_t v = 0; v < n; ++v) {
+        if (outcome[v].status.empty()) {
+            outcome[v].status = "not-run";
+            outcome[v].reason = "dispatch stopped after a failure (--keep-going runs independent tasks)";
+        }
+        allOk = allOk && runSucceeded(outcome[v]);
+        ++counts[outcome[v].status];
+    }
+    std::string summary = "forge plan run: " + std::to_string(n) + " tasks in " + std::to_string(wallMs) + " ms:";
+    bool firstCount = true;
+    for (const auto& [status, count] : counts) {
+        summary += (firstCount ? " " : ", ") + std::to_string(count) + " " + status;
+        firstCount = false;
+    }
+    say(err, summary + "\n");
+
+    if (tracePath) {
+        // Only durations of runs that completed their work: ok, skipped (the stored duration of its
+        // last successful run) and noop (0). Failed and timed-out runs measure the failure.
+        std::string lines;
+        for (std::size_t v = 0; v < n; ++v) {
+            if (!runSucceeded(outcome[v]) || !outcome[v].durationMs)
+                continue;
+            JsonWriter jw;
+            jw.beginObject().key("id").string(g.taskPtr[v]->id).key("duration").integer(*outcome[v].durationMs).endObject();
+            lines += jw.text() + "\n";
+        }
+        if (auto written = writeFileAtomically(*tracePath, lines); !written && stateError.empty())
+            stateError = written.error();
+    }
+
+    if (json) {
+        JsonWriter jw;
+        jw.beginObject().key("ok").boolean(allOk).key("jobs").integer(jobs).key("durationMs").integer(wallMs);
+        jw.key("stateDir").string(stateDir).key("tasks").beginArray();
+        for (std::size_t v = 0; v < n; ++v) {
+            const RunOutcome& o = outcome[v];
+            jw.beginObject().key("id").string(g.taskPtr[v]->id).key("status").string(o.status).key("exitCode");
+            if (o.exitCode)
+                jw.integer(*o.exitCode);
+            else
+                jw.null();
+            jw.key("durationMs");
+            if (o.durationMs)
+                jw.integer(*o.durationMs);
+            else
+                jw.null();
+            jw.key("log");
+            if (o.hasLog)
+                jw.string(logPath[v]);
+            else
+                jw.null();
+            jw.key("reason").string(o.reason).endObject();
+        }
+        jw.endArray().endObject();
+        say(out, jw.text() + "\n");
+    }
+    if (!stateError.empty()) {
+        say(err, "forge plan run: " + stateError + "\n");
+        return 1;
+    }
+    return allOk ? 0 : 3;
+}
+
 } // namespace
 
 int runPlanWithIo(std::span<const std::string_view> args, Sink out, Sink err, const JsonIo& io)
@@ -8040,6 +8874,8 @@ int runPlanWithIo(std::span<const std::string_view> args, Sink out, Sink err, co
         return cmdDiff(rest, out, err, io);
     if (sub == "whatif")
         return cmdWhatif(rest, out, err, io);
+    if (sub == "run")
+        return cmdRun(rest, out, err, io);
     say(err, "forge plan: unknown subcommand '" + std::string(sub) + "'\n");
     sayHelp(err, planUsage());
     return 2;
