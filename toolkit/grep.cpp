@@ -1724,7 +1724,6 @@ std::optional<bool> grepIgnoreDecision(std::span<const GrepIgnoreRule> rules, st
 
 namespace {
 
-constexpr std::size_t binarySniffBytes = 8192;
 constexpr std::size_t defaultLimit = 1000;
 constexpr std::size_t maxCountArg = 1000000000;
 
@@ -2050,12 +2049,7 @@ std::expected<GrepArgs, std::string> parseGrepArgs(std::span<const std::string_v
 
 namespace {
 
-// One file to search: display is the '/'-separated UTF-8 path shown in output, osPath what mapFile opens.
-struct GrepFile
-{
-    std::string display;
-    std::string osPath;
-};
+using GrepFile = WalkedFile;
 
 // What the walk saw besides the files it kept.
 struct WalkStats
@@ -2640,7 +2634,54 @@ int runGrepReplace(const GrepArgs& a, const GrepMatcher& matcher, const std::vec
     return replacements > 0 ? 0 : 1;
 }
 
+// Walks every directory in paths with walker and keeps every other path as named, then returns the
+// files sorted by display path without duplicates; walker.stats holds what the walk skipped. paths:
+// UTF-8, without "-". Returns the files, or "path not found: <path>".
+std::expected<std::vector<GrepFile>, std::string> collectFiles(GrepWalker& walker, std::span<const std::string> paths)
+{
+    namespace fs = std::filesystem;
+    for (const std::string& path : paths) {
+        std::error_code ec;
+#ifdef _WIN32
+        fs::path os = widenWindowsPath(pathFromUtf8(path));
+#else
+        fs::path os = pathFromUtf8(path);
+#endif
+        fs::file_status status = fs::status(os, ec);
+        if (ec || status.type() == fs::file_type::not_found)
+            return std::unexpected("path not found: " + path);
+        if (status.type() == fs::file_type::directory) {
+            std::string prefix = displayPrefixOf(path);
+#ifdef _WIN32
+            walker.setRoot(os, prefix);
+#else
+            walker.setRoot(fs::absolute(os, ec), prefix);
+#endif
+            walker.walk(os, prefix);
+        } else {
+            std::string shown = displayPrefixOf(path);
+            if (!shown.empty() && shown != "/")
+                shown.pop_back();
+            walker.files.push_back({ shown.empty() ? path : shown, utf8Of(os) });
+        }
+    }
+    std::vector<GrepFile> files = std::move(walker.files);
+    std::sort(files.begin(), files.end(), [](const GrepFile& x, const GrepFile& y) { return x.display < y.display; });
+    files.erase(std::unique(files.begin(), files.end(), [](const GrepFile& x, const GrepFile& y) { return x.display == y.display; }), files.end());
+    return files;
+}
+
 } // namespace
+
+std::expected<WalkedFiles, std::string> walkPaths(std::span<const std::string> paths, bool useIgnore, unsigned threads)
+{
+    FileFilter everything;
+    GrepWalker walker(useIgnore, everything, threads);
+    auto files = collectFiles(walker, paths);
+    if (!files)
+        return std::unexpected(files.error());
+    return WalkedFiles{ std::move(*files), walker.stats.accessDenied, walker.stats.skippedIgnored, walker.stats.skippedLinks };
+}
 
 int runGrepWithIo(std::span<const std::string_view> args, Sink out, Sink err, const JsonIo& io)
 {
@@ -2691,46 +2732,24 @@ int runGrepWithIo(std::span<const std::string_view> args, Sink out, Sink err, co
     // Gather the work: files from the paths, or the one stdin buffer.
     unsigned threads = a.threads != 0 ? a.threads : std::min(16u, std::max(1u, std::thread::hardware_concurrency()));
     GrepWalker walker(!a.noIgnore, filter, threads);
-    std::vector<GrepFile> files;
     bool useStdin = a.paths.empty();
     if (useStdin && io.stdinIsTty && io.stdinIsTty()) {
         say(err, "forge grep: no path given and stdin is a terminal; pass a path or pipe text on stdin\n");
         return 2;
     }
+    std::vector<std::string> paths;
     for (const std::string& path : a.paths) {
-        if (path == "-") {
+        if (path == "-")
             useStdin = true;
-            continue;
-        }
-        std::error_code ec;
-#ifdef _WIN32
-        fs::path os = widenWindowsPath(pathFromUtf8(path));
-#else
-        fs::path os = pathFromUtf8(path);
-#endif
-        fs::file_status status = fs::status(os, ec);
-        if (ec || status.type() == fs::file_type::not_found) {
-            say(err, "forge grep: path not found: " + path + "\n");
-            return 2;
-        }
-        if (status.type() == fs::file_type::directory) {
-            std::string prefix = displayPrefixOf(path);
-#ifdef _WIN32
-            walker.setRoot(os, prefix);
-#else
-            walker.setRoot(fs::absolute(os, ec), prefix);
-#endif
-            walker.walk(os, prefix);
-        } else {
-            std::string shown = displayPrefixOf(path);
-            if (!shown.empty() && shown != "/")
-                shown.pop_back();
-            walker.files.push_back({ shown.empty() ? path : shown, utf8Of(os) });
-        }
+        else
+            paths.push_back(path);
     }
-    files = std::move(walker.files);
-    std::sort(files.begin(), files.end(), [](const GrepFile& x, const GrepFile& y) { return x.display < y.display; });
-    files.erase(std::unique(files.begin(), files.end(), [](const GrepFile& x, const GrepFile& y) { return x.display == y.display; }), files.end());
+    auto collected = collectFiles(walker, paths);
+    if (!collected) {
+        say(err, "forge grep: " + collected.error() + "\n");
+        return 2;
+    }
+    std::vector<GrepFile> files = std::move(*collected);
 
     if (a.replace)
         return runGrepReplace(a, *matcher, files, walker.stats, threads, out, err);

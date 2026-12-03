@@ -613,6 +613,8 @@ std::string usage()
            "  odr                 detect cross-TU C/C++ ODR and ABI layout drift via libclang; forge odr --help\n"
            "  headers             audit C/C++ unused direct #includes and heavy header blast-radius via libclang; forge headers --help\n"
            "  run                 compile a C/C++23 script or snippet once into a cache and run it (.py via uv); forge run --help\n"
+           "  file                what files are by their bytes: PE/ELF/Mach-O, archives, images, text encoding, line endings; forge file --help\n"
+           "  lines               print line ranges, --head or --tail byte for byte, or --count lines/words/bytes; forge lines --help\n"
            "  bounds              bound roundoff in scalar LLVM IR; forge bounds --help\n"
            "  keys                check string arguments of annotated functions against a JSON Schema; forge keys --help\n"
 #ifdef _WIN32
@@ -1004,6 +1006,10 @@ int run(std::span<const std::string_view> args, Sink out, Sink err)
         return odrCommand(args.subspan(1), out, err);
     if (args[0] == "run")
         return runCommand(args.subspan(1), out, err);
+    if (args[0] == "lines")
+        return linesCommand(args.subspan(1), out, err);
+    if (args[0] == "file")
+        return fileCommand(args.subspan(1), out, err);
     if (args[0] == "headers")
         return headersCommand(args.subspan(1), out, err);
     if (args[0] == "bounds")
@@ -2823,7 +2829,7 @@ int wmain(int argc, wchar_t** argv)
     // Binary mode: stdout carries file paths for other tools, so "\n" must not become "\r\n".
     _setmode(_fileno(stdout), _O_BINARY);
     _setmode(_fileno(stderr), _O_BINARY);
-    if (argc >= 2 && (std::wstring_view(argv[1]) == L"claims" || std::wstring_view(argv[1]) == L"json" || std::wstring_view(argv[1]) == L"plan" || std::wstring_view(argv[1]) == L"deps" || std::wstring_view(argv[1]) == L"impact" || std::wstring_view(argv[1]) == L"sort" || std::wstring_view(argv[1]) == L"table" || std::wstring_view(argv[1]) == L"grep" || std::wstring_view(argv[1]) == L"pack" || std::wstring_view(argv[1]) == L"eval"))
+    if (argc >= 2 && (std::wstring_view(argv[1]) == L"claims" || std::wstring_view(argv[1]) == L"json" || std::wstring_view(argv[1]) == L"plan" || std::wstring_view(argv[1]) == L"deps" || std::wstring_view(argv[1]) == L"impact" || std::wstring_view(argv[1]) == L"sort" || std::wstring_view(argv[1]) == L"table" || std::wstring_view(argv[1]) == L"grep" || std::wstring_view(argv[1]) == L"pack" || std::wstring_view(argv[1]) == L"eval" || std::wstring_view(argv[1]) == L"lines"))
         _setmode(_fileno(stdin), _O_BINARY);
     SetConsoleOutputCP(CP_UTF8);
     if (argc >= 2 && std::wstring_view(argv[1]) == L"memory")

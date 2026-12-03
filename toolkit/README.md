@@ -645,6 +645,63 @@ to replace (or replaced), 1 nothing, 2 bad arguments or any file refused or not 
 `-v -l -c -a -A -B -C -m --limit`. The diff routine (`unifiedDiff` in `format.cpp`) uses the Myers diff
 of `forge format`; it compares line endings too, so a CRLF-to-LF change shows as a change.
 
+## forge file
+
+What a file is from its bytes, not its name, with no `libmagic`: Windows ships no `file`.
+
+```
+forge file [--text] [--no-ignore] <path>...
+```
+
+Magic bytes from the first 4096 bytes: `pe` (machine, `executable`/`library` from `IMAGE_FILE_DLL`,
+32/64 bits), `elf` (machine, `e_type`, bits, byte order; `shared` also covers PIE executables), `macho`
+(machine, filetype, bits, byte order, or `universal`), `mz`, `zip`, `tar`, `gzip`, `zstd`, `xz`, `bzip2`,
+`7z`, `png`, `jpeg`, `gif`, `pdf`, `sqlite`, `wasm`. Anything else is read whole in 1 MiB pieces: `empty`;
+`binary` when it holds a NUL byte anywhere and starts with no UTF-16 byte-order mark; otherwise `text`,
+with `encoding` (`ascii`, `utf-8`, `utf-16le`/`utf-16be` by byte-order mark only, or `invalid-utf-8` /
+`invalid-utf-16` with `invalidOffset`, the first bad byte's 0-based offset), `bom`, `lineEndings` (`lf`,
+`crlf`, `cr`, `mixed`, `none`) with each count, and `finalNewline`. UTF-32 is not recognised. The
+UTF-8 rules are `validateUtf8`'s and the line-ending counts `forge format`'s (one copy each); the PE,
+ELF and Mach-O header reading is shared with `forge inspect --resolve`. A directory is walked like
+`forge grep`. Stdout is compact JSON `{"files":[...]}`, or one `<path>: <type>, <details>` line per
+file with `--text`. Exit 0 when every path was read, 2 otherwise. Test selector: `bash toolkit/build.sh --file`.
+
+## forge lines
+
+Line slicing and counting for files and stdin, the same on Windows and Linux: `sed -n`, `head`, `tail`
+and `wc` without PowerShell startup or Git Bash quoting.
+
+```
+forge lines [--head N | --tail N] [--json] [<file>[:<range>] | -]...
+forge lines --count [--json] [--no-ignore] [<path> | -]...
+```
+
+`file:10-40`, `file:10-`, `file:-40` and `file:25` print those lines (1-based, inclusive); the text after
+the last `:` is a range only in one of these forms, so `C:\x.txt` stays a path. Output is the bytes as
+they are: lines end at LF and a CR stays in its line, so CRLF files print unchanged, and a final line
+without LF is printed without one. `--head N` reads forward only as far as line N; `--tail N` maps the
+file and reads backwards from its end, never the whole file (except `--tail --json`, which numbers the
+lines). Stdin (no path, or `-`) is read to its end before output. A range that reaches past the end
+prints what exists and exits 1 with the input's line count on stderr. `--json` gives
+`{"files":[{"path":...,"lines":[{"line":N,"text":...}]}]}`, text without its LF or CRLF.
+
+`--count` prints lines, words, bytes and blank lines per file and a total, as a right-aligned table or
+`--json`. Lines are LF bytes plus one for a final line without LF (`wc -l` counts only the LFs;
+PowerShell's `(Get-Content f).Count` counts like forge); words are runs of bytes other than ASCII
+space, `\t`, `\n`, `\v`, `\f`, `\r`, so a byte above 0x7F never splits a word (Git Bash's `wc -w` also
+splits at byte 0xA0, inside UTF-8 `à`: 2 more words than forge on `toolkit`); blank lines hold only those bytes other than
+`\n`. Directories are walked like `forge grep` (`.gitignore` aware, `--no-ignore` off) and their files
+counted on up to 16 threads; a walked file with a NUL in its first 8192 bytes is skipped as binary and
+counted in `skippedBinary`, a file named directly is always counted. Diffing (`--diff`) is not built yet:
+it will reuse the unified-diff routine `forge grep --replace` adds. Exit 0 ok, 1 range past the end, 2
+bad arguments or unreadable input. Test selector: `bash toolkit/build.sh --lines`.
+
+Measured (i5-1035G4, Windows 11, warm cache, `forge bench` interleaved pairs, min/median, 2026-12-03,
+other builds running, so noisy): `--count` over `toolkit` (123 files, 409,016 lines, 7.7 MB) 47/64 ms vs
+Git Bash `wc -l` on the same files 65/72 ms and a PowerShell 7.7 `(Get-Content f).Count` loop 3,949/4,031
+ms; `forge --version` alone is 35/39 ms. `--tail 20` equals `tail -n 20` byte for byte and is as fast
+(not faster): 36 vs 34 ms on a 242 MB JSONL file, 44 vs 42 ms on a 2.2 GB zip.
+
 ## forge du (Windows)
 
 Fast parallel disk-usage and space-hog analyzer. Directories are listed with

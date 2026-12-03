@@ -934,6 +934,27 @@ std::vector<GrepIgnoreRule> parseGrepIgnoreFile(std::string_view text);
 // The last matching rule wins. isDirectory: whether the path is a directory (dirOnly rules need it).
 std::optional<bool> grepIgnoreDecision(std::span<const GrepIgnoreRule> rules, std::string_view relPath, bool isDirectory);
 
+// One file found by walkPaths: display is the '/'-separated UTF-8 path to show, osPath what mapFile
+// opens.
+struct WalkedFile {
+    std::string display;
+    std::string osPath;
+};
+
+// The files walkPaths found, sorted by display path without duplicates, and what the walk skipped.
+struct WalkedFiles {
+    std::vector<WalkedFile> files;
+    std::size_t accessDenied = 0;
+    std::size_t skippedIgnored = 0;
+    std::size_t skippedLinks = 0;
+};
+
+// Expands paths as forge grep does (grep, file, lines): a directory is walked on up to threads
+// workers, honouring every .gitignore from the enclosing repository's top down unless useIgnore is
+// false, and always skipping .git and links; any other path is kept as named. paths: UTF-8, without
+// "-". Returns the files, or "path not found: <path>".
+std::expected<WalkedFiles, std::string> walkPaths(std::span<const std::string> paths, bool useIgnore, unsigned threads);
+
 // Runs `forge grep` with injectable stdin (JsonIo, shared with json); used by tests and grepCommand.
 int runGrepWithIo(std::span<const std::string_view> args, Sink out, Sink err, const JsonIo& io);
 
@@ -1162,11 +1183,25 @@ std::expected<void, std::string> replaceFileContentsIfUnchanged(std::string_view
                                                                 std::string_view bytes);
 
 // How a file ended its lines when read.
-enum class LineEndings
-{
+enum class LineEndings {
     lf,
     crlf,
     mixed
+};
+
+// How many of each line ending a byte stream holds, fed in pieces (format's decodeSource, forge
+// file): LF with no CR before it, CR LF, and CR not followed by LF. A CR ending one piece waits for
+// the next piece's first byte, so the counts do not depend on where the pieces are cut.
+struct LineEndingCounts {
+    std::uint64_t lf = 0;
+    std::uint64_t crlf = 0;
+    std::uint64_t cr = 0;
+    bool pendingCr = false;
+
+    // Counts the line endings in the next piece. bytes: the piece.
+    void add(std::string_view bytes);
+    // Ends the stream: a CR still waiting is a lone CR.
+    void finish();
 };
 
 // A source file's text ready for formatting, and what is needed to write it back.
@@ -1561,6 +1596,11 @@ std::expected<LoadedCliInput, std::pair<int, std::string>> loadCliInput(std::str
 // itself) at its 1-based line and in-line byte position.
 std::expected<void, std::string> validateUtf8(std::string_view bytes);
 
+// The 0-based offset of the first byte validateUtf8 rejects (the offending sequence's lead byte, or
+// a stray continuation byte), or nothing when bytes are valid UTF-8. A sequence cut short by the
+// end of bytes is rejected at its lead byte. bytes: the text to check.
+std::optional<std::size_t> firstInvalidUtf8Offset(std::string_view bytes);
+
 // One library a binary needs (inspect design, "Output").
 struct NeededLibrary
 {
@@ -1614,6 +1654,25 @@ struct BinaryReport
     std::vector<RequiredVersion> requiredVersions;
     bool operator==(const BinaryReport&) const = default;
 };
+
+// What a binary's header says, any machine and either byte order (inspect --resolve, forge file). A
+// code the tables do not name is given as "0x" and its hex digits.
+struct BinaryHeader {
+    std::string format;  // "pe", "elf" or "macho"
+    std::string machine; // "x86", "x86-64", "arm", "aarch64", ...; empty for a Mach-O universal binary
+    std::string kind;    // pe: "executable" or "library" (IMAGE_FILE_DLL); elf: e_type ("relocatable",
+                         // "executable", "shared" (a shared library or a PIE executable), "core");
+                         // macho: filetype ("object", "executable", "dylib", "bundle", ...) or
+                         // "universal"
+    int bits = 0;        // 32 or 64 (PE: the optional header's magic); 0 when the header does not say
+    bool bigEndian = false;
+};
+
+// Reads the header at the start of bytes as PE (MZ, then "PE\0\0" at e_lfanew: needs e_lfanew + 26
+// bytes), ELF (20 bytes) or Mach-O (16 bytes; a universal binary 8). bytes: the file's first bytes
+// or all of it. Returns the header, or nothing when bytes hold none of these (or too few bytes of
+// one).
+std::optional<BinaryHeader> peekBinaryHeader(std::string_view bytes);
 
 // Reads bytes as a PE32+ file for x86-64 or AArch64 (inspect design, "5. forge inspect", "Reading a
 // PE file"): the DOS and COFF headers, the optional header's data directories, the section table,
@@ -2437,3 +2496,29 @@ int evalCommand(std::span<const std::string_view> args, Sink out, Sink err);
 int shrinkCommand(std::span<const std::string_view> args, Sink out, Sink err);
 int shakeCommand(std::span<const std::string_view> args, Sink out, Sink err);
 
+
+// --- forge file: magic bytes, encoding, byte-order mark and line endings ---
+
+// Implements `forge file`. args: arguments after "file". Exit 0: every path read; 2: bad arguments
+// or a path that could not be read.
+int fileCommand(std::span<const std::string_view> args, Sink out, Sink err);
+int runFileTests();
+
+#ifdef FORGE_TESTS
+// <toolkit>/fixtures/ with a trailing '/', found from the running tests binary's own path
+// (tests.cpp).
+std::string fixturesDirectory();
+#endif
+
+// --- forge lines: line ranges, head, tail and counts ---
+
+// Bytes searched for a NUL to call a file binary (grep, lines --count), forge grep's value since it
+// was written; git sniffs the first 8000 bytes by the same rule.
+inline constexpr std::size_t binarySniffBytes = 8192;
+
+// Runs `forge lines` with injectable stdin (JsonIo, shared with json); used by tests and
+// linesCommand. Exit 0: done; 1: a range reached past the end of its input; 2: bad arguments or
+// unreadable input.
+int runLinesWithIo(std::span<const std::string_view> args, Sink out, Sink err, const JsonIo& io);
+int linesCommand(std::span<const std::string_view> args, Sink out, Sink err);
+int runLinesTests();
