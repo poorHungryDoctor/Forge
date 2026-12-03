@@ -303,6 +303,10 @@ dependencies, deterministic, auditable end-to-end, and fast on Windows and Linux
 
 ### 26. `forge traits` — Rule-of-0/5, Triviality, Silent Move-to-Copy & Container Init Audit
 
+**Implemented:** [`forge traits`](toolkit/README.md#forge-traits), with trait values read from the
+compiler's own builtins. The `std::vector(n)` / `resize(n)` / `new T[n]` audit was not built: it
+needs dataflow to know a buffer is overwritten, and without it every `resize(n)` would be flagged.
+
 - **Mechanism:** Parse `compile_commands.json` with pinned `libclang` to compute each
   class's effective special-member table (Rule of 0/3/5: default/copy/move/`noexcept`
   move/dtor, `is_trivial`, `is_trivially_copyable`), pinpoint the exact member or
@@ -318,6 +322,13 @@ dependencies, deterministic, auditable end-to-end, and fast on Windows and Linux
   allocation frequency; hot-path impact still needs profiling (`forge cpu` / `forge bench`).
 
 ### 27. `forge init` — Default-Initialization Impact & Differential Poison Testing
+
+**Implemented, under other names:** the static audit is part of
+[`forge traits`](toolkit/README.md#forge-traits) (`indeterminate` findings and the
+`initializedOnlyByConstructor` lists), and the poison runs are
+[`forge shake --factors init`](toolkit/README.md#forge-shake) (clang, clang++ and clang-cl
+only; the heap is varied on Linux, not on Windows). `init` alone would read as "initialize a
+project".
 
 - **Mechanism:** Two-part Windows + Linux answer to missing MemorySanitizer on Windows:
   1. **Static trivialization audit (`libclang`):** Given a target class or git diff, list
