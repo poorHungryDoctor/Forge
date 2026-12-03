@@ -25,7 +25,8 @@ constexpr std::string_view shakeUsage =
     "\n"
     "  --in PATH           relative input file or directory to stage into each worktree\n"
     "  --out RELPATH       relative output file or directory to compare (default: all new/modified files)\n"
-    "  --factors LIST      comma-separated factors (default: repeat,path,order,tz,locale,threads)\n"
+    "  --factors LIST      comma-separated factors (default: repeat,path,order,tz,locale,threads;\n"
+    "                      opt-in: init)\n"
     "  --threads-var NAME  application thread-count env var to vary under 'threads' (1 vs 4)\n"
     "  --repeats N         runs under 'repeat' factor (default 1, 1-100)\n"
     "  --allow-nonzero     accept nonzero baseline exit code (default requires baseline exit 0)\n"
@@ -33,6 +34,14 @@ constexpr std::string_view shakeUsage =
     "\n"
     "Varies one factor at a time against a baseline run in isolated temporary worktrees,\n"
     "comparing exit code, stdout, and output files byte for byte.\n"
+    "\n"
+    "Factor 'init' finds reads of uninitialized memory. The command must compile the code with clang,\n"
+    "clang++ or clang-cl (not cl.exe or GCC) INSIDE its worktree: every run sets CCC_OVERRIDE_OPTIONS so\n"
+    "the compiler fills automatic variables with zero (baseline) or a 0xAA pattern ('init' run), and a\n"
+    "run whose stderr lacks the driver's '### Adding argument -ftrivial-auto-var-init=' line is an\n"
+    "error. A build directory outside the worktree can leave up-to-date objects unpoisoned: the line\n"
+    "proves one compile ran, not that every object was rebuilt. On Linux the heap is also varied\n"
+    "(MALLOC_PERTURB_ 255 vs 85); on Windows it is not. Stderr is never compared.\n"
     "Exit 0 all runs byte-identical, 1 process/IO/baseline failure, 2 bad args, 3 nondeterminism found.\n";
 
 struct ShakeOptions {
@@ -117,9 +126,9 @@ std::expected<ShakeOptions, std::string> parseShakeOptions(std::span<const std::
                 std::size_t comma = val.find(',', pos);
                 std::string_view part = comma == std::string_view::npos ? val.substr(pos) : val.substr(pos, comma - pos);
                 if (part != "repeat" && part != "path" && part != "order" && part != "tz" && part != "locale" &&
-                    part != "threads") {
+                    part != "threads" && part != "init") {
                     return std::unexpected("unknown factor '" + std::string(part) +
-                                           "' (expected repeat,path,order,tz,locale,threads)");
+                                           "' (expected repeat,path,order,tz,locale,threads,init)");
                 }
                 if (std::find(opts.factors.begin(), opts.factors.end(), part) == opts.factors.end())
                     opts.factors.emplace_back(part);
@@ -275,6 +284,7 @@ std::expected<void, std::string> populateWorktree(const std::filesystem::path& w
 struct RunConfig {
     std::string worktreeLabel;
     bool reverseOrder = false;
+    std::string initMode; // "zero" or "pattern" when the init factor is active, else empty
     std::vector<std::pair<std::string, std::string>> env;
 };
 
@@ -296,6 +306,16 @@ executeShakeRun(const std::filesystem::path& worktree, const StagedSource& stage
                            worktreeUtf8, cfg.env);
     if (!proc)
         return std::unexpected(proc.error());
+
+    // Not compared: the driver's trace line differs by mode by design. It is only the proof that
+    // the poison flag reached a compile.
+    if (!cfg.initMode.empty() &&
+        proc->err.find("### Adding argument -ftrivial-auto-var-init=" + cfg.initMode) == std::string::npos) {
+        return std::unexpected("init: the '" + cfg.worktreeLabel + "' run's stderr has no '### Adding argument "
+                               "-ftrivial-auto-var-init=" + cfg.initMode + "' line from the compiler driver: the command "
+                               "must compile with clang, clang++ or clang-cl (MSVC cl.exe and GCC are unsupported), "
+                               "and the build must happen inside the staged worktree");
+    }
 
     CapturedRun cap;
     cap.exitCode = proc->exitCode;
@@ -543,7 +563,10 @@ int shakeCommand(std::span<const std::string_view> args, Sink out, Sink err)
     }
     const auto fixedMtime = std::filesystem::file_time_type::clock::now();
 
-    auto makeBaselineEnv = [&](std::string_view tz, std::string_view lc, std::string_view threads) {
+    const bool initSelected = std::find(opts.factors.begin(), opts.factors.end(), "init") != opts.factors.end();
+    // initVaried: the 'init' factor's run (pattern fill, 0xAA heap), else the baseline's (zero fill, 0x00 heap).
+    auto makeBaselineEnv = [&](std::string_view tz, std::string_view lc, std::string_view threads,
+                               bool initVaried = false) {
         std::vector<std::pair<std::string, std::string>> env{
             { "TZ", std::string(tz) },
             { "LC_ALL", std::string(lc) },
@@ -557,12 +580,21 @@ int shakeCommand(std::span<const std::string_view> args, Sink out, Sink err)
             *opts.threadsVar != "MKL_NUM_THREADS" && *opts.threadsVar != "OPENBLAS_NUM_THREADS") {
             env.emplace_back(*opts.threadsVar, std::string(threads));
         }
+        if (initSelected) {
+            env.emplace_back("CCC_OVERRIDE_OPTIONS",
+                             std::string("+-ftrivial-auto-var-init=") + (initVaried ? "pattern" : "zero"));
+#ifndef _WIN32
+            // glibc fills new allocations with this byte: 0x00 (255 = ~0xFF) vs 0xAA (85 = ~0xAA).
+            env.emplace_back("MALLOC_PERTURB_", initVaried ? "85" : "255");
+#endif
+        }
         return env;
     };
 
     RunConfig baseCfg;
     baseCfg.worktreeLabel = "baseline";
     baseCfg.reverseOrder = false;
+    baseCfg.initMode = initSelected ? "zero" : "";
     baseCfg.env = makeBaselineEnv("UTC0", "C", "1");
 
     say(err, "forge shake: running baseline\n");
@@ -625,6 +657,14 @@ int shakeCommand(std::span<const std::string_view> args, Sink out, Sink err)
                 pCfg.worktreeLabel = "locale_utf8";
                 pCfg.env = makeBaselineEnv("UTC0", "en_US.UTF-8", "1");
                 pWorktree = rootGuard.dir / "locale_utf8";
+            } else if (factor == "init") {
+                pCfg.worktreeLabel = "init_pattern";
+                pCfg.initMode = "pattern";
+                pCfg.env = makeBaselineEnv("UTC0", "C", "1", true);
+                pWorktree = rootGuard.dir / "init_pattern";
+#ifdef _WIN32
+                rep.note = "stack variables only: the heap is not varied on Windows (no unelevated mechanism)";
+#endif
             } else {
                 pCfg.worktreeLabel = "threads_4";
                 pCfg.env = makeBaselineEnv("UTC0", "C", "4");

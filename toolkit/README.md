@@ -583,13 +583,23 @@ forge shake [--in PATH...] [--out RELPATH...] [--factors LIST]
 Stages declared relative `--in` paths into disposable worktrees, runs a baseline (`TZ=UTC0`,
 `LC_ALL=C`, thread vars `=1`, ascending file creation order), and varies one factor at a time
 (`repeat`, nested worktree `path`, reverse file creation/mtime `order`, `tz`, `locale`, and
-`threads` `1` vs `4` including `--threads-var`). Compares child exit code, stdout, and `--out`
+`threads` `1` vs `4` including `--threads-var`; opt-in `init`, below). Compares child exit code, stdout, and `--out`
 (or all created/modified worktree files) byte for byte, emitting the first minimal configuration
 pair and byte offset that differed. Requires baseline exit 0 unless `--allow-nonzero` is passed so
 broken commands cannot pass as deterministic. Exit **0** byte-identical across all tested factors,
 **3** nondeterminism detected, **1** process/IO/baseline error, **2** bad arguments (6 factors in
 333.9 ms cold spawn on fast native child, i5-1035G4, Windows 11). Test selector:
 `bash toolkit/build.sh --shake`.
+
+`--factors init` (opt-in, not a default) finds reads of uninitialized memory by differential poison runs:
+every run of the invocation sets `CCC_OVERRIDE_OPTIONS=+-ftrivial-auto-var-init=zero`, and the `init` run
+sets `=pattern`, so a clang, clang++ or clang-cl compile inside the command fills automatic variables with
+zero vs `0xAA`; a program that reads one prints different output. On Linux the heap is also varied
+(`MALLOC_PERTURB_` 255 vs 85); on Windows it is not (no unelevated mechanism) and the report says so.
+Proof: both runs' stderr must contain the driver's `### Adding argument -ftrivial-auto-var-init=<mode>`
+line, else exit 1 (MSVC `cl.exe` and GCC are unsupported). The command must build inside its worktree: a
+build directory outside it can leave up-to-date objects unpoisoned, and the line proves one compile ran,
+not that every object was rebuilt. Stderr is never compared.
 
 ## forge grep
 
