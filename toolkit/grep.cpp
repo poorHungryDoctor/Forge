@@ -2461,25 +2461,6 @@ std::filesystem::path widenWindowsPath(const std::filesystem::path& p)
 }
 #endif
 
-// Returns s unchanged if valid UTF-8, or replaces each invalid byte with U+FFFD so --json always emits valid UTF-8.
-std::string sanitizeUtf8ForJson(std::string_view s)
-{
-    if (validateUtf8(s))
-        return std::string(s);
-    std::string out;
-    out.reserve(s.size());
-    for (std::size_t i = 0; i < s.size();) {
-        std::size_t length = 0;
-        std::uint32_t cp = decodeAt(s, i, length);
-        if (cp >= strayByteBase && cp < strayByteBase + 0x100)
-            out.append("\xEF\xBF\xBD");
-        else
-            out.append(s.data() + i, length);
-        i += length;
-    }
-    return out;
-}
-
 // Appends text to buffer and hands the buffer to sink once it is big.
 void emitText(Sink sink, std::string& buffer, std::string_view text)
 {
@@ -2608,10 +2589,10 @@ int runGrepReplace(const GrepArgs& a, const GrepMatcher& matcher, const std::vec
         w.key("filesScanned").integer(scanned).key("filesChanged").integer(done.size()).key("replacements").integer(replacements);
         w.key("files").beginArray();
         for (std::size_t i : done)
-            w.beginObject().key("path").string(sanitizeUtf8ForJson(files[i].display)).key("replacements").integer(outcomes[i].result.replacements).endObject();
+            w.beginObject().key("path").string(sanitizeUtf8(files[i].display)).key("replacements").integer(outcomes[i].result.replacements).endObject();
         w.endArray().key("skipped").beginArray();
         for (const auto& [i, reason] : skipped)
-            w.beginObject().key("path").string(sanitizeUtf8ForJson(files[i].display)).key("reason").string(sanitizeUtf8ForJson(reason)).endObject();
+            w.beginObject().key("path").string(sanitizeUtf8(files[i].display)).key("reason").string(sanitizeUtf8(reason)).endObject();
         w.endArray();
         w.key("skippedBinary").integer(skippedBinary).key("skippedIgnored").integer(walk.skippedIgnored);
         w.key("skippedLinks").integer(walk.skippedLinks).key("skippedFiltered").integer(walk.skippedFiltered);
@@ -2852,18 +2833,18 @@ int runGrepWithIo(std::span<const std::string_view> args, Sink out, Sink err, co
         for (const Shown& s : shown) {
             const FileResult& r = results[s.file];
             if (a.filesOnly) {
-                w.string(sanitizeUtf8ForJson(names[s.file]));
+                w.string(sanitizeUtf8(names[s.file]));
             } else if (a.count) {
-                w.beginObject().key("path").string(sanitizeUtf8ForJson(names[s.file])).key("count").integer(r.hits.total).endObject();
+                w.beginObject().key("path").string(sanitizeUtf8(names[s.file])).key("count").integer(r.hits.total).endObject();
             } else {
-                std::string safePath = sanitizeUtf8ForJson(names[s.file]);
+                std::string safePath = sanitizeUtf8(names[s.file]);
                 for (const GrepLine& l : r.hits.lines) {
                     if (l.ordinal >= s.selectedTaken)
                         break;
                     w.beginObject().key("path").string(safePath).key("line").integer(l.line);
                     if (!l.context && !a.invert)
                         w.key("col").integer(l.column);
-                    w.key("text").string(sanitizeUtf8ForJson(std::string_view(r.hits.text).substr(l.textOffset, l.textLength)));
+                    w.key("text").string(sanitizeUtf8(std::string_view(r.hits.text).substr(l.textOffset, l.textLength)));
                     if (l.context)
                         w.key("context").boolean(true);
                     w.endObject();
