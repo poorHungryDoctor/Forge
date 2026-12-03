@@ -22,21 +22,12 @@ bool isContinuation(unsigned char byte)
     return (byte & 0xC0) == 0x80;
 }
 
-// The error text for an invalid byte found at 1-based (line, col).
-std::string utf8Error(int line, int col)
-{
-    return "not valid UTF-8 at line " + std::to_string(line) + ", byte " + std::to_string(col);
-}
 } // namespace
 
-// validateUtf8 is declared in forge.h, not kept file-local here, so inspect.cpp's PE name reading
-// checks names by the same rules (inspect design, "Plus").
-std::expected<void, std::string> validateUtf8(std::string_view bytes)
+std::optional<std::size_t> firstInvalidUtf8Offset(std::string_view bytes)
 {
     std::size_t n = bytes.size();
     std::size_t i = 0;
-    int line = 1;
-    int col = 1;
     while (i < n)
     {
         unsigned char lead = static_cast<unsigned char>(bytes[i]);
@@ -44,7 +35,7 @@ std::expected<void, std::string> validateUtf8(std::string_view bytes)
         if (lead <= 0x7F)
             len = 1;
         else if (lead <= 0xBF || lead == 0xC0 || lead == 0xC1 || lead >= 0xF5)
-            return std::unexpected(utf8Error(line, col));
+            return i;
         else if (lead <= 0xDF)
             len = 2;
         else if (lead <= 0xEF)
@@ -55,56 +46,84 @@ std::expected<void, std::string> validateUtf8(std::string_view bytes)
         for (std::size_t k = 1; k < len; ++k)
         {
             if (i + k >= n || !isContinuation(static_cast<unsigned char>(bytes[i + k])))
-                return std::unexpected(utf8Error(line, col));
+                return i;
         }
         if (len >= 2)
         {
             unsigned char second = static_cast<unsigned char>(bytes[i + 1]);
             if ((lead == 0xE0 && second < 0xA0) || (lead == 0xF0 && second < 0x90))
-                return std::unexpected(utf8Error(line, col)); // overlong
+                return i; // overlong
             if (lead == 0xED && second >= 0xA0)
-                return std::unexpected(utf8Error(line, col)); // surrogate
+                return i; // surrogate
             if (lead == 0xF4 && second >= 0x90)
-                return std::unexpected(utf8Error(line, col)); // above U+10FFFF
-        }
-
-        if (len == 1 && lead == '\n')
-        {
-            ++line;
-            col = 1;
-        }
-        else
-        {
-            col += static_cast<int>(len);
+                return i; // above U+10FFFF
         }
         i += len;
     }
-    return {};
+    return std::nullopt;
+}
+
+// validateUtf8 is declared in forge.h, not kept file-local here, so inspect.cpp's PE name reading
+// checks names by the same rules (inspect design, "Plus").
+std::expected<void, std::string> validateUtf8(std::string_view bytes)
+{
+    auto bad = firstInvalidUtf8Offset(bytes);
+    if (!bad)
+        return {};
+    std::string_view before = bytes.substr(0, *bad);
+    std::size_t lineStart = before.rfind('\n');
+    lineStart = lineStart == std::string_view::npos ? 0 : lineStart + 1;
+    auto line = 1 + std::count(before.begin(), before.end(), '\n');
+    return std::unexpected("not valid UTF-8 at line " + std::to_string(line) + ", byte " +
+                           std::to_string(*bad - lineStart + 1));
+}
+
+void LineEndingCounts::add(std::string_view bytes)
+{
+    for (char c : bytes) {
+        if (pendingCr) {
+            pendingCr = false;
+            if (c == '\n') {
+                ++crlf;
+                continue;
+            }
+            ++cr;
+        }
+        if (c == '\n')
+            ++lf;
+        else if (c == '\r')
+            pendingCr = true;
+    }
+}
+
+void LineEndingCounts::finish()
+{
+    if (pendingCr)
+        ++cr;
+    pendingCr = false;
 }
 
 namespace
 {
-// Converts every CRLF pair in bytes to LF and records which line endings bytes used. A LF with no CR
-// before it also ends a line; a CR not followed by LF is ordinary text and is copied through.
-// bytes: valid UTF-8 with any byte-order mark already removed.
+// Converts every CRLF pair in bytes to LF and records which line endings bytes used: CRLF, LF with
+// no CR before it, or both (mixed). A CR not followed by LF is ordinary text here and is copied
+// through. bytes: valid UTF-8 with any byte-order mark already removed.
 DecodedSource normalizeLineEndings(std::string_view bytes)
 {
+    LineEndingCounts counts;
+    counts.add(bytes);
+    counts.finish();
     DecodedSource decoded{std::string(), LineEndings::lf, false};
+    decoded.lineEndings = counts.crlf > 0 && counts.lf > 0 ? LineEndings::mixed
+                          : counts.crlf > 0                ? LineEndings::crlf
+                                                           : LineEndings::lf;
     decoded.text.reserve(bytes.size());
-    bool sawCrlf = false;
-    bool sawBareLf = false;
     for (std::size_t i = 0; i < bytes.size(); ++i)
     {
         if (bytes[i] == '\r' && i + 1 < bytes.size() && bytes[i + 1] == '\n')
-        {
-            sawCrlf = true;
             continue; // the LF after it is copied on the next iteration
-        }
-        if (bytes[i] == '\n' && (i == 0 || bytes[i - 1] != '\r'))
-            sawBareLf = true;
         decoded.text += bytes[i];
     }
-    decoded.lineEndings = sawCrlf && sawBareLf ? LineEndings::mixed : sawCrlf ? LineEndings::crlf : LineEndings::lf;
     return decoded;
 }
 } // namespace

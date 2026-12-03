@@ -77,11 +77,11 @@ def terminalOutput(forge, args, environment):
     "args",
     [["help"], ["seek", "--help"], ["retro", "--help"], ["locks", "--help"], ["eval", "--help"],
      ["shrink", "--help"], ["shake", "--help"], ["layout", "--help"], ["bloat", "--help"],
-     ["buildtime", "--help"], ["odr", "--help"], ["headers", "--help"], ["memory", "--help"]]
+     ["buildtime", "--help"], ["odr", "--help"], ["headers", "--help"], ["file", "--help"], ["memory", "--help"]]
     if os.name == "nt"
     else [["help"], ["seek", "--help"], ["retro", "--help"], ["locks", "--help"], ["eval", "--help"],
           ["shrink", "--help"], ["shake", "--help"], ["layout", "--help"], ["bloat", "--help"],
-          ["buildtime", "--help"], ["odr", "--help"], ["headers", "--help"]],
+          ["buildtime", "--help"], ["odr", "--help"], ["headers", "--help"], ["file", "--help"]],
 )
 def test_native_help_colors_only_terminal_handles_and_honors_opt_out(forge, args):
     environment = {**os.environ, "TERM": "xterm-256color"}

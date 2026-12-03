@@ -553,6 +553,27 @@ background load 5-15%, so noisy): `include` in 18,597 files (61,269 lines, count
 PowerShell `Select-String` 11,431 ms. forge is **not** clearly faster than `git grep` (97 vs 106 ms on a
 1,671-file repository, within noise). Test selector: `bash toolkit/build.sh --grep`.
 
+## forge file
+
+What a file is from its bytes, not its name, with no `libmagic`: Windows ships no `file`.
+
+```
+forge file [--text] [--no-ignore] <path>...
+```
+
+Magic bytes from the first 4096 bytes: `pe` (machine, `executable`/`library` from `IMAGE_FILE_DLL`,
+32/64 bits), `elf` (machine, `e_type`, bits, byte order; `shared` also covers PIE executables), `macho`
+(machine, filetype, bits, byte order, or `universal`), `mz`, `zip`, `tar`, `gzip`, `zstd`, `xz`, `bzip2`,
+`7z`, `png`, `jpeg`, `gif`, `pdf`, `sqlite`, `wasm`. Anything else is read whole in 1 MiB pieces: `empty`;
+`binary` when it holds a NUL byte anywhere and starts with no UTF-16 byte-order mark; otherwise `text`,
+with `encoding` (`ascii`, `utf-8`, `utf-16le`/`utf-16be` by byte-order mark only, or `invalid-utf-8` /
+`invalid-utf-16` with `invalidOffset`, the first bad byte's 0-based offset), `bom`, `lineEndings` (`lf`,
+`crlf`, `cr`, `mixed`, `none`) with each count, and `finalNewline`. UTF-32 is not recognised. The
+UTF-8 rules are `validateUtf8`'s and the line-ending counts `forge format`'s (one copy each); the PE,
+ELF and Mach-O header reading is shared with `forge inspect --resolve`. A directory is walked like
+`forge grep`. Stdout is compact JSON `{"files":[...]}`, or one `<path>: <type>, <details>` line per
+file with `--text`. Exit 0 when every path was read, 2 otherwise. Test selector: `bash toolkit/build.sh --file`.
+
 ## forge du (Windows)
 
 Fast parallel disk-usage and space-hog analyzer. Directories are listed with

@@ -655,6 +655,8 @@ void memoryHelpValidationAndNativeBoundaryHonorSinks()
 // so a sequential write-then-read would deadlock; runProcess must read and write concurrently.
 constexpr std::size_t floodSize = 1u << 20;
 
+} // namespace
+
 // This test binary's own path, so the process tests can spawn it as a controllable child.
 std::string testExecutablePath()
 {
@@ -679,6 +681,8 @@ std::string fixturesDirectory()
         buildDir = buildDir.parent_path();
     return joinPath(pathToUtf8(buildDir.parent_path()), "fixtures/");
 }
+
+namespace {
 
 // The hardware page size, so GuardedBuffer places its guard page on a real page boundary.
 std::size_t systemPageSize()
@@ -16997,6 +17001,7 @@ int runAllTests()
     failures += runBuildtimeTests();
     failures += runOdrTests();
     failures += runHeadersTests();
+    failures += runFileTests();
     inspectReadsPeAndElfInOneRun();
     inspectHelpAndMissingPaths();
     inspectJsonEscapesAndWritesAnEmptyList();
@@ -17193,6 +17198,7 @@ int wmain(int argc, wchar_t** argv)
     if (args == std::vector<std::string>{ "--buildtime" }) return runBuildtimeTests() == 0 ? 0 : 1;
     if (args == std::vector<std::string>{ "--odr" }) return runOdrTests() == 0 ? 0 : 1;
     if (args == std::vector<std::string>{ "--headers" }) return runHeadersTests() == 0 ? 0 : 1;
+    if (args == std::vector<std::string>{ "--file" }) return runFileTests() == 0 ? 0 : 1;
     if (args == std::vector<std::string>{ "--seek-benchmark" }) return benchmarkSeek();
     if (auto childMode = getEnvVar(childModeEnvVar))
         return runChildMode(std::vector<std::string>{ "--child", *childMode });
@@ -17235,6 +17241,7 @@ int main(int argc, char** argv)
     if (args == std::vector<std::string>{ "--buildtime" }) return runBuildtimeTests() == 0 ? 0 : 1;
     if (args == std::vector<std::string>{ "--odr" }) return runOdrTests() == 0 ? 0 : 1;
     if (args == std::vector<std::string>{ "--headers" }) return runHeadersTests() == 0 ? 0 : 1;
+    if (args == std::vector<std::string>{ "--file" }) return runFileTests() == 0 ? 0 : 1;
     if (args == std::vector<std::string>{ "--seek-benchmark" }) return benchmarkSeek();
     if (auto childMode = getEnvVar(childModeEnvVar))
         return runChildMode(std::vector<std::string>{ "--child", *childMode });

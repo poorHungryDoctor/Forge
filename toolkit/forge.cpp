@@ -607,7 +607,8 @@ std::string usage()
            "  buildtime           profile C/C++ compile time and template/header costs via Clang -ftime-trace; forge buildtime --help\n"
            "  odr                 detect cross-TU C/C++ ODR and ABI layout drift via libclang; forge odr --help\n"
            "  headers             audit C/C++ unused direct #includes and heavy header blast-radius via libclang; forge headers --help\n"
-           "  bounds              bound roundoff in scalar LLVM IR; forge bounds --help\n"
+           "  file                what files are by their bytes: PE/ELF/Mach-O, archives, images, text encoding, line endings; forge file --help\n"
+           "  bounds             bound roundoff in scalar LLVM IR; forge bounds --help\n"
            "  keys                check string arguments of annotated functions against a JSON Schema; forge keys --help\n"
 #ifdef _WIN32
            "  memory              profile an owned process; forge memory --help for modes (Windows)\n"
@@ -994,6 +995,8 @@ int run(std::span<const std::string_view> args, Sink out, Sink err)
         return buildtimeCommand(args.subspan(1), out, err);
     if (args[0] == "odr")
         return odrCommand(args.subspan(1), out, err);
+    if (args[0] == "file")
+        return fileCommand(args.subspan(1), out, err);
     if (args[0] == "headers")
         return headersCommand(args.subspan(1), out, err);
     if (args[0] == "bounds")

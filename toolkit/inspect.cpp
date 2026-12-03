@@ -1642,51 +1642,132 @@ constexpr std::string_view inspectPathUsage =
     "setx truncation warning) and locate or find shadowed executables/libraries on PATH.\n"
     "Exit 0 ok (or all named targets found), 1 named target missing, 2 bad args.\n";
 
-struct BinaryArchPeek {
-    std::string format;  // "pe" or "elf"
-    std::string machine; // "x86-64", "x86", "aarch64", "arm", "unknown"
+} // namespace
+
+namespace {
+// The name forge uses for a code (a machine or file type), or the code itself as "0x" and at least
+// four hex digits when the table does not name it. table: code and name pairs for one field.
+std::string codeName(std::span<const std::pair<std::uint32_t, std::string_view>> table, std::uint32_t code)
+{
+    for (const auto& [value, name] : table)
+        if (value == code)
+            return std::string(name);
+    return "0x" + hexPadded(code, code > 0xFFFF ? 8 : 4);
+}
+
+constexpr std::pair<std::uint32_t, std::string_view> peMachines[] = {
+    { 0x014C, "x86" },
+    { 0x8664, "x86-64" },
+    { 0x01C0, "arm" },
+    { 0x01C4, "arm" },
+    { 0xAA64, "aarch64" },
+};
+constexpr std::pair<std::uint32_t, std::string_view> elfMachines[] = {
+    { 3, "x86" },
+    { 62, "x86-64" },
+    { 40, "arm" },
+    { 183, "aarch64" },
+    { 243, "riscv" },
+    { 8, "mips" },
+    { 20, "ppc" },
+    { 21, "ppc64" },
+    { 22, "s390" },
+    { 258, "loongarch" },
+};
+constexpr std::pair<std::uint32_t, std::string_view> machoMachines[] = {
+    { 7, "x86" },
+    { 0x01000007, "x86-64" },
+    { 12, "arm" },
+    { 0x0100000C, "aarch64" },
+    { 18, "ppc" },
+    { 0x01000012, "ppc64" },
+};
+constexpr std::pair<std::uint32_t, std::string_view> elfKinds[] = {
+    { 1, "relocatable" },
+    { 2, "executable" },
+    { 3, "shared" },
+    { 4, "core" },
+};
+constexpr std::pair<std::uint32_t, std::string_view> machoKinds[] = {
+    { 1, "object" },
+    { 2, "executable" },
+    { 4, "core" },
+    { 6, "dylib" },
+    { 7, "dylinker" },
+    { 8, "bundle" },
 };
 
-// Lightweight header peek that recognizes 32-bit x86/ARM PE32 and ELF32 in addition to 64-bit, so
-// --resolve diagnoses 32-vs-64-bit loader collisions (0xC000007B) instead of skipping them.
-std::optional<BinaryArchPeek> peekBinaryArch(std::string_view bytes)
+// The unsigned integer of size bytes at offset, in the given byte order, or nothing past the end.
+std::optional<std::uint32_t> readUnsigned(std::string_view bytes, std::size_t offset, std::size_t size, bool bigEndian)
 {
-    if (bytes.size() >= 0x40 && bytes[0] == 'M' && bytes[1] == 'Z') {
-        auto lfanew = readLe<std::uint32_t>(bytes, 0x3C, "DOS", "");
-        if (!lfanew || static_cast<std::size_t>(*lfanew) + 6 > bytes.size())
-            return std::nullopt;
-        auto sig = readLe<std::uint32_t>(bytes, *lfanew, "PE", "");
-        auto mach = readLe<std::uint16_t>(bytes, static_cast<std::size_t>(*lfanew) + 4, "COFF", "");
-        if (!sig || *sig != 0x00004550u || !mach)
-            return std::nullopt;
-        std::string m = "unknown";
-        if (*mach == 0x8664)
-            m = "x86-64";
-        else if (*mach == 0x014C)
-            m = "x86";
-        else if (*mach == 0xAA64)
-            m = "aarch64";
-        else if (*mach == 0x01C0 || *mach == 0x01C4)
-            m = "arm";
-        return BinaryArchPeek{ "pe", std::move(m) };
+    if (offset > bytes.size() || size > bytes.size() - offset)
+        return std::nullopt;
+    std::uint32_t value = 0;
+    for (std::size_t i = 0; i < size; ++i) {
+        auto b = static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[offset + (bigEndian ? i : size - 1 - i)]));
+        value = (value << 8) | b;
     }
-    if (bytes.size() >= 20 && bytes[0] == '\x7F' && bytes[1] == 'E' && bytes[2] == 'L' && bytes[3] == 'F') {
-        auto mach = readLe<std::uint16_t>(bytes, 18, "ELF", "");
-        if (!mach)
-            return std::nullopt;
-        std::string m = "unknown";
-        if (*mach == 62)
-            m = "x86-64";
-        else if (*mach == 3)
-            m = "x86";
-        else if (*mach == 183)
-            m = "aarch64";
-        else if (*mach == 40)
-            m = "arm";
-        return BinaryArchPeek{ "elf", std::move(m) };
-    }
-    return std::nullopt;
+    return value;
 }
+} // namespace
+
+std::optional<BinaryHeader> peekBinaryHeader(std::string_view bytes)
+{
+    if (bytes.starts_with("MZ")) {
+        auto lfanew = readUnsigned(bytes, 0x3C, 4, false);
+        if (!lfanew)
+            return std::nullopt;
+        std::size_t coff = static_cast<std::size_t>(*lfanew) + 4;
+        auto signature = readUnsigned(bytes, *lfanew, 4, false);
+        auto machine = readUnsigned(bytes, coff, 2, false);
+        auto characteristics = readUnsigned(bytes, coff + 18, 2, false);
+        auto magic = readUnsigned(bytes, coff + 20, 2, false);
+        if (!signature || *signature != 0x00004550u || !machine || !characteristics || !magic)
+            return std::nullopt;
+        constexpr std::uint32_t imageFileDll = 0x2000;
+        return BinaryHeader{ "pe", codeName(peMachines, *machine), (*characteristics & imageFileDll) != 0 ? "library" : "executable",
+                             *magic == 0x10B ? 32 : *magic == 0x20B ? 64
+                                                                    : 0,
+                             false };
+    }
+    if (bytes.starts_with("\x7F"
+                          "ELF")) {
+        auto elfClass = readUnsigned(bytes, 4, 1, false);
+        auto data = readUnsigned(bytes, 5, 1, false);
+        if (!elfClass || !data || (*elfClass != 1 && *elfClass != 2) || (*data != 1 && *data != 2))
+            return std::nullopt;
+        bool bigEndian = *data == 2;
+        auto type = readUnsigned(bytes, 16, 2, bigEndian);
+        auto machine = readUnsigned(bytes, 18, 2, bigEndian);
+        if (!type || !machine)
+            return std::nullopt;
+        return BinaryHeader{ "elf", codeName(elfMachines, *machine), codeName(elfKinds, *type), *elfClass == 1 ? 32 : 64, bigEndian };
+    }
+    auto magic = readUnsigned(bytes, 0, 4, true);
+    if (!magic)
+        return std::nullopt;
+    if (*magic == 0xCAFEBABE) {
+        // Java class files share this magic; their next four bytes are a class-file version (45 or
+        // more), a universal binary's the count of architectures it holds (Mach-O has about 20 CPU
+        // types, so a real count stays well below 45).
+        auto count = readUnsigned(bytes, 4, 4, true);
+        if (!count || *count == 0 || *count >= 45)
+            return std::nullopt;
+        return BinaryHeader{ "macho", "", "universal", 0, true };
+    }
+    bool bigEndian = *magic == 0xFEEDFACE || *magic == 0xFEEDFACF;
+    bool littleEndian = *magic == 0xCEFAEDFE || *magic == 0xCFFAEDFE;
+    if (!bigEndian && !littleEndian)
+        return std::nullopt;
+    auto cpu = readUnsigned(bytes, 4, 4, bigEndian);
+    auto type = readUnsigned(bytes, 12, 4, bigEndian);
+    if (!cpu || !type)
+        return std::nullopt;
+    int bits = (*magic == 0xFEEDFACF || *magic == 0xCFFAEDFE) ? 64 : 32;
+    return BinaryHeader{ "macho", codeName(machoMachines, *cpu), codeName(machoKinds, *type), bits, bigEndian };
+}
+
+namespace {
 
 std::vector<std::string> splitSearchList(std::string_view raw, char sep)
 {
@@ -2109,16 +2190,16 @@ int runInspectResolve(std::span<const std::string_view> args, Sink out, Sink err
 
                 const std::string& firstFile = candidateFiles.front();
                 auto firstMapped = mapFile(firstFile);
-                std::optional<BinaryArchPeek> peeked;
+                std::optional<BinaryHeader> peeked;
                 if (firstMapped)
-                    peeked = peekBinaryArch(firstMapped->bytes());
+                    peeked = peekBinaryHeader(firstMapped->bytes());
 
                 if (!peeked || peeked->format != importer.format || peeked->machine != importer.machine) {
                     edge.status = "machine_mismatch";
                     std::optional<std::string> laterValid;
                     for (std::size_t k = 1; k < candidateFiles.size(); ++k) {
                         if (auto m2 = mapFile(candidateFiles[k])) {
-                            if (auto p2 = peekBinaryArch(m2->bytes());
+                            if (auto p2 = peekBinaryHeader(m2->bytes());
                                 p2 && p2->format == importer.format && p2->machine == importer.machine) {
                                 laterValid = candidateFiles[k];
                                 break;
@@ -2479,7 +2560,7 @@ int runInspectPath(std::span<const std::string_view> args, Sink out, Sink err, c
         if (!ec)
             m.sizeBytes = sz;
         if (auto mapped = mapFile(pStr)) {
-            if (auto pk = peekBinaryArch(mapped->bytes()))
+            if (auto pk = peekBinaryHeader(mapped->bytes()))
                 m.machine = pk->machine;
         }
         return m;
