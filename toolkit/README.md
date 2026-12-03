@@ -1419,13 +1419,13 @@ at least `--min-save` bytes (default 1) are listed; pass `--all-structs` to insp
 struct. Read-only. Progress and summary go to stderr. Exit 0 when analysis completes, 2 for invalid
 input or a tool/parse error.
 
-### Target selection for tidy, opt, layout, buildtime, and odr
+### Target selection for tidy, opt, layout, buildtime, odr, and traits
 
-All five use `compile_commands.json` at the Git repository root. For a CMake project using Ninja
+All six use `compile_commands.json` at the Git repository root. For a CMake project using Ninja
 or Makefiles, configure with `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON` and copy the generated file there.
 Outside Git, run `--all` or pass source
 paths from the directory containing the database. Inside Git, explicit paths are relative to your
-current directory. `--changed` (the default for `tidy`, `opt`, `layout`, and `buildtime`) selects
+current directory. `--changed` (the default for `tidy`, `opt`, `layout`, `buildtime`, and `traits`) selects
 worktree changes relative to `HEAD` plus untracked units; `odr` defaults to `--all` because
 cross-TU comparison requires multiple units. `--base <rev>` selects files changed from the merge
 base to `HEAD`, then analyzes your current files and compiler flags, not a historical snapshot.
@@ -1501,6 +1501,57 @@ and function-local types. Detects cross-TU ODR and ABI layout drift:
 Stdout is compact JSON (`summary` and `mismatches` grouped into deterministic `variants`) or a
 human-readable report with `--text`. Read-only. Exit 0 when all shared records agree, 1 when
 ODR/ABI drift is detected, and 2 for invalid arguments or an incomplete check.
+
+## forge traits
+
+```bash
+forge traits [--changed|--base <rev>|--all|<path>...] [--class NAME]... [--all-records] [--include-all] [--jobs <N>] [--text]
+forge traits --all --text
+forge traits src/widget.cpp --class app::Widget
+```
+
+Reports what the compiler generates for each C++ class's special members. Trait values are the
+compiler's own: each selected unit is parsed twice with runtime-loaded pinned `libclang` 23.1.1,
+once as written to collect the `class`/`struct`/`union` definitions in repository files (all
+non-system headers with `--include-all`) and the sites below, then again with a probe trailer
+appended to the unit's own file that evaluates, for each record and each base, field and site
+type, the builtins `__is_constructible`, `__is_trivially_constructible`, `__is_nothrow_constructible`
+(default, copy, move), the matching `__is_*assignable` and `__is_*destructible` ones,
+`__is_trivial`, `__is_trivially_copyable`, `__is_standard_layout`, `__is_aggregate` and
+`__is_polymorphic`, and which member overload resolution selects for `T(T&&)` and `T& = T&&`.
+Access control stays on: traits are what code outside the class sees.
+
+Findings, each with causes at `file:line:column`:
+- `move-copies` — `T(T&&)` selects the copy constructor of a type that is not trivially copyable
+  (causes: the user-declared copy constructor, copy assignment, move assignment or destructor that
+  suppresses the implicit move), or an implicit or defaulted move constructor copies a base or field
+- `move-assign-copies` — the same for `T& = T&&`
+- `move-not-noexcept` — `T` is copyable and `T(T&&)` selects a move constructor that is not
+  `noexcept`, so `std::vector<T>` reallocation copies (causes: the user-provided move constructor,
+  or each base or field whose move is not `noexcept`)
+- `indeterminate` — `T`'s default constructor is implicit or defaulted, default-initialization
+  leaves fields indeterminate (nested paths such as `inner.x`), and a selected unit default-initializes
+  a `T` (`T x;` with automatic storage, `new T`, `new T[n]`); each site is a cause
+- `move-call-copies` — a construction or assignment from `std::move(x)` selects a copy member of a
+  type that is not trivially copyable (a `const` source, a type without a move)
+- `inconsistent` — two units disagree on a record's probe values (an `#ifdef` changing a member,
+  say); the record's other findings are then not derived
+
+`--class NAME` (repeatable, qualified name) or `--all-records` lists records in `classes` with every
+trait, the selected move members, the default constructor's kind, `indeterminateFields`, and for a
+user-provided default constructor whose definition a unit saw, `initializedOnlyByConstructor`
+(fields that would be indeterminate without it and that its initializer list sets) and
+`notInitializedByConstructor` (such fields set neither by the list nor by a top-level assignment in
+its body; no claim that they are indeterminate).
+
+Class templates and their partial specializations, function-local classes, unnamed classes, and
+classes that cannot be named from the end of the unit (private nested types) are skipped and
+counted in `skipped`, as are C units, field and base types that cannot be named, and
+`std::move` sites whose type cannot be named. Stdout is compact JSON (`units`, `records`, `skipped`,
+`findings`, `classes`, `summary`) or a report with `--text`; progress with each unit's pass 1 and
+pass 2 time goes to stderr. Read-only. Exit 0 when analysis completes, with or without findings,
+and 2 for invalid arguments, a unit that does not parse, or a probe that fails where the compiler's
+own traits say the operation is well-formed.
 
 ## forge headers
 

@@ -841,6 +841,7 @@ std::string usage()
            "  bloat               analyze PE+PDB / ELF64 binary size, template bloat, duplicate statics, and diffs; forge bloat --help\n"
            "  buildtime           profile C/C++ compile time and template/header costs via Clang -ftime-trace; forge buildtime --help\n"
            "  odr                 detect cross-TU C/C++ ODR and ABI layout drift via libclang; forge odr --help\n"
+           "  traits              find C++ moves that copy or are not noexcept and fields left indeterminate; forge traits --help\n"
            "  headers             audit C/C++ unused direct #includes and heavy header blast-radius via libclang; forge headers --help\n"
            "  run                 compile a C/C++23 script or snippet once into a cache and run it (.py via uv); forge run --help\n"
            "  file                what files are by their bytes: PE/ELF/Mach-O, archives, images, text encoding, line endings; forge file --help\n"
@@ -1232,6 +1233,8 @@ int run(std::span<const std::string_view> args, Sink out, Sink err)
         return bloatCommand(args.subspan(1), out, err);
     if (args[0] == "buildtime")
         return buildtimeCommand(args.subspan(1), out, err);
+    if (args[0] == "traits")
+        return traitsCommand(args.subspan(1), out, err);
     if (args[0] == "odr")
         return odrCommand(args.subspan(1), out, err);
     if (args[0] == "run")

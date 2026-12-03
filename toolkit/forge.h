@@ -1137,7 +1137,7 @@ int runImpactWithIo(std::span<const std::string_view> args, Sink out, Sink err, 
 // Implements `forge impact`. args: arguments after "impact".
 int impactCommand(std::span<const std::string_view> args, Sink out, Sink err);
 
-// --- forge tidy, forge opt, forge layout, forge bloat, forge buildtime, & forge odr ---
+// --- forge tidy, opt, layout, bloat, buildtime, odr & traits ---
 
 int tidyCommand(std::span<const std::string_view> args, Sink out, Sink err);
 int optCommand(std::span<const std::string_view> args, Sink out, Sink err);
@@ -1145,6 +1145,8 @@ int layoutCommand(std::span<const std::string_view> args, Sink out, Sink err);
 int bloatCommand(std::span<const std::string_view> args, Sink out, Sink err);
 int buildtimeCommand(std::span<const std::string_view> args, Sink out, Sink err);
 int odrCommand(std::span<const std::string_view> args, Sink out, Sink err);
+// Implements `forge traits` (traits design, "forge traits"). args: the arguments after "traits".
+int traitsCommand(std::span<const std::string_view> args, Sink out, Sink err);
 int headersCommand(std::span<const std::string_view> args, Sink out, Sink err);
 int runCommand(std::span<const std::string_view> args, Sink out, Sink err);
 int runTidyTests();
@@ -2317,7 +2319,7 @@ struct StrippedCompileArgs {
 std::expected<StrippedCompileArgs, std::string> stripCompileOutputArgs(const CompileCommand& command,
                                                                        bool stripOptRemarks = false);
 
-// Dynamically loaded libclang module shared by keys, layout, and odr.
+// Dynamically loaded libclang module shared by keys, layout, odr, headers, and traits.
 struct LibClangSymbolSlot {
     const char* name;
     void** target;
@@ -2338,8 +2340,29 @@ std::expected<LibClangModuleHandle, std::string> openLibClangModule(std::string_
 // Returns the lib/clang/<major> resource directory derived for an opened LibClangModule.
 std::string_view libClangResourceDirectory(const LibClangModule& module);
 
+// One error or fatal diagnostic of a parse, at its spelling location. file: as libclang names it,
+// which for the unit's own file is source as given to the parse.
+struct LibClangError {
+    std::string file;
+    unsigned line = 0;
+    unsigned column = 0;
+    bool fatal = false;
+    std::string message;
+};
+
+// "<file>:<line>:<col>: [fatal ]error: <message>".
+std::string formatLibClangError(const LibClangError& error);
+
+// Parses source with libclang using index (CXIndex) and arguments and returns every error and fatal
+// diagnostic, leaving the caller to judge them. mainContents: when not null, the parse reads it as
+// source's contents (an unsaved file) instead of the file on disk. A unit libclang cannot produce
+// at all is a named error. Caller disposes *tuOut.
+std::expected<std::vector<LibClangError>, std::string> parseLibClangTuErrors(
+    const LibClangModule& module, void* index, std::string_view source, std::span<const std::string> arguments,
+    void*& tuOut, unsigned parseOptions = 0, const std::string* mainContents = nullptr);
+
 // Parses source with libclang using index (CXIndex) and arguments, returning any error/fatal
-// diagnostics formatted as "<file>:<line>:<col>: [fatal ]error: <msg>". Caller disposes *tuOut.
+// diagnostics formatted by formatLibClangError, one per line. Caller disposes *tuOut.
 std::expected<void, std::string> parseLibClangTu(const LibClangModule& module, void* index,
                                                  std::string_view source,
                                                  std::span<const std::string> arguments,

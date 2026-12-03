@@ -73,9 +73,12 @@ aborting on the first non-zero result.
    cross-TU drift is actually visible)
 7. **Struct padding & reorder hazards:** `forge layout <scope> --text`
    (respect `partial hazard coverage` notes on shared headers before suggesting reorders)
-8. **Header weight & unused `#include`s (advisory):**
+8. **Special members & default-initialization:** `forge traits <scope> --text`
+   (moves that copy or are not `noexcept`, `std::move` calls that copy, fields a
+   default-initialization site leaves indeterminate)
+9. **Header weight & unused `#include`s (advisory):**
    `forge headers <scope> --top 20 --text`
-9. **Clone & similarity triage:**
+10. **Clone & similarity triage:**
    - `forge similar <scope> --cross-file --top 15 --text`
    - `forge similar <scope> --top 15 --text`
    Focus on high-bit clones (typically > 150–200 bits) that represent genuine
@@ -105,7 +108,8 @@ of tool logs. Use this structure:
 
 ### 1. Must-Fix (Correctness & Hygiene)
 - Exact `file:line`, tool name, issue, and concrete fix (ODR drift, unresolved
-  deps/cycles, formatting diffs, unknown comment words, new clang-tidy bugs).
+  deps/cycles, formatting diffs, unknown comment words, new clang-tidy bugs,
+  `traits` indeterminate fields and inconsistent records).
   If none: "None."
 
 ### 2. Structure (Clones & Headers)
@@ -115,6 +119,8 @@ of tool logs. Use this structure:
 
 ### 3. Performance & Layout
 - Shrinkable structs from `layout` (bytes/cache lines saved + any reorder hazards).
+- `traits` moves that copy (`move-copies`, `move-assign-copies`, `move-call-copies`)
+  and `move-not-noexcept` types, with their causes.
 - Deep-pass highlights (`buildtime`, `bloat`, `opt`, `inspect`, `cpu`) if run.
 
 ### 4. Clean & Skipped Checks

@@ -521,45 +521,68 @@ std::expected<LibClangModuleHandle, std::string> openLibClangModule(std::string_
     return module;
 }
 
-std::expected<void, std::string> parseLibClangTu(const LibClangModule& module, void* index,
-                                                 std::string_view source,
-                                                 std::span<const std::string> arguments,
-                                                 void*& tuOut, unsigned parseOptions)
+std::string formatLibClangError(const LibClangError& error)
+{
+    return error.file + ":" + std::to_string(error.line) + ":" + std::to_string(error.column) + ": " +
+           (error.fatal ? "fatal error: " : "error: ") + error.message;
+}
+
+std::expected<std::vector<LibClangError>, std::string> parseLibClangTuErrors(
+    const LibClangModule& module, void* index, std::string_view source, std::span<const std::string> arguments,
+    void*& tuOut, unsigned parseOptions, const std::string* mainContents)
 {
     std::vector<const char*> pointers;
     pointers.reserve(arguments.size());
     for (const std::string& argument : arguments)
         pointers.push_back(argument.c_str());
     std::string sourceCopy(source);
+    CXUnsavedFile unsaved{ sourceCopy.c_str(), mainContents != nullptr ? mainContents->data() : nullptr,
+                           mainContents != nullptr ? static_cast<unsigned long>(mainContents->size()) : 0 };
     CXTranslationUnit tu = nullptr;
     CXErrorCode code = module.clang_parseTranslationUnit2(static_cast<CXIndex>(index), sourceCopy.c_str(),
                                                           pointers.data(), static_cast<int>(pointers.size()),
-                                                          nullptr, 0, parseOptions, &tu);
+                                                          mainContents != nullptr ? &unsaved : nullptr,
+                                                          mainContents != nullptr ? 1 : 0, parseOptions, &tu);
     tuOut = tu;
     if (code != CXError_Success || tu == nullptr)
         return std::unexpected(sourceCopy + ": libclang could not parse the unit (error code " +
                                std::to_string(static_cast<int>(code)) + ")");
-    std::string errors;
+    std::vector<LibClangError> errors;
     unsigned count = module.clang_getNumDiagnostics(tu);
     for (unsigned i = 0; i < count; ++i) {
         CXDiagnostic diagnostic = module.clang_getDiagnostic(tu, i);
         CXDiagnosticSeverity severity = module.clang_getDiagnosticSeverity(diagnostic);
         if (severity == CXDiagnostic_Error || severity == CXDiagnostic_Fatal) {
             CXFile file = nullptr;
-            unsigned line = 0, column = 0;
-            module.clang_getSpellingLocation(module.clang_getDiagnosticLocation(diagnostic), &file, &line, &column,
-                                             nullptr);
-            std::string where = file != nullptr ? takeModuleString(module, module.clang_getFileName(file)) : sourceCopy;
-            if (!errors.empty())
-                errors += '\n';
-            errors += where + ":" + std::to_string(line) + ":" + std::to_string(column) + ": " +
-                      (severity == CXDiagnostic_Fatal ? "fatal error: " : "error: ") +
-                      takeModuleString(module, module.clang_getDiagnosticSpelling(diagnostic));
+            LibClangError error;
+            module.clang_getSpellingLocation(module.clang_getDiagnosticLocation(diagnostic), &file, &error.line,
+                                             &error.column, nullptr);
+            error.file = file != nullptr ? takeModuleString(module, module.clang_getFileName(file)) : sourceCopy;
+            error.fatal = severity == CXDiagnostic_Fatal;
+            error.message = takeModuleString(module, module.clang_getDiagnosticSpelling(diagnostic));
+            errors.push_back(std::move(error));
         }
         module.clang_disposeDiagnostic(diagnostic);
     }
-    if (!errors.empty())
-        return std::unexpected(std::move(errors));
+    return errors;
+}
+
+std::expected<void, std::string> parseLibClangTu(const LibClangModule& module, void* index,
+                                                 std::string_view source,
+                                                 std::span<const std::string> arguments,
+                                                 void*& tuOut, unsigned parseOptions)
+{
+    auto errors = parseLibClangTuErrors(module, index, source, arguments, tuOut, parseOptions);
+    if (!errors)
+        return std::unexpected(errors.error());
+    std::string text;
+    for (const LibClangError& error : *errors) {
+        if (!text.empty())
+            text += '\n';
+        text += formatLibClangError(error);
+    }
+    if (!text.empty())
+        return std::unexpected(std::move(text));
     return {};
 }
 
