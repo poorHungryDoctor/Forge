@@ -674,6 +674,7 @@ and `wc` without PowerShell startup or Git Bash quoting.
 ```
 forge lines [--head N | --tail N] [--json] [<file>[:<range>] | -]...
 forge lines --count [--json] [--no-ignore] [<path> | -]...
+forge lines --diff [-U N] <old> <new>
 ```
 
 `file:10-40`, `file:10-`, `file:-40` and `file:25` print those lines (1-based, inclusive); the text after
@@ -692,9 +693,15 @@ space, `\t`, `\n`, `\v`, `\f`, `\r`, so a byte above 0x7F never splits a word (G
 splits at byte 0xA0, inside UTF-8 `à`: 2 more words than forge on `toolkit`); blank lines hold only those bytes other than
 `\n`. Directories are walked like `forge grep` (`.gitignore` aware, `--no-ignore` off) and their files
 counted on up to 16 threads; a walked file with a NUL in its first 8192 bytes is skipped as binary and
-counted in `skippedBinary`, a file named directly is always counted. Diffing (`--diff`) is not built yet:
-it will reuse the unified-diff routine `forge grep --replace` adds. Exit 0 ok, 1 range past the end, 2
-bad arguments or unreadable input. Test selector: `bash toolkit/build.sh --lines`.
+counted in `skippedBinary`, a file named directly is always counted. Exit 0 ok, 1 range past the end, 2
+bad arguments or unreadable input.
+
+`--diff [-U N] <old> <new>` prints the unified diff that turns `<old>` into `<new>` (either may be `-`
+for stdin), with `-U` unchanged context lines (default 3). It is the routine `forge grep --replace`
+previews with: lines compare byte for byte with their endings, so CRLF against LF is a change, and a last
+line without LF carries `\ No newline at end of file`. Exit 0 when equal (nothing printed), 1 when
+they differ, 2 on bad arguments or unreadable input; no ranges, `--json`, `--head`, `--tail` or
+`--count` with it. Test selector: `bash toolkit/build.sh --lines`.
 
 Measured (i5-1035G4, Windows 11, warm cache, `forge bench` interleaved pairs, min/median, 2026-12-03,
 other builds running, so noisy): `--count` over `toolkit` (123 files, 409,016 lines, 7.7 MB) 47/64 ms vs

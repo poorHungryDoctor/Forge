@@ -23,8 +23,9 @@ namespace {
 constexpr std::string_view linesHelp =
     "usage: forge lines [--head N | --tail N] [--json] [<file>[:<range>] | -]...\n"
     "       forge lines --count [--json] [--no-ignore] [<path> | -]...\n"
+    "       forge lines --diff [-U N] <old> <new>\n"
     "\n"
-    "Print lines of files or stdin byte for byte, or count them.\n"
+    "Print lines of files or stdin byte for byte, count them, or diff two inputs.\n"
     "\n"
     "  <file>:<range>  only lines A-B (A-B), A to the end (A-), 1 to B (-B), or line A alone (A);\n"
     "                  1-based and inclusive. The text after the last ':' is a range only when it\n"
@@ -35,6 +36,10 @@ constexpr std::string_view linesHelp =
     "                  is walked like forge grep (.gitignore aware, .git and links skipped), its\n"
     "                  files counted in parallel\n"
     "  --no-ignore     with --count, do not read .gitignore files\n"
+    "  --diff          the unified diff (diff -u, git diff hunks) turning <old> into <new>; either\n"
+    "                  may be - for stdin. Lines compare byte for byte with their endings, so CRLF\n"
+    "                  against LF is a change. Exit 0 when equal (no output), 1 when they differ\n"
+    "  -U N            with --diff, N unchanged context lines around each change (default 3)\n"
     "  --json          JSON instead of the raw lines or the table\n"
     "  -               stdin (-:<range> for a range of it), also the input when no path is\n"
     "                  given; read to its end before output\n"
@@ -78,6 +83,8 @@ struct LinesArgs {
     bool count = false;
     bool json = false;
     bool useIgnore = true;
+    bool diff = false;
+    std::optional<std::uint64_t> context; // -U, with --diff
     std::optional<std::uint64_t> head;
     std::optional<std::uint64_t> tail;
     std::vector<std::pair<std::string, std::optional<LineSelection>>> inputs; // path and its range, if any
@@ -131,7 +138,16 @@ std::expected<LinesArgs, std::string> parseLinesArgs(std::span<const std::string
             a.json = true;
         else if (arg == "--no-ignore")
             a.useIgnore = false;
-        else if (arg == "--head" || arg == "--tail") {
+        else if (arg == "--diff")
+            a.diff = true;
+        else if (arg == "-U") {
+            if (i + 1 >= args.size())
+                return std::unexpected("-U needs a number of context lines");
+            auto n = parseCount(args[++i]);
+            if (!n)
+                return std::unexpected("-U needs a number of context lines, not '" + std::string(args[i]) + "'");
+            a.context = *n;
+        } else if (arg == "--head" || arg == "--tail") {
             if (i + 1 >= args.size())
                 return std::unexpected(std::string(arg) + " needs a number of lines");
             auto n = parseCount(args[++i]);
@@ -163,6 +179,16 @@ std::expected<LinesArgs, std::string> parseLinesArgs(std::span<const std::string
         return std::unexpected("a range cannot be combined with --head or --tail");
     if (!a.count && !a.useIgnore)
         return std::unexpected("--no-ignore needs --count");
+    if (a.context && !a.diff)
+        return std::unexpected("-U needs --diff");
+    if (a.diff) {
+        if (a.count || a.head || a.tail || a.json || anyRange)
+            return std::unexpected("--diff takes no --count, --head, --tail, --json or range");
+        if (a.inputs.size() != 2)
+            return std::unexpected("--diff needs exactly two inputs, <old> and <new>");
+        if (a.inputs[0].first == "-" && a.inputs[1].first == "-")
+            return std::unexpected("--diff can read only one side from stdin");
+    }
     return a;
 }
 
@@ -500,6 +526,26 @@ int runCount(const LinesArgs& a, Sink out, Sink err, const JsonIo& io)
     return status;
 }
 
+// --diff: prints the unified diff from a.inputs[0] to a.inputs[1]. Returns 0 equal, 1 different, 2
+// when an input cannot be read.
+int runDiff(const LinesArgs& a, Sink out, Sink err, const JsonIo& io)
+{
+    auto oldInput = loadInput(a.inputs[0].first, io);
+    if (!oldInput) {
+        say(err, "forge lines: " + oldInput.error() + "\n");
+        return 2;
+    }
+    auto newInput = loadInput(a.inputs[1].first, io);
+    if (!newInput) {
+        say(err, "forge lines: " + newInput.error() + "\n");
+        return 2;
+    }
+    std::string diff = unifiedDiff(oldInput->display, newInput->display, oldInput->bytes(), newInput->bytes(),
+                                   static_cast<std::size_t>(a.context.value_or(3)));
+    say(out, diff);
+    return diff.empty() ? 0 : 1;
+}
+
 } // namespace
 
 int runLinesWithIo(std::span<const std::string_view> args, Sink out, Sink err, const JsonIo& io)
@@ -522,6 +568,8 @@ int runLinesWithIo(std::span<const std::string_view> args, Sink out, Sink err, c
         if (!a.count)
             a.inputs.emplace_back("-", std::nullopt);
     }
+    if (a.diff)
+        return runDiff(a, out, err, io);
     return a.count ? runCount(a, out, err, io) : runSlices(a, out, err, io);
 }
 
@@ -655,6 +703,28 @@ int runLinesTests()
         CHECK_LINES(runLines({ "--count", "--no-ignore", t }).out.find("skip.txt") != std::string::npos);
         LinesRun named = runLines({ "--count", "--json", t + "/bin.dat" });
         CHECK_LINES(named.out.find("\"lines\":1,\"words\":1,\"bytes\":4,\"blank\":0}],") != std::string::npos);
+    }
+
+    // --diff: forge grep --replace's unifiedDiff over whole inputs; the CRLF-to-LF change on line 2
+    // is a change, the shared last line without LF is context with its marker.
+    {
+        std::string g = pathToUtf8(dir / "g.txt");
+        writeLinesFile(dir / "g.txt", "1\n2\n3\nfour\n5");
+        LinesRun r = runLines({ "--diff", f, g });
+        CHECK_LINES(r.code == 1);
+        CHECK_LINES(r.out == "--- " + f + "\n+++ " + g + "\n@@ -1,5 +1,5 @@\n 1\n-2\r\n+2\n 3\n-4\n+four\n 5\n"
+                                                         "\\ No newline at end of file\n");
+        LinesRun zero = runLines({ "--diff", "-U", "0", f, g });
+        CHECK_LINES(zero.code == 1 && zero.out.find("@@ -2 +2 @@\n-2\r\n+2\n@@ -4 +4 @@\n-4\n+four\n") != std::string::npos);
+        LinesRun same = runLines({ "--diff", "-", g }, "1\n2\n3\nfour\n5");
+        CHECK_LINES(same.code == 0 && same.out.empty());
+        CHECK_LINES(runLines({ "--diff", f }).code == 2);
+        CHECK_LINES(runLines({ "--diff", f, g, g }).code == 2);
+        CHECK_LINES(runLines({ "--diff", "-", "-" }).code == 2);
+        CHECK_LINES(runLines({ "--diff", f + ":1-2", g }).code == 2);
+        CHECK_LINES(runLines({ "--diff", "--json", f, g }).code == 2);
+        CHECK_LINES(runLines({ "-U", "1", f }).code == 2);
+        CHECK_LINES(runLines({ "--diff", f, pathToUtf8(dir / "missing") }).code == 2);
     }
 
     // Bad arguments and inputs.
