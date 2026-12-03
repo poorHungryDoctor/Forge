@@ -40,11 +40,13 @@ namespace fs = std::filesystem;
 std::string retroUsage()
 {
     return "usage: forge retro [options]\n"
+           "       forge retro --tools [--summary] [--no-commands] [--all-projects] [selection options]\n"
            "       forge retro --help | -h\n"
            "\n"
            "options:\n"
            "  --project <path>            repository root to analyze (default: current directory)\n"
-           "  --since <date>              ISO date/timestamp start of window (default: 7 days ago)\n"
+           "  --since <date>              ISO date/timestamp or <n>d (n days ago) start of window\n"
+           "                              (default: 7 days ago)\n"
            "  --until <date>              ISO date/timestamp end of window (default: now)\n"
            "  --branch <name>             scope to sessions and commits on this branch\n"
            "  --session <id>              scope to a single session id\n"
@@ -59,6 +61,27 @@ std::string retroUsage()
            "  --watch                     keep live AI workflow snapshot updated as transcripts change\n"
            "  --watch-once                run one watch scan/snapshot update and exit\n"
            "  --live-path <p>             override live snapshot output path\n"
+           "\n"
+           "tool-call records:\n"
+           "  --tools                     print one JSON line per tool call in the selected sessions\n"
+           "                              (no git, no report); --project/--since/--until/--branch/\n"
+           "                              --session/--source and the directory overrides select\n"
+           "  --summary                   with --tools: calls by host and tool, then the top command\n"
+           "                              heads over every pipeline segment (--top, default 15)\n"
+           "  --no-commands               with --tools: write command text as null, keep the heads\n"
+           "  --all-projects              with --tools: every project's sessions, not only --project's\n"
+           "\n"
+           "  Records contain shell command text by default, which can include secrets; use\n"
+           "  --no-commands before sharing them. Nothing is sent anywhere. Keys, always present (null\n"
+           "  when not applicable): host (claude | copilot | vscode), sessionId, timestamp, project,\n"
+           "  projectPath, tool, isSubagent, isShell, command, head (first of heads), heads, exitCode,\n"
+           "  error (the host's own failure flag: Claude is_error, Copilot !success; VS Code has none).\n"
+           "  Shell tools: Claude Bash and PowerShell, Copilot powershell and bash, VS Code\n"
+           "  run_in_terminal. Heads are heuristic: a segment ends at an unquoted | || && ; & or newline;\n"
+           "  each head is the segment's first word after cd/Set-Location/exit segments, NAME=value and\n"
+           "  PowerShell $/@/[ expressions, -operators, sudo/env/time/nohup/exec and shell keywords are\n"
+           "  dropped, without its directory or .exe (rules: toolkit/README.md). Example:\n"
+           "    forge retro --tools --all-projects --since 30d | forge table --group-by tool --count\n"
            "\n"
            "retro correlates git history with Claude Code, Copilot CLI / Agent Host, and VS Code Chat\n"
            "transcripts to report token/credit cost, skill context footprint + active-span cost, and\n"
@@ -166,8 +189,23 @@ struct SubagentRun {
     std::int64_t nanoAiu = 0;
 };
 
+// One tool call as its host recorded it (`--tools`).
+struct ToolCall {
+    std::string tool;
+    std::string id;        // the host's call id, to pair the call with its result
+    std::string timestamp; // ISO-8601; empty when the host wrote none
+    bool isSubagent = false;
+    bool isShell = false;    // a tool that runs a shell command line
+    bool powershell = false; // the command line is PowerShell, not POSIX shell
+    std::string command;     // shell tools only
+    std::optional<std::int64_t> exitCode;
+    std::optional<bool> error; // the host's own failure flag for the call
+};
+
 struct SessionFacts {
     std::string sessionId;
+    std::string projectPath; // the directory the host tied the session to
+    std::vector<ToolCall> toolCalls;
     std::string startedAt;
     std::string endedAt;
     std::string branch;
@@ -467,8 +505,20 @@ std::string msToIso(std::int64_t epochMs)
     return buf;
 }
 
+// A window bound as an ISO timestamp: a date gains T00:00:00, "<n>d" is n days before now, and any
+// other value is used as given.
 std::string normalizeWindowDate(std::string_view val)
 {
+    if (val.size() >= 2 && val.back() == 'd') {
+        std::int64_t days = 0;
+        auto [p, ec] = std::from_chars(val.data(), val.data() + val.size() - 1, days);
+        if (ec == std::errc() && p == val.data() + val.size() - 1) {
+            auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::system_clock::now().time_since_epoch())
+                           .count();
+            return msToIso(now - days * 86400000);
+        }
+    }
     if (val.size() == 10 && val[4] == '-' && val[7] == '-') {
         bool digits = true;
         for (std::size_t i : { 0u, 1u, 2u, 3u, 5u, 6u, 8u, 9u })
@@ -645,6 +695,9 @@ struct ClaudeEvent {
     std::int64_t durationMs = 0;
     TokenUsage usage;
     std::string ts;
+    std::string command;                  // toolCall: input.command
+    std::optional<bool> isError;          // toolResult: is_error
+    std::optional<std::int64_t> exitCode; // toolResult: the "Exit code N" an error result starts with
 };
 
 struct ParsedClaudeStream {
@@ -823,6 +876,8 @@ ParsedClaudeStream parseClaudeJsonlFile(const fs::path& jsonlPath)
                         ev.skillName = sk->strVal;
                     if (auto* ag = inp->get("subagent_type"); ag && ag->isString())
                         ev.subagentType = ag->strVal;
+                    if (auto* cmd = inp->get("command"); cmd && cmd->isString())
+                        ev.command = cmd->strVal;
                 }
                 out.events.push_back(std::move(ev));
             } else if (btype == "tool_result") {
@@ -834,6 +889,20 @@ ParsedClaudeStream parseClaudeJsonlFile(const fs::path& jsonlPath)
                 if (auto* id = obj.get("uuid"))
                     ev.messageId = id->strOr();
                 ev.commandName = commandName;
+                // Bash and PowerShell report a non-zero exit as an error whose text starts "Exit
+                // code N" (measured: every such result in this machine's transcripts); success
+                // states no code.
+                if (auto* e = block.get("is_error"); e && e->isBool()) {
+                    ev.isError = e->boolVal;
+                    std::string text = e->boolVal ? flattenToolResultContent(block.get("content")) : std::string();
+                    std::int64_t code = 0;
+                    if (std::string_view t = text; t.starts_with("Exit code ")) {
+                        t.remove_prefix(10);
+                        auto [p, ec] = std::from_chars(t.data(), t.data() + t.size(), code);
+                        if (ec == std::errc())
+                            ev.exitCode = code;
+                    }
+                }
                 out.events.push_back(std::move(ev));
             }
         }
@@ -893,11 +962,42 @@ ParsedClaudeStream parseClaudeJsonlFile(const fs::path& jsonlPath)
     return out;
 }
 
+// Appends stream's tool calls to calls in transcript order, each with its result's error flag and
+// exit code. Bash (Git Bash on Windows) and PowerShell are the shell tools. isSubagent: stream is a
+// subagent transcript.
+void appendClaudeToolCalls(const ParsedClaudeStream& stream, bool isSubagent, std::vector<ToolCall>& calls)
+{
+    std::unordered_map<std::string, std::size_t> byId;
+    for (const auto& ev : stream.events) {
+        if (ev.type == ClaudeEvent::Type::toolCall) {
+            ToolCall call;
+            call.tool = ev.name;
+            call.id = ev.id;
+            call.timestamp = ev.ts;
+            call.isSubagent = isSubagent;
+            call.isShell = ev.name == "Bash" || ev.name == "PowerShell";
+            call.powershell = ev.name == "PowerShell";
+            if (call.isShell)
+                call.command = ev.command;
+            if (!ev.id.empty())
+                byId[ev.id] = calls.size();
+            calls.push_back(std::move(call));
+        } else if (ev.type == ClaudeEvent::Type::toolResult && !ev.id.empty()) {
+            if (auto it = byId.find(ev.id); it != byId.end()) {
+                calls[it->second].error = ev.isError;
+                calls[it->second].exitCode = ev.exitCode;
+            }
+        }
+    }
+}
+
 SessionFacts parseClaudeSession(const fs::path& jsonlPath)
 {
     ParsedClaudeStream stream = parseClaudeJsonlFile(jsonlPath);
     SessionFacts sf;
     sf.sessionId = stream.sessionId;
+    sf.projectPath = stream.cwd;
+    appendClaudeToolCalls(stream, false, sf.toolCalls);
     sf.startedAt = stream.firstTs;
     sf.endedAt = stream.lastTs;
     sf.branch = stream.branch;
@@ -1006,6 +1106,7 @@ SessionFacts parseClaudeSession(const fs::path& jsonlPath)
                 }
             }
             ParsedClaudeStream subStream = parseClaudeJsonlFile(spath);
+            appendClaudeToolCalls(subStream, true, sf.toolCalls);
             SubagentRun sr;
             std::string stem = toUtf8(spath.stem());
             sr.agentId = stem.starts_with("agent-") ? stem.substr(6) : stem;
@@ -1079,7 +1180,8 @@ std::pair<std::string, std::optional<SessionFacts>> parseCopilotSession(const fs
 
     std::map<std::string, SubagentRun> subById;
     std::map<std::string, std::string> callToAgentId;
-    std::vector<std::pair<std::string, bool>> marks; // (timestamp, isPrompt) for activeMs
+    std::unordered_map<std::string, std::size_t> callIdx; // toolCallId -> index in sf.toolCalls
+    std::vector<std::pair<std::string, bool>> marks;      // (timestamp, isPrompt) for activeMs
 
     std::string_view text = *bytes;
     forEachJsonObject(text, [&](const JsonValue& obj) {
@@ -1173,6 +1275,21 @@ std::pair<std::string, std::optional<SessionFacts>> parseCopilotSession(const fs
                 tname = "?";
             sf.toolCounts[tname]++;
             const JsonValue* args = data->get("arguments");
+            // A subagent's calls carry a top-level agentId (measured); powershell is the shell tool
+            // on Windows, bash its POSIX counterpart.
+            ToolCall call;
+            call.tool = tname;
+            call.id = data->get("toolCallId") ? std::string(data->get("toolCallId")->strOr()) : std::string();
+            call.timestamp = obj.get("timestamp") ? std::string(obj.get("timestamp")->strOr()) : std::string();
+            call.isSubagent = obj.get("agentId") && !obj.get("agentId")->strOr().empty();
+            call.isShell = tname == "powershell" || tname == "bash";
+            call.powershell = tname == "powershell";
+            if (call.isShell && args && args->isObject())
+                if (auto* c = args->get("command"); c && c->isString())
+                    call.command = c->strVal;
+            if (!call.id.empty())
+                callIdx[call.id] = sf.toolCalls.size();
+            sf.toolCalls.push_back(std::move(call));
             if ((tname == "edit" || tname == "create" || tname == "apply_patch") && args && args->isObject()) {
                 std::string_view fp = args->get("path") ? args->get("path")->strOr() : (args->get("file_path") ? args->get("file_path")->strOr() : "");
                 if (!fp.empty())
@@ -1185,6 +1302,19 @@ std::pair<std::string, std::optional<SessionFacts>> parseCopilotSession(const fs
                 sf.agents[std::string(ag.empty() ? "?" : ag)]++;
                 if (activeSpanIdx < sf.skillSpans.size())
                     sf.skillSpans[activeSpanIdx].subagents++;
+            }
+        } else if (etype == "tool.execution_complete") {
+            // success is the tool's own outcome, not the exit status: 40 of this machine's sessions
+            // held at least 217 non-zero shellExecution.exitCode values but 82 success=false
+            // events, so the two are reported separately.
+            std::string id = data->get("toolCallId") ? std::string(data->get("toolCallId")->strOr()) : std::string();
+            if (auto it = callIdx.find(id); it != callIdx.end()) {
+                ToolCall& call = sf.toolCalls[it->second];
+                if (auto* s = data->get("success"); s && s->isBool())
+                    call.error = !s->boolVal;
+                if (auto* se = data->get("shellExecution"); se && se->isObject())
+                    if (auto* code = se->get("exitCode"); code && code->isNumber())
+                        call.exitCode = code->intOr();
             }
         } else if (etype == "skill.invoked" || etype == "skill.invoked_ref") {
             std::string sname = data->get("name") ? std::string(data->get("name")->strOr("?")) : "?";
@@ -1375,6 +1505,7 @@ std::pair<std::string, std::optional<SessionFacts>> parseCopilotSession(const fs
         if (auto* d = shutdownData->get("totalApiDurationMs"); d && d->isNumber())
             sf.durationMs = d->intOr();
     sf.activeMs = activeMsOf(marks);
+    sf.projectPath = cwd;
 
     return { cwd, std::move(sf) };
 }
@@ -1403,6 +1534,49 @@ std::optional<SessionFacts> parseVscodeChatSession(const fs::path& jsonlPath)
     std::optional<std::int64_t> creationMs;
     std::map<int, JsonValue> reqs;
 
+    // Tool invocations among the requests' response parts, by toolCallId. Only these hold a
+    // terminal command's exit code and a subagent's own calls (subAgentInvocationId); a part is
+    // written again as its call progresses, so later copies update earlier ones.
+    struct ResponsePart {
+        std::string toolId;
+        bool subagent = false;
+        bool terminal = false;
+        bool powershell = false;
+        std::string command;
+        std::optional<std::int64_t> exitCode;
+    };
+    std::unordered_map<std::string, ResponsePart> parts;
+    std::map<int, std::vector<std::string>> partOrder; // request index -> toolCallIds, first seen first
+    auto scanParts = [&](int reqIdx, const JsonValue* response) {
+        if (!response || !response->isArray())
+            return;
+        for (const auto& part : response->arrVal) {
+            const JsonValue* idV = part.get("toolCallId");
+            if (!idV || !idV->isString() || idV->strVal.empty())
+                continue;
+            auto [it, inserted] = parts.try_emplace(idV->strVal);
+            if (inserted)
+                partOrder[reqIdx].push_back(idV->strVal);
+            ResponsePart& p = it->second;
+            if (auto* t = part.get("toolId"); t && t->isString())
+                p.toolId = t->strVal;
+            if (auto* s = part.get("subAgentInvocationId"); s && s->isString() && !s->strVal.empty())
+                p.subagent = true;
+            const JsonValue* tsd = part.get("toolSpecificData");
+            if (!tsd || !tsd->get("kind") || tsd->get("kind")->strOr() != "terminal")
+                continue;
+            p.terminal = true;
+            if (auto* lang = tsd->get("language"); lang && lang->isString())
+                p.powershell = lang->strVal == "pwsh" || lang->strVal == "powershell";
+            if (auto* cl = tsd->get("commandLine"))
+                if (auto* o = cl->get("original"); o && o->isString())
+                    p.command = o->strVal;
+            if (auto* st = tsd->get("terminalCommandState"))
+                if (auto* code = st->get("exitCode"); code && code->isNumber())
+                    p.exitCode = code->intOr();
+        }
+    };
+
     std::string_view text = *bytes;
     forEachJsonObject(text, [&](const JsonValue& obj) {
         std::int64_t kind = obj.get("kind") ? obj.get("kind")->intOr(-1) : -1;
@@ -1416,20 +1590,29 @@ std::optional<SessionFacts> parseVscodeChatSession(const fs::path& jsonlPath)
                 creationMs = cd->intOr();
             if (auto* rlist = v->get("requests"); rlist && rlist->isArray()) {
                 for (std::size_t i = 0; i < rlist->arrVal.size(); ++i)
-                    if (rlist->arrVal[i].isObject())
+                    if (rlist->arrVal[i].isObject()) {
                         reqs[static_cast<int>(i)] = rlist->arrVal[i];
+                        scanParts(static_cast<int>(i), rlist->arrVal[i].get("response"));
+                    }
             }
         } else if (kind == 2 && k && k->isArray() && k->arrVal.size() == 1 &&
                    k->arrVal[0].strOr() == "requests" && v && v->isArray()) {
             int startIdx = reqs.empty() ? 0 : (reqs.rbegin()->first + 1);
             for (std::size_t i = 0; i < v->arrVal.size(); ++i)
-                if (v->arrVal[i].isObject())
+                if (v->arrVal[i].isObject()) {
                     reqs[startIdx + static_cast<int>(i)] = v->arrVal[i];
+                    scanParts(startIdx + static_cast<int>(i), v->arrVal[i].get("response"));
+                }
+        } else if (kind == 2 && k && k->isArray() && k->arrVal.size() == 3 && k->arrVal[0].strOr() == "requests" &&
+                   k->arrVal[1].isNumber() && k->arrVal[2].strOr() == "response") {
+            scanParts(static_cast<int>(k->arrVal[1].intOr()), v);
         } else if (kind == 1 && k && k->isArray() && k->arrVal.size() == 3 &&
                    k->arrVal[0].strOr() == "requests" && k->arrVal[1].isNumber() &&
                    k->arrVal[2].isString() && v) {
             int idx = static_cast<int>(k->arrVal[1].intOr());
             reqs[idx].setKey(k->arrVal[2].strVal, *v);
+            if (k->arrVal[2].strVal == "response")
+                scanParts(idx, v);
         }
     });
 
@@ -1482,6 +1665,59 @@ std::optional<SessionFacts> parseVscodeChatSession(const fs::path& jsonlPath)
         const JsonValue* tcr = (meta && meta->isObject()) ? meta->get("toolCallRounds") : nullptr;
         bool hasTcr = tcr && tcr->isArray() && !tcr->arrVal.empty();
         bool hasRes = res && res->isObject() && !res->objKeys.empty();
+
+        // Tool calls: each in toolCallRounds (its id is a response part's toolCallId plus
+        // "__vscode-<n>", measured), then each response part no round lists. A call with a part is
+        // named by the part's toolId, so one tool keeps one name whichever lists it.
+        std::string reqTs = tsMs > 0 ? msToIso(tsMs) : std::string();
+        std::set<std::string> listed;
+        auto applyPart = [](ToolCall& call, const ResponsePart& part) {
+            if (!part.toolId.empty())
+                call.tool = part.toolId;
+            call.isSubagent = part.subagent;
+            if (part.terminal) {
+                call.isShell = true;
+                call.powershell = part.powershell;
+                if (!part.command.empty())
+                    call.command = part.command;
+                call.exitCode = part.exitCode;
+            }
+        };
+        if (hasTcr)
+            for (const auto& rnd : tcr->arrVal)
+                if (const JsonValue* tcalls = rnd.get("toolCalls"); tcalls && tcalls->isArray())
+                    for (const auto& tc : tcalls->arrVal) {
+                        if (!tc.isObject())
+                            continue;
+                        ToolCall call;
+                        call.tool = tc.get("name") ? std::string(tc.get("name")->strOr("?")) : "?";
+                        call.id = tc.get("id") ? std::string(tc.get("id")->strOr()) : std::string();
+                        call.timestamp = reqTs;
+                        if (call.tool == "run_in_terminal") {
+                            call.isShell = true;
+                            if (auto* a = tc.get("arguments"); a && a->isString())
+                                if (auto args = parseJson(a->strVal); args && args->get("command"))
+                                    call.command = args->get("command")->strOr();
+                        }
+                        std::string key = call.id.substr(0, call.id.find("__vscode-"));
+                        if (auto it = parts.find(key); !key.empty() && it != parts.end()) {
+                            listed.insert(key);
+                            applyPart(call, it->second);
+                        }
+                        sf.toolCalls.push_back(std::move(call));
+                    }
+        if (auto order = partOrder.find(idx); order != partOrder.end())
+            for (const auto& key : order->second)
+                if (!listed.count(key)) {
+                    ToolCall call;
+                    call.id = key;
+                    call.timestamp = reqTs;
+                    applyPart(call, parts[key]);
+                    if (call.tool.empty())
+                        call.tool = "?";
+                    sf.toolCalls.push_back(std::move(call));
+                }
+
         if (pTok == 0 && cTok == 0 && !hasTcr && !hasRes)
             continue;
 
@@ -1617,7 +1853,8 @@ std::vector<SessionFacts> collectAllSessions(
     std::string_view claudeProjectsDir,
     std::string_view copilotDir,
     std::string_view vscodeStorageDir,
-    std::string_view sourceFilter)
+    std::string_view sourceFilter,
+    bool allProjects = false)
 {
     std::vector<SessionFacts> out;
     std::error_code ec;
@@ -1633,24 +1870,28 @@ std::vector<SessionFacts> collectAllSessions(
 
     if (sourceFilter == "all" || sourceFilter == "claude") {
         fs::path cRoot = claudeProjectsDir.empty() ? (homeDir() / ".claude" / "projects") : fromUtf8(claudeProjectsDir);
-        fs::path projDir = cRoot / encodedCwd(projectPath);
-        if (fs::is_directory(projDir, ec)) {
-            std::vector<fs::path> files;
+        std::vector<fs::path> projDirs;
+        if (allProjects) {
+            for (const auto& entry : fs::directory_iterator(cRoot, ec))
+                if (entry.is_directory())
+                    projDirs.push_back(entry.path());
+        } else if (fs::is_directory(cRoot / encodedCwd(projectPath), ec)) {
+            projDirs.push_back(cRoot / encodedCwd(projectPath));
+        }
+        std::vector<fs::path> files;
+        for (const auto& projDir : projDirs)
             for (const auto& entry : fs::directory_iterator(projDir, ec))
                 if (entry.is_regular_file() && entry.path().extension() == ".jsonl")
                     files.push_back(entry.path());
-            std::sort(files.begin(), files.end());
-            for (const auto& f : files) {
-                ParsedClaudeStream peek = parseClaudeJsonlFile(f);
-                if (!projectName.empty() && !peek.project.empty() && peek.project != projectName)
-                    continue;
-                SessionFacts sf = parseClaudeSession(f);
-                if (sf.sessionId.empty())
-                    continue;
-                if (!inWindow(sf))
-                    continue;
-                out.push_back(std::move(sf));
-            }
+        std::sort(files.begin(), files.end());
+        for (const auto& f : files) {
+            SessionFacts sf = parseClaudeSession(f);
+            if (sf.sessionId.empty() || !inWindow(sf))
+                continue;
+            std::string project = basenameOf(sf.projectPath);
+            if (!allProjects && !projectName.empty() && !project.empty() && project != projectName)
+                continue;
+            out.push_back(std::move(sf));
         }
     }
 
@@ -1669,7 +1910,7 @@ std::vector<SessionFacts> collectAllSessions(
                 if (!fs::is_regular_file(ef, ec))
                     continue;
                 auto [cwd, sfOpt] = parseCopilotSession(ef);
-                if (!sfOpt || cwd.empty() || normPathCompare(cwd) != targetNorm)
+                if (!sfOpt || (!allProjects && (cwd.empty() || normPathCompare(cwd) != targetNorm)))
                     continue;
                 if (!inWindow(*sfOpt))
                     continue;
@@ -1710,7 +1951,7 @@ std::vector<SessionFacts> collectAllSessions(
                 if (!wobj || !wobj->isObject())
                     continue;
                 std::string_view folderUri = wobj->get("folder") ? wobj->get("folder")->strOr() : "";
-                if (folderUri.empty() || normPathCompare(uriToPath(folderUri)) != targetNorm)
+                if (!allProjects && (folderUri.empty() || normPathCompare(uriToPath(folderUri)) != targetNorm))
                     continue;
                 std::vector<fs::path> chatFiles;
                 for (const auto& ce : fs::directory_iterator(cs, ec))
@@ -1721,6 +1962,7 @@ std::vector<SessionFacts> collectAllSessions(
                     auto sfOpt = parseVscodeChatSession(cf);
                     if (!sfOpt || !inWindow(*sfOpt))
                         continue;
+                    sfOpt->projectPath = folderUri.empty() ? std::string() : uriToPath(folderUri);
                     out.push_back(std::move(*sfOpt));
                 }
             }
@@ -1733,6 +1975,353 @@ std::vector<SessionFacts> collectAllSessions(
         return a.sessionId < b.sessionId;
     });
     return out;
+}
+
+// --- Tool-call records (`--tools`) ---
+
+// The program each segment of a shell command line starts, in order: a heuristic word splitter,
+// not a shell parser, so counts are directional. Rules:
+// - Segments end at an unquoted |, ||, &&, ;, a newline, or a & that is not a redirection or
+//   PowerShell's leading call operator. Quotes ('...', "..."), escapes (\ in POSIX, ` in
+//   PowerShell), $( ... ), PowerShell @( ... ) and @{ ... }, and POSIX `...` keep their contents
+//   in one word, so quoted pipes do not split. POSIX here-document bodies and PowerShell
+//   here-strings are skipped; # starts a comment.
+// - In each segment, leading ( and { are dropped and these words are skipped: NAME=value
+//   assignments (POSIX), words starting with - (PowerShell operators such as -not), the wrappers
+//   sudo, env, nice (with their -options), time, nohup, exec, command and builtin, and the
+//   keywords !, if, elif, elseif, then, else, do, while, until, switch, try, catch and finally,
+//   also when glued to a ( or { as in if($x).
+// - A segment whose first remaining word starts with $, @ or [ in PowerShell (an assignment,
+//   literal or .NET expression) has no head, nor one that changes directory (cd, pushd, popd,
+//   chdir, Set-Location, sl), opens or closes a loop (for, foreach, done, fi, esac, case), or is
+//   control flow or a definition (exit, return, break, continue, throw, function, export).
+// - The head is that word without trailing ) or }, directories, or a .exe suffix (any case).
+// command: the command line. powershell: PowerShell syntax rather than POSIX shell.
+std::vector<std::string> commandHeads(std::string_view command, bool powershell)
+{
+    std::vector<std::vector<std::string>> segments(1);
+    std::string word;
+    bool inWord = false; // true once a word has started, even an empty quoted one
+    std::vector<std::string> heredocs;
+    const std::size_t n = command.size();
+    auto endWord = [&] {
+        if (inWord)
+            segments.back().push_back(std::move(word));
+        word.clear();
+        inWord = false;
+    };
+    auto endSegment = [&] {
+        endWord();
+        if (!segments.back().empty())
+            segments.emplace_back();
+    };
+    auto lineEnd = [&](std::size_t from) { return std::min(command.find('\n', from), n); };
+    const char escape = powershell ? '`' : '\\';
+    std::size_t i = 0;
+    while (i < n) {
+        char c = command[i];
+        if (c == ' ' || c == '\t' || c == '\r') {
+            endWord();
+            ++i;
+        } else if (c == '\n') {
+            endSegment();
+            ++i;
+            for (const auto& delimiter : heredocs) {
+                while (i < n) {
+                    std::size_t end = lineEnd(i);
+                    std::string_view line = trim(command.substr(i, end - i));
+                    i = std::min(end + 1, n);
+                    if (line == delimiter)
+                        break;
+                }
+            }
+            heredocs.clear();
+        } else if (c == '#' && !inWord) {
+            i = lineEnd(i);
+        } else if (c == '\'') {
+            inWord = true;
+            for (++i; i < n; ++i) {
+                if (command[i] == '\'') {
+                    if (powershell && i + 1 < n && command[i + 1] == '\'') {
+                        word += '\'';
+                        ++i;
+                        continue;
+                    }
+                    ++i;
+                    break;
+                }
+                word += command[i];
+            }
+        } else if (c == '"') {
+            inWord = true;
+            for (++i; i < n && command[i] != '"'; ++i) {
+                // POSIX keeps a backslash before anything but $ ` " \ and newline.
+                if (command[i] == escape && i + 1 < n &&
+                    (powershell || std::string_view("$`\"\\\n").find(command[i + 1]) != std::string_view::npos))
+                    ++i;
+                word += command[i];
+            }
+            ++i;
+        } else if (c == escape) {
+            if (i + 1 < n && command[i + 1] != '\n') {
+                word += command[i + 1];
+                inWord = true;
+            }
+            i += 2;
+        } else if (i + 1 < n && ((c == '$' && command[i + 1] == '(') ||
+                                 (powershell && c == '@' && (command[i + 1] == '(' || command[i + 1] == '{')))) {
+            // $( ), and PowerShell's @( ) and @{ } literals, whose ; separate elements, not
+            // commands.
+            char open = command[i + 1];
+            char close = open == '(' ? ')' : '}';
+            inWord = true;
+            word += command.substr(i, 2);
+            i += 2;
+            for (int depth = 1; i < n && depth > 0; ++i) {
+                depth += command[i] == open ? 1 : command[i] == close ? -1
+                                                                      : 0;
+                word += command[i];
+            }
+        } else if (c == '`') { // POSIX command substitution (PowerShell's ` is the escape above)
+            std::size_t end = std::min(command.find('`', i + 1), n);
+            word.append(command.substr(i, end + 1 - i));
+            inWord = true;
+            i = end + 1;
+        } else if (powershell && c == '@' && !inWord && i + 1 < n && (command[i + 1] == '\'' || command[i + 1] == '"')) {
+            std::string close = std::string("\n") + command[i + 1] + "@";
+            std::size_t end = command.find(close, i + 2);
+            i = end == std::string_view::npos ? n : end + close.size();
+            word += '@';
+            inWord = true;
+        } else if (c == '|') {
+            endSegment();
+            i += (i + 1 < n && (command[i + 1] == '|' || command[i + 1] == '&')) ? 2 : 1;
+        } else if (c == ';') {
+            endSegment();
+            ++i;
+        } else if (c == '&') {
+            if (i + 1 < n && command[i + 1] == '&') {
+                endSegment();
+                i += 2;
+            } else if ((i + 1 < n && command[i + 1] == '>') || (!word.empty() && (word.back() == '>' || word.back() == '<'))) {
+                word += c; // &> and 2>&1 are redirections
+                inWord = true;
+                ++i;
+            } else {
+                if (inWord || !segments.back().empty())
+                    endSegment(); // POSIX background; a leading & is PowerShell's call operator
+                ++i;
+            }
+        } else if (!powershell && c == '<' && i + 1 < n && command[i + 1] == '<') {
+            if (i + 2 < n && command[i + 2] == '<') { // here-string: its word is an argument
+                word += "<<<";
+                inWord = true;
+                i += 3;
+                continue;
+            }
+            endWord();
+            i += 2;
+            if (i < n && command[i] == '-')
+                ++i;
+            while (i < n && (command[i] == ' ' || command[i] == '\t'))
+                ++i;
+            std::string delimiter;
+            for (; i < n && std::string_view(" \t\r\n;|&<>()").find(command[i]) == std::string_view::npos; ++i)
+                if (command[i] != '\'' && command[i] != '"' && command[i] != '\\')
+                    delimiter += command[i];
+            if (!delimiter.empty())
+                heredocs.push_back(std::move(delimiter));
+        } else {
+            word += c;
+            inWord = true;
+            ++i;
+        }
+    }
+    endWord();
+
+    auto lower = [](std::string_view s) {
+        std::string out(s);
+        for (char& ch : out)
+            if (ch >= 'A' && ch <= 'Z')
+                ch = static_cast<char>(ch - 'A' + 'a');
+        return out;
+    };
+    static const std::set<std::string, std::less<>> skipped = {
+        "sudo", "env", "nice", "time", "nohup", "exec", "command", "builtin", "!", "if", "elif", "elseif",
+        "then", "else", "do", "while", "until", "switch", "try", "catch", "finally"
+    };
+    static const std::set<std::string, std::less<>> noHead = {
+        "cd", "pushd", "popd", "chdir", "set-location", "sl", "for", "foreach", "done", "fi", "esac", "case",
+        "exit", "return", "break", "continue", "throw", "function", "export"
+    };
+    std::vector<std::string> heads;
+    for (const auto& words : segments) {
+        std::string_view head;
+        for (std::size_t k = 0; k < words.size(); ++k) {
+            std::string_view w = words[k];
+            // A keyword glued to its condition or block, as in if( or foreach(.
+            if (auto glue = w.find_first_of("({"); glue != std::string_view::npos && glue > 0) {
+                std::string keyword = lower(w.substr(0, glue));
+                if (noHead.count(keyword)) {
+                    head = w.substr(0, glue);
+                    break;
+                }
+                if (skipped.count(keyword))
+                    w.remove_prefix(glue);
+            }
+            while (!w.empty() && (w.front() == '(' || w.front() == '{'))
+                w.remove_prefix(1);
+            if (w.empty() || w.front() == '-') // a PowerShell operator such as -not, or an option
+                continue;
+            std::size_t eq = w.find('=');
+            bool assignment = !powershell && eq != std::string_view::npos && eq > 0 &&
+                              w.substr(0, eq).find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_+") ==
+                                  std::string_view::npos;
+            if (assignment)
+                continue;
+            if (std::string l = lower(w); skipped.count(l)) {
+                if (l == "sudo" || l == "env" || l == "nice")
+                    while (k + 1 < words.size() && words[k + 1].starts_with("-"))
+                        ++k;
+                continue;
+            }
+            head = w;
+            break;
+        }
+        if (head.empty() || (powershell && std::string_view("$@[").find(head.front()) != std::string_view::npos))
+            continue; // a PowerShell assignment, literal or .NET type expression
+        while (!head.empty() && (head.back() == ')' || head.back() == '}'))
+            head.remove_suffix(1);
+        if (auto slash = head.find_last_of("/\\"); slash != std::string_view::npos)
+            head.remove_prefix(slash + 1);
+        if (head.size() > 4 && lower(head.substr(head.size() - 4)) == ".exe")
+            head.remove_suffix(4);
+        if (!head.empty() && !noHead.count(lower(head)))
+            heads.emplace_back(head);
+    }
+    return heads;
+}
+
+// The --tools host name for a session's source.
+std::string_view toolHost(std::string_view source)
+{
+    if (source == "claude-code")
+        return "claude";
+    if (source == "vscode-chat")
+        return "vscode";
+    return "copilot"; // copilot-cli and vscode-agent, both written by Copilot to ~/.copilot
+}
+
+// Whether ts lies in the window; a call without a timestamp is kept (its session already is).
+bool callInWindow(std::string_view ts, std::string_view since, std::string_view until)
+{
+    return ts.empty() || ((since.empty() || ts >= since) && (until.empty() || ts <= until));
+}
+
+// One JSON line per tool call, keys always present (null when not applicable) so the records group
+// and filter as flat rows. Invalid UTF-8 in transcripts becomes U+FFFD. withCommands: false writes
+// null instead of command text (heads are kept).
+void writeToolRecords(Sink out, const std::vector<SessionFacts>& sessions, std::string_view since,
+                      std::string_view until, bool withCommands)
+{
+    std::string buffer;
+    for (const auto& s : sessions) {
+        std::string project = basenameOf(s.projectPath);
+        for (const auto& call : s.toolCalls) {
+            if (!callInWindow(call.timestamp, since, until))
+                continue;
+            JsonWriter json;
+            json.beginObject();
+            json.key("host").string(toolHost(s.source));
+            json.key("sessionId").string(s.sessionId);
+            json.key("timestamp");
+            call.timestamp.empty() ? json.null() : json.string(call.timestamp);
+            json.key("project");
+            project.empty() ? json.null() : json.string(project);
+            json.key("projectPath");
+            s.projectPath.empty() ? json.null() : json.string(s.projectPath);
+            json.key("tool").string(call.tool);
+            json.key("isSubagent").boolean(call.isSubagent);
+            json.key("isShell").boolean(call.isShell);
+            json.key("command");
+            call.isShell&& withCommands ? json.string(call.command) : json.null();
+            std::vector<std::string> heads = call.isShell ? commandHeads(call.command, call.powershell) : std::vector<std::string>();
+            json.key("head");
+            call.isShell && !heads.empty() ? json.string(heads.front()) : json.null();
+            json.key("heads");
+            if (call.isShell) {
+                json.beginArray();
+                for (const auto& h : heads)
+                    json.string(h);
+                json.endArray();
+            } else {
+                json.null();
+            }
+            json.key("exitCode");
+            call.exitCode ? json.integer(*call.exitCode) : json.null();
+            json.key("error");
+            call.error ? json.boolean(*call.error) : json.null();
+            json.endObject();
+            buffer += sanitizeUtf8(json.text());
+            buffer += '\n';
+            if (buffer.size() >= 65536) {
+                say(out, buffer);
+                buffer.clear();
+            }
+        }
+    }
+    say(out, buffer);
+}
+
+// Calls by host and tool (most first), then the top command heads over every pipeline segment. top:
+// how many heads to list.
+void writeToolSummary(Sink out, const std::vector<SessionFacts>& sessions, std::string_view since,
+                      std::string_view until, std::size_t top)
+{
+    std::map<std::pair<std::string, std::string>, std::int64_t> byTool;
+    std::map<std::string, std::int64_t> byHead;
+    std::int64_t calls = 0, shellCalls = 0, segments = 0;
+    for (const auto& s : sessions)
+        for (const auto& call : s.toolCalls) {
+            if (!callInWindow(call.timestamp, since, until))
+                continue;
+            ++calls;
+            byTool[{ std::string(toolHost(s.source)), call.tool }]++;
+            if (!call.isShell)
+                continue;
+            ++shellCalls;
+            for (auto& head : commandHeads(call.command, call.powershell)) {
+                byHead[sanitizeUtf8(head)]++;
+                ++segments;
+            }
+        }
+    std::vector<std::pair<std::pair<std::string, std::string>, std::int64_t>> toolRows(byTool.begin(), byTool.end());
+    std::sort(toolRows.begin(), toolRows.end(), [](const auto& a, const auto& b) {
+        if (a.first.first != b.first.first)
+            return a.first.first < b.first.first;
+        return a.second != b.second ? a.second > b.second : a.first.second < b.first.second;
+    });
+    std::vector<std::pair<std::string, std::int64_t>> headRows(byHead.begin(), byHead.end());
+    std::sort(headRows.begin(), headRows.end(), [](const auto& a, const auto& b) {
+        return a.second != b.second ? a.second > b.second : a.first < b.first;
+    });
+    if (headRows.size() > top)
+        headRows.resize(top);
+
+    std::size_t toolWidth = 4;
+    for (const auto& [key, count] : toolRows)
+        toolWidth = std::max(toolWidth, key.second.size());
+    std::ostringstream text;
+    text << calls << " tool calls in " << sessions.size() << " sessions, " << shellCalls << " shell commands with "
+         << segments << " command heads\n\n";
+    text << std::left << std::setw(8) << "host" << "  " << std::setw(static_cast<int>(toolWidth)) << "tool" << "  calls\n";
+    for (const auto& [key, count] : toolRows)
+        text << std::setw(8) << key.first << "  " << std::setw(static_cast<int>(toolWidth)) << sanitizeUtf8(key.second)
+             << "  " << count << "\n";
+    text << "\ntop " << headRows.size() << " command heads (every pipeline segment)\n";
+    for (const auto& [head, count] : headRows)
+        text << "  " << std::setw(24) << head << "  " << count << "\n";
+    say(out, text.str());
 }
 
 // --- Deterministic Signals ---
@@ -2501,6 +3090,12 @@ int retroCommand(std::span<const std::string_view> args, Sink out, Sink err)
     bool toJson = false;
     bool watchMode = false;
     bool watchOnce = false;
+    bool toolsMode = false;
+    bool toolsSummary = false;
+    bool noCommands = false;
+    bool allProjects = false;
+    bool reportOnly = false; // a flag that only applies to the report or the watcher
+    std::optional<std::size_t> topArg;
     Thresholds thresholds;
 
     for (std::size_t i = 0; i < args.size(); ++i) {
@@ -2509,6 +3104,17 @@ int retroCommand(std::span<const std::string_view> args, Sink out, Sink err)
             sayHelp(out, retroUsage());
             return 0;
         }
+        bool* toolsFlag = a == "--tools"          ? &toolsMode
+                          : a == "--summary"      ? &toolsSummary
+                          : a == "--no-commands"  ? &noCommands
+                          : a == "--all-projects" ? &allProjects
+                                                  : nullptr;
+        if (toolsFlag) {
+            *toolsFlag = true;
+            continue;
+        }
+        if (a == "--stdout" || a == "--json" || a == "--watch" || a == "--watch-once" || a == "--threshold" || a == "--live-path")
+            reportOnly = true;
         if (a == "--stdout") {
             toStdout = true;
             continue;
@@ -2571,6 +3177,7 @@ int retroCommand(std::span<const std::string_view> args, Sink out, Sink err)
                 return 2;
             }
             thresholds.topN = n;
+            topArg = n;
         } else if (a == "--threshold") {
             auto v = needVal("--threshold");
             if (!v) return 2;
@@ -2617,12 +3224,43 @@ int retroCommand(std::span<const std::string_view> args, Sink out, Sink err)
         }
     }
 
+    if (!toolsMode && (toolsSummary || noCommands || allProjects)) {
+        say(err, "forge retro: --summary, --no-commands and --all-projects need --tools\n");
+        return 2;
+    }
+    if (toolsMode && reportOnly) {
+        say(err, "forge retro: --tools writes JSONL to stdout; --json, --stdout, --watch, --threshold and --live-path do not apply\n");
+        return 2;
+    }
+
     std::error_code ec;
     fs::path projPath = projectArg.empty() ? fs::current_path(ec) : fs::absolute(fromUtf8(projectArg), ec);
     std::string projStr = toUtf8(projPath);
     std::string projName = basenameOf(projStr);
     std::string since = sinceArg.empty() ? defaultSinceDate() : normalizeWindowDate(sinceArg);
     std::string until = normalizeWindowDate(untilArg);
+
+    if (toolsMode) {
+        say(err, "forge retro: scanning " + (allProjects ? std::string("all projects'") : projName + "'s") +
+                     " sessions since " + since + "...\n");
+        std::vector<SessionFacts> sessions = collectAllSessions(
+            projStr, projName, since, until, claudeDirArg, copilotDirArg, vscodeDirArg, sourceArg, allProjects);
+        std::erase_if(sessions, [&](const SessionFacts& s) {
+            return (!branchArg.empty() && s.branch != branchArg) || (!sessionArg.empty() && s.sessionId != sessionArg);
+        });
+        std::size_t calls = 0;
+        for (const auto& s : sessions)
+            for (const auto& call : s.toolCalls)
+                calls += callInWindow(call.timestamp, since, until) ? 1 : 0;
+        say(err, "forge retro: " + std::to_string(calls) + " tool calls in " + std::to_string(sessions.size()) + " sessions" +
+                     (sessions.empty() && !allProjects ? " (no session of this project in the window; --all-projects reads every project)" : "") +
+                     "\n");
+        if (toolsSummary)
+            writeToolSummary(out, sessions, since, until, topArg.value_or(15));
+        else
+            writeToolRecords(out, sessions, since, until, !noCommands);
+        return 0;
+    }
 
     if (watchMode) {
         fs::path liveFile = livePathArg.empty() ? defaultLivePath() : fromUtf8(livePathArg);

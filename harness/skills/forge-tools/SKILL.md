@@ -59,6 +59,7 @@ description of the checkout it was built from. Forge is built from source
 | Detect hidden nondeterminism | `forge shake [--in PATH...] [--out REL...] [--factors LIST] -- <cmd...>` | Cross-platform; reruns `<cmd>` in isolated worktrees varying `repeat`, `path`, `order`, `tz`, `locale`, and `threads` one at a time, diffing outputs byte for byte. 0 deterministic, 3 nondeterminism found, 1 runtime/baseline error, 2 bad args. |
 | AI workflow & cost retrospective | `forge retro [--since YYYY-MM-DD] [--stdout]` | Correlates git commits with Claude Code, Copilot CLI / Agent Host, and VS Code Chat sessions (tokens, credits, skill prompt/span cost, subagents). 0 success, 2 error. |
 | Live AI workflow watcher | `forge retro --watch` | Keeps `~/.forge/retros/live.json` continuously updated as session transcripts change. |
+| Session tool & shell-command records | `forge retro --tools [--summary] [--all-projects] [--since 30d] [--no-commands]` | One JSONL record per tool call across Claude Code, Copilot CLI and VS Code Chat (host, sessionId, tool, isSubagent, command, heads, exitCode, error); pipe into `forge table --group-by tool --count`. Records include command text (may hold secrets) unless `--no-commands`. |
 
 Format/spell support `.c .h .cc .cpp .hpp .cu`. With no paths, staged and unstaged
 changes relative to HEAD plus whole untracked C/C++ files are selected. `--all`

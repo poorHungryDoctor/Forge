@@ -421,6 +421,10 @@ std::expected<int, std::string> runProcessQuiet(std::string_view program, std::s
 // Appends Unicode code point cp encoded as UTF-8 to out (ignores values above U+10FFFF).
 void appendUtf8(std::string& out, std::uint32_t cp);
 
+// bytes with each byte that does not start a valid UTF-8 sequence (RFC 3629: no overlong form,
+// surrogate or code point above U+10FFFF) replaced by U+FFFD; valid sequences are copied as is.
+std::string sanitizeUtf8(std::string_view bytes);
+
 // Parses an unsigned base-10 integer (ASCII digits only, no sign or whitespace).
 std::optional<std::uint64_t> parseUnsignedInt64(std::string_view text);
 
