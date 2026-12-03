@@ -418,6 +418,15 @@ runProcess(std::string_view program, std::span<const std::string> arguments, std
 // Returns the exit code with runProcess's signal convention, or a launch/wait error.
 std::expected<int, std::string> runProcessQuiet(std::string_view program, std::span<const std::string> arguments);
 
+// Runs program with arguments (UTF-8) on forge's own stdin, stdout and stderr, waits for it, and
+// returns its exit code: on Windows the whole 32-bit code as an int (-2 stays -2), on POSIX
+// runProcess's convention (128 + the signal number when a signal killed it). program without a
+// directory is searched on PATH. Forge ignores Ctrl+C (and Ctrl+Break, SIGQUIT) while it waits, so
+// the child alone decides what that does; on POSIX the child starts with SIGINT, SIGQUIT and
+// SIGPIPE at their defaults, though forge itself ignores SIGPIPE. Returns a launch or wait error
+// otherwise.
+std::expected<int, std::string> runProcessInherited(std::string_view program, std::span<const std::string> arguments);
+
 // Appends Unicode code point cp encoded as UTF-8 to out (ignores values above U+10FFFF).
 void appendUtf8(std::string& out, std::uint32_t cp);
 
@@ -870,6 +879,7 @@ int bloatCommand(std::span<const std::string_view> args, Sink out, Sink err);
 int buildtimeCommand(std::span<const std::string_view> args, Sink out, Sink err);
 int odrCommand(std::span<const std::string_view> args, Sink out, Sink err);
 int headersCommand(std::span<const std::string_view> args, Sink out, Sink err);
+int runCommand(std::span<const std::string_view> args, Sink out, Sink err);
 int runTidyTests();
 int runOptTests();
 int runLayoutTests();
@@ -877,6 +887,7 @@ int runBloatTests();
 int runBuildtimeTests();
 int runOdrTests();
 int runHeadersTests();
+int runRunTests();
 
 // Writes one compact JSON document as it is called ({"a":1,"b":[2]}: no spaces, no newlines).
 // Every method throws std::logic_error naming the misuse: a value in an object without a key, a key

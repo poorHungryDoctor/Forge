@@ -1371,6 +1371,65 @@ Stdout is compact JSON (`unusedIncludes`, `heavyHeaders`, `heaviestUnits`) or a 
 table with `--text`. Read-only and advisory (never edits source files). Exit 0 on complete
 analysis, 2 on invalid arguments or parse errors.
 
+## forge run
+
+```bash
+forge run [--rebuild] [--print-cache] <script.cpp|script.c|script.py> [args...]
+forge run --cpp 'std::println("{}", argc);' a b
+forge run --c 'return atoi(argv[1]);' 7
+```
+
+Compiles a single-file C++ or C script once with the pinned clang 23.1.1 (clang-cl with the
+static CRT, `/MT /EHsc`, on Windows; clang++ or clang on Linux), caches the binary by content,
+and runs it. Arguments after the script or code pass to it unchanged, it reads and writes
+forge's own stdin, stdout and stderr (so it works interactively and in pipes), and its exit code
+is forge's: on Windows all 32 bits (`return -2` gives -2), on Linux the usual low 8 bits or
+128 + the signal. Ctrl+C reaches the script; forge waits for it and reports its exit code.
+
+- **Scripts:** `.cpp` or no extension is C++ (default `-std=c++23`), `.c` is C (default
+  `-std=c17`). A first line starting with `#!` (`#!/usr/bin/env -S forge run`) is blanked
+  before compiling, and `#line 1` names the script, so diagnostics and `__FILE__` give the
+  script's own path and line numbers.
+- **Snippets:** `--cpp <code>` and `--c <code>` compile the code as the body of
+  `int main(int argc, char** argv)`, after `<cstdio> <cstdlib> <string> <vector> <print>`
+  (C: `<stdio.h> <stdlib.h> <string.h>`). Anything needing more belongs in a script file.
+- **Directives:** `// forge: key=value ...` lines in the comment block at the top of the
+  script (after the `#!` line; the first line that is neither blank nor `//` ends it). Keys:
+  `std` (e.g. `c++20`), `opt` (`O0`..`O3`, default `O2`), `libs` (comma list; `a.lib` on
+  Windows, `-la` on Linux), `defines` (comma list of `NAME` or `NAME=VALUE`). An unknown key, a
+  repeated key, or a value that could read as an option is a named error.
+- **Single file:** the generated source is compiled from the cache directory, so
+  `#include "local.h"` does not find headers beside the script, and only the script's own bytes
+  are in the cache key.
+- **Python:** `.py` runs as `uv run script.py args...` (uv on `PATH`; uv handles PEP 723
+  inline dependencies). No forge cache, directives, `--rebuild` or `--print-cache`.
+
+Cache: `%LOCALAPPDATA%\Forge\scripts\<key>.exe` on Windows, `$XDG_CACHE_HOME/forge/scripts/<key>`
+(or `~/.cache/...`) on Linux. The key is forge's 64-bit FNV-1a hash of the compiled text (the
+script's bytes and absolute path), every compiler argument (the directives), and the
+compiler's path, size and modification time. The compiler's stat stands in for its
+`--version` output, which reports only properties of that binary, so a warm run starts no
+process but the script; the pinned compiler's version is checked before it compiles. Visual
+Studio, Windows SDK and system library updates are not in the key: `--rebuild` after one. A
+compile writes a temporary source and binary under random names and renames the binary into
+place, so concurrent first runs of one script each compile and leave one whole binary.
+`--print-cache` builds if needed and prints the binary's path without running it. Antivirus can
+block a freshly built binary: Windows Defender reported one tight-polling test script as malware
+(`cannot start ...: Windows error 225`, exit 125) and removed it from the cache, so the next run
+compiled it again.
+
+Timing (Windows dev laptop, another worktree's 4-job build running, `forge bench`, interleaved,
+minimum of 8 cold or 30 warm pairs): a cold `--rebuild` takes 0.72 s for a `<cstdio>` hello world,
+4.2 s for a `<print>` hello world (3.0 s at `opt=O0`), and 7.2 s for a 193-line script with
+`<iostream>`, `<print>` and containers; including `<print>` dominates. A warm run takes 71 ms
+against 36 ms for running the cached `.exe` directly; `forge --version` alone takes 64 ms and
+`forge run --print-cache` 63 ms, so the overhead is starting forge.exe itself, not the cache lookup.
+
+Exit codes: the script's own; 125 when forge run fails (usage, directive, missing compiler,
+cache I/O); 126 when the script does not compile, with the compiler's messages on stderr.
+These follow `env`'s and `docker run`'s convention and can only be told from a script that
+returns 125 or 126 by the `forge run:` message on stderr.
+
 ## forge bounds
 
 ```powershell

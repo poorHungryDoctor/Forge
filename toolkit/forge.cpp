@@ -607,6 +607,7 @@ std::string usage()
            "  buildtime           profile C/C++ compile time and template/header costs via Clang -ftime-trace; forge buildtime --help\n"
            "  odr                 detect cross-TU C/C++ ODR and ABI layout drift via libclang; forge odr --help\n"
            "  headers             audit C/C++ unused direct #includes and heavy header blast-radius via libclang; forge headers --help\n"
+           "  run                 compile a C/C++23 script or snippet once into a cache and run it (.py via uv); forge run --help\n"
            "  bounds              bound roundoff in scalar LLVM IR; forge bounds --help\n"
            "  keys                check string arguments of annotated functions against a JSON Schema; forge keys --help\n"
 #ifdef _WIN32
@@ -994,6 +995,8 @@ int run(std::span<const std::string_view> args, Sink out, Sink err)
         return buildtimeCommand(args.subspan(1), out, err);
     if (args[0] == "odr")
         return odrCommand(args.subspan(1), out, err);
+    if (args[0] == "run")
+        return runCommand(args.subspan(1), out, err);
     if (args[0] == "headers")
         return headersCommand(args.subspan(1), out, err);
     if (args[0] == "bounds")
@@ -1175,7 +1178,8 @@ std::string startError(std::string_view program, int code)
 // posix_spawnp takes mutable argv pointers but does not write to the argument strings.
 std::expected<pid_t, int> spawnProgram(std::string_view program, std::span<const std::string> arguments,
                                        const posix_spawn_file_actions_t& actions,
-                                       std::span<const std::pair<std::string, std::string>> envOverrides = {})
+                                       std::span<const std::pair<std::string, std::string>> envOverrides = {},
+                                       const posix_spawnattr_t* attributes = nullptr)
 {
     const std::string programOwned(program);
     std::vector<char*> argv;
@@ -1214,7 +1218,7 @@ std::expected<pid_t, int> spawnProgram(std::string_view program, std::span<const
     }
 
     pid_t pid = 0;
-    if (int error = posix_spawnp(&pid, programOwned.c_str(), &actions, nullptr, argv.data(), childEnv))
+    if (int error = posix_spawnp(&pid, programOwned.c_str(), &actions, attributes, argv.data(), childEnv))
         return std::unexpected(error);
     return pid;
 }
@@ -1587,6 +1591,84 @@ std::expected<int, std::string> runProcessQuiet(std::string_view program, std::s
     } while (waited < 0 && errno == EINTR);
     if (waited < 0)
         return std::unexpected("cannot wait for " + std::string(program) + ": " + std::strerror(errno));
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+#endif
+}
+
+
+#ifdef _WIN32
+namespace {
+// Handles Ctrl+C and Ctrl+Break for forge while a child that shares its console runs: the child
+// gets the same event and decides, and forge then reports its exit code. A handler rather than
+// SetConsoleCtrlHandler(nullptr, TRUE), whose ignore flag the child would inherit.
+BOOL WINAPI ignoreConsoleBreak(DWORD event)
+{
+    return event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT;
+}
+} // namespace
+#endif
+
+std::expected<int, std::string> runProcessInherited(std::string_view program, std::span<const std::string> arguments)
+{
+    std::fflush(stdout);
+    std::fflush(stderr);
+#ifdef _WIN32
+    // Without STARTF_USESTDHANDLES a console child takes the parent's standard handles, whether
+    // they are the console, a file or a pipe.
+    std::wstring commandLine = buildCommandLine(utf8ToUtf16(program), arguments);
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(nullptr, commandLine.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &startup, &process))
+        return std::unexpected(startError(program, GetLastError()));
+    Handle child(process.hProcess);
+    Handle thread(process.hThread);
+    SetConsoleCtrlHandler(ignoreConsoleBreak, TRUE);
+    DWORD code = 0;
+    const bool waited = WaitForSingleObject(child.value, INFINITE) == WAIT_OBJECT_0 && GetExitCodeProcess(child.value, &code);
+    const DWORD error = GetLastError();
+    SetConsoleCtrlHandler(ignoreConsoleBreak, FALSE);
+    if (!waited)
+        return std::unexpected("cannot wait for " + std::string(program) + ": Windows error " + std::to_string(error));
+    return static_cast<int>(code);
+#else
+    // As system(3) does: the parent ignores SIGINT and SIGQUIT while it waits, and the child starts
+    // with them, and SIGPIPE (which forge's main ignores), at their defaults.
+    sigset_t defaults;
+    sigemptyset(&defaults);
+    sigaddset(&defaults, SIGINT);
+    sigaddset(&defaults, SIGQUIT);
+    sigaddset(&defaults, SIGPIPE);
+    posix_spawnattr_t attributes;
+    posix_spawnattr_init(&attributes);
+    posix_spawnattr_setsigdefault(&attributes, &defaults);
+    posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGDEF);
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    struct sigaction ignore{};
+    ignore.sa_handler = SIG_IGN;
+    sigemptyset(&ignore.sa_mask);
+    struct sigaction oldInterrupt{};
+    struct sigaction oldQuit{};
+    sigaction(SIGINT, &ignore, &oldInterrupt);
+    sigaction(SIGQUIT, &ignore, &oldQuit);
+    auto started = spawnProgram(program, arguments, actions, {}, &attributes);
+    posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attributes);
+    int status = 0;
+    pid_t waited = 0;
+    if (started) {
+        do {
+            waited = waitpid(*started, &status, 0);
+        } while (waited < 0 && errno == EINTR);
+    }
+    const int waitError = errno;
+    sigaction(SIGINT, &oldInterrupt, nullptr);
+    sigaction(SIGQUIT, &oldQuit, nullptr);
+    if (!started)
+        return std::unexpected(startError(program, started.error()));
+    if (waited < 0)
+        return std::unexpected("cannot wait for " + std::string(program) + ": " + std::strerror(waitError));
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 #endif
 }
