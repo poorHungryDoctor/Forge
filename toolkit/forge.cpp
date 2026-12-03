@@ -2592,9 +2592,13 @@ std::expected<std::string, std::string> readFile(std::string_view path)
     std::size_t totalRead = 0;
     if (ok)
     {
-        contents.resize(static_cast<std::size_t>(info.st_size));
-        while (ok && totalRead < contents.size())
-        {
+        // st_size is only a first guess: /proc files report 0 and a growing file can outrun it, so
+        // read until read() returns 0 (forge watch read /proc/<pid>/stat as empty and called live
+        // processes dead).
+        contents.resize(static_cast<std::size_t>(info.st_size) + 1);
+        while (true) {
+            if (totalRead == contents.size())
+                contents.resize(std::max<std::size_t>(contents.size() * 2, 4096));
             ssize_t n = read(fd, contents.data() + totalRead, contents.size() - totalRead);
             if (n < 0)
             {
@@ -2603,7 +2607,7 @@ std::expected<std::string, std::string> readFile(std::string_view path)
                 ok = false;
                 break;
             }
-            if (n == 0) // the file shrank since fstat; the shorter contents are still what is there now
+            if (n == 0)
                 break;
             totalRead += static_cast<std::size_t>(n);
         }
