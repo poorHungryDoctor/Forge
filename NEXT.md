@@ -273,6 +273,8 @@ dependencies, deterministic, auditable end-to-end, and fast on Windows and Linux
 
 ### 24. `forge format --changed <path>...` — Diff-Scoped Formatting on Named Files
 
+**Implemented:** [`forge format`](toolkit/README.md#forge-format) and [`forge spell`](toolkit/README.md#forge-spell).
+
 - **Mechanism:** Allow `--changed` alongside explicit `<path>...` arguments in
   `forge format` and `forge spell` so `changedLines` against `HEAD` restricts
   formatting and spelling checks to modified hunks within only the named files,
@@ -284,6 +286,8 @@ dependencies, deterministic, auditable end-to-end, and fast on Windows and Linux
   named files whole since they have no `HEAD` base.
 
 ### 25. `forge cpu --sample-child` — Unelevated User-Mode Child Stack Sampler
+
+**Implemented:** [`forge cpu --sample-child`](toolkit/README.md#forge-cpu).
 
 - **Mechanism:** Launch an owned child process and periodically sample its threads
   from user mode (`SuspendThread` + `GetThreadContext` + `RtlVirtualUnwind` /
@@ -415,6 +419,8 @@ dependencies, deterministic, auditable end-to-end, and fast on Windows and Linux
 
 ### 34. `forge headers` — Header Weight & Unused-`#include` Auditor
 
+**Implemented:** [`forge headers`](toolkit/README.md#forge-headers).
+
 - **Mechanism:** Pair `forge deps`'s include graph with pinned `libclang` AST references
   (and optional `-ftime-trace` header parse times) to flag directly included headers whose
   declarations are never referenced in a TU, plus "blast-radius" heavy headers (e.g.,
@@ -495,4 +501,103 @@ dependencies, deterministic, auditable end-to-end, and fast on Windows and Linux
 - **Tradeoff:** PDB `SymEnumSymbolsW` does not always expose compile-unit file paths for
   data symbols without extra DIA/type queries, so RVA/name grouping must avoid false
   positives on unrelated function-local statics with common names.
+
+---
+
+## Session-Driven Shell & Workflow Replacements
+
+Ideas surfaced by mining 138 local Claude Code, Copilot CLI, and VS Code Chat sessions
+(34,236 tool calls; 12,086 terminal commands) for recurring Windows/POSIX shell pain points.
+
+### 40. `forge grep --replace` — Safe Previewable & Conditional Search-and-Replace
+
+- **Mechanism:** Extend `forge grep` with `--replace <template>` (supporting literal `-F`
+  and linear-time regex capture groups), defaulting to a read-only unified diff preview and
+  requiring `--apply` for atomic writes that preserve UTF-8 BOM and CRLF/LF line endings.
+  Add conditional guards (`--when <pattern>` / `--unless <pattern>` per line or file,
+  `--lines A:B`, `--changed`, `--glob`, `--type`) plus structured JSON summaries.
+- **Why Forge:** Session history showed ~817 shell replace/edit invocations (280 conditional
+  or filtered across lines/files, 227 `sed -i`, 239 inline Python file-edit scripts);
+  `forge grep` already has the `.gitignore`-aware, binary-skipping parallel engine.
+- **Tradeoff:** Pure text/regex replacement is not syntax-aware like a `libclang` rename;
+  dry-run diffs and `--when`/`--unless` guards keep edits auditable and bounded.
+
+### 41. `forge lines` — Fast Cross-Platform Line Slicing, Counting (`wc`) & Diffing
+
+- **Mechanism:** Single native command replacing slow PowerShell `Get-Content` /
+  `Select-Object` / `Measure-Object` and POSIX `head`/`tail`/`sed -n`/`wc` across
+  files and stdin: exact line ranges (`file:10-40`), `--head N`/`--tail N`, parallel
+  `.gitignore`-aware line/word/byte/blank counts (`--count`), unified text diffing, and
+  `--json` output.
+- **Why Forge:** Reading, slicing, and counting lines accounted for 7,664 terminal calls
+  across 138 sessions (`Select-Object` 2,062, `Get-Content` 1,885, `head` 1,701, `tail` 849,
+  `wc` 272); Windows has no fast native equivalent without PowerShell startup overhead or
+  Git Bash quoting quirks.
+- **Tradeoff:** Small overlap with editor file viewers; shines in shell pipelines,
+  multi-file line/code counts, and deterministic bounded log slicing.
+
+### 42. `forge flow` (`forge plan run`) — Local Deterministic DAG Workflow Runner
+
+- **Mechanism:** Execute declarative `forge plan` JSON/YAML DAGs locally with parallel wave
+  scheduling, resource `locks` mutual exclusion, content-hash input/output step skipping,
+  per-step timeouts and structured JSON logs, `--dry-run`, and `--trace` output that pipes
+  directly back into `forge plan whatif`.
+- **Why Forge:** Chained 3+ step shell commands appeared 5,290 times across sessions (plus
+  80 Python `subprocess` orchestrators). Forge already has the entire planning half
+  (`plan`, `deps --emit-plan`, `impact --emit-plan`, `plan whatif`) — adding execution
+  replaces fragile bash/PowerShell glue and cloud-locked automation tools offline.
+- **Tradeoff:** Not a full build system like Ninja/Bazel or a hosted CI scheduler; targets
+  reproducible local multi-step engineering and verification workflows.
+
+### 43. `forge table` — Streaming JSONL / CSV / TSV Query & Aggregation
+
+- **Mechanism:** Zero-dependency streaming processor for JSONL, CSV, and TSV (or a `--jsonl`
+  mode in `forge json`) supporting field projection, predicate filtering (`--where`),
+  `--group-by` / counts / numeric aggregates (`sum`/`min`/`max`/`p50`/`p95`), sorting,
+  `--top N`, and `--json` / `--text` table output.
+- **Why Forge:** Sessions included 358 inline Python JSON/JSONL scripts, 398 `jq` /
+  `ConvertFrom-Json` calls, and 226 CSV/TSV/`awk -F` slices — one native streaming tool
+  eliminates most ad-hoc heredoc scripts and PowerShell JSON overhead.
+- **Tradeoff:** Intentionally narrower than DuckDB or full SQL; favors instant startup and
+  predictable flags for everyday log, transcript, and dataset slicing.
+
+### 44. `forge file` — Zero-Dep Magic-Byte, Encoding, BOM & Line-Ending Inspector
+
+- **Mechanism:** Fast cross-platform replacement for Unix `file` with zero `libmagic`
+  dependency: inspects magic bytes (PE/ELF/Mach-O, ZIP/tar/gzip/zstd, PNG/JPEG/PDF/SQLite),
+  detects binary vs. UTF-8/UTF-16 text, reports BOM, CRLF/LF/mixed line endings, and emits
+  compact JSON or `--text`.
+- **Why Forge:** Windows ships no `file` utility, and Forge already implements PE/ELF,
+  UTF-8 validation, BOM, and line-ending classification internally.
+- **Tradeoff:** Covers high-value developer/binary/text formats cleanly rather than
+  maintaining thousands of obscure `libmagic` signatures.
+
+### 45. `forge run` — Cached Single-File & Inline C, C++23 & Python Script Runner
+
+- **Mechanism:** Execute standalone `.c`/`.cpp` scripts (with `#!/usr/bin/env -S forge run`
+  shebang support and optional `// forge: std=c++23 libs=...` header directives) or inline
+  `--cpp` snippets by compiling once with Forge's already-pinned Clang 23.1.1 into a
+  content-addressed binary cache (`~/.cache/forge/scripts/<sha256>`) and re-running the
+  cached native binary in milliseconds; optionally dispatch `.py` scripts through `uv run`.
+- **Why Forge:** Turns Forge into a single cross-platform script runner that replaces
+  fragile Bash/PowerShell scripts and throwaway heredoc helpers with typed, fast,
+  identical-on-Windows-and-Linux C++23 or isolated Python scripts.
+- **Tradeoff:** Cold-cache C++ compile takes ~0.5–2 s before repeat runs become instant,
+  so dedicated subcommands (`grep`, `lines`, `table`, `json`) remain faster for one-off
+  probes while `forge run` wins for reusable scripts and custom transforms.
+
+### 46. `forge retro --tools` — Cross-Host Session Tool & Shell-Command Frequency Miner
+
+- **Mechanism:** Extend `forge retro`'s existing Claude Code, Copilot CLI, and VS Code Chat
+  transcript readers (covering both VS Code `chatSessions/*.json` and newer `*.jsonl`) to
+  emit structured tool-call and shell-command records (JSON/JSONL) alongside a concise
+  summary. Designed to compose directly with **`#43 forge table`** (and `#42 forge flow` /
+  `forge sort`) so several small Forge calls piped together produce the full cross-host
+  tool-usage table view.
+- **Why Forge:** Turns the ad-hoc session mining that uncovered `#40`–`#45` into a
+  repeatable, composable Forge pipeline so new high-leverage automation targets surface
+  automatically from real usage without inline Python scripts.
+- **Tradeoff:** Shell command classification uses heuristic command-head/pattern matching,
+  so counts are directional workflow signals rather than exact AST telemetry.
+
 

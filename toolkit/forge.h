@@ -869,12 +869,14 @@ int layoutCommand(std::span<const std::string_view> args, Sink out, Sink err);
 int bloatCommand(std::span<const std::string_view> args, Sink out, Sink err);
 int buildtimeCommand(std::span<const std::string_view> args, Sink out, Sink err);
 int odrCommand(std::span<const std::string_view> args, Sink out, Sink err);
+int headersCommand(std::span<const std::string_view> args, Sink out, Sink err);
 int runTidyTests();
 int runOptTests();
 int runLayoutTests();
 int runBloatTests();
 int runBuildtimeTests();
 int runOdrTests();
+int runHeadersTests();
 
 // Writes one compact JSON document as it is called ({"a":1,"b":[2]}: no spaces, no newlines).
 // Every method throws std::logic_error naming the misuse: a value in an object without a key, a key
@@ -1980,7 +1982,7 @@ std::string_view libClangResourceDirectory(const LibClangModule& module);
 std::expected<void, std::string> parseLibClangTu(const LibClangModule& module, void* index,
                                                  std::string_view source,
                                                  std::span<const std::string> arguments,
-                                                 void*& tuOut);
+                                                 void*& tuOut, unsigned parseOptions = 0);
 
 // libclang, loaded at run time so that forge itself does not link it (keys design, "Decisions").
 struct LibClang;

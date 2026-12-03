@@ -612,18 +612,52 @@ that contract. One executable uses only Windows system DLLs, with no symbol down
 change or automatic elevation. `forge memory --help` lists the launch, ablation, fixture, capture,
 inspection and self-test modes.
 
-## forge cpu (Windows)
+## forge cpu
 
-CPU sampling is an optional explicit workflow in the same executable:
+CPU sampling supports two explicit workflows in the same executable:
 
 ```powershell
 .\toolkit\build\forge.exe cpu --help
+.\toolkit\build\forge.exe cpu --sample-child --text -- .\program.exe arg1
+.\toolkit\build\forge.exe cpu --sample-child --interval-ms 2 --duration-ms 10000 --out profile.json --text -- .\program.exe
 .\toolkit\build\forge.exe cpu --capture C:\Profiles\new-cpu-run --duration-ms 10000 --elevate-recorder -- C:\Work\program.exe "input with spaces.dat"
 .\toolkit\build\forge.exe cpu --self-test
 ```
 
+### Unelevated child sampling (`--sample-child`, Windows & Linux)
+
+`--sample-child` launches an owned child process and periodically samples its threads
+from user mode without requiring Administrator privileges, WPR, `xperf`, or an adjacent
+PDB:
+
+- **Windows (x64):** Enumerates the child's threads via `ntdll!NtGetNextThread`
+  (falling back to `CreateToolhelp32Snapshot`), filters idle/waiting threads via
+  `QueryThreadCycleTime` before suspending, unwinds stacks with `SuspendThread` +
+  `GetThreadContext` + `StackWalk64` (deferring PDB reads until sampling stops so ticks
+  stay fast), and resolves local PDB symbols, source locations, and PE export names
+  offline via `dbghelp` (never contacting a symbol server).
+- **Linux (x86_64):** Enumerates `/proc/<pid>/task`, filters idle threads using
+  `/proc/<pid>/task/<tid>/stat`, captures frames via `ptrace(PTRACE_SEIZE/PTRACE_INTERRUPT)`
+  + `process_vm_readv` frame-pointer unwinding, and resolves `/proc/<pid>/maps` ELF64
+  `.symtab`/`.dynsym` symbols with C++ demangling.
+
+Options: `--interval-ms N` (1..1000, default 2), `--duration-ms N` (10..600000,
+default 10000), `--text` (concise hotspot/call-path/thread table), `--top N`
+(1..1000, default 25), `--max-depth N` (4..256, default 64), `--wall` (include
+sleeping/blocked threads), `--keep-running` (leave the child alive after
+`--duration-ms` or cancellation instead of terminating it), `--out PATH` (save
+schemaVersion 3 JSON, compatible with Forge Process Metrics, even alongside `--text`),
+`--child-log PATH` (redirect child stdout/stderr instead of discarding),
+`--symbols DIR` (repeatable local offline symbol directory), and `--cancel-stdin`.
+
+User-mode sampling cannot observe kernel stacks, other processes, or hardware PMU
+counters, and `SuspendThread` / `ptrace` sampling perturbs tight multi-threaded timing
+more than ETW.
+
+### WPR/xperf system ETW capture (`--capture`, Windows)
+
 Run from an unelevated terminal. WPR and Windows Performance Toolkit `xperf.exe`
-must already be installed; only this feature requires them. `--elevate-recorder`
+must already be installed; only `--capture` requires them. `--elevate-recorder`
 explicitly permits UAC for an isolated recorder helper, never for the target.
 Without that flag no UAC is requested. A matching adjacent local target PDB is
 required. Directory parents and the target must be canonical local Windows paths;
@@ -644,11 +678,11 @@ failed prerequisites cannot produce a completed capture.
 WPR records the system; xperf analysis is limited to the launched PID, not descendants.
 Raw ETL is potentially sensitive. A sampled 256 MiB recording evidence-size guard
 is not a disk quota, and a continuing target can keep growing `target.log`.
-The Process Metrics extension opens the saved report as native hotspot rankings;
+The Process Metrics extension opens the saved report (from either `--sample-child --out`
+or `--capture`) as native hotspot rankings;
 see its [CPU quick start](../vscode/metrics/README.md#quick-start-find-cpu-hotspots-on-windows).
-CPU parser self-tests also run in normal builds on both platforms; capture is
-Windows-only. The parser rejects unrecognized WPT report layouts instead of
-inventing empty or zero-loss results.
+CPU self-tests also run in normal builds on both platforms. The WPR parser rejects
+unrecognized WPT report layouts instead of inventing empty or zero-loss results.
 
 ## forge seek (Windows)
 
@@ -853,9 +887,10 @@ unsupported-platform stub on Linux. The Windows public archive still contains on
 ## forge format
 
 ```
-forge format              the lines that differ from HEAD (staged and unstaged); untracked C/C++ files whole
-forge format --all        every tracked C/C++ file in the repository
-forge format <path>...    the named files, whole
+forge format                    the lines that differ from HEAD (staged and unstaged); untracked C/C++ files whole
+forge format --all              every tracked C/C++ file in the repository
+forge format <path>...          the named files, whole
+forge format --changed <path>...  only lines differing from HEAD within the named files (untracked files whole)
 ```
 
 It formats `.c .h .cc .cpp .hpp .cu` files: clang-format with the `.clang-format` at the top of the
@@ -880,9 +915,10 @@ list of every clang-format found.
 ## forge spell
 
 ```
-forge spell               comment words on the lines that differ from HEAD; untracked C/C++ files whole
-forge spell --all         every tracked C/C++ file in the repository
-forge spell <path>...     the named files, whole
+forge spell                     comment words on the lines that differ from HEAD; untracked C/C++ files whole
+forge spell --all               every tracked C/C++ file in the repository
+forge spell <path>...           the named files, whole
+forge spell --changed <path>... only comment words on lines differing from HEAD within the named files
 ```
 
 It checks the words in the comments of the files `forge format` would take, and writes no file.
@@ -1309,6 +1345,31 @@ and function-local types. Detects cross-TU ODR and ABI layout drift:
 Stdout is compact JSON (`summary` and `mismatches` grouped into deterministic `variants`) or a
 human-readable report with `--text`. Read-only. Exit 0 when all shared records agree, 1 when
 ODR/ABI drift is detected, and 2 for invalid arguments or an incomplete check.
+
+## forge headers
+
+```bash
+forge headers [--all|--changed|--base <rev>|<path>...] [--top <N>] [--jobs <N>] [--heavy <name>...] [--text]
+forge headers --all --text
+forge headers --changed --heavy boost/asio.hpp --text
+```
+
+Parses selected `compile_commands.json` translation units in parallel with runtime-loaded pinned
+`libclang` 23.1.1 (defaulting to `--all`) using `CXTranslationUnit_DetailedPreprocessingRecord`
+and `clang_getInclusions`:
+- **Unused direct `#include` audit:** flags directly included headers whose declarations, types,
+  and macros are never referenced by the TU (accounting for STL/Windows SDK implementation
+  sub-headers and C wrappers). Suppress an advisory finding on a specific line with
+  `// IWYU pragma: keep` or `// forge-headers: keep`.
+- **Heavy-header blast radius:** tracks heavy standard/platform headers (`<regex>`, `<iostream>`,
+  `<filesystem>`, `<chrono>`, `<windows.h>`, etc., plus repeatable `--heavy <name>`) pulled into
+  project headers, showing `includedByUnits`, `referencedByUnits`, `wastedUnits`, total transitive
+  bytes, and the exact `viaProjectHeaders` (`header:line`) introducing them.
+- **Heaviest translation units:** ranks TUs by transitive header files and bytes.
+
+Stdout is compact JSON (`unusedIncludes`, `heavyHeaders`, `heaviestUnits`) or a human-readable
+table with `--text`. Read-only and advisory (never edits source files). Exit 0 on complete
+analysis, 2 on invalid arguments or parse errors.
 
 ## forge bounds
 

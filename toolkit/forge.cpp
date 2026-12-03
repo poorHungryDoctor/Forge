@@ -568,10 +568,14 @@ std::string usage()
            "  format              format the lines that differ from HEAD; untracked C/C++ files whole\n"
            "  format --all        format every tracked C/C++ file in the repository\n"
            "  format <path>...    format the named files\n"
+           "  format --changed [<path>...]\n"
+           "                      format lines differing from HEAD in the named files (untracked files whole)\n"
            "                      add --check to list files that would change without writing them; exit 1 if any\n"
            "  spell               check comment spelling on the lines that differ from HEAD; untracked C/C++ files whole\n"
            "  spell --all         check comment spelling in every tracked C/C++ file in the repository\n"
            "  spell <path>...     check comment spelling in the named files\n"
+           "  spell --changed [<path>...]\n"
+           "                      check comment spelling on lines differing from HEAD in the named files\n"
            "  claims              explain conditional claims in comments or plain text; forge claims --help\n"
            "  inspect <path>...   read PE and ELF files, or every one under a directory, and print their\n"
            "                      needed libraries, exports and imports as JSON (also --resolve, --path)\n"
@@ -593,7 +597,7 @@ std::string usage()
            "  grep                fast recursive text search: regex or fixed, .gitignore aware, context, --json; forge grep --help\n"
            "  du                  fast parallel disk usage: largest directories, files and extensions; forge du --help (Windows)\n"
            "  seek                indexed fuzzy filename search; forge seek --help (Windows)\n"
-           "  cpu                 sampled CPU capture with WPR/xperf; forge cpu --help (Windows)\n"
+           "  cpu                 unelevated child stack sampler (--sample-child) and Windows WPR/xperf capture (--capture); forge cpu --help\n"
            "  retro               deterministic retrospective & AI workflow cost monitor; forge retro --help\n"
            "  similar             find code that resembles given lines, or every repeated region; forge similar --help\n"
            "  tidy                run clang-tidy checks (performance, bugprone, analyzer) on C/C++ units; forge tidy --help\n"
@@ -602,6 +606,7 @@ std::string usage()
            "  bloat               analyze PE+PDB / ELF64 binary size, template bloat, duplicate statics, and diffs; forge bloat --help\n"
            "  buildtime           profile C/C++ compile time and template/header costs via Clang -ftime-trace; forge buildtime --help\n"
            "  odr                 detect cross-TU C/C++ ODR and ABI layout drift via libclang; forge odr --help\n"
+           "  headers             audit C/C++ unused direct #includes and heavy header blast-radius via libclang; forge headers --help\n"
            "  bounds              bound roundoff in scalar LLVM IR; forge bounds --help\n"
            "  keys                check string arguments of annotated functions against a JSON Schema; forge keys --help\n"
 #ifdef _WIN32
@@ -748,16 +753,21 @@ bool hasFormatExtension(std::string_view path)
 
 namespace
 {
+std::expected<std::vector<FormatTarget>, std::string> listChangedTargetsForPaths(std::string_view command,
+                                                                                 std::span<const std::string> paths);
+
 // The files a command's arguments select (design "Command line"), or the exit code to return now:
-// with no arguments, the files that differ from HEAD plus every untracked C/C++ file (0 when there
-// are none); with --all, every tracked C/C++ file whole; with paths, the named files whole; with
-// --help or -h among them, the help and 0. command: "format" or "spell", for messages. rest: the
-// arguments after the command.
+// with no arguments (or --changed alone), the files that differ from HEAD plus every untracked
+// C/C++ file (0 when there are none); with --all, every tracked C/C++ file whole; with paths, the
+// named files whole (or diff-scoped to HEAD when --changed is also given); with --help or -h among
+// them, the help and 0. command: "format" or "spell", for messages. rest: the arguments after the
+// command.
 std::expected<std::vector<FormatTarget>, int> selectTargets(std::string_view command, std::span<const std::string_view> rest,
                                                             Sink out, Sink err, bool* check = nullptr)
 {
     std::string name = "forge " + std::string(command) + ": ";
     bool all = false;
+    bool changed = false;
     std::vector<std::string> paths;
     for (std::string_view arg : rest)
     {
@@ -768,6 +778,8 @@ std::expected<std::vector<FormatTarget>, int> selectTargets(std::string_view com
         }
         if (arg == "--all")
             all = true;
+        else if (arg == "--changed")
+            changed = true;
         else if (arg == "--check" && check)
             *check = true;
         else
@@ -776,6 +788,10 @@ std::expected<std::vector<FormatTarget>, int> selectTargets(std::string_view com
     if (all && !paths.empty())
     {
         say(err, name + "give --all or file paths, not both\n");
+        return std::unexpected(1);
+    }
+    if (all && changed) {
+        say(err, name + "give --all or --changed, not both\n");
         return std::unexpected(1);
     }
 
@@ -792,9 +808,6 @@ std::expected<std::vector<FormatTarget>, int> selectTargets(std::string_view com
     }
     else if (!paths.empty())
     {
-        // A path takes the style of its own repository, looked up once per directory; spell has no use
-        // for a style, so it skips the lookup and its git call.
-        std::vector<std::pair<std::string, std::string>> styles; // directory, style
         for (const std::string& path : paths)
         {
             if (!hasFormatExtension(path))
@@ -802,42 +815,52 @@ std::expected<std::vector<FormatTarget>, int> selectTargets(std::string_view com
                 say(err, name + "not a C or C++ file: " + path + "\n");
                 return std::unexpected(1);
             }
-            FormatTarget target{path, std::string()};
-            if (command == "format")
-            {
-                std::size_t slash = path.find_last_of("/\\");
-                std::string directory = slash == std::string::npos ? std::string(".") : path.substr(0, slash);
-                auto known = std::find_if(styles.begin(), styles.end(), [&](const auto& entry) { return entry.first == directory; });
-                if (known == styles.end())
-                {
-                    auto style = styleForDirectory(directory);
-                    if (!style)
-                    {
-                        say(err, name + style.error() + "\n");
-                        return std::unexpected(1);
-                    }
-                    styles.emplace_back(directory, std::move(*style));
-                    known = styles.end() - 1;
-                }
-                target.style = known->second;
+        }
+        if (changed) {
+            auto scoped = listChangedTargetsForPaths(command, paths);
+            if (!scoped) {
+                say(err, name + scoped.error() + "\n");
+                return std::unexpected(1);
             }
-            targets.push_back(std::move(target));
+            targets = std::move(*scoped);
+        } else {
+            // A path takes the style of its own repository, looked up once per directory; spell has
+            // no use for a style, so it skips the lookup and its git call.
+            std::vector<std::pair<std::string, std::string>> styles; // directory, style
+            for (const std::string& path : paths) {
+                FormatTarget target{ path, std::string() };
+                if (command == "format") {
+                    std::size_t slash = path.find_last_of("/\\");
+                    std::string directory = slash == std::string::npos ? std::string(".") : path.substr(0, slash);
+                    auto known = std::find_if(styles.begin(), styles.end(),
+                                              [&](const auto& entry) { return entry.first == directory; });
+                    if (known == styles.end()) {
+                        auto style = styleForDirectory(directory);
+                        if (!style) {
+                            say(err, name + style.error() + "\n");
+                            return std::unexpected(1);
+                        }
+                        styles.emplace_back(directory, std::move(*style));
+                        known = styles.end() - 1;
+                    }
+                    target.style = known->second;
+                }
+                targets.push_back(std::move(target));
+            }
         }
     }
     else
     {
-        auto changed = listChangedFiles(".");
-        if (!changed)
-        {
-            say(err, name + changed.error() + "\n");
+        auto changedTargets = listChangedFiles(".");
+        if (!changedTargets) {
+            say(err, name + changedTargets.error() + "\n");
             return std::unexpected(1);
         }
-        if (changed->empty())
-        {
+        if (changedTargets->empty()) {
             say(err, name + "no C/C++ file differs from HEAD\n");
             return std::unexpected(0);
         }
-        targets = std::move(*changed);
+        targets = std::move(*changedTargets);
     }
     return targets;
 }
@@ -971,6 +994,8 @@ int run(std::span<const std::string_view> args, Sink out, Sink err)
         return buildtimeCommand(args.subspan(1), out, err);
     if (args[0] == "odr")
         return odrCommand(args.subspan(1), out, err);
+    if (args[0] == "headers")
+        return headersCommand(args.subspan(1), out, err);
     if (args[0] == "bounds")
         return boundsCommand(args.subspan(1), out, err);
     if (args[0] == "hardware")
@@ -1933,6 +1958,234 @@ std::expected<std::vector<FormatTarget>, std::string> listTrackedFiles(std::stri
     return targets;
 }
 
+namespace {
+struct DiffEntry {
+    char status;
+    std::string path;
+    std::optional<std::string> oldPath;
+};
+
+std::string pathKey(std::string_view path)
+{
+#ifdef _WIN32
+    return lowered(path);
+#else
+    return std::string(path);
+#endif
+}
+
+// `git diff --name-status -z -M HEAD` does not report a conflicted path as "U": it differs from
+// HEAD like any other modification (verified with git 2.29.2). Unmerged is a property of the index,
+// so `--diff-filter=U` against the index (no HEAD argument) finds those paths instead.
+std::expected<WordSet, std::string> readUnmergedKeys(const std::string& root)
+{
+    auto listing = runGitInRoot(root, { "diff", "--name-only", "--diff-filter=U", "-z" });
+    if (!listing)
+        return std::unexpected(listing.error());
+    WordSet unmergedKeys;
+    for (std::string_view token : splitNulSeparated(*listing))
+        unmergedKeys.insert(pathKey(token));
+    return unmergedKeys;
+}
+
+std::expected<std::vector<DiffEntry>, std::string> readDiffEntries(const std::string& root)
+{
+    auto diffListing = runGitInRoot(root, { "diff", "--name-status", "-z", "-M", "HEAD" });
+    if (!diffListing)
+        return std::unexpected(diffListing.error());
+
+    std::vector<DiffEntry> entries;
+    std::vector<std::string_view> tokens = splitNulSeparated(*diffListing);
+    for (std::size_t i = 0; i < tokens.size();) {
+        std::string_view status = tokens[i++];
+        bool isRename = status.starts_with('R');
+        if (status.empty() || i + (isRename ? 2 : 1) > tokens.size())
+            return std::unexpected("git diff --name-status gave an entry without its paths in " + root);
+        std::optional<std::string> oldPath;
+        if (isRename)
+            oldPath = std::string(tokens[i++]);
+        entries.push_back(DiffEntry{ status[0], std::string(tokens[i++]), std::move(oldPath) });
+    }
+    return entries;
+}
+
+// One `cat-file --batch` process reads every HEAD version needed (design "Files and HEAD
+// versions"): its request order fixes the response order, so responses pair back to requests
+// positionally without needing to parse the oid it also reports.
+std::expected<std::vector<std::string>, std::string> readHeadBlobs(const std::string& root,
+                                                                   std::span<const std::string> requests)
+{
+    std::vector<std::string> heads(requests.size());
+    if (requests.empty())
+        return heads;
+
+    std::string batchInput;
+    for (const std::string& path : requests) {
+        if (path.find('\n') != std::string::npos)
+            return std::unexpected(path + ": path contains a newline; cat-file --batch cannot look it up");
+        batchInput += "HEAD:" + path + "\n";
+    }
+    auto batch = runGitInRoot(root, { "cat-file", "--batch" }, batchInput);
+    if (!batch)
+        return std::unexpected(batch.error());
+
+    std::string_view out = *batch;
+    std::size_t pos = 0;
+    for (std::size_t r = 0; r < requests.size(); ++r) {
+        std::size_t lineEnd = out.find('\n', pos);
+        if (lineEnd == std::string_view::npos)
+            return std::unexpected(requests[r] + ": cat-file --batch gave no header for HEAD:" + requests[r]);
+        std::string_view header = out.substr(pos, lineEnd - pos);
+        pos = lineEnd + 1;
+        if (header.ends_with(" missing"))
+            return std::unexpected(requests[r] + ": HEAD:" + requests[r] + " is missing");
+
+        std::size_t firstSpace = header.find(' ');
+        std::size_t secondSpace =
+            firstSpace == std::string_view::npos ? std::string_view::npos : header.find(' ', firstSpace + 1);
+        if (firstSpace == std::string_view::npos || secondSpace == std::string_view::npos)
+            return std::unexpected(requests[r] + ": cat-file --batch gave an unrecognised header");
+        std::string_view type = header.substr(firstSpace + 1, secondSpace - firstSpace - 1);
+        if (type != "blob")
+            return std::unexpected(requests[r] + ": HEAD version is a " + std::string(type) + ", not a blob");
+
+        std::size_t size = 0;
+        for (char c : header.substr(secondSpace + 1)) {
+            if (c < '0' || c > '9')
+                return std::unexpected(requests[r] + ": cat-file --batch gave a malformed size");
+            size = size * 10 + static_cast<std::size_t>(c - '0');
+        }
+        if (pos + size >= out.size() || out[pos + size] != '\n')
+            return std::unexpected(requests[r] + ": cat-file --batch gave fewer bytes than its header promised");
+        heads[r] = std::string(out.substr(pos, size));
+        pos += size + 1;
+    }
+    return heads;
+}
+
+std::expected<std::vector<FormatTarget>, std::string> listChangedTargetsForPaths(std::string_view command,
+                                                                                 std::span<const std::string> paths)
+{
+    struct PathItem {
+        std::size_t index;
+        std::string relPath;
+    };
+    struct RepoGroup {
+        std::string root;
+        std::string canonRoot;
+        std::vector<PathItem> items;
+    };
+
+    std::unordered_map<std::string, std::string> dirToRoot;
+    std::unordered_map<std::string, std::size_t> rootToGroup;
+    std::vector<RepoGroup> groups;
+
+    for (std::size_t i = 0; i < paths.size(); ++i) {
+        const std::string& path = paths[i];
+        std::error_code ec;
+        std::filesystem::path absPath = std::filesystem::absolute(pathFromUtf8(path), ec);
+        if (ec)
+            return std::unexpected(path + ": " + ec.message());
+        absPath = absPath.lexically_normal();
+        std::filesystem::path parentPath = absPath.parent_path();
+        std::string directory = parentPath.empty() ? std::string(".") : pathToUtf8(parentPath);
+
+        auto rootIt = dirToRoot.find(directory);
+        if (rootIt == dirToRoot.end()) {
+            auto found = repoRoot(directory);
+            if (!found)
+                return std::unexpected(found.error());
+            rootIt = dirToRoot.emplace(directory, std::move(*found)).first;
+        }
+        const std::string& root = rootIt->second;
+
+        auto [groupIt, inserted] = rootToGroup.emplace(root, groups.size());
+        if (inserted) {
+            auto canonRootPath = std::filesystem::weakly_canonical(pathFromUtf8(root), ec);
+            std::string canonRoot = ec ? root : pathToUtf8(canonRootPath);
+            groups.push_back(RepoGroup{ root, std::move(canonRoot), {} });
+        }
+        RepoGroup& group = groups[groupIt->second];
+
+        auto canonParent = std::filesystem::weakly_canonical(parentPath, ec);
+        std::filesystem::path settled = (ec ? parentPath : canonParent) / absPath.filename();
+        auto rel = underRoot(pathToUtf8(settled), group.canonRoot);
+        if (!rel) {
+            std::string message = path;
+            message += ": path is outside repository ";
+            message += root;
+            return std::unexpected(std::move(message));
+        }
+        group.items.push_back(PathItem{ i, std::move(*rel) });
+    }
+
+    std::vector<FormatTarget> targets(paths.size());
+    for (const RepoGroup& group : groups) {
+        std::string style = command == "format" ? styleForRoot(group.root) : std::string();
+
+        auto unmergedKeys = readUnmergedKeys(group.root);
+        if (!unmergedKeys)
+            return std::unexpected(unmergedKeys.error());
+        for (const PathItem& item : group.items)
+            if (unmergedKeys->contains(pathKey(item.relPath)))
+                return std::unexpected(item.relPath + ": unresolved merge conflict; resolve it first");
+
+        auto entries = readDiffEntries(group.root);
+        if (!entries)
+            return std::unexpected(entries.error());
+        std::unordered_map<std::string, const DiffEntry*> diffMap;
+        for (const DiffEntry& entry : *entries)
+            diffMap.emplace(pathKey(entry.path), &entry);
+
+        bool needTracked = false;
+        for (const PathItem& item : group.items) {
+            if (!diffMap.contains(pathKey(item.relPath))) {
+                needTracked = true;
+                break;
+            }
+        }
+
+        std::unordered_map<std::string, std::string> trackedMap;
+        if (needTracked) {
+            auto listing = runGitInRoot(group.root, { "ls-files", "-z" });
+            if (!listing)
+                return std::unexpected(listing.error());
+            for (std::string_view entry : splitNulSeparated(*listing))
+                trackedMap.emplace(pathKey(entry), std::string(entry));
+        }
+
+        std::vector<std::string> requests;
+        std::vector<std::pair<std::size_t, std::size_t>> requestOwners; // target index, request index
+        for (const PathItem& item : group.items) {
+            std::string key = pathKey(item.relPath);
+            std::optional<std::string> headPath;
+            if (auto it = diffMap.find(key); it != diffMap.end()) {
+                const DiffEntry* entry = it->second;
+                if (entry->status == 'R')
+                    headPath = entry->oldPath;
+                else if (entry->status != 'A' && entry->status != 'D')
+                    headPath = entry->path;
+            } else if (auto trackedIt = trackedMap.find(key); trackedIt != trackedMap.end()) {
+                headPath = trackedIt->second;
+            }
+
+            if (headPath) {
+                requestOwners.emplace_back(item.index, requests.size());
+                requests.push_back(std::move(*headPath));
+            }
+            targets[item.index] = FormatTarget{ paths[item.index], std::string(), style };
+        }
+
+        auto heads = readHeadBlobs(group.root, requests);
+        if (!heads)
+            return std::unexpected(heads.error());
+        for (const auto& [targetIndex, requestIndex] : requestOwners)
+            targets[targetIndex].base = std::move((*heads)[requestIndex]);
+    }
+    return targets;
+}
+} // namespace
+
 std::expected<std::vector<FormatTarget>, std::string> listChangedFiles(std::string_view directory)
 {
     auto root = repoRoot(directory);
@@ -1940,18 +2193,13 @@ std::expected<std::vector<FormatTarget>, std::string> listChangedFiles(std::stri
         return std::unexpected(root.error());
     std::string style = styleForRoot(*root);
 
-    // `git diff --name-status -z -M HEAD` does not report a conflicted path as "U": it differs from
-    // HEAD like any other modification (verified with git 2.29.2). Unmerged is a property of the
-    // index, so `--diff-filter=U` against the index (no HEAD argument) finds those paths instead.
-    auto unmergedListing = runGitInRoot(*root, {"diff", "--name-only", "--diff-filter=U", "-z"});
-    if (!unmergedListing)
-        return std::unexpected(unmergedListing.error());
-    std::vector<std::string_view> unmergedTokens = splitNulSeparated(*unmergedListing);
-    std::vector<std::string> unmerged(unmergedTokens.begin(), unmergedTokens.end());
+    auto unmergedKeys = readUnmergedKeys(*root);
+    if (!unmergedKeys)
+        return std::unexpected(unmergedKeys.error());
 
-    auto diffListing = runGitInRoot(*root, {"diff", "--name-status", "-z", "-M", "HEAD"});
-    if (!diffListing)
-        return std::unexpected(diffListing.error());
+    auto entries = readDiffEntries(*root);
+    if (!entries)
+        return std::unexpected(entries.error());
 
     // One entry per changed file: path is the target's final path; headPath is what to ask
     // `cat-file` for, or nullopt for an added file, which has no HEAD version.
@@ -1962,41 +2210,22 @@ std::expected<std::vector<FormatTarget>, std::string> listChangedFiles(std::stri
     };
     std::vector<Pending> pending;
 
-    std::vector<std::string_view> tokens = splitNulSeparated(*diffListing);
-    for (std::size_t i = 0; i < tokens.size();)
-    {
-        std::string_view status = tokens[i++];
-        bool isRename = status.starts_with('R');
-        if (status.empty() || i + (isRename ? 2 : 1) > tokens.size())
-            return std::unexpected("git diff --name-status gave an entry without its paths in " + *root);
-        std::string_view oldPath;
-        std::string_view newPath;
-        if (isRename)
-        {
-            oldPath = tokens[i++];
-            newPath = tokens[i++];
-        }
+    for (DiffEntry& entry : *entries) {
+        if (!hasFormatExtension(entry.path))
+            continue;
+        if (unmergedKeys->contains(pathKey(entry.path)))
+            return std::unexpected(entry.path + ": unresolved merge conflict; resolve it first");
+
+        if (entry.status == 'D')
+            continue;
+        if (entry.status == 'A')
+            pending.push_back(Pending{ std::move(entry.path), std::nullopt });
+        else if (entry.status == 'R')
+            pending.push_back(Pending{ std::move(entry.path), std::move(entry.oldPath) });
         else
         {
-            newPath = tokens[i++];
-        }
-
-        if (!hasFormatExtension(newPath))
-            continue;
-        std::string path(newPath);
-        if (std::find(unmerged.begin(), unmerged.end(), path) != unmerged.end())
-            return std::unexpected(path + ": unresolved merge conflict; resolve it first");
-
-        if (status[0] == 'D')
-            continue;
-        if (status[0] == 'A')
-            pending.push_back(Pending{std::move(path), std::nullopt});
-        else if (isRename)
-            pending.push_back(Pending{std::move(path), std::string(oldPath)});
-        else
-        {
-            std::optional<std::string> headPath = path; // path's own HEAD version, same path
-            pending.push_back(Pending{std::move(path), std::move(headPath)});
+            std::optional<std::string> headPath = entry.path; // path's own HEAD version, same path
+            pending.push_back(Pending{ std::move(entry.path), std::move(headPath) });
         }
     }
 
@@ -2008,68 +2237,21 @@ std::expected<std::vector<FormatTarget>, std::string> listChangedFiles(std::stri
         if (hasFormatExtension(entry))
             untracked.push_back(std::string(entry));
 
-    // One `cat-file --batch` process reads every HEAD version needed (design "Files and HEAD
-    // versions"): its request order fixes the response order, so responses pair back to requests
-    // positionally without needing to parse the oid it also reports.
     std::vector<std::string> requests;
     for (const Pending& item : pending)
         if (item.headPath)
-        {
-            if (item.headPath->find('\n') != std::string::npos)
-                return std::unexpected(*item.headPath + ": path contains a newline; cat-file --batch cannot look it up");
             requests.push_back(*item.headPath);
-        }
 
-    std::vector<std::string> heads(requests.size());
-    if (!requests.empty())
-    {
-        std::string batchInput;
-        for (const std::string& path : requests)
-            batchInput += "HEAD:" + path + "\n";
-        auto batch = runGitInRoot(*root, { "cat-file", "--batch" }, batchInput);
-        if (!batch)
-            return std::unexpected(batch.error());
-
-        std::string_view out = *batch;
-        std::size_t pos = 0;
-        for (std::size_t r = 0; r < requests.size(); ++r)
-        {
-            std::size_t lineEnd = out.find('\n', pos);
-            if (lineEnd == std::string_view::npos)
-                return std::unexpected(requests[r] + ": cat-file --batch gave no header for HEAD:" + requests[r]);
-            std::string_view header = out.substr(pos, lineEnd - pos);
-            pos = lineEnd + 1;
-            if (header.ends_with(" missing"))
-                return std::unexpected(requests[r] + ": HEAD:" + requests[r] + " is missing");
-
-            std::size_t firstSpace = header.find(' ');
-            std::size_t secondSpace = firstSpace == std::string_view::npos ? std::string_view::npos : header.find(' ', firstSpace + 1);
-            if (firstSpace == std::string_view::npos || secondSpace == std::string_view::npos)
-                return std::unexpected(requests[r] + ": cat-file --batch gave an unrecognised header");
-            std::string_view type = header.substr(firstSpace + 1, secondSpace - firstSpace - 1);
-            if (type != "blob")
-                return std::unexpected(requests[r] + ": HEAD version is a " + std::string(type) + ", not a blob");
-
-            std::size_t size = 0;
-            for (char c : header.substr(secondSpace + 1))
-            {
-                if (c < '0' || c > '9')
-                    return std::unexpected(requests[r] + ": cat-file --batch gave a malformed size");
-                size = size * 10 + static_cast<std::size_t>(c - '0');
-            }
-            if (pos + size >= out.size() || out[pos + size] != '\n')
-                return std::unexpected(requests[r] + ": cat-file --batch gave fewer bytes than its header promised");
-            heads[r] = std::string(out.substr(pos, size));
-            pos += size + 1;
-        }
-    }
+    auto heads = readHeadBlobs(*root, requests);
+    if (!heads)
+        return std::unexpected(heads.error());
 
     std::vector<FormatTarget> targets;
     targets.reserve(pending.size() + untracked.size());
     std::size_t nextHead = 0;
     for (Pending& item : pending)
     {
-        std::string base = item.headPath ? heads[nextHead++] : std::string();
+        std::string base = item.headPath ? std::move((*heads)[nextHead++]) : std::string();
         targets.push_back(FormatTarget{*root + "/" + std::move(item.path), std::move(base), style});
     }
     for (std::string& path : untracked)

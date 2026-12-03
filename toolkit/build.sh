@@ -9,8 +9,8 @@ usage() {
 usage: bash toolkit/build.sh [-j N] [--san] [test selector]
 
 Build Forge and run all native tests, or choose one suite:
-  --seek --claims --bounds --ps --locks --inspect --hardware --json --plan --deps
-  --du --sort --clean --pack --eval --shrink --shake --watch --bench --grep --similar --tidy --opt --layout --bloat --buildtime --odr
+  --seek --claims --bounds --ps --locks --inspect --hardware --cpu --json --plan --deps
+  --du --sort --clean --pack --eval --shrink --shake --watch --bench --grep --similar --tidy --opt --layout --bloat --buildtime --odr --headers
 
   --san       Enable AddressSanitizer and UndefinedBehaviorSanitizer (Windows/Linux).
               Write to toolkit/build/san without replacing the normal build or compile database.
@@ -39,7 +39,7 @@ while [ "$#" -gt 0 ]; do
         jobs="$2"
         shift
         ;;
-    --seek | --claims | --bounds | --ps | --locks | --inspect | --hardware | --json | --plan | --deps | --du | --sort | --clean | --pack | --eval | --shrink | --shake | --watch | --bench | --grep | --similar | --tidy | --opt | --layout | --bloat | --buildtime | --odr)
+    --seek | --claims | --bounds | --ps | --locks | --inspect | --hardware | --cpu | --json | --plan | --deps | --du | --sort | --clean | --pack | --eval | --shrink | --shake | --watch | --bench | --grep | --similar | --tidy | --opt | --layout | --bloat | --buildtime | --odr | --headers)
         if [ "${#testArgs[@]}" -ge 1 ]; then usage >&2; exit 2; fi
         testArgs+=("$1")
         ;;
@@ -116,7 +116,7 @@ updateGenerated "$output/version.h.tmp" "$output/version.h"
 } >"$output/words.cpp.tmp"
 updateGenerated "$output/words.cpp.tmp" "$output/words.cpp"
 
-sources=(forge.cpp format.cpp comments.cpp spell.cpp claims.cpp inspect.cpp hardware.cpp memory.cpp cpu.cpp seek.cpp ps.cpp json.cpp plan.cpp deps.cpp du.cpp sort.cpp clean.cpp pack.cpp eval.cpp shrink.cpp shake.cpp watch.cpp bench.cpp grep.cpp retro.cpp similar.cpp similarExplain.cpp tidy.cpp opt.cpp layout.cpp bloat.cpp buildtime.cpp odr.cpp keys.cpp bounds.cpp "$output/words.cpp")
+sources=(forge.cpp format.cpp comments.cpp spell.cpp claims.cpp inspect.cpp hardware.cpp memory.cpp cpu.cpp seek.cpp ps.cpp json.cpp plan.cpp deps.cpp du.cpp sort.cpp clean.cpp pack.cpp eval.cpp shrink.cpp shake.cpp watch.cpp bench.cpp grep.cpp retro.cpp similar.cpp similarExplain.cpp tidy.cpp opt.cpp layout.cpp bloat.cpp buildtime.cpp odr.cpp headers.cpp keys.cpp bounds.cpp "$output/words.cpp")
 
 # Fails with a named error unless the pinned LLVM's libclang C header is under the include directory $1
 # (keys design, "Decisions"; fetchLlvm.sh unpacks it).

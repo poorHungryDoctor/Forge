@@ -524,7 +524,7 @@ std::expected<LibClangModuleHandle, std::string> openLibClangModule(std::string_
 std::expected<void, std::string> parseLibClangTu(const LibClangModule& module, void* index,
                                                  std::string_view source,
                                                  std::span<const std::string> arguments,
-                                                 void*& tuOut)
+                                                 void*& tuOut, unsigned parseOptions)
 {
     std::vector<const char*> pointers;
     pointers.reserve(arguments.size());
@@ -534,7 +534,7 @@ std::expected<void, std::string> parseLibClangTu(const LibClangModule& module, v
     CXTranslationUnit tu = nullptr;
     CXErrorCode code = module.clang_parseTranslationUnit2(static_cast<CXIndex>(index), sourceCopy.c_str(),
                                                           pointers.data(), static_cast<int>(pointers.size()),
-                                                          nullptr, 0, CXTranslationUnit_None, &tu);
+                                                          nullptr, 0, parseOptions, &tu);
     tuOut = tu;
     if (code != CXError_Success || tu == nullptr)
         return std::unexpected(sourceCopy + ": libclang could not parse the unit (error code " +

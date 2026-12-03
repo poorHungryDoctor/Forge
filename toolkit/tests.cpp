@@ -56,7 +56,32 @@
 #ifdef _WIN32
 int psNativeTests(Sink err);
 int seekNativeTests(Sink err);
+#define FORGE_TEST_NOINLINE __declspec(noinline)
+#else
+#define FORGE_TEST_NOINLINE __attribute__((noinline))
 #endif
+
+static volatile std::uint64_t forgeCpuBusySink = 0;
+
+FORGE_TEST_NOINLINE std::uint64_t forgeCpuTestHotspot(int durationMs)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(durationMs);
+    std::uint64_t acc = 1;
+    while (std::chrono::steady_clock::now() < deadline) {
+        for (int i = 0; i < 4096; ++i) {
+            acc = acc * 6364136223846793005ULL + 1442695040888963407ULL;
+            forgeCpuBusySink = acc;
+        }
+    }
+    return acc;
+}
+
+FORGE_TEST_NOINLINE std::uint64_t forgeCpuTestCaller(int durationMs)
+{
+    const std::uint64_t value = forgeCpuTestHotspot(durationMs);
+    forgeCpuBusySink = value ^ 0x55AA55AAULL;
+    return value;
+}
 
 namespace {
 int checks = 0;
@@ -865,6 +890,14 @@ int runChildMode(const std::vector<std::string>& args)
         ofs.close();
         std::fputs("ok\n", stdout);
         return ofs ? 0 : 5;
+    }
+    if (mode == "cpu-busy") {
+        int ms = args.size() > 2 ? std::atoi(args[2].c_str()) : 150;
+        if (ms < 10) ms = 10;
+        if (ms > 10000) ms = 10000;
+        const std::uint64_t res = forgeCpuTestCaller(ms);
+        std::fputs(res ? "done\n" : "zero\n", stdout);
+        return 0;
     }
     std::fprintf(stderr, "unknown --child mode '%s'\n", mode.c_str());
     return 1;
@@ -3924,33 +3957,39 @@ void listChangedFilesFindsExactlyTheExpectedTargetsInOrderWithTheirBases()
     removeAll(dir);
 }
 
-// A real merge conflict in a fixture gives the named error.
-void unmergedFileGivesTheNamedError()
+// Creates an unresolved merge conflict on `file` in a fixture repository already committed at HEAD
+// by diverging two branches with conflicting contents and running `git merge` directly.
+void createMergeConflict(const std::string& dir, const std::string& file, std::string_view sideA,
+                         std::string_view sideB, int line)
 {
-    std::string dir = makeTempDir();
-    std::string narrowDir = dir;
-    std::string path = dir + "conflict.cpp";
+    std::string path = dir + file;
+    std::string baseSha(trim(runGit(dir, { "rev-parse", "HEAD" }, line)));
 
-    writeFixture(path, "base\n");
-    makeRepository(narrowDir, { "conflict.cpp" }, "base", __LINE__);
-    std::string baseSha(trim(runGit(narrowDir, { "rev-parse", "HEAD" }, __LINE__)));
+    runGit(dir, { "checkout", "-q", "-b", "branchA" }, line);
+    writeFixture(path, sideA);
+    commitFiles(dir, { file }, "branchA", line);
 
-    runGit(narrowDir, { "checkout", "-q", "-b", "branchA" }, __LINE__);
-    writeFixture(path, "base\nA-side\n");
-    commitFiles(narrowDir, { "conflict.cpp" }, "A", __LINE__);
-
-    runGit(narrowDir, { "checkout", "-q", "-b", "branchB", baseSha }, __LINE__);
-    writeFixture(path, "base\nB-side\n");
-    commitFiles(narrowDir, { "conflict.cpp" }, "B", __LINE__);
+    runGit(dir, { "checkout", "-q", "-b", "branchB", baseSha }, line);
+    writeFixture(path, sideB);
+    commitFiles(dir, { file }, "branchB", line);
 
     // A real conflict makes `git merge` exit 1, so this is run directly rather than through runGit
     // (which asserts exit 0). The identity is given as for the commits: without one, git stops with
     // exit 128 before merging and leaves no conflict, as on the windows-2025 runner.
-    auto merge = runProcess("git",
-                            std::vector<std::string>{ "-C", narrowDir, "-c", "user.email=t@t", "-c", "user.name=t", "merge",
-                                                      "branchA", "-q" },
-                            "");
+    auto merge = runProcess(
+        "git",
+        std::vector<std::string>{ "-C", dir, "-c", "user.email=t@t", "-c", "user.name=t", "merge", "branchA", "-q" },
+        "");
     CHECK(merge.has_value() && merge->exitCode == 1);
+}
+
+// A real merge conflict in a fixture gives the named error.
+void unmergedFileGivesTheNamedError()
+{
+    std::string dir = makeTempDir();
+    writeFixture(dir + "conflict.cpp", "base\n");
+    makeRepository(dir, { "conflict.cpp" }, "base", __LINE__);
+    createMergeConflict(dir, "conflict.cpp", "base\nA-side\n", "base\nB-side\n", __LINE__);
 
     withCurrentDirectory(dir,
                          [&] {
@@ -4023,9 +4062,11 @@ void helpDescribesEveryFormItsOutputsAndItsNeeds()
     CHECK(r.out.find("\n  format              ") != std::string::npos);
     CHECK(r.out.find("\n  format --all        ") != std::string::npos);
     CHECK(r.out.find("\n  format <path>...    ") != std::string::npos);
+    CHECK(r.out.find("\n  format --changed [") != std::string::npos);
     CHECK(r.out.find("\n  spell               ") != std::string::npos);
     CHECK(r.out.find("\n  spell --all         ") != std::string::npos);
     CHECK(r.out.find("\n  spell <path>...     ") != std::string::npos);
+    CHECK(r.out.find("\n  spell --changed [") != std::string::npos);
     CHECK(r.out.find("\n  inspect <path>...   ") != std::string::npos);
     CHECK(r.out.find("clang-format " + std::string(clangFormatVersion)) != std::string::npos);
 #ifdef _WIN32
@@ -4270,6 +4311,120 @@ void formatWithNoArgumentsOutsideARepositoryGivesTheGitError()
                              CHECK(r.err.starts_with("forge format: git failed in .: "));
                              CHECK(r.err.find("git repository") != std::string::npos);
                          });
+    removeAll(dir);
+}
+
+// `forge format --changed <path>...` formats only changed lines of named tracked files (plus
+// untracked named files whole), leaving untouched lines in named files and all unnamed dirty or
+// untracked files in the repository untouched.
+void formatChangedWithPathsScopesDiffToNamedFilesAndLeavesOtherFilesUntouched()
+{
+    Result allAndChanged = runForge({ "format", "--all", "--changed" });
+    CHECK(allAndChanged.code == 1);
+    CHECK(allAndChanged.err == "forge format: give --all or --changed, not both\n");
+
+    std::string outside = makeTempDir();
+    writeFixture(outside + "a.cpp", misformattedCpp);
+    withCurrentDirectory(outside, [&] {
+        Result r = runForge({ "format", "--changed", "a.cpp" });
+        CHECK(r.code == 1);
+        CHECK(r.out.empty());
+        CHECK(r.err.starts_with("forge format: git failed in "));
+    });
+
+    std::string dir = makeTempDir();
+    std::string targetPath = dir + "target.cpp";
+    std::string cleanPath = dir + "clean.cpp";
+    std::string oldPath = dir + "oldName.cpp";
+    std::string renamedPath = dir + "renamed.cpp";
+    std::string namedUntrackedPath = dir + "namedUntracked.cpp";
+    std::string otherDirtyPath = dir + "otherDirty.cpp";
+    std::string otherUntrackedPath = dir + "otherUntracked.cpp";
+    std::string txtPath = dir + "notes.txt";
+
+    // Pre-existing misformatted lines in HEAD stay untouched when only an inserted line changes.
+    const std::string targetBase = "int a=1;\nint b=2;\n";
+    const std::string targetEdited = "int a=1;\nint c=3;\nint b=2;\n";
+    const std::string cleanBase = "int k=9;\n";
+    const std::string renamedBase = "int r0=0;\nint r1=1;\n";
+    const std::string renamedEdited = "int r0=0;\nint r2=2;\nint r1=1;\n";
+    const std::string otherDirtyEdited = "int x=1;\nint y=2;\n";
+
+    writeFixture(targetPath, targetBase);
+    writeFixture(cleanPath, cleanBase);
+    writeFixture(oldPath, renamedBase);
+    writeFixture(otherDirtyPath, "int x=1;\n");
+    makeRepository(dir, { "target.cpp", "clean.cpp", "oldName.cpp", "otherDirty.cpp" }, "initial", __LINE__);
+
+    runGit(dir, { "mv", "oldName.cpp", "renamed.cpp" }, __LINE__);
+    writeFixture(targetPath, targetEdited);
+    writeFixture(renamedPath, renamedEdited);
+    writeFixture(namedUntrackedPath, misformattedCpp);
+    writeFixture(otherDirtyPath, otherDirtyEdited);
+    writeFixture(otherUntrackedPath, misformattedCpp);
+    writeFixture(txtPath, "not c++\n");
+
+    withCurrentDirectory(dir, [&] {
+        Result badExt = runForge({ "format", "--changed", "target.cpp", "notes.txt" });
+        CHECK(badExt.code == 1);
+        CHECK(badExt.err == "forge format: not a C or C++ file: notes.txt\n");
+        CHECK(readFile(targetPath) == targetEdited);
+
+        Result checked = runForge({ "format", "--changed", "--check", "target.cpp", "clean.cpp",
+                                    "renamed.cpp", "namedUntracked.cpp" });
+        CHECK(checked.code == 1);
+        CHECK(checked.out == "target.cpp\nrenamed.cpp\nnamedUntracked.cpp\n");
+        CHECK(checked.err.find("3 would change, 1 unchanged, 0 errors") != std::string::npos);
+        CHECK(readFile(targetPath) == targetEdited);
+
+        Result formatted = runForge({ "format", "--changed", "target.cpp", "clean.cpp",
+                                      "renamed.cpp", "namedUntracked.cpp" });
+        CHECK(formatted.code == 0);
+        CHECK(formatted.out == checked.out);
+        CHECK(formatted.err.find("3 changed, 1 unchanged, 0 errors") != std::string::npos);
+
+        Result second = runForge({ "format", "--changed", "target.cpp", "clean.cpp",
+                                   "renamed.cpp", "namedUntracked.cpp" });
+        CHECK(second.code == 0);
+        CHECK(second.out.empty());
+        CHECK(second.err.find("0 changed, 4 unchanged, 0 errors") != std::string::npos);
+    });
+
+    CHECK(readFile(targetPath) == "int a=1;\nint c = 3;\nint b=2;\n");
+    CHECK(readFile(cleanPath) == cleanBase);
+    CHECK(readFile(renamedPath) == "int r0=0;\nint r2 = 2;\nint r1=1;\n");
+    CHECK(readFile(namedUntrackedPath) != misformattedCpp);
+    CHECK(readFile(otherDirtyPath) == otherDirtyEdited);
+    CHECK(readFile(otherUntrackedPath) == misformattedCpp);
+
+    removeAll(dir);
+    removeAll(outside);
+}
+
+// An unmerged file unrelated to the named paths does not block `forge format --changed <path>...`,
+// while naming the conflicted file itself reports the merge conflict error.
+void formatChangedWithPathsIgnoresUnrelatedConflictAndFailsOnNamedConflict()
+{
+    std::string dir = makeTempDir();
+    std::string okPath = dir + "ok.cpp";
+    writeFixture(dir + "conflict.cpp", "int x = 0;\n");
+    writeFixture(okPath, "int y = 0;\n");
+    makeRepository(dir, { "conflict.cpp", "ok.cpp" }, "base", __LINE__);
+    createMergeConflict(dir, "conflict.cpp", "int x = 1;\n", "int x = 2;\n", __LINE__);
+
+    writeFixture(okPath, "int y = 0;\nint z=1;\n");
+
+    withCurrentDirectory(dir, [&] {
+        Result rOk = runForge({ "format", "--changed", "ok.cpp" });
+        CHECK(rOk.code == 0);
+        CHECK(rOk.out == "ok.cpp\n");
+
+        Result rConflict = runForge({ "format", "--changed", "conflict.cpp" });
+        CHECK(rConflict.code == 1);
+        CHECK(rConflict.err.find("conflict.cpp: unresolved merge conflict") != std::string::npos);
+    });
+
+    CHECK(readFile(okPath) == "int y = 0;\nint z = 1;\n");
     removeAll(dir);
 }
 
@@ -5004,8 +5159,48 @@ void spellArgumentsFollowFormats()
     CHECK(help.code == 0 && help.out.starts_with("usage: forge"));
     Result both = runForge({ "spell", "--all", "x.cpp" });
     CHECK(both.code == 1 && both.err.starts_with("forge spell: give --all or file paths, not both"));
+    Result allAndChanged = runForge({ "spell", "--all", "--changed" });
+    CHECK(allAndChanged.code == 1 && allAndChanged.err == "forge spell: give --all or --changed, not both\n");
     Result text = runForge({ "spell", "notes.txt" });
     CHECK(text.code == 1 && text.err.starts_with("forge spell: not a C or C++ file: notes.txt"));
+}
+
+// `forge spell --changed <path>...` checks only changed comment lines of the named files (plus
+// untracked named files whole), ignoring untouched typos and unnamed dirty files while still
+// loading identifiers from every named file.
+void spellChangedWithPathsScopesChecksToModifiedLinesOfNamedFiles()
+{
+    std::string dir = makeTempDir();
+    std::string namedPath = dir + "named.cpp";
+    std::string cleanPath = dir + "clean.cpp";
+    std::string namedUntrackedPath = dir + "namedUntracked.cpp";
+    std::string otherDirtyPath = dir + "otherDirty.cpp";
+
+    writeFixture(namedPath, "// old teh\nint x = 0;\n");
+    writeFixture(cleanPath, "// preExistingTypo qzvx\nint glorpSpecialName = 0;\n");
+    writeFixture(otherDirtyPath, "// ok\n");
+    makeRepository(dir, { "named.cpp", "clean.cpp", "otherDirty.cpp" }, "initial", __LINE__);
+
+    // Added line in named.cpp uses clean.cpp's identifier (valid) plus one new typo (tehh).
+    writeFixture(namedPath, "// old teh\n// glorpSpecialName tehh\nint x = 0;\n");
+    writeFixture(namedUntrackedPath, "// untracked wronng\n");
+    writeFixture(otherDirtyPath, "// ok\n// unrelatedTypo\n");
+
+    withCurrentDirectory(dir, [&] {
+        Result r = runForge({ "spell", "--changed", "named.cpp", "clean.cpp" });
+        CHECK(r.code == 1);
+        CHECK(r.out == "named.cpp:2:21: tehh\n");
+
+        Result cleanOnly = runForge({ "spell", "--changed", "clean.cpp" });
+        CHECK(cleanOnly.code == 0);
+        CHECK(cleanOnly.out.empty());
+
+        Result withUntracked = runForge({ "spell", "--changed", "namedUntracked.cpp" });
+        CHECK(withUntracked.code == 1);
+        CHECK(withUntracked.out == "namedUntracked.cpp:1:14: wronng\n");
+    });
+
+    removeAll(dir);
 }
 
 // --- forge inspect: reading PE files (inspect design, "5. forge inspect"). ---
@@ -16443,6 +16638,145 @@ int runInspectTests()
     return failures == before ? 0 : 1;
 }
 
+int runCpuTests()
+{
+    int beforeChecks = checks, beforeFailures = failures;
+
+    // 1. Help text preserves existing WPR flags and documents --sample-child.
+    {
+        Result help = runForge({ "cpu", "--help" });
+        CHECK(help.code == 0);
+        CHECK(help.err.empty());
+        CHECK(help.out.find("--sample-child") != std::string::npos);
+        CHECK(help.out.find("--capture") != std::string::npos);
+        CHECK(help.out.find("--cancel-stdin") != std::string::npos);
+        CHECK(help.out.find("--elevate-recorder") != std::string::npos);
+    }
+
+    // 2. Self-test passes cleanly.
+    {
+        Result selfTest = runForge({ "cpu", "--self-test" });
+        CHECK(selfTest.code == 0);
+    }
+
+    // 3. Invalid CLI forms fail with clear errors.
+    {
+        Result badFlag = runForge({ "cpu", "--sample-child", "--bogus", "--", "x" });
+        CHECK(badFlag.code == 1);
+        CHECK(badFlag.err.starts_with("forge cpu: "));
+        Result missingExe = runForge({ "cpu", "--sample-child", "--", "definitely-no-such-forge-binary-xyz" });
+        CHECK(missingExe.code == 1);
+        CHECK(missingExe.err.starts_with("forge cpu: "));
+    }
+
+    const std::string selfExe = testExecutablePath();
+    const std::string dir = makeTempDir();
+    const std::string outFile = dir + "profile.json";
+    const std::string childLog = dir + "child.log";
+
+    // 4. End-to-end unelevated child sampling (JSON + --out + --child-log).
+    {
+        Result sampled = runForge({ "cpu", "--sample-child", "--interval-ms", "2", "--duration-ms", "5000",
+                                    "--out", outFile, "--child-log", childLog,
+                                    "--", selfExe, "--child", "cpu-busy", "180" });
+        CHECK(sampled.code == 0);
+        auto saved = readFile(outFile);
+        CHECK(saved.has_value() && *saved == sampled.out);
+        auto logged = readFile(childLog);
+        CHECK(logged.has_value() && (logged->find("done") != std::string::npos || logged->find("zero") != std::string::npos));
+        auto j = parseJson(sampled.out);
+        CHECK(j.has_value());
+        if (j) {
+            CHECK(j->get("schemaVersion")->intOr() == 3);
+            CHECK(j->get("mode")->strOr() == "cpu");
+            CHECK(j->get("targetComplete")->boolOr() == true);
+            CHECK(j->get("targetRunningAtTraceStop")->boolOr() == false);
+            CHECK(j->get("targetExitCode")->intOr() == 0);
+            CHECK(j->get("stopReason")->strOr() == "exited");
+            CHECK(j->get("captureComplete")->boolOr() == true);
+            CHECK(j->get("analysisComplete")->boolOr() == true);
+            CHECK(j->get("threadBreakdownComplete")->boolOr() == true);
+            CHECK(j->get("callPathAnalysisComplete")->boolOr() == true);
+            CHECK(j->get("eventsLost")->intOr() == 0);
+            CHECK(j->get("buffersLost")->intOr() == 0);
+            const auto stackHits = j->get("stackHits")->intOr();
+            CHECK(stackHits > 0);
+            const auto* funcs = j->get("functions");
+            CHECK(funcs != nullptr && !funcs->arrVal.empty());
+            bool sawHotspot = false;
+            bool sawCaller = false;
+            bool sawSource = false;
+            if (funcs) {
+                std::int64_t selfSum = 0;
+                for (const auto& fn : funcs->arrVal) {
+                    const std::string_view name = fn.get("name")->strOr();
+                    const std::int64_t selfH = fn.get("selfHits")->intOr();
+                    const std::int64_t inclH = fn.get("inclusiveHits")->intOr();
+                    selfSum += selfH;
+                    CHECK(selfH <= inclH && inclH <= stackHits);
+                    if (name.find("forgeCpuTestHotspot") != std::string::npos) {
+                        sawHotspot = true;
+                        if (const auto* sp = fn.get("sourcePath"); sp && !sp->strOr().empty() &&
+                                                                   fn.get("sourceLine")->intOr() > 0)
+                            sawSource = true;
+                        if (const auto* callers = fn.get("callers")) {
+                            for (const auto& c : callers->arrVal) {
+                                if (c.get("name")->strOr().find("forgeCpuTestCaller") != std::string::npos &&
+                                    c.get("multiInclusiveHits")->intOr() > 0)
+                                    sawCaller = true;
+                            }
+                        }
+                    }
+                }
+                CHECK(selfSum == stackHits);
+            }
+            CHECK(sawHotspot);
+#ifdef _WIN32
+            CHECK(sawCaller);
+            CHECK(sawSource);
+#else
+            (void)sawCaller;
+            (void)sawSource;
+#endif
+        }
+    }
+
+    // 5. --text hotspot table output.
+    {
+        Result textRun = runForge({ "cpu", "--sample-child", "--interval-ms", "2", "--duration-ms", "5000",
+                                    "--text", "--top", "10", "--", selfExe, "--child", "cpu-busy", "160" });
+        CHECK(textRun.code == 0);
+        CHECK(textRun.out.find("Top functions (by self hits):") != std::string::npos);
+        CHECK(textRun.out.find("Top functions (by inclusive hits):") != std::string::npos);
+        CHECK(textRun.out.find("Threads (") != std::string::npos);
+        CHECK(textRun.out.find("forgeCpuTestHotspot") != std::string::npos);
+    }
+
+    // 6. --duration-ms stops sampling promptly and terminates the owned child cleanly.
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        Result bounded = runForge({ "cpu", "--sample-child", "--interval-ms", "2", "--duration-ms", "120",
+                                    "--", selfExe, "--child", "cpu-busy", "5000" });
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - t0)
+                                   .count();
+        CHECK(bounded.code == 0);
+        CHECK(elapsedMs < 3500);
+        auto j = parseJson(bounded.out);
+        CHECK(j.has_value());
+        if (j) {
+            CHECK(j->get("stopReason")->strOr() == "duration");
+            CHECK(j->get("targetRunningAtTraceStop")->boolOr() == true);
+            CHECK(j->get("targetComplete")->boolOr() == false);
+            CHECK(j->get("stackHits")->intOr() > 0);
+        }
+    }
+
+    removeAll(dir);
+    std::fprintf(stderr, "cpu: %d checks, %d failures\n", checks - beforeChecks, failures - beforeFailures);
+    return failures == beforeFailures ? 0 : 1;
+}
+
 int runAllTests()
 {
     isolateFromCallersRepository();
@@ -16453,6 +16787,7 @@ int runAllTests()
     noArgumentsPrintsUsageToStderrAndFails();
     unknownCommandIsNamedAndFails();
     runHardwareTests();
+    runCpuTests();
     memoryHelpValidationAndNativeBoundaryHonorSinks();
 #ifdef _WIN32
     nativeMemoryDispatchAndLiteralUnicodeTarget();
@@ -16584,6 +16919,8 @@ int runAllTests()
     formatWithNoArgumentsFormatsChangedLinesAndUntrackedFilesThenPrintsNothingOnASecondRun();
     formatWithNoArgumentsOnACleanTreeGivesTheNoFilesMessage();
     formatWithNoArgumentsOutsideARepositoryGivesTheGitError();
+    formatChangedWithPathsScopesDiffToNamedFilesAndLeavesOtherFilesUntouched();
+    formatChangedWithPathsIgnoresUnrelatedConflictAndFailsOnNamedConflict();
     listChangedFilesFindsExactlyTheExpectedTargetsInOrderWithTheirBases();
     unmergedFileGivesTheNamedError();
     removeAllDeletesSubdirectoriesAndReadOnlyFiles();
@@ -16608,6 +16945,7 @@ int runAllTests()
     spellFilesReportsOnlyLinesThatDifferFromTheBase();
     spellFilesKnowsIdentifiersFromLaterFiles();
     spellArgumentsFollowFormats();
+    spellChangedWithPathsScopesChecksToModifiedLinesOfNamedFiles();
     runClaimsTests();
     runBoundsTests();
 
@@ -16658,6 +16996,7 @@ int runAllTests()
     failures += runBloatTests();
     failures += runBuildtimeTests();
     failures += runOdrTests();
+    failures += runHeadersTests();
     inspectReadsPeAndElfInOneRun();
     inspectHelpAndMissingPaths();
     inspectJsonEscapesAndWritesAnEmptyList();
@@ -16832,6 +17171,7 @@ int wmain(int argc, wchar_t** argv)
     if (args == std::vector<std::string>{ "--locks" }) return runLocksTests();
     if (args == std::vector<std::string>{ "--inspect" }) return runInspectTests();
     if (args == std::vector<std::string>{ "--hardware" }) return runHardwareTests();
+    if (args == std::vector<std::string>{ "--cpu" }) return runCpuTests();
     if (args == std::vector<std::string>{ "--json" }) return runJsonTests();
     if (args == std::vector<std::string>{ "--plan" }) return runPlanTests();
     if (args == std::vector<std::string>{ "--deps" }) return runDepsTests();
@@ -16852,6 +17192,7 @@ int wmain(int argc, wchar_t** argv)
     if (args == std::vector<std::string>{ "--bloat" }) return runBloatTests() == 0 ? 0 : 1;
     if (args == std::vector<std::string>{ "--buildtime" }) return runBuildtimeTests() == 0 ? 0 : 1;
     if (args == std::vector<std::string>{ "--odr" }) return runOdrTests() == 0 ? 0 : 1;
+    if (args == std::vector<std::string>{ "--headers" }) return runHeadersTests() == 0 ? 0 : 1;
     if (args == std::vector<std::string>{ "--seek-benchmark" }) return benchmarkSeek();
     if (auto childMode = getEnvVar(childModeEnvVar))
         return runChildMode(std::vector<std::string>{ "--child", *childMode });
@@ -16872,6 +17213,7 @@ int main(int argc, char** argv)
     if (args == std::vector<std::string>{ "--locks" }) return runLocksTests();
     if (args == std::vector<std::string>{ "--inspect" }) return runInspectTests();
     if (args == std::vector<std::string>{ "--hardware" }) return runHardwareTests();
+    if (args == std::vector<std::string>{ "--cpu" }) return runCpuTests();
     if (args == std::vector<std::string>{ "--json" }) return runJsonTests();
     if (args == std::vector<std::string>{ "--plan" }) return runPlanTests();
     if (args == std::vector<std::string>{ "--deps" }) return runDepsTests();
@@ -16892,6 +17234,7 @@ int main(int argc, char** argv)
     if (args == std::vector<std::string>{ "--bloat" }) return runBloatTests() == 0 ? 0 : 1;
     if (args == std::vector<std::string>{ "--buildtime" }) return runBuildtimeTests() == 0 ? 0 : 1;
     if (args == std::vector<std::string>{ "--odr" }) return runOdrTests() == 0 ? 0 : 1;
+    if (args == std::vector<std::string>{ "--headers" }) return runHeadersTests() == 0 ? 0 : 1;
     if (args == std::vector<std::string>{ "--seek-benchmark" }) return benchmarkSeek();
     if (auto childMode = getEnvVar(childModeEnvVar))
         return runChildMode(std::vector<std::string>{ "--child", *childMode });

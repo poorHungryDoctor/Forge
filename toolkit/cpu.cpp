@@ -3,12 +3,21 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
 #include <functional>
+#include <iomanip>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <set>
+#include <sstream>
 #include <stdexcept>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #ifdef _WIN32
@@ -17,13 +26,36 @@
 #include <windows.h>
 #include <dbghelp.h>
 #include <shellapi.h>
+#include <tlhelp32.h>
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+std::mutex& forgeDbgHelpMutex();
+#elif defined(__linux__)
+#include <cerrno>
+#include <csignal>
+#include <cxxabi.h>
+#include <fcntl.h>
+#include <filesystem>
+#include <poll.h>
+#include <sys/ptrace.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/uio.h>
+#include <sys/user.h>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
 #endif
 
 namespace {
 constexpr std::size_t reportLimit = 16 * 1024 * 1024;
 constexpr std::size_t callPathLimit = 10000;
+constexpr std::size_t reportFunctionRowLimit = 100000;
+constexpr std::size_t threadCallPathLimit = 50000;
 constexpr std::uint64_t safeInteger = 9007199254740991ULL;
 constexpr std::size_t threadLimit = 128;
+constexpr std::size_t maxCpuTextLength = 4096;
 
 std::uint64_t number(std::string_view text)
 {
@@ -410,22 +442,413 @@ CpuData parseStacks(std::string_view html, std::uint64_t pid, std::optional<std:
     return data;
 }
 
+struct SampledFrame {
+    std::string name;
+    std::string address;
+    std::optional<std::string> sourcePath;
+    std::optional<std::uint64_t> sourceLine;
+};
+
+struct RawStackSample {
+    std::uint32_t threadId = 0;
+    std::vector<SampledFrame> frames; // index 0 = leaf (self), index N-1 = root
+};
+
+struct SampleChildOptions {
+    std::uint64_t intervalMs = 2;
+    std::uint64_t durationMs = 10000;
+    std::size_t top = 25;
+    std::size_t maxDepth = 64;
+    bool text = false;
+    bool wall = false;
+    bool keepRunning = false;
+    bool cancelStdin = false;
+    std::optional<std::string> outPath;
+    std::optional<std::string> childLogPath;
+    std::vector<std::string> symbolDirs;
+    std::string executable;
+    std::vector<std::string> arguments;
+};
+
+std::string boundCpuText(std::string value)
+{
+    for (char& ch : value)
+        if (ch == '\0') ch = '?';
+    if (value.size() > maxCpuTextLength) value.resize(maxCpuTextLength);
+    if (value.empty()) value = "unknown";
+    return value;
+}
+
+std::string formatHexAddress(std::uint64_t value)
+{
+    std::ostringstream stream;
+    stream << "0x" << std::hex << value;
+    return stream.str();
+}
+
+SampleChildOptions parseSampleChildArgs(std::span<const std::string_view> args)
+{
+    if (args.empty() || args[0] != "--sample-child")
+        throw std::runtime_error("expected --sample-child [options] -- executable [args...]");
+    SampleChildOptions options;
+    bool intervalSeen = false, durationSeen = false, topSeen = false, maxDepthSeen = false;
+    std::size_t index = 1;
+    for (; index < args.size() && args[index] != "--"; ++index) {
+        const std::string_view arg = args[index];
+        auto needValue = [&](std::string_view flag) -> std::string_view {
+            if (index + 1 >= args.size() || args[index + 1] == "--")
+                throw std::runtime_error("missing value for " + std::string(flag));
+            return args[++index];
+        };
+        if (arg == "--interval-ms" && !intervalSeen) {
+            const auto value = number(needValue(arg));
+            if (value < 1 || value > 1000) throw std::runtime_error("--interval-ms must be 1..1000");
+            options.intervalMs = value;
+            intervalSeen = true;
+        } else if (arg == "--duration-ms" && !durationSeen) {
+            const auto value = number(needValue(arg));
+            if (value < 10 || value > 600000) throw std::runtime_error("--duration-ms must be 10..600000");
+            options.durationMs = value;
+            durationSeen = true;
+        } else if (arg == "--top" && !topSeen) {
+            const auto value = number(needValue(arg));
+            if (value < 1 || value > 1000) throw std::runtime_error("--top must be 1..1000");
+            options.top = static_cast<std::size_t>(value);
+            topSeen = true;
+        } else if (arg == "--max-depth" && !maxDepthSeen) {
+            const auto value = number(needValue(arg));
+            if (value < 4 || value > 256) throw std::runtime_error("--max-depth must be 4..256");
+            options.maxDepth = static_cast<std::size_t>(value);
+            maxDepthSeen = true;
+        } else if (arg == "--text" && !options.text) {
+            options.text = true;
+        } else if (arg == "--wall" && !options.wall) {
+            options.wall = true;
+        } else if (arg == "--keep-running" && !options.keepRunning) {
+            options.keepRunning = true;
+        } else if (arg == "--cancel-stdin" && !options.cancelStdin) {
+            options.cancelStdin = true;
+        } else if (arg == "--out" && !options.outPath) {
+            const auto value = needValue(arg);
+            if (value.empty()) throw std::runtime_error("--out path must not be empty");
+            options.outPath = std::string(value);
+        } else if (arg == "--child-log" && !options.childLogPath) {
+            const auto value = needValue(arg);
+            if (value.empty()) throw std::runtime_error("--child-log path must not be empty");
+            options.childLogPath = std::string(value);
+        } else if (arg == "--symbols") {
+            const auto value = needValue(arg);
+            if (value.empty()) throw std::runtime_error("--symbols directory must not be empty");
+            options.symbolDirs.emplace_back(value);
+        } else {
+            throw std::runtime_error("unknown or repeated --sample-child option: " + std::string(arg));
+        }
+    }
+    if (index >= args.size() || args[index] != "--" || index + 1 >= args.size())
+        throw std::runtime_error("--sample-child requires -- executable [arguments...]");
+    options.executable = std::string(args[index + 1]);
+    if (options.executable.empty()) throw std::runtime_error("--sample-child executable must not be empty");
+    for (std::size_t argIndex = index + 2; argIndex < args.size(); ++argIndex)
+        options.arguments.emplace_back(args[argIndex]);
+    return options;
+}
+
+CpuData aggregateSamples(const std::vector<RawStackSample>& samples)
+{
+    struct FunctionAccum {
+        std::uint64_t self = 0;
+        std::uint64_t inclusive = 0;
+        std::map<std::string, std::uint64_t> callers;
+        std::map<std::string, std::uint64_t> callees;
+        std::optional<std::string> sourcePath;
+        std::optional<std::uint64_t> sourceLine;
+    };
+    using FunctionKey = std::pair<std::string, std::string>;
+    struct ThreadAccum {
+        std::uint64_t hits = 0;
+        std::map<FunctionKey, FunctionAccum> functions;
+    };
+
+    std::map<std::uint32_t, ThreadAccum> byThread;
+    for (const RawStackSample& sample : samples) {
+        if (sample.threadId == 0 || sample.frames.empty()) continue;
+        auto it = byThread.find(sample.threadId);
+        if (it == byThread.end()) {
+            if (byThread.size() >= threadLimit) continue;
+            it = byThread.try_emplace(sample.threadId).first;
+        }
+        ThreadAccum& thread = it->second;
+        ++thread.hits;
+
+        std::vector<FunctionKey> keys;
+        keys.reserve(sample.frames.size());
+        for (const SampledFrame& frame : sample.frames) {
+            keys.emplace_back(boundCpuText(frame.name), boundCpuText(frame.address));
+        }
+
+        // Self hit goes strictly to the leaf frame (index 0).
+        auto& leaf = thread.functions[keys[0]];
+        ++leaf.self;
+
+        // Inclusive hit counts once per unique (name, address) in the stack so recursion never
+        // causes inclusiveHits > stackHits.
+        std::set<FunctionKey> seenInSample;
+        for (std::size_t i = 0; i < sample.frames.size(); ++i) {
+            const FunctionKey& key = keys[i];
+            auto& entry = thread.functions[key];
+            if (!entry.sourcePath && sample.frames[i].sourcePath && sample.frames[i].sourceLine &&
+                *sample.frames[i].sourceLine > 0) {
+                entry.sourcePath = boundCpuText(*sample.frames[i].sourcePath);
+                entry.sourceLine = sample.frames[i].sourceLine;
+            }
+            if (seenInSample.insert(key).second) {
+                ++entry.inclusive;
+            }
+            if (i + 1 < sample.frames.size()) {
+                ++entry.callers[keys[i + 1].first];
+                ++thread.functions[keys[i + 1]].callees[key.first];
+            }
+        }
+    }
+
+    auto buildEdges = [](const std::map<std::string, std::uint64_t>& map, std::size_t& remainingBudget) {
+        std::vector<CallEdge> list;
+        list.reserve(map.size());
+        for (const auto& [name, hits] : map) list.push_back({ name, hits });
+        std::sort(list.begin(), list.end(), [](const CallEdge& left, const CallEdge& right) {
+            if (left.hits != right.hits) return left.hits > right.hits;
+            return left.name < right.name;
+        });
+        if (list.size() > remainingBudget) list.resize(remainingBudget);
+        remainingBudget -= list.size();
+        return list;
+    };
+
+    auto buildFunctions = [&](const std::map<FunctionKey, FunctionAccum>& map, std::size_t& edgeBudget) {
+        std::vector<Function> list;
+        list.reserve(map.size());
+        for (const auto& [key, acc] : map) {
+            Function fn;
+            fn.name = key.first;
+            fn.address = key.second;
+            fn.self = acc.self;
+            fn.inclusive = acc.inclusive;
+            fn.sourcePath = acc.sourcePath;
+            fn.sourceLine = acc.sourceLine;
+            fn.callers = buildEdges(acc.callers, edgeBudget);
+            fn.callees = buildEdges(acc.callees, edgeBudget);
+            list.push_back(std::move(fn));
+        }
+        std::sort(list.begin(), list.end(), [](const Function& left, const Function& right) {
+            if (left.self != right.self) return left.self > right.self;
+            if (left.inclusive != right.inclusive) return left.inclusive > right.inclusive;
+            if (left.name != right.name) return left.name < right.name;
+            return left.address < right.address;
+        });
+        return list;
+    };
+
+    // Derive process totals strictly by summing per-thread tables so process and thread totals
+    // agree exactly on every (name, address) identity.
+    std::map<FunctionKey, FunctionAccum> processFunctions;
+    CpuData data;
+    for (const auto& [tid, thread] : byThread) {
+        data.hits += thread.hits;
+        for (const auto& [key, acc] : thread.functions) {
+            auto& total = processFunctions[key];
+            total.self += acc.self;
+            total.inclusive += acc.inclusive;
+            if (!total.sourcePath && acc.sourcePath && acc.sourceLine) {
+                total.sourcePath = acc.sourcePath;
+                total.sourceLine = acc.sourceLine;
+            }
+            for (const auto& [caller, hits] : acc.callers) total.callers[caller] += hits;
+            for (const auto& [callee, hits] : acc.callees) total.callees[callee] += hits;
+        }
+    }
+
+    if (processFunctions.size() > callPathLimit)
+        throw std::runtime_error("sampled CPU functions exceed the 10000-function report limit");
+
+    std::size_t edgeBudget = threadCallPathLimit;
+    data.functions = buildFunctions(processFunctions, edgeBudget);
+
+    std::size_t totalRows = data.functions.size();
+    for (const auto& [tid, thread] : byThread) {
+        if (thread.functions.size() > callPathLimit || thread.functions.size() > reportFunctionRowLimit - totalRows)
+            throw std::runtime_error("sampled CPU per-thread functions exceed report limits");
+        totalRows += thread.functions.size();
+        ThreadProfile profile;
+        profile.id = tid;
+        profile.hits = thread.hits;
+        profile.functions = buildFunctions(thread.functions, edgeBudget);
+        data.threads.push_back(std::move(profile));
+    }
+    std::sort(data.threads.begin(), data.threads.end(), [](const ThreadProfile& left, const ThreadProfile& right) {
+        if (left.hits != right.hits) return left.hits > right.hits;
+        return left.id < right.id;
+    });
+
+    bool anySource = false;
+    for (const Function& fn : data.functions) {
+        if (fn.sourcePath) {
+            anySource = true;
+            break;
+        }
+    }
+    if (data.hits > 0 && !anySource)
+        data.sourceError = "No local debug symbols provided source lines for sampled functions.";
+
+    data.callPathEdges = threadCallPathLimit - edgeBudget;
+    data.callPathsComplete = data.hits > 0;
+    return data;
+}
+
+std::string shortSourceTag(const Function& fn)
+{
+    if (!fn.sourcePath || !fn.sourceLine) return {};
+    std::string_view path = *fn.sourcePath;
+    const auto slash = path.find_last_of("\\/");
+    const std::string_view base = slash == std::string_view::npos ? path : path.substr(slash + 1);
+    return "  [" + std::string(base) + ":" + std::to_string(*fn.sourceLine) + "]";
+}
+
+std::string formatSampledCpuText(std::string_view targetPath, std::uint64_t targetPid, bool targetComplete,
+                                 std::uint64_t targetExit, std::string_view stopReason, std::optional<double> periodUs,
+                                 double elapsedMs, bool wallMode, std::size_t topN, const CpuData& data,
+                                 std::string_view failure)
+{
+    std::ostringstream out;
+    out << "Target: " << targetPath << " (PID " << targetPid << ") — ";
+    if (targetComplete)
+        out << "exited (code " << targetExit << ")\n";
+    else
+        out << "stopped (" << stopReason << ")\n";
+
+    out << "Samples: " << data.hits << " across " << data.threads.size() << " thread"
+        << (data.threads.size() == 1 ? "" : "s");
+    if (periodUs) {
+        out << " (avg period " << std::fixed << std::setprecision(2) << (*periodUs / 1000.0) << " ms";
+        out << ", elapsed " << std::fixed << std::setprecision(0) << elapsedMs << " ms, mode: "
+            << (wallMode ? "wall" : "cpu") << ")\n";
+    } else {
+        out << " (elapsed " << std::fixed << std::setprecision(0) << elapsedMs << " ms, mode: "
+            << (wallMode ? "wall" : "cpu") << ")\n";
+    }
+    if (!failure.empty()) out << "Error: " << failure << "\n";
+    if (data.hits == 0) {
+        out << "No stack samples were collected.\n";
+        return out.str();
+    }
+
+    const double total = static_cast<double>(data.hits);
+    auto pct = [&](std::uint64_t hits) {
+        std::ostringstream s;
+        s << std::fixed << std::setprecision(1) << std::setw(5) << (100.0 * static_cast<double>(hits) / total) << "%";
+        return s.str();
+    };
+
+    out << "\nTop functions (by self hits):\n";
+    out << "   Self%    Self   Incl%    Incl  Function\n";
+    std::size_t shownSelf = 0;
+    for (const Function& fn : data.functions) {
+        if (fn.self == 0) continue;
+        if (shownSelf++ >= topN) break;
+        out << "  " << pct(fn.self) << "  " << std::setw(6) << fn.self << "  "
+            << pct(fn.inclusive) << "  " << std::setw(6) << fn.inclusive << "  "
+            << fn.name << shortSourceTag(fn) << "\n";
+    }
+
+    std::vector<const Function*> byInclusive;
+    byInclusive.reserve(data.functions.size());
+    for (const Function& fn : data.functions) byInclusive.push_back(&fn);
+    std::sort(byInclusive.begin(), byInclusive.end(), [](const Function* left, const Function* right) {
+        if (left->inclusive != right->inclusive) return left->inclusive > right->inclusive;
+        if (left->self != right->self) return left->self > right->self;
+        return left->name < right->name;
+    });
+
+    out << "\nTop functions (by inclusive hits):\n";
+    out << "   Incl%    Incl   Self%    Self  Function\n";
+    const std::size_t inclLimit = std::min(topN, byInclusive.size());
+    for (std::size_t i = 0; i < inclLimit; ++i) {
+        const Function& fn = *byInclusive[i];
+        out << "  " << pct(fn.inclusive) << "  " << std::setw(6) << fn.inclusive << "  "
+            << pct(fn.self) << "  " << std::setw(6) << fn.self << "  "
+            << fn.name << shortSourceTag(fn) << "\n";
+        if (!fn.callers.empty()) {
+            out << "    callers: ";
+            const std::size_t count = std::min<std::size_t>(3, fn.callers.size());
+            for (std::size_t j = 0; j < count; ++j) {
+                if (j) out << ", ";
+                out << fn.callers[j].name << " (" << fn.callers[j].hits << ")";
+            }
+            out << "\n";
+        }
+        if (!fn.callees.empty()) {
+            out << "    callees: ";
+            const std::size_t count = std::min<std::size_t>(3, fn.callees.size());
+            for (std::size_t j = 0; j < count; ++j) {
+                if (j) out << ", ";
+                out << fn.callees[j].name << " (" << fn.callees[j].hits << ")";
+            }
+            out << "\n";
+        }
+    }
+
+    out << "\nThreads (" << data.threads.size() << "):\n";
+    for (const ThreadProfile& thread : data.threads) {
+        out << "  TID " << thread.id << ": " << thread.hits << " samples ("
+            << std::fixed << std::setprecision(1) << (100.0 * static_cast<double>(thread.hits) / total) << "%)";
+        for (const Function& fn : thread.functions) {
+            if (fn.self > 0) {
+                out << " — top: " << fn.name << " (" << fn.self << ")";
+                break;
+            }
+        }
+        out << "\n";
+    }
+    if (!data.sourceError.empty()) out << "\nNote: " << data.sourceError << "\n";
+    return out.str();
+}
+
 const char* cpuUsage()
 {
-    return "usage: forge cpu --capture new-report-directory [--duration-ms 10000] [--elevate-recorder] [--cancel-stdin] -- absolute-local.exe [args...]\n"
+    return "usage: forge cpu --sample-child [options] -- executable [args...]\n"
+           "       forge cpu --capture new-report-directory [--duration-ms 10000] [--elevate-recorder] [--cancel-stdin] -- absolute-local.exe [args...]\n"
            "       forge cpu --self-test | --help\n"
-           "Windows CPU sampling through installed WPR and Windows Performance Toolkit xperf.\n"
-           "Explicit --elevate-recorder permits UAC for the recorder helper only, never the target.\n"
-           "Recording stops on process exit, cancellation, or duration (100..60000 ms). A resumed target continues running.\n"
-           "A matching adjacent local target PDB is required. No symbol downloads, registry edits, or automatic installation.\n"
-           "A new local directory is required. Saves profile.json, cpu.etl, target.log and tool diagnostics; JSON also goes to stdout.\n"
-           "Do not redirect stdout to the report's profile.json. Only the launched PID is analyzed, not descendants.\n"
-           "Thread hotspots include every target thread recorded in the trace, including threads created after launch; reports are limited to 128 target threads.\n"
-           "--cancel-stdin requires a redirected readable pipe; any byte or EOF requests recording cleanup.\n"
-           "Self counts are additive; inclusive counts overlap. Neither is exact elapsed function timing.\n"
-           "Reports include butterfly caller/callee edges and optional PDB function-entry source locations, not hot instruction lines.\n"
-           "NUMA output is Windows system topology only; thread processor residency and local/remote memory traffic are not measured.\n"
-           "Exit 0 requires zero transport loss, valid target stacks and local executable attribution; it does not certify target completion.\n";
+           "\n"
+           "--sample-child (Windows & Linux, unelevated user-mode child stack sampler):\n"
+           "  Launches an owned child process and periodically samples its threads from user mode\n"
+           "  (SuspendThread + GetThreadContext + StackWalk64/dbghelp on Windows; ptrace + ELF symbols on Linux).\n"
+           "  Options:\n"
+           "    --interval-ms N     Sampling interval in ms (1..1000, default 2).\n"
+           "    --duration-ms N     Max sampling duration in ms (10..600000, default 10000).\n"
+           "    --text              Print a concise hotspot table instead of JSON.\n"
+           "    --top N             Max functions per table in --text output (1..1000, default 25).\n"
+           "    --max-depth N       Max stack frames unwound per sample (4..256, default 64).\n"
+           "    --wall              Sample sleeping/blocked threads too (default: CPU-active threads only).\n"
+           "    --keep-running      Leave the child running when --duration-ms or cancellation stops sampling.\n"
+           "    --out PATH          Write schemaVersion 3 profile JSON to PATH (works with --text).\n"
+           "    --child-log PATH    Redirect child stdout and stderr to PATH (default: discarded).\n"
+           "    --symbols DIR       Add a local symbol search directory (repeatable, offline only).\n"
+           "    --cancel-stdin      Stop sampling when stdin pipe receives a byte or EOF.\n"
+           "  Emits schemaVersion 3 CPU profile JSON (compatible with Forge Process Metrics) unless --text is set.\n"
+           "  User-mode sampling cannot see kernel stacks, other processes, or hardware PMU counters.\n"
+           "\n"
+           "--capture (Windows WPR/xperf system ETW capture):\n"
+           "  Windows CPU sampling through installed WPR and Windows Performance Toolkit xperf.\n"
+           "  Explicit --elevate-recorder permits UAC for the recorder helper only, never the target.\n"
+           "  Recording stops on process exit, cancellation, or duration (100..60000 ms). A resumed target continues running.\n"
+           "  A matching adjacent local target PDB is required. No symbol downloads, registry edits, or automatic installation.\n"
+           "  A new local directory is required. Saves profile.json, cpu.etl, target.log and tool diagnostics; JSON also goes to stdout.\n"
+           "  Do not redirect stdout to the report's profile.json. Only the launched PID is analyzed, not descendants.\n"
+           "  Thread hotspots include every target thread recorded in the trace, including threads created after launch; reports are limited to 128 target threads.\n"
+           "  --cancel-stdin requires a redirected readable pipe; any byte or EOF requests recording cleanup.\n"
+           "  Self counts are additive; inclusive counts overlap. Neither is exact elapsed function timing.\n"
+           "  Reports include butterfly caller/callee edges and optional PDB function-entry source locations, not hot instruction lines.\n"
+           "  NUMA output is Windows system topology only; thread processor residency and local/remote memory traffic are not measured.\n"
+           "  Exit 0 requires zero transport loss, valid target stacks and local executable attribution; it does not certify target completion.\n";
 }
 
 int cpuSelfTest(Sink err)
@@ -554,15 +977,93 @@ int cpuSelfTest(Sink err)
         broken.replace(at, 10, "<td>9</td>");
         return rejects([&] { parseStacks(broken, 42); });
     });
+    test("sample-child args parse options and command cleanly", [&] {
+        const std::array<std::string_view, 14> argv{
+            "--sample-child", "--interval-ms", "5", "--duration-ms", "2000", "--top", "15",
+            "--max-depth", "32", "--text", "--wall", "--", "app.exe", "--flag"
+        };
+        const auto opts = parseSampleChildArgs(argv);
+        return opts.intervalMs == 5 && opts.durationMs == 2000 && opts.top == 15 && opts.maxDepth == 32 &&
+               opts.text && opts.wall && !opts.keepRunning && opts.executable == "app.exe" &&
+               opts.arguments == std::vector<std::string>{ "--flag" };
+    });
+    test("sample-child args reject missing separator, bad ranges, and unknown flags", [&] {
+        const std::array<std::string_view, 2> noSep{ "--sample-child", "app.exe" };
+        const std::array<std::string_view, 5> badInterval{ "--sample-child", "--interval-ms", "0", "--", "app.exe" };
+        const std::array<std::string_view, 5> badDuration{ "--sample-child", "--duration-ms", "5", "--", "app.exe" };
+        const std::array<std::string_view, 4> unknownFlag{ "--sample-child", "--bogus", "--", "app.exe" };
+        return rejects([&] { parseSampleChildArgs(noSep); }) &&
+               rejects([&] { parseSampleChildArgs(badInterval); }) &&
+               rejects([&] { parseSampleChildArgs(badDuration); }) &&
+               rejects([&] { parseSampleChildArgs(unknownFlag); });
+    });
+    test("aggregateSamples handles recursion, multi-thread totals, and butterfly edges", [&] {
+        // Thread 10: recursive leaf->mid->leaf->main (2 samples) Thread 20: leaf->main (1 sample)
+        const SampledFrame leaf{ "app.exe!leaf", "0x200", std::string("a.cpp"), 42 };
+        const SampledFrame mid{ "app.exe!mid", "0x150", std::string("a.cpp"), 20 };
+        const SampledFrame mainFn{ "app.exe!main", "0x100", std::string("a.cpp"), 10 };
+        std::vector<RawStackSample> samples{
+            { 10, { leaf, mid, leaf, mainFn } },
+            { 10, { leaf, mid, leaf, mainFn } },
+            { 20, { leaf, mainFn } },
+        };
+        const CpuData agg = aggregateSamples(samples);
+        if (agg.hits != 3 || !agg.callPathsComplete || agg.threads.size() != 2) return false;
+        // Self sums must equal total hits; recursive leaf inclusive must stay <= stackHits (3, not
+        // 5).
+        std::uint64_t selfSum = 0;
+        const Function* leafFn = nullptr;
+        for (const Function& fn : agg.functions) {
+            selfSum += fn.self;
+            if (fn.self > fn.inclusive || fn.inclusive > agg.hits) return false;
+            if (fn.name == "app.exe!leaf") leafFn = &fn;
+        }
+        if (selfSum != agg.hits || !leafFn || leafFn->self != 3 || leafFn->inclusive != 3) return false;
+        if (!leafFn->sourcePath || *leafFn->sourcePath != "a.cpp" || leafFn->sourceLine != 42) return false;
+        // Check butterfly callers of leaf: mid (2) and main (3: twice from outer leaf on tid 10,
+        // once on tid 20).
+        bool sawMidCaller = false, sawMainCaller = false;
+        for (const CallEdge& e : leafFn->callers) {
+            if (e.name == "app.exe!mid" && e.hits == 2) sawMidCaller = true;
+            if (e.name == "app.exe!main" && e.hits == 3) sawMainCaller = true;
+        }
+        if (!sawMidCaller || !sawMainCaller) return false;
+        // Verify per-thread weights sum strictly to process weights.
+        std::map<std::pair<std::string, std::string>, std::pair<std::uint64_t, std::uint64_t>> sums;
+        std::uint64_t threadHits = 0;
+        for (const ThreadProfile& t : agg.threads) {
+            threadHits += t.hits;
+            for (const Function& fn : t.functions) {
+                auto& s = sums[{ fn.name, fn.address }];
+                s.first += fn.self;
+                s.second += fn.inclusive;
+            }
+        }
+        if (threadHits != agg.hits || sums.size() != agg.functions.size()) return false;
+        for (const Function& fn : agg.functions) {
+            const auto& s = sums[{ fn.name, fn.address }];
+            if (s.first != fn.self || s.second != fn.inclusive) return false;
+        }
+        const std::string text = formatSampledCpuText("app.exe", 99, true, 0, "exited", 2000.0, 12.0, false, 10, agg, "");
+        return text.find("app.exe!leaf") != std::string::npos &&
+               text.find("[a.cpp:42]") != std::string::npos &&
+               text.find("TID 10") != std::string::npos &&
+               text.find("callers:") != std::string::npos;
+    });
     say(err, std::to_string(passed) + " CPU checks passed, " + std::to_string(failed) + " failed\n");
     return failed == 0 ? 0 : 1;
 }
 
+void writeOutFile(const std::string& path, std::string_view bytes)
+{
+    std::ofstream file(pathFromUtf8(path), std::ios::binary | std::ios::trunc);
+    if (!file) throw std::runtime_error("cannot open --out file for writing: " + path);
+    file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    file.flush();
+    if (!file) throw std::runtime_error("failed writing --out file: " + path);
+}
+
 #ifdef _WIN32
-// Used only by the Windows report writer; at namespace scope outside this block they are unused on
-// Linux, which -Werror rejects.
-constexpr std::size_t reportFunctionRowLimit = 100000;
-constexpr std::size_t threadCallPathLimit = 50000;
 
 std::runtime_error winError(std::string_view action)
 {
@@ -610,15 +1111,22 @@ std::string boundedRead(const std::wstring& path)
 
 struct Child {
     Handle process, thread;
-    DWORD pid;
+    DWORD pid = 0;
+    DWORD tid = 0;
 };
 
 Child startChild(const std::wstring& executable, const std::vector<std::wstring>& arguments,
-                 const std::wstring& log, DWORD flags)
+                 const std::optional<std::wstring>& log, DWORD flags, DWORD logDisposition = CREATE_NEW)
 {
     SECURITY_ATTRIBUTES security{ sizeof(security), nullptr, TRUE };
     Handle input(CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &security, OPEN_EXISTING, 0, nullptr));
-    Handle output(CreateFileW(log.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &security, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+    Handle output;
+    if (log) {
+        const DWORD share = logDisposition == CREATE_ALWAYS ? (FILE_SHARE_READ | FILE_SHARE_WRITE) : FILE_SHARE_READ;
+        output.reset(CreateFileW(log->c_str(), GENERIC_WRITE, share, &security, logDisposition, FILE_ATTRIBUTE_NORMAL, nullptr));
+    } else {
+        output.reset(CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &security, OPEN_EXISTING, 0, nullptr));
+    }
     if (input.value == INVALID_HANDLE_VALUE || output.value == INVALID_HANDLE_VALUE) throw winError("open CPU child I/O");
     SIZE_T size = 0;
     InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
@@ -630,7 +1138,8 @@ Child startChild(const std::wstring& executable, const std::vector<std::wstring>
         ~Cleanup() { DeleteProcThreadAttributeList(value); }
     } cleanup{ attributes };
     HANDLE handles[]{ input.value, output.value };
-    if (!UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles, sizeof(handles), nullptr, nullptr))
+    if (!UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, static_cast<void*>(handles),
+                                   sizeof(handles), nullptr, nullptr))
         throw winError("restrict CPU child handles");
     STARTUPINFOEXW startup{};
     startup.StartupInfo.cb = sizeof(startup);
@@ -643,7 +1152,7 @@ Child startChild(const std::wstring& executable, const std::vector<std::wstring>
     if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE,
                         flags | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, &startup.StartupInfo, &information))
         throw winError("start CPU child");
-    return { Handle(information.hProcess), Handle(information.hThread), information.dwProcessId };
+    return { Handle(information.hProcess), Handle(information.hThread), information.dwProcessId, information.dwThreadId };
 }
 
 DWORD runTool(const std::wstring& executable, const std::vector<std::wstring>& arguments,
@@ -1220,6 +1729,1125 @@ int captureCpu(std::span<const std::string_view> args, Sink out, Sink err)
     if (!failure.empty()) say(err, "forge cpu: " + failure + "\n");
     return analysisComplete && failure.empty() ? 0 : 1;
 }
+
+std::wstring resolveWindowsExecutable(std::string_view raw)
+{
+    const std::wstring wide = utf8ToUtf16(raw);
+    std::wstring candidate;
+    if (wide.find_first_of(L"\\/") != std::wstring::npos) {
+        std::array<wchar_t, 32768> full{};
+        const DWORD len = GetFullPathNameW(wide.c_str(), static_cast<DWORD>(full.size()), full.data(), nullptr);
+        if (!len || len >= full.size()) throw winError("resolve executable path");
+        candidate.assign(full.data(), len);
+    } else {
+        std::array<wchar_t, 32768> found{};
+        const DWORD len = SearchPathW(nullptr, wide.c_str(), L".exe", static_cast<DWORD>(found.size()), found.data(), nullptr);
+        if (!len || len >= found.size())
+            throw std::runtime_error("cannot find executable: " + std::string(raw));
+        candidate.assign(found.data(), len);
+    }
+    const DWORD attrs = GetFileAttributesW(candidate.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES)
+        throw std::runtime_error("executable does not exist: " + utf16ToUtf8(candidate));
+    if (attrs & FILE_ATTRIBUTE_DIRECTORY)
+        throw std::runtime_error("executable path is a directory: " + utf16ToUtf8(candidate));
+    return candidate;
+}
+
+int sampleChildWindows(const SampleChildOptions& options, Sink out, Sink err)
+{
+    const std::wstring target = resolveWindowsExecutable(options.executable);
+    std::vector<std::wstring> wideArgs;
+    wideArgs.reserve(options.arguments.size());
+    for (const std::string& arg : options.arguments) wideArgs.push_back(utf8ToUtf16(arg));
+    std::optional<std::wstring> childLog;
+    if (options.childLogPath) childLog = utf8ToUtf16(*options.childLogPath);
+
+    HANDLE cancelInput = nullptr;
+    if (options.cancelStdin) {
+        cancelInput = GetStdHandle(STD_INPUT_HANDLE);
+        DWORD available = 0;
+        if (GetFileType(cancelInput) != FILE_TYPE_PIPE || !PeekNamedPipe(cancelInput, nullptr, 0, nullptr, &available, nullptr))
+            throw std::runtime_error("--cancel-stdin requires a redirected readable pipe");
+    }
+
+    // Build offline local symbol search path (target directory + explicit --symbols directories).
+    const auto slash = target.find_last_of(L"\\/");
+    std::wstring symPath = slash == std::wstring::npos ? L"." : target.substr(0, slash);
+    for (const std::string& dir : options.symbolDirs) {
+        std::wstring wideDir = utf8ToUtf16(dir);
+        if (wideDir.find(L';') != std::wstring::npos)
+            throw std::runtime_error("--symbols directory cannot contain a semicolon");
+        symPath += L';';
+        symPath += wideDir;
+    }
+
+    InterlockedExchange(&interrupted, 0);
+    if (!SetConsoleCtrlHandler(interruptHandler, TRUE)) throw winError("register CPU cancellation");
+    struct HandlerCleanup {
+        ~HandlerCleanup() { SetConsoleCtrlHandler(interruptHandler, FALSE); }
+    } handlerCleanup;
+
+    NumaTopology numa = readNumaTopology();
+    CpuData data;
+    std::optional<double> period;
+    bool captureComplete = false, analysisComplete = false, threadBreakdownComplete = false, callPathAnalysisComplete = false;
+    bool targetComplete = false, runningAtStop = false;
+    DWORD targetPid = 0, targetExit = 0;
+    std::string reason = "error", failure;
+    double elapsedMs = 0.0;
+
+    std::optional<Child> child;
+    bool resumed = false;
+
+    try {
+        if (cancelled(cancelInput)) throw std::runtime_error("CPU sampling cancelled before target launch");
+        child.emplace(startChild(target, wideArgs, childLog, CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP, CREATE_ALWAYS));
+        targetPid = child->pid;
+
+        BOOL isWow64 = FALSE;
+        if (IsWow64Process(child->process.value, &isWow64) && isWow64)
+            throw std::runtime_error("32-bit WOW64 targets are not supported by --sample-child; profile an x64 executable");
+
+        std::lock_guard<std::mutex> dbgLock(forgeDbgHelpMutex());
+        const DWORD oldSymOptions = SymGetOptions();
+        struct SymGuard {
+            HANDLE process;
+            DWORD oldOptions;
+            bool initialized = false;
+            void cleanup()
+            {
+                if (initialized) {
+                    SymCleanup(process);
+                    initialized = false;
+                }
+            }
+            ~SymGuard()
+            {
+                cleanup();
+                SymSetOptions(oldOptions);
+            }
+        } walkSymGuard{ child->process.value, oldSymOptions, false };
+
+        // During the live sampling loop, suppress PDB loading (SYMOPT_IGNORE_CVREC + empty search
+        // path) so StackWalk64 reads only PE unwind tables (.pdata) in microseconds instead of
+        // stalling the sampler for tens of milliseconds while dbghelp parses multi-MB PDB files.
+        SymSetOptions(SYMOPT_FAIL_CRITICAL_ERRORS | SYMOPT_NO_PROMPTS |
+                      SYMOPT_IGNORE_NT_SYMPATH | SYMOPT_DISABLE_SYMSRV_AUTODETECT |
+                      SYMOPT_IGNORE_CVREC | SYMOPT_DEFERRED_LOADS);
+        if (!SymInitializeW(child->process.value, L"", FALSE))
+            throw winError("SymInitializeW for child stack walking");
+        walkSymGuard.initialized = true;
+
+        struct TrackedThread {
+            Handle handle;
+            DWORD tid = 0;
+            ULONG64 lastCycles = 0;
+            bool hasCycles = false;
+        };
+        std::map<DWORD, TrackedThread> trackedThreads;
+        {
+            TrackedThread mainThread;
+            mainThread.tid = child->tid;
+            mainThread.handle = std::move(child->thread);
+            ULONG64 initCycles = 0;
+            if (QueryThreadCycleTime(mainThread.handle.value, &initCycles)) {
+                mainThread.lastCycles = initCycles;
+                mainThread.hasCycles = true;
+            }
+            trackedThreads.emplace(child->tid, std::move(mainThread));
+        }
+
+        struct WinModule {
+            DWORD64 base = 0;
+            DWORD size = 0;
+            std::wstring path;
+            std::string name;
+        };
+        std::map<DWORD64, WinModule> knownModules;
+
+        auto refreshModules = [&] {
+            Handle snap(CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, targetPid));
+            if (snap.value == INVALID_HANDLE_VALUE) return;
+            MODULEENTRY32W me{};
+            me.dwSize = sizeof(me);
+            if (!Module32FirstW(snap.value, &me)) return;
+            bool added = false;
+            do {
+                const DWORD64 base = reinterpret_cast<DWORD64>(me.modBaseAddr);
+                if (base == 0 || knownModules.find(base) != knownModules.end()) continue;
+                WinModule mod;
+                mod.base = base;
+                mod.size = me.modBaseSize;
+                mod.path = me.szExePath[0] ? me.szExePath : me.szModule;
+                mod.name = utf16ToUtf8(me.szModule);
+                knownModules.emplace(base, std::move(mod));
+                added = true;
+            } while (Module32NextW(snap.value, &me));
+            if (added) SymRefreshModuleList(child->process.value);
+        };
+
+        auto findKnownModule = [&](DWORD64 addr) -> const WinModule* {
+            auto it = knownModules.upper_bound(addr);
+            if (it == knownModules.begin()) return nullptr;
+            --it;
+            if (addr >= it->second.base && addr < it->second.base + it->second.size) return &it->second;
+            return nullptr;
+        };
+
+        auto refreshThreads = [&] {
+            for (auto it = trackedThreads.begin(); it != trackedThreads.end();) {
+                if (!it->second.handle.value || WaitForSingleObject(it->second.handle.value, 0) == WAIT_OBJECT_0)
+                    it = trackedThreads.erase(it);
+                else
+                    ++it;
+            }
+            if (trackedThreads.size() >= threadLimit) return;
+
+            // Prefer ntdll!NtGetNextThread (walks only the target process's threads in
+            // microseconds) instead of CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD) which snapshots
+            // every thread on the OS.
+            using NtGetNextThreadFn = LONG(NTAPI*)(HANDLE, HANDLE, ACCESS_MASK, ULONG, ULONG, PHANDLE);
+            static const auto ntGetNextThread = reinterpret_cast<NtGetNextThreadFn>(
+                GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtGetNextThread"));
+            if (ntGetNextThread) {
+                constexpr ACCESS_MASK access =
+                    THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION | SYNCHRONIZE;
+                HANDLE current = nullptr;
+                for (std::size_t scanned = 0; scanned < threadLimit * 4; ++scanned) {
+                    HANDLE next = nullptr;
+                    const LONG status = ntGetNextThread(child->process.value, current, access, 0, 0, &next);
+                    if (current) CloseHandle(current);
+                    if (status < 0 || !next) break;
+                    current = next;
+                    const DWORD tid = GetThreadId(next);
+                    if (tid == 0 || trackedThreads.find(tid) != trackedThreads.end()) continue;
+                    if (trackedThreads.size() >= threadLimit) break;
+                    HANDLE dup = nullptr;
+                    if (DuplicateHandle(GetCurrentProcess(), next, GetCurrentProcess(), &dup, 0, FALSE,
+                                        DUPLICATE_SAME_ACCESS)) {
+                        TrackedThread entry;
+                        entry.tid = tid;
+                        ULONG64 initCycles = 0;
+                        if (QueryThreadCycleTime(dup, &initCycles)) {
+                            entry.lastCycles = initCycles;
+                            entry.hasCycles = true;
+                        }
+                        entry.handle.reset(dup);
+                        trackedThreads.emplace(tid, std::move(entry));
+                    }
+                }
+                if (current) CloseHandle(current);
+                return;
+            }
+
+            Handle snap(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0));
+            if (snap.value == INVALID_HANDLE_VALUE) return;
+            THREADENTRY32 te{};
+            te.dwSize = sizeof(te);
+            if (!Thread32First(snap.value, &te)) return;
+            do {
+                if (te.th32OwnerProcessID != targetPid) continue;
+                if (trackedThreads.find(te.th32ThreadID) != trackedThreads.end()) continue;
+                if (trackedThreads.size() >= threadLimit) break;
+                Handle h(OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION | SYNCHRONIZE,
+                                    FALSE, te.th32ThreadID));
+                if (!h.value) continue;
+                TrackedThread entry;
+                entry.tid = te.th32ThreadID;
+                ULONG64 initCycles = 0;
+                if (QueryThreadCycleTime(h.value, &initCycles)) {
+                    entry.lastCycles = initCycles;
+                    entry.hasCycles = true;
+                }
+                entry.handle = std::move(h);
+                trackedThreads.emplace(te.th32ThreadID, std::move(entry));
+            } while (Thread32Next(snap.value, &te));
+        };
+
+        Handle timer(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS));
+        if (!timer.value) timer.reset(CreateWaitableTimerW(nullptr, TRUE, nullptr));
+
+        auto waitNextTick = [&]() -> bool {
+            if (timer.value) {
+                LARGE_INTEGER due{};
+                due.QuadPart = -static_cast<LONGLONG>(options.intervalMs) * 10000LL;
+                if (SetWaitableTimer(timer.value, &due, 0, nullptr, nullptr, FALSE)) {
+                    HANDLE waitHandles[2]{ child->process.value, timer.value };
+                    const DWORD res = WaitForMultipleObjects(2, waitHandles, FALSE,
+                                                             static_cast<DWORD>(options.intervalMs + 50));
+                    return res == WAIT_OBJECT_0;
+                }
+            }
+            return WaitForSingleObject(child->process.value, static_cast<DWORD>(options.intervalMs)) == WAIT_OBJECT_0;
+        };
+
+        if (ResumeThread(trackedThreads.at(child->tid).handle.value) == static_cast<DWORD>(-1))
+            throw winError("resume CPU sample-child");
+        resumed = true;
+
+        struct RawPcSample {
+            std::uint32_t threadId = 0;
+            std::vector<DWORD64> pcs;
+        };
+        const auto startedAt = std::chrono::steady_clock::now();
+        std::vector<RawPcSample> rawSamples;
+        rawSamples.reserve(4096);
+        std::vector<DWORD64> rawPcs;
+        rawPcs.reserve(options.maxDepth);
+        std::uint64_t ticks = 0;
+        auto lastThreadRefresh = startedAt;
+        auto lastModuleRefresh = startedAt - std::chrono::seconds(1);
+        // Minimum CPU cycle delta (~15 us on a 3 GHz CPU) to count a thread as CPU-active and
+        // ignore idle worker threads parked in NtWaitForWorkViaWorkerFactory.
+        constexpr ULONG64 minActiveCycles = 50000ULL;
+
+        for (;;) {
+            if (WaitForSingleObject(child->process.value, 0) == WAIT_OBJECT_0) {
+                reason = "exited";
+                break;
+            }
+            if (cancelled(cancelInput)) {
+                reason = "cancelled";
+                break;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            const double elapsedNowMs = std::chrono::duration<double, std::milli>(now - startedAt).count();
+            if (elapsedNowMs >= static_cast<double>(options.durationMs)) {
+                reason = "duration";
+                break;
+            }
+
+            if (ticks == 0 || std::chrono::duration<double, std::milli>(now - lastThreadRefresh).count() >= 25.0) {
+                refreshThreads();
+                lastThreadRefresh = now;
+            }
+            if (knownModules.empty() && std::chrono::duration<double, std::milli>(now - lastModuleRefresh).count() >= 10.0) {
+                refreshModules();
+                lastModuleRefresh = now;
+            }
+
+            bool needModuleRefresh = false;
+            ++ticks;
+            for (auto& [tid, tracked] : trackedThreads) {
+                if (!tracked.handle.value) continue;
+
+                // Check thread cycle delta BEFORE calling SuspendThread so idle/waiting threads are
+                // never woken or perturbed and never pollute CPU-mode profiles.
+                if (!options.wall) {
+                    ULONG64 preCycles = 0;
+                    if (QueryThreadCycleTime(tracked.handle.value, &preCycles)) {
+                        if (tracked.hasCycles) {
+                            const ULONG64 delta = preCycles >= tracked.lastCycles ? (preCycles - tracked.lastCycles) : 0;
+                            if (delta < minActiveCycles) continue;
+                        }
+                        tracked.lastCycles = preCycles;
+                        tracked.hasCycles = true;
+                    }
+                }
+
+                rawPcs.clear();
+                {
+                    struct SuspendGuard {
+                        HANDLE h;
+                        bool suspended = false;
+                        explicit SuspendGuard(HANDLE handle) : h(handle)
+                        {
+                            suspended = SuspendThread(h) != static_cast<DWORD>(-1);
+                        }
+                        ~SuspendGuard()
+                        {
+                            if (suspended) ResumeThread(h);
+                        }
+                    } suspend(tracked.handle.value);
+
+                    if (suspend.suspended) {
+                        CONTEXT ctx{};
+                        ctx.ContextFlags = CONTEXT_FULL;
+                        if (GetThreadContext(tracked.handle.value, &ctx)) {
+#if defined(_M_X64) || defined(__x86_64__)
+                            STACKFRAME64 frame{};
+                            frame.AddrPC.Offset = ctx.Rip;
+                            frame.AddrPC.Mode = AddrModeFlat;
+                            frame.AddrFrame.Offset = ctx.Rbp;
+                            frame.AddrFrame.Mode = AddrModeFlat;
+                            frame.AddrStack.Offset = ctx.Rsp;
+                            frame.AddrStack.Mode = AddrModeFlat;
+                            DWORD64 prevPc = 0, prevSp = 0;
+                            for (std::size_t depth = 0; depth < options.maxDepth; ++depth) {
+                                if (!StackWalk64(IMAGE_FILE_MACHINE_AMD64, child->process.value,
+                                                 tracked.handle.value, &frame, &ctx, nullptr,
+                                                 SymFunctionTableAccess64, SymGetModuleBase64, nullptr))
+                                    break;
+                                if (frame.AddrPC.Offset == 0) break;
+                                if (depth > 0 && frame.AddrPC.Offset == prevPc && frame.AddrStack.Offset == prevSp)
+                                    break;
+                                rawPcs.push_back(frame.AddrPC.Offset);
+                                prevPc = frame.AddrPC.Offset;
+                                prevSp = frame.AddrStack.Offset;
+                                if (frame.AddrReturn.Offset == 0) break;
+                            }
+#else
+                            throw std::runtime_error("--sample-child on Windows currently supports x64 only");
+#endif
+                        }
+                    }
+                }
+
+                if (!rawPcs.empty()) {
+                    for (DWORD64 pc : rawPcs) {
+                        if (!findKnownModule(pc)) {
+                            needModuleRefresh = true;
+                            break;
+                        }
+                    }
+                    rawSamples.push_back({ static_cast<std::uint32_t>(tid), rawPcs });
+                }
+            }
+
+            if (needModuleRefresh && std::chrono::duration<double, std::milli>(now - lastModuleRefresh).count() >= 50.0) {
+                refreshModules();
+                lastModuleRefresh = now;
+            }
+
+            if (waitNextTick()) {
+                reason = "exited";
+                break;
+            }
+        }
+
+        const auto finishedAt = std::chrono::steady_clock::now();
+        elapsedMs = std::chrono::duration<double, std::milli>(finishedAt - startedAt).count();
+        const double elapsedUs = elapsedMs * 1000.0;
+        period = ticks > 0 && elapsedUs > 0.0 ? (elapsedUs / static_cast<double>(ticks))
+                                              : static_cast<double>(options.intervalMs) * 1000.0;
+
+        // Capture any last-moment loaded modules before the process handle is torn down.
+        refreshModules();
+
+        runningAtStop = WaitForSingleObject(child->process.value, 0) == WAIT_TIMEOUT;
+        if (!runningAtStop) {
+            if (!GetExitCodeProcess(child->process.value, &targetExit)) throw winError("read CPU sample-child exit");
+            targetComplete = true;
+        } else if (!options.keepRunning) {
+            TerminateProcess(child->process.value, ERROR_TIMEOUT);
+            WaitForSingleObject(child->process.value, 5000);
+        }
+
+        // Tear down the lightweight sampling session before offline symbol resolution.
+        walkSymGuard.cleanup();
+
+        // Offline symbol & source resolution: load only modules actually hit by sampled PCs.
+        std::vector<RawStackSample> samples;
+        if (reason != "cancelled" && !rawSamples.empty()) {
+            const HANDLE offlineSymHandle = static_cast<HANDLE>(&forgeDbgHelpMutex());
+            bool offlineInit = false;
+            struct OfflineSymGuard {
+                HANDLE h;
+                bool& init;
+                ~OfflineSymGuard()
+                {
+                    if (init) SymCleanup(h);
+                }
+            } offlineGuard{ offlineSymHandle, offlineInit };
+
+            SymSetOptions(SYMOPT_UNDNAME | SYMOPT_FAIL_CRITICAL_ERRORS | SYMOPT_NO_PROMPTS |
+                          SYMOPT_IGNORE_NT_SYMPATH | SYMOPT_DISABLE_SYMSRV_AUTODETECT |
+                          SYMOPT_LOAD_LINES);
+            if (SymInitializeW(offlineSymHandle, symPath.c_str(), FALSE)) {
+                offlineInit = true;
+            }
+
+            std::unordered_map<DWORD64, SYM_TYPE> loadedModuleSymType;
+            auto ensureModuleLoaded = [&](const WinModule& mod) -> SYM_TYPE {
+                auto it = loadedModuleSymType.find(mod.base);
+                if (it != loadedModuleSymType.end()) return it->second;
+                SYM_TYPE symType = SymNone;
+                if (offlineInit && !mod.path.empty()) {
+                    if (SymLoadModuleExW(offlineSymHandle, nullptr, mod.path.c_str(), nullptr,
+                                         mod.base, mod.size, nullptr, 0) != 0) {
+                        IMAGEHLP_MODULEW64 modInfo{};
+                        modInfo.SizeOfStruct = sizeof(modInfo);
+                        if (SymGetModuleInfoW64(offlineSymHandle, mod.base, &modInfo)) symType = modInfo.SymType;
+                    }
+                }
+                loadedModuleSymType.emplace(mod.base, symType);
+                return symType;
+            };
+
+            std::unordered_map<DWORD64, SampledFrame> pcCache;
+            auto resolvePc = [&](DWORD64 pc, bool isLeaf) -> SampledFrame {
+                const DWORD64 lookupAddr = (!isLeaf && pc > 0) ? (pc - 1) : pc;
+                if (auto it = pcCache.find(lookupAddr); it != pcCache.end()) return it->second;
+
+                const WinModule* mod = findKnownModule(lookupAddr);
+                SampledFrame resolved;
+                if (mod && offlineInit) {
+                    const SYM_TYPE symType = ensureModuleLoaded(*mod);
+                    alignas(SYMBOL_INFOW) unsigned char symBuf[sizeof(SYMBOL_INFOW) + 1024 * sizeof(wchar_t)]{};
+                    auto* symInfo = reinterpret_cast<PSYMBOL_INFOW>(symBuf);
+                    symInfo->SizeOfStruct = sizeof(SYMBOL_INFOW);
+                    symInfo->MaxNameLen = 1024;
+                    DWORD64 displacement = 0;
+                    const bool symOk = SymFromAddrW(offlineSymHandle, lookupAddr, &displacement, symInfo) &&
+                                       symInfo->NameLen > 0;
+                    const bool plausible = symOk &&
+                                           !(symInfo->Size > 0 && displacement >= symInfo->Size) &&
+                                           !(symType == SymExport && displacement > 4096);
+                    if (plausible) {
+                        std::wstring_view symWide(symInfo->Name, symInfo->NameLen);
+                        while (!symWide.empty() && symWide.back() == L'\0') symWide.remove_suffix(1);
+                        resolved.name = boundCpuText(mod->name + "!" + utf16ToUtf8(symWide));
+                        const DWORD64 rva = symInfo->Address >= mod->base ? (symInfo->Address - mod->base) : symInfo->Address;
+                        resolved.address = formatHexAddress(rva);
+                        IMAGEHLP_LINEW64 lineInfo{};
+                        lineInfo.SizeOfStruct = sizeof(lineInfo);
+                        DWORD lineDisp = 0;
+                        if (SymGetLineFromAddrW64(offlineSymHandle, symInfo->Address, &lineDisp, &lineInfo) &&
+                            lineInfo.FileName && lineInfo.LineNumber > 0) {
+                            resolved.sourcePath = boundCpuText(utf16ToUtf8(lineInfo.FileName));
+                            resolved.sourceLine = lineInfo.LineNumber;
+                        }
+                    } else {
+                        const DWORD64 rva = lookupAddr - mod->base;
+                        resolved.address = formatHexAddress(rva);
+                        resolved.name = boundCpuText(mod->name + "+" + resolved.address);
+                    }
+                } else if (mod) {
+                    const DWORD64 rva = lookupAddr - mod->base;
+                    resolved.address = formatHexAddress(rva);
+                    resolved.name = boundCpuText(mod->name + "+" + resolved.address);
+                } else {
+                    resolved.address = formatHexAddress(lookupAddr);
+                    resolved.name = boundCpuText("unknown!" + resolved.address);
+                }
+                if (pcCache.size() < 262144) pcCache.emplace(lookupAddr, resolved);
+                return resolved;
+            };
+
+            samples.reserve(rawSamples.size());
+            for (const RawPcSample& raw : rawSamples) {
+                RawStackSample resolvedSample;
+                resolvedSample.threadId = raw.threadId;
+                resolvedSample.frames.reserve(raw.pcs.size());
+                for (std::size_t i = 0; i < raw.pcs.size(); ++i)
+                    resolvedSample.frames.push_back(resolvePc(raw.pcs[i], i == 0));
+                samples.push_back(std::move(resolvedSample));
+            }
+        }
+
+        if (reason == "cancelled") {
+            failure = "CPU sampling cancelled";
+        } else {
+            captureComplete = true;
+            data = aggregateSamples(samples);
+            if (data.hits == 0) {
+                failure = "no CPU stack samples were collected before the target exited";
+            } else {
+                threadBreakdownComplete = true;
+                callPathAnalysisComplete = data.callPathsComplete;
+                analysisComplete = captureComplete && threadBreakdownComplete && callPathAnalysisComplete;
+            }
+        }
+    } catch (const std::exception& error) {
+        failure = error.what();
+        if (child && !resumed) {
+            TerminateProcess(child->process.value, ERROR_CANCELLED);
+            WaitForSingleObject(child->process.value, 5000);
+        } else if (child && resumed && !targetComplete) {
+            runningAtStop = WaitForSingleObject(child->process.value, 0) == WAIT_TIMEOUT;
+            if (runningAtStop && !options.keepRunning) {
+                TerminateProcess(child->process.value, ERROR_CANCELLED);
+                WaitForSingleObject(child->process.value, 5000);
+            }
+        }
+    }
+
+    const std::optional<std::uint64_t> zeroLoss = captureComplete ? std::optional<std::uint64_t>(0) : std::nullopt;
+    const std::string targetUtf8 = utf16ToUtf8(target);
+    const std::string report = reportJson(targetUtf8, targetPid, targetComplete, runningAtStop, targetExit, reason,
+                                          captureComplete, analysisComplete, threadBreakdownComplete,
+                                          callPathAnalysisComplete, zeroLoss, zeroLoss, period, data, numa, failure);
+    if (report.size() > reportLimit)
+        throw std::runtime_error("normalized CPU report exceeds 16 MiB");
+    if (options.outPath) writeOutFile(*options.outPath, report);
+    if (options.text) {
+        say(out, formatSampledCpuText(targetUtf8, targetPid, targetComplete, targetExit, reason, period,
+                                      elapsedMs, options.wall, options.top, data, failure));
+    } else {
+        say(out, report);
+    }
+    if (!failure.empty()) say(err, "forge cpu: " + failure + "\n");
+    return analysisComplete && failure.empty() ? 0 : 1;
+}
+#elif defined(__linux__)
+volatile std::sig_atomic_t linuxInterrupted = 0;
+
+void linuxInterruptHandler(int)
+{
+    linuxInterrupted = 1;
+}
+
+bool linuxCancelled(bool cancelStdin)
+{
+    if (linuxInterrupted) return true;
+    if (!cancelStdin) return false;
+    pollfd pfd{};
+    pfd.fd = STDIN_FILENO;
+    pfd.events = POLLIN | POLLHUP | POLLERR;
+    const int rc = poll(&pfd, 1, 0);
+    if (rc > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) return true;
+    return false;
+}
+
+std::string resolveLinuxExecutable(std::string_view raw)
+{
+    namespace fs = std::filesystem;
+    if (raw.find('/') != std::string_view::npos) {
+        std::error_code ec;
+        const fs::path abs = fs::absolute(pathFromUtf8(raw), ec);
+        if (ec || !fs::exists(abs, ec) || fs::is_directory(abs, ec))
+            throw std::runtime_error("executable does not exist or is a directory: " + std::string(raw));
+        if (::access(abs.c_str(), X_OK) != 0)
+            throw std::runtime_error("executable is not runnable: " + abs.string());
+        return abs.string();
+    }
+    const char* pathEnv = std::getenv("PATH");
+    if (!pathEnv) throw std::runtime_error("cannot resolve executable without PATH: " + std::string(raw));
+    std::string_view remaining(pathEnv);
+    while (!remaining.empty()) {
+        const auto colon = remaining.find(':');
+        const std::string_view dir = colon == std::string_view::npos ? remaining : remaining.substr(0, colon);
+        if (!dir.empty()) {
+            const fs::path candidate = fs::path(dir) / std::string(raw);
+            std::error_code ec;
+            if (fs::exists(candidate, ec) && !fs::is_directory(candidate, ec) && ::access(candidate.c_str(), X_OK) == 0)
+                return fs::absolute(candidate, ec).string();
+        }
+        if (colon == std::string_view::npos) break;
+        remaining.remove_prefix(colon + 1);
+    }
+    throw std::runtime_error("cannot find executable on PATH: " + std::string(raw));
+}
+
+struct LinuxProcMap {
+    std::uint64_t start = 0;
+    std::uint64_t end = 0;
+    std::uint64_t fileOffset = 0;
+    std::string path;
+};
+
+std::vector<LinuxProcMap> readLinuxProcMaps(pid_t pid)
+{
+    std::vector<LinuxProcMap> maps;
+    std::ifstream in("/proc/" + std::to_string(pid) + "/maps");
+    std::string line;
+    while (std::getline(in, line)) {
+        std::uint64_t start = 0, end = 0, offset = 0;
+        const auto dash = line.find('-');
+        const auto sp1 = line.find(' ', dash == std::string::npos ? 0 : dash + 1);
+        if (dash == std::string::npos || sp1 == std::string::npos) continue;
+        auto parseHex = [](std::string_view s, std::uint64_t& outVal) {
+            const auto r = std::from_chars(s.data(), s.data() + s.size(), outVal, 16);
+            return !s.empty() && r.ec == std::errc{} && r.ptr == s.data() + s.size();
+        };
+        if (!parseHex(std::string_view(line).substr(0, dash), start) ||
+            !parseHex(std::string_view(line).substr(dash + 1, sp1 - dash - 1), end))
+            continue;
+        const auto sp2 = line.find(' ', sp1 + 1);
+        const auto sp3 = sp2 == std::string::npos ? std::string::npos : line.find(' ', sp2 + 1);
+        if (sp2 == std::string::npos || sp3 == std::string::npos) continue;
+        if (!parseHex(std::string_view(line).substr(sp2 + 1, sp3 - sp2 - 1), offset)) continue;
+        // Skip device and file-ID fields to reach optional pathname.
+        auto pos = sp3 + 1;
+        for (int field = 0; field < 2 && pos < line.size(); ++field) {
+            pos = line.find(' ', pos);
+            if (pos == std::string::npos) break;
+            while (pos < line.size() && line[pos] == ' ') ++pos;
+        }
+        std::string path = (pos != std::string::npos && pos < line.size()) ? line.substr(pos) : std::string();
+        maps.push_back({ start, end, offset, std::move(path) });
+    }
+    return maps;
+}
+
+struct ElfSegment {
+    std::uint64_t offset = 0;
+    std::uint64_t vaddr = 0;
+    std::uint64_t filesz = 0;
+};
+
+struct ElfFuncSym {
+    std::uint64_t vaddr = 0;
+    std::uint64_t size = 0;
+    std::string name;
+};
+
+struct ElfSymbolCacheEntry {
+    std::vector<ElfSegment> loads;
+    std::vector<ElfFuncSym> symbols;
+};
+
+std::string demangleItanium(const std::string& raw)
+{
+    if (!raw.starts_with("_Z")) return raw;
+    int status = 0;
+    char* demangled = abi::__cxa_demangle(raw.c_str(), nullptr, nullptr, &status);
+    if (status == 0 && demangled) {
+        std::string result(demangled);
+        std::free(demangled);
+        return result;
+    }
+    if (demangled) std::free(demangled);
+    return raw;
+}
+
+ElfSymbolCacheEntry loadElfSymbols(const std::string& path)
+{
+    ElfSymbolCacheEntry entry;
+    auto bytesOpt = readFile(path);
+    if (!bytesOpt) return entry;
+    const std::string& bytes = *bytesOpt;
+    if (bytes.size() < 64 || std::memcmp(bytes.data(), "\x7f"
+                                                       "ELF",
+                                         4) != 0 ||
+        static_cast<unsigned char>(bytes[4]) != 2 || static_cast<unsigned char>(bytes[5]) != 1)
+        return entry;
+
+    auto readU16 = [&](std::size_t off) -> std::uint16_t {
+        std::uint16_t v = 0;
+        std::memcpy(&v, bytes.data() + off, sizeof(v));
+        return v;
+    };
+    auto readU32 = [&](std::size_t off) -> std::uint32_t {
+        std::uint32_t v = 0;
+        std::memcpy(&v, bytes.data() + off, sizeof(v));
+        return v;
+    };
+    auto readU64 = [&](std::size_t off) -> std::uint64_t {
+        std::uint64_t v = 0;
+        std::memcpy(&v, bytes.data() + off, sizeof(v));
+        return v;
+    };
+
+    const std::uint64_t phoff = readU64(32);
+    const std::uint16_t phentsize = readU16(54);
+    const std::uint16_t phnum = readU16(56);
+    if (phentsize >= 56 && phoff <= bytes.size()) {
+        for (std::uint16_t i = 0; i < phnum; ++i) {
+            const std::uint64_t off = phoff + static_cast<std::uint64_t>(i) * phentsize;
+            if (off + 56 > bytes.size()) break;
+            if (readU32(off) == 1) { // PT_LOAD
+                entry.loads.push_back({ readU64(off + 8), readU64(off + 16), readU64(off + 32) });
+            }
+        }
+    }
+
+    const std::uint64_t shoff = readU64(40);
+    const std::uint16_t shentsize = readU16(58);
+    const std::uint16_t shnum = readU16(60);
+    if (shentsize < 64 || shoff >= bytes.size()) return entry;
+
+    auto readTable = [&](std::uint32_t wantType) {
+        for (std::uint16_t i = 0; i < shnum; ++i) {
+            const std::uint64_t off = shoff + static_cast<std::uint64_t>(i) * shentsize;
+            if (off + 64 > bytes.size()) break;
+            if (readU32(off + 4) != wantType) continue;
+            const std::uint64_t symOff = readU64(off + 24);
+            const std::uint64_t symSize = readU64(off + 32);
+            const std::uint32_t link = readU32(off + 40);
+            const std::uint64_t entSize = readU64(off + 56);
+            if (entSize < 24 || link >= shnum || symOff > bytes.size() || symSize > bytes.size() - symOff) continue;
+            const std::uint64_t strShOff = shoff + static_cast<std::uint64_t>(link) * shentsize;
+            if (strShOff + 64 > bytes.size()) continue;
+            const std::uint64_t strOff = readU64(strShOff + 24);
+            const std::uint64_t strSize = readU64(strShOff + 32);
+            if (strOff > bytes.size() || strSize > bytes.size() - strOff) continue;
+            const std::size_t count = static_cast<std::size_t>(symSize / entSize);
+            for (std::size_t s = 0; s < count; ++s) {
+                const std::uint64_t eOff = symOff + static_cast<std::uint64_t>(s) * entSize;
+                const std::uint32_t nameIdx = readU32(eOff);
+                const std::uint8_t info = static_cast<unsigned char>(bytes[eOff + 4]);
+                const std::uint16_t shndx = readU16(eOff + 6);
+                const std::uint64_t value = readU64(eOff + 8);
+                const std::uint64_t size = readU64(eOff + 16);
+                const std::uint8_t type = info & 0x0f;
+                if ((type != 2 && type != 10) || shndx == 0 || value == 0 || nameIdx >= strSize) continue;
+                const char* cstr = bytes.data() + strOff + nameIdx;
+                const std::size_t maxLen = static_cast<std::size_t>(strSize - nameIdx);
+                const std::size_t len = strnlen(cstr, maxLen);
+                if (len == 0) continue;
+                entry.symbols.push_back({ value, size, demangleItanium(std::string(cstr, len)) });
+            }
+        }
+    };
+    readTable(2);  // SHT_SYMTAB
+    if (entry.symbols.empty()) readTable(11); // SHT_DYNSYM
+    std::sort(entry.symbols.begin(), entry.symbols.end(), [](const ElfFuncSym& a, const ElfFuncSym& b) {
+        if (a.vaddr != b.vaddr) return a.vaddr < b.vaddr;
+        return a.size > b.size;
+    });
+    return entry;
+}
+
+bool readLinuxThreadStat(pid_t pid, pid_t tid, char& stateOut, std::uint64_t& cpuTicksOut)
+{
+    std::ifstream in("/proc/" + std::to_string(pid) + "/task/" + std::to_string(tid) + "/stat");
+    std::string line;
+    if (!std::getline(in, line)) return false;
+    const auto rparen = line.rfind(')');
+    if (rparen == std::string::npos || rparen + 2 >= line.size()) return false;
+    stateOut = line[rparen + 2];
+    std::istringstream rest(line.substr(rparen + 4));
+    std::string tok;
+    std::uint64_t utime = 0, stime = 0;
+    // After state (field 3), fields 4..13 are 10 tokens; field 14 = utime, field 15 = stime.
+    for (int f = 4; f <= 15; ++f) {
+        if (!(rest >> tok)) return false;
+        if (f == 14) utime = number(tok);
+        if (f == 15) stime = number(tok);
+    }
+    cpuTicksOut = utime + stime;
+    return true;
+}
+
+int sampleChildLinux(const SampleChildOptions& options, Sink out, Sink err)
+{
+    const std::string target = resolveLinuxExecutable(options.executable);
+    if (options.cancelStdin) {
+        struct stat st{};
+        if (fstat(STDIN_FILENO, &st) != 0 || !S_ISFIFO(st.st_mode))
+            throw std::runtime_error("--cancel-stdin requires a redirected readable pipe");
+    }
+
+    linuxInterrupted = 0;
+    struct sigaction newAct{}, oldInt{}, oldTerm{};
+    newAct.sa_handler = linuxInterruptHandler;
+    sigemptyset(&newAct.sa_mask);
+    sigaction(SIGINT, &newAct, &oldInt);
+    sigaction(SIGTERM, &newAct, &oldTerm);
+    struct SigRestore {
+        struct sigaction oldI, oldT;
+        ~SigRestore()
+        {
+            sigaction(SIGINT, &oldI, nullptr);
+            sigaction(SIGTERM, &oldT, nullptr);
+        }
+    } sigRestore{ oldInt, oldTerm };
+
+    NumaTopology numa;
+    numa.complete = false;
+    numa.error = "NUMA topology is only collected on Windows.";
+    CpuData data;
+    std::optional<double> period;
+    bool captureComplete = false, analysisComplete = false, threadBreakdownComplete = false, callPathAnalysisComplete = false;
+    bool targetComplete = false, runningAtStop = false;
+    std::uint64_t targetPid = 0, targetExit = 0;
+    std::string reason = "error", failure;
+    double elapsedMs = 0.0;
+    pid_t childPid = -1;
+
+    try {
+        if (linuxCancelled(options.cancelStdin)) throw std::runtime_error("CPU sampling cancelled before target launch");
+        int execPipe[2]{ -1, -1 };
+        if (pipe2(execPipe, O_CLOEXEC) != 0) throw std::runtime_error("pipe2 failed for child launch");
+
+        childPid = fork();
+        if (childPid < 0) {
+            close(execPipe[0]);
+            close(execPipe[1]);
+            throw std::runtime_error("fork failed: " + std::string(std::strerror(errno)));
+        }
+        if (childPid == 0) {
+            close(execPipe[0]);
+            const int nullIn = open("/dev/null", O_RDONLY);
+            if (nullIn >= 0) {
+                dup2(nullIn, STDIN_FILENO);
+                close(nullIn);
+            }
+            const int outFd = options.childLogPath
+                                  ? open(options.childLogPath->c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644)
+                                  : open("/dev/null", O_WRONLY);
+            if (outFd >= 0) {
+                dup2(outFd, STDOUT_FILENO);
+                dup2(outFd, STDERR_FILENO);
+                close(outFd);
+            }
+            std::vector<char*> argv;
+            argv.reserve(options.arguments.size() + 2);
+            argv.push_back(const_cast<char*>(target.c_str()));
+            for (const std::string& arg : options.arguments) argv.push_back(const_cast<char*>(arg.c_str()));
+            argv.push_back(nullptr);
+            execv(target.c_str(), argv.data());
+            const int errCode = errno;
+            const auto ignored = write(execPipe[1], &errCode, sizeof(errCode));
+            (void)ignored;
+            _exit(127);
+        }
+
+        close(execPipe[1]);
+        int execErr = 0;
+        const ssize_t got = read(execPipe[0], &execErr, sizeof(execErr));
+        close(execPipe[0]);
+        if (got == static_cast<ssize_t>(sizeof(execErr))) {
+            int st = 0;
+            waitpid(childPid, &st, 0);
+            childPid = -1;
+            throw std::runtime_error("failed to execute child: " + std::string(std::strerror(execErr)));
+        }
+
+        targetPid = static_cast<std::uint64_t>(childPid);
+        const auto startedAt = std::chrono::steady_clock::now();
+        std::vector<RawStackSample> samples;
+        samples.reserve(4096);
+        std::map<pid_t, std::uint64_t> lastCpuTicks;
+        std::vector<LinuxProcMap> procMaps;
+        std::unordered_map<std::string, ElfSymbolCacheEntry> elfCache;
+        std::unordered_map<std::uint64_t, SampledFrame> pcCache;
+        std::uint64_t ticks = 0;
+        std::uint64_t ptraceEperm = 0;
+        bool refreshedMapsThisTick = false;
+
+        auto resolvePc = [&](std::uint64_t pc, bool isLeaf) -> SampledFrame {
+            const std::uint64_t lookup = (!isLeaf && pc > 0) ? (pc - 1) : pc;
+            if (auto it = pcCache.find(lookup); it != pcCache.end()) return it->second;
+
+            auto findMap = [&]() -> const LinuxProcMap* {
+                for (const LinuxProcMap& m : procMaps)
+                    if (lookup >= m.start && lookup < m.end) return &m;
+                return nullptr;
+            };
+            const LinuxProcMap* map = findMap();
+            if (!map && !refreshedMapsThisTick) {
+                procMaps = readLinuxProcMaps(childPid);
+                refreshedMapsThisTick = true;
+                map = findMap();
+            }
+
+            SampledFrame frame;
+            if (!map || map->path.empty() || map->path[0] == '[') {
+                const std::string tag = (map && !map->path.empty()) ? map->path : std::string("unknown");
+                frame.address = formatHexAddress(lookup);
+                frame.name = boundCpuText(tag + "!" + frame.address);
+                if (pcCache.size() < 262144) pcCache.emplace(lookup, frame);
+                return frame;
+            }
+
+            const std::uint64_t fileOff = (lookup - map->start) + map->fileOffset;
+            const auto slash = map->path.rfind('/');
+            const std::string modName = slash == std::string::npos ? map->path : map->path.substr(slash + 1);
+
+            auto cacheIt = elfCache.find(map->path);
+            if (cacheIt == elfCache.end())
+                cacheIt = elfCache.emplace(map->path, loadElfSymbols(map->path)).first;
+            const ElfSymbolCacheEntry& elf = cacheIt->second;
+
+            std::uint64_t vaddr = fileOff;
+            for (const ElfSegment& seg : elf.loads) {
+                if (fileOff >= seg.offset && fileOff < seg.offset + seg.filesz) {
+                    vaddr = seg.vaddr + (fileOff - seg.offset);
+                    break;
+                }
+            }
+
+            const ElfFuncSym* matched = nullptr;
+            if (!elf.symbols.empty()) {
+                auto it = std::upper_bound(elf.symbols.begin(), elf.symbols.end(), vaddr,
+                                           [](std::uint64_t addr, const ElfFuncSym& sym) { return addr < sym.vaddr; });
+                if (it != elf.symbols.begin()) {
+                    --it;
+                    if (it->size == 0 || vaddr < it->vaddr + it->size) matched = &(*it);
+                }
+            }
+
+            if (matched) {
+                frame.name = boundCpuText(modName + "!" + matched->name);
+                frame.address = formatHexAddress(matched->vaddr);
+            } else {
+                frame.address = formatHexAddress(vaddr);
+                frame.name = boundCpuText(modName + "+" + frame.address);
+            }
+            if (pcCache.size() < 262144) pcCache.emplace(lookup, frame);
+            return frame;
+        };
+
+        auto checkExited = [&](int& statusOut) -> bool {
+            const pid_t res = waitpid(childPid, &statusOut, WNOHANG);
+            if (res == childPid) {
+                targetComplete = true;
+                runningAtStop = false;
+                if (WIFEXITED(statusOut))
+                    targetExit = static_cast<std::uint64_t>(WEXITSTATUS(statusOut));
+                else if (WIFSIGNALED(statusOut))
+                    targetExit = static_cast<std::uint64_t>(128 + WTERMSIG(statusOut));
+                return true;
+            }
+            return false;
+        };
+
+        int exitStatus = 0;
+        for (;;) {
+            if (checkExited(exitStatus)) {
+                reason = "exited";
+                break;
+            }
+            if (linuxCancelled(options.cancelStdin)) {
+                reason = "cancelled";
+                break;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (std::chrono::duration<double, std::milli>(now - startedAt).count() >= static_cast<double>(options.durationMs)) {
+                reason = "duration";
+                break;
+            }
+
+            refreshedMapsThisTick = false;
+            ++ticks;
+
+            std::vector<pid_t> tids;
+            std::error_code ec;
+            for (const auto& entry : std::filesystem::directory_iterator("/proc/" + std::to_string(childPid) + "/task", ec)) {
+                const std::string name = entry.path().filename().string();
+                pid_t tid = 0;
+                const auto parsed = std::from_chars(name.data(), name.data() + name.size(), tid);
+                if (parsed.ec == std::errc{} && parsed.ptr == name.data() + name.size() && tid > 0) {
+                    tids.push_back(tid);
+                    if (tids.size() >= threadLimit) break;
+                }
+            }
+
+            for (pid_t tid : tids) {
+                char st = '?';
+                std::uint64_t cpuTicks = 0;
+                if (!readLinuxThreadStat(childPid, tid, st, cpuTicks)) continue;
+                auto prevIt = lastCpuTicks.find(tid);
+                const bool advanced = (prevIt == lastCpuTicks.end()) ? (st == 'R' || cpuTicks > 0) : (cpuTicks > prevIt->second);
+                lastCpuTicks[tid] = cpuTicks;
+                if (!options.wall && st != 'R' && !advanced) continue;
+
+#if defined(__x86_64__)
+                if (ptrace(PTRACE_SEIZE, tid, 0, 0) != 0) {
+                    if (errno == EPERM) ++ptraceEperm;
+                    continue;
+                }
+                if (ptrace(PTRACE_INTERRUPT, tid, 0, 0) != 0) {
+                    ptrace(PTRACE_DETACH, tid, 0, 0);
+                    continue;
+                }
+                int wstatus = 0;
+                const pid_t waited = waitpid(tid, &wstatus, __WALL);
+                if (waited != tid || !WIFSTOPPED(wstatus)) {
+                    ptrace(PTRACE_DETACH, tid, 0, 0);
+                    continue;
+                }
+                int deliverSig = 0;
+                if ((wstatus >> 8) != (SIGTRAP | (PTRACE_EVENT_STOP << 8))) {
+                    const int sig = WSTOPSIG(wstatus);
+                    if (sig != SIGTRAP && sig != SIGSTOP) deliverSig = sig;
+                }
+
+                user_regs_struct regs{};
+                std::vector<std::uint64_t> rawPcs;
+                if (ptrace(PTRACE_GETREGS, tid, 0, &regs) == 0 && regs.rip != 0) {
+                    rawPcs.reserve(options.maxDepth);
+                    rawPcs.push_back(regs.rip);
+                    std::uint64_t rbp = regs.rbp;
+                    for (std::size_t depth = 1; depth < options.maxDepth && rbp >= regs.rsp && (rbp & 7ULL) == 0; ++depth) {
+                        std::uint64_t pair[2]{ 0, 0 };
+                        iovec localIov{ pair, sizeof(pair) };
+                        iovec remoteIov{ reinterpret_cast<void*>(rbp), sizeof(pair) };
+                        if (process_vm_readv(childPid, &localIov, 1, &remoteIov, 1, 0) != static_cast<ssize_t>(sizeof(pair)))
+                            break;
+                        const std::uint64_t nextRbp = pair[0];
+                        const std::uint64_t retAddr = pair[1];
+                        if (retAddr == 0) break;
+                        rawPcs.push_back(retAddr);
+                        if (nextRbp <= rbp || nextRbp - rbp > (1ULL << 20)) break;
+                        rbp = nextRbp;
+                    }
+                }
+                ptrace(PTRACE_DETACH, tid, 0, reinterpret_cast<void*>(static_cast<std::uintptr_t>(deliverSig)));
+
+                if (!rawPcs.empty()) {
+                    RawStackSample sample;
+                    sample.threadId = static_cast<std::uint32_t>(tid);
+                    sample.frames.reserve(rawPcs.size());
+                    for (std::size_t i = 0; i < rawPcs.size(); ++i)
+                        sample.frames.push_back(resolvePc(rawPcs[i], i == 0));
+                    samples.push_back(std::move(sample));
+                }
+#else
+                throw std::runtime_error("--sample-child on Linux currently supports x86_64 only");
+#endif
+            }
+
+            std::this_thread::sleep_for(std::chrono::milliseconds(options.intervalMs));
+        }
+
+        const auto finishedAt = std::chrono::steady_clock::now();
+        elapsedMs = std::chrono::duration<double, std::milli>(finishedAt - startedAt).count();
+        const double elapsedUs = elapsedMs * 1000.0;
+        period = ticks > 0 && elapsedUs > 0.0 ? (elapsedUs / static_cast<double>(ticks))
+                                              : static_cast<double>(options.intervalMs) * 1000.0;
+
+        if (!targetComplete) {
+            if (!checkExited(exitStatus)) {
+                runningAtStop = true;
+                if (!options.keepRunning) {
+                    kill(childPid, SIGTERM);
+                    for (int i = 0; i < 20; ++i) {
+                        if (waitpid(childPid, &exitStatus, WNOHANG) == childPid) break;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    }
+                    if (waitpid(childPid, &exitStatus, WNOHANG) == 0) {
+                        kill(childPid, SIGKILL);
+                        waitpid(childPid, &exitStatus, 0);
+                    }
+                }
+            }
+        }
+
+        if (reason == "cancelled") {
+            failure = "CPU sampling cancelled";
+        } else {
+            captureComplete = true;
+            data = aggregateSamples(samples);
+            if (data.hits == 0) {
+                if (ptraceEperm > 0)
+                    failure = "ptrace(PTRACE_SEIZE) was denied (EPERM); check kernel.yama.ptrace_scope or container ptrace permissions";
+                else
+                    failure = "no CPU stack samples were collected before the target exited";
+            } else {
+                threadBreakdownComplete = true;
+                callPathAnalysisComplete = data.callPathsComplete;
+                analysisComplete = captureComplete && threadBreakdownComplete && callPathAnalysisComplete;
+            }
+        }
+    } catch (const std::exception& error) {
+        failure = error.what();
+        if (childPid > 0 && !targetComplete && !options.keepRunning) {
+            kill(childPid, SIGKILL);
+            int st = 0;
+            waitpid(childPid, &st, 0);
+        }
+    }
+
+    const std::optional<std::uint64_t> zeroLoss = captureComplete ? std::optional<std::uint64_t>(0) : std::nullopt;
+    const std::string report = reportJson(target, targetPid, targetComplete, runningAtStop, targetExit, reason,
+                                          captureComplete, analysisComplete, threadBreakdownComplete,
+                                          callPathAnalysisComplete, zeroLoss, zeroLoss, period, data, numa, failure);
+    if (report.size() > reportLimit)
+        throw std::runtime_error("normalized CPU report exceeds 16 MiB");
+    if (options.outPath) writeOutFile(*options.outPath, report);
+    if (options.text) {
+        say(out, formatSampledCpuText(target, targetPid, targetComplete, targetExit, reason, period,
+                                      elapsedMs, options.wall, options.top, data, failure));
+    } else {
+        say(out, report);
+    }
+    if (!failure.empty()) say(err, "forge cpu: " + failure + "\n");
+    return analysisComplete && failure.empty() ? 0 : 1;
+}
 #endif
 }
 
@@ -1231,6 +2859,18 @@ int cpuCommand(std::span<const std::string_view> args, Sink out, Sink err)
             sayHelp(out, cpuUsage());
             return 0;
         }
+        if (!args.empty() && args[0] == "--sample-child") {
+            const SampleChildOptions options = parseSampleChildArgs(args);
+#ifdef _WIN32
+            return sampleChildWindows(options, out, err);
+#elif defined(__linux__)
+            return sampleChildLinux(options, out, err);
+#else
+            (void)options;
+            say(err, "forge cpu: --sample-child is supported on Windows and Linux\n");
+            return 1;
+#endif
+        }
 #ifdef _WIN32
         if (args.size() == 3 && args[0] == "--recorder-helper") {
             const auto duration = number(args[2]);
@@ -1239,7 +2879,7 @@ int cpuCommand(std::span<const std::string_view> args, Sink out, Sink err)
         }
         return captureCpu(args, out, err);
 #else
-        say(err, "forge cpu: capture requires local Windows with WPR and Windows Performance Toolkit xperf\n");
+        say(err, "forge cpu: --capture requires local Windows with WPR and xperf; use --sample-child on Linux\n");
         return 1;
 #endif
     } catch (const std::exception& error) {
