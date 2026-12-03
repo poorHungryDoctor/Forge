@@ -2,7 +2,7 @@
 // shrink size by removing padding, and flag reorder hazards using pinned libclang.
 #include "forge.h"
 
-#include <clang-c/Index.h>
+#include "libclang.h"
 
 #include <algorithm>
 #include <array>
@@ -616,144 +616,6 @@ void finalizeRecordAnalysis(LayoutRecord& rec, bool crossAccess, std::uint64_t c
     rec.hazards.erase(std::unique(rec.hazards.begin(), rec.hazards.end()), rec.hazards.end());
 }
 
-// --- Runtime libclang loader (self-contained so keys.cpp and forge.h stay decoupled) ---
-
-#define FORGE_LAYOUT_LIBCLANG_FUNCTIONS(X) \
-    X(clang_getClangVersion)               \
-    X(clang_getCString)                    \
-    X(clang_disposeString)                 \
-    X(clang_createIndex)                   \
-    X(clang_disposeIndex)                  \
-    X(clang_parseTranslationUnit2)         \
-    X(clang_disposeTranslationUnit)        \
-    X(clang_getNumDiagnostics)             \
-    X(clang_getDiagnostic)                 \
-    X(clang_disposeDiagnostic)             \
-    X(clang_getDiagnosticSeverity)         \
-    X(clang_getDiagnosticLocation)         \
-    X(clang_getDiagnosticSpelling)         \
-    X(clang_getSpellingLocation)           \
-    X(clang_getExpansionLocation)          \
-    X(clang_getFileName)                   \
-    X(clang_File_tryGetRealPathName)       \
-    X(clang_Location_isFromMainFile)       \
-    X(clang_Location_isInSystemHeader)     \
-    X(clang_getTranslationUnitCursor)      \
-    X(clang_visitChildren)                 \
-    X(clang_getCursorKind)                 \
-    X(clang_getCursorSpelling)             \
-    X(clang_getCursorUSR)                  \
-    X(clang_getCursorLocation)             \
-    X(clang_getCursorExtent)               \
-    X(clang_getCursorReferenced)           \
-    X(clang_getCursorSemanticParent)       \
-    X(clang_getCursorType)                 \
-    X(clang_getCanonicalCursor)            \
-    X(clang_isCursorDefinition)            \
-    X(clang_getCursorLanguage)             \
-    X(clang_getCXXAccessSpecifier)         \
-    X(clang_Cursor_isNull)                 \
-    X(clang_equalCursors)                  \
-    X(clang_Cursor_isBitField)             \
-    X(clang_getFieldDeclBitWidth)          \
-    X(clang_Cursor_getOffsetOfField)       \
-    X(clang_Cursor_isAnonymous)            \
-    X(clang_Cursor_isAnonymousRecordDecl)  \
-    X(clang_CXXMethod_isVirtual)           \
-    X(clang_isVirtualBase)                 \
-    X(clang_getTypeSpelling)               \
-    X(clang_getCanonicalType)              \
-    X(clang_getPointeeType)                \
-    X(clang_getTypeDeclaration)            \
-    X(clang_Type_getSizeOf)                \
-    X(clang_Type_getAlignOf)               \
-    X(clang_tokenize)                      \
-    X(clang_getTokenKind)                  \
-    X(clang_getTokenSpelling)              \
-    X(clang_disposeTokens)
-
-struct LayoutLibClang {
-    LibClangModuleHandle module;
-    std::string resourceDirectory;
-#define FORGE_LAYOUT_LC_MEMBER(name) decltype(&name) name = nullptr;
-    FORGE_LAYOUT_LIBCLANG_FUNCTIONS(FORGE_LAYOUT_LC_MEMBER)
-#undef FORGE_LAYOUT_LC_MEMBER
-};
-
-std::string takeCxString(const LayoutLibClang& lib, CXString str)
-{
-    const char* p = lib.clang_getCString(str);
-    std::string copy = p != nullptr ? p : "";
-    lib.clang_disposeString(str);
-    return copy;
-}
-
-std::string cxFileName(const LayoutLibClang& lib, CXFile file)
-{
-    if (file == nullptr)
-        return {};
-    std::string real = takeCxString(lib, lib.clang_File_tryGetRealPathName(file));
-    return real.empty() ? takeCxString(lib, lib.clang_getFileName(file)) : real;
-}
-
-std::expected<std::unique_ptr<LayoutLibClang>, std::string> loadLayoutLibClang(std::string_view path, std::string_view version)
-{
-    auto lib = std::make_unique<LayoutLibClang>();
-    std::vector<LibClangSymbolSlot> slots;
-#define FORGE_LAYOUT_LC_SLOT(fn) slots.push_back({ #fn, reinterpret_cast<void**>(&lib->fn) });
-    FORGE_LAYOUT_LIBCLANG_FUNCTIONS(FORGE_LAYOUT_LC_SLOT)
-#undef FORGE_LAYOUT_LC_SLOT
-    auto opened = openLibClangModule(path, version, slots);
-    if (!opened)
-        return std::unexpected(opened.error());
-    lib->resourceDirectory = std::string(libClangResourceDirectory(**opened));
-    lib->module = std::move(*opened);
-    return lib;
-}
-
-std::vector<std::string> layoutParseArguments(const LayoutLibClang& lib, const CompileCommand& command)
-{
-    std::vector<std::string> args = libClangArguments(command);
-    args.erase(std::remove(args.begin(), args.end(), std::string("-DFORGE_KEYS")), args.end());
-    args.push_back("-resource-dir=" + lib.resourceDirectory);
-    return args;
-}
-
-struct LayoutLocation {
-    std::string file;
-    unsigned line = 0;
-    unsigned column = 0;
-};
-
-LayoutLocation expansionLocation(const LayoutLibClang& lib, CXSourceLocation loc, std::string_view root)
-{
-    CXFile file = nullptr;
-    unsigned line = 0, col = 0;
-    lib.clang_getExpansionLocation(loc, &file, &line, &col, nullptr);
-    std::string path = cxFileName(lib, file);
-    if (!path.empty()) {
-        if (auto rel = compilePathUnderRoot(path, root))
-            path = *rel;
-        else
-            path = slashes(path);
-    }
-    return { std::move(path), line, col };
-}
-
-std::vector<std::string> cursorTokens(const LayoutLibClang& lib, CXTranslationUnit tu, CXCursor cursor)
-{
-    std::vector<std::string> out;
-    CXToken* tokens = nullptr;
-    unsigned count = 0;
-    lib.clang_tokenize(tu, lib.clang_getCursorExtent(cursor), &tokens, &count);
-    out.reserve(count);
-    for (unsigned i = 0; i < count; ++i)
-        out.push_back(takeCxString(lib, lib.clang_getTokenSpelling(tu, tokens[i])));
-    if (tokens != nullptr)
-        lib.clang_disposeTokens(tu, tokens, count);
-    return out;
-}
-
 // Extracts an explicit integer power-of-two alignment from alignas(N), __declspec(align(N)), or
 // __attribute__((aligned(N))) tokens when written as a literal. Returns 0 if not a simple literal.
 std::uint64_t parseExplicitAlignFromTokens(std::span<const std::string> tokens)
@@ -869,51 +731,6 @@ bool isStructuredBindingTokens(std::span<const std::string> tokens)
     return false;
 }
 
-template <class Visitor>
-void visitLayoutChildren(const LayoutLibClang& lib, CXCursor parent, Visitor&& visitor)
-{
-    auto trampoline = [](CXCursor cursor, CXCursor, CXClientData data) -> CXChildVisitResult {
-        return (*static_cast<std::remove_reference_t<Visitor>*>(data))(cursor);
-    };
-    lib.clang_visitChildren(parent, trampoline, &visitor);
-}
-
-std::string qualifiedRecordName(const LayoutLibClang& lib, CXCursor cursor)
-{
-    std::string leaf = takeCxString(lib, lib.clang_getCursorSpelling(cursor));
-    if (leaf.empty()) {
-        std::string ts = takeCxString(lib, lib.clang_getTypeSpelling(lib.clang_getCursorType(cursor)));
-        if (ts.find("(unnamed") != std::string::npos || ts.find("(anonymous") != std::string::npos)
-            return {};
-        if (ts.starts_with("struct "))
-            ts.erase(0, 7);
-        else if (ts.starts_with("class "))
-            ts.erase(0, 6);
-        return ts;
-    }
-
-    std::vector<std::string> parts;
-    parts.push_back(std::move(leaf));
-    for (CXCursor parent = lib.clang_getCursorSemanticParent(cursor);
-         !lib.clang_Cursor_isNull(parent);
-         parent = lib.clang_getCursorSemanticParent(parent)) {
-        CXCursorKind pk = lib.clang_getCursorKind(parent);
-        if (pk == CXCursor_TranslationUnit || pk == CXCursor_LinkageSpec)
-            break;
-        std::string pname = takeCxString(lib, lib.clang_getCursorSpelling(parent));
-        if (!pname.empty())
-            parts.push_back(std::move(pname));
-    }
-    std::reverse(parts.begin(), parts.end());
-    std::string full;
-    for (std::size_t i = 0; i < parts.size(); ++i) {
-        if (i > 0)
-            full += "::";
-        full += parts[i];
-    }
-    return full;
-}
-
 std::string accessName(CX_CXXAccessSpecifier spec, bool isClass)
 {
     switch (spec) {
@@ -932,7 +749,7 @@ struct UnitLayoutData {
 class UnitLayoutAnalyzer
 {
 public:
-    UnitLayoutAnalyzer(const LayoutLibClang& lib, CXTranslationUnit tu, std::string_view root, bool includeAll)
+    UnitLayoutAnalyzer(const LibClangApi& lib, CXTranslationUnit tu, std::string_view root, bool includeAll)
         : lib_(lib), tu_(tu), root_(root), includeAll_(includeAll)
     {
     }
@@ -950,7 +767,7 @@ public:
     }
 
 private:
-    const LayoutLibClang& lib_;
+    const LibClangApi& lib_;
     CXTranslationUnit tu_;
     std::string root_;
     bool includeAll_;
@@ -1021,27 +838,6 @@ private:
         return matchesIdent(tail, "offsetof") || matchesIdent(tail, "__builtin_offsetof");
     }
 
-    bool inScopeFile(CXSourceLocation loc, std::string& displayPath) const
-    {
-        if (lib_.clang_Location_isInSystemHeader(loc) != 0)
-            return false;
-        CXFile file = nullptr;
-        unsigned line = 0, col = 0;
-        lib_.clang_getExpansionLocation(loc, &file, &line, &col, nullptr);
-        std::string raw = cxFileName(lib_, file);
-        if (raw.empty())
-            return false;
-        if (auto rel = compilePathUnderRoot(raw, root_)) {
-            displayPath = *rel;
-            return true;
-        }
-        if (includeAll_) {
-            displayPath = slashes(raw);
-            return true;
-        }
-        return false;
-    }
-
     std::string canonicalRecordUsr(CXType type) const
     {
         CXType canon = lib_.clang_getCanonicalType(type);
@@ -1058,7 +854,7 @@ private:
     bool recordHasVirtualMethods(CXCursor recordDecl) const
     {
         bool hasVirtual = false;
-        visitLayoutChildren(lib_, recordDecl, [&](CXCursor child) {
+        visitCursorChildren(lib_, recordDecl, [&](CXCursor child) {
             CXCursorKind ck = lib_.clang_getCursorKind(child);
             if ((ck == CXCursor_CXXMethod || ck == CXCursor_Destructor) && lib_.clang_CXXMethod_isVirtual(child) != 0) {
                 hasVirtual = true;
@@ -1077,9 +873,10 @@ private:
             return;
 
         CXSourceLocation loc = lib_.clang_getCursorLocation(cursor);
-        std::string displayPath;
-        if (!inScopeFile(loc, displayPath))
+        std::optional<std::string> scopedPath = scopedFilePath(lib_, loc, root_, includeAll_);
+        if (!scopedPath)
             return;
+        const std::string& displayPath = *scopedPath;
 
         CXType recType = lib_.clang_getCursorType(cursor);
         long long sizeVal = lib_.clang_Type_getSizeOf(recType);
@@ -1122,7 +919,7 @@ private:
         bool hasVirtualBase = false;
         bool anyFieldOffsetInvalid = false;
 
-        visitLayoutChildren(lib_, cursor, [&](CXCursor child) {
+        visitCursorChildren(lib_, cursor, [&](CXCursor child) {
             CXCursorKind ck = lib_.clang_getCursorKind(child);
             if (ck == CXCursor_PackedAttr) {
                 recordPackedAttr = true;
@@ -1161,7 +958,7 @@ private:
 
                 // Detect explicit alignas / __declspec(align) / __attribute__((aligned)) on field.
                 bool fieldHasAlignedAttr = false;
-                visitLayoutChildren(lib_, child, [&](CXCursor attr) {
+                visitCursorChildren(lib_, child, [&](CXCursor attr) {
                     if (lib_.clang_getCursorKind(attr) == CXCursor_AlignedAttr)
                         fieldHasAlignedAttr = true;
                     return CXChildVisit_Continue;
@@ -1182,7 +979,7 @@ private:
                         lf.alignBytes = lf.explicitAlignBytes;
                     }
                     rec.hasExplicitAlign = true;
-                    LayoutLocation floc = expansionLocation(lib_, lib_.clang_getCursorLocation(child), root_);
+                    CursorLocation floc = expansionLocation(lib_, lib_.clang_getCursorLocation(child), root_);
                     rec.hazards.push_back(LayoutHazard{
                         "explicit-alignas",
                         floc.file,
@@ -1281,7 +1078,7 @@ private:
 
     void collectRecords(CXCursor parent, bool inExternC)
     {
-        visitLayoutChildren(lib_, parent, [&](CXCursor cursor) {
+        visitCursorChildren(lib_, parent, [&](CXCursor cursor) {
             CXCursorKind kind = lib_.clang_getCursorKind(cursor);
             if (kind == CXCursor_LinkageSpec) {
                 auto toks = cursorTokens(lib_, tu_, cursor);
@@ -1330,7 +1127,7 @@ private:
             }
         };
         check(root);
-        visitLayoutChildren(lib_, root, [&](CXCursor child) {
+        visitCursorChildren(lib_, root, [&](CXCursor child) {
             collectRecordTypeRefs(child, outUsrs);
             return CXChildVisit_Continue;
         });
@@ -1350,7 +1147,7 @@ private:
             return;
 
         std::vector<CXCursor> children;
-        visitLayoutChildren(lib_, ctor, [&](CXCursor child) {
+        visitCursorChildren(lib_, ctor, [&](CXCursor child) {
             children.push_back(child);
             return CXChildVisit_Continue;
         });
@@ -1387,7 +1184,7 @@ private:
                         }
                     }
                 }
-                visitLayoutChildren(lib_, node, [&](CXCursor sub) {
+                visitCursorChildren(lib_, node, [&](CXCursor sub) {
                     self(self, sub);
                     return CXChildVisit_Continue;
                 });
@@ -1395,7 +1192,7 @@ private:
             walkInit(walkInit, initExpr);
 
             for (const std::string& dep : depNames) {
-                LayoutLocation mloc = expansionLocation(lib_, lib_.clang_getCursorLocation(children[i]), root_);
+                CursorLocation mloc = expansionLocation(lib_, lib_.clang_getCursorLocation(children[i]), root_);
                 data_.hazardsByUsr[ownerUsr].push_back(LayoutHazard{
                     "ctor-init-order",
                     mloc.file,
@@ -1411,7 +1208,7 @@ private:
 
     void collectHazards(CXCursor parent)
     {
-        visitLayoutChildren(lib_, parent, [&](CXCursor cursor) {
+        visitCursorChildren(lib_, parent, [&](CXCursor cursor) {
             CXSourceLocation loc = lib_.clang_getCursorLocation(cursor);
             if (isExpandedInSystemHeader(loc))
                 return CXChildVisit_Continue;
@@ -1426,7 +1223,7 @@ private:
                     auto toks = cursorTokens(lib_, tu_, cursor);
                     std::size_t positionalCount = countPositionalInitElements(toks);
                     if (positionalCount > 0) {
-                        LayoutLocation iloc = expansionLocation(lib_, loc, root_);
+                        CursorLocation iloc = expansionLocation(lib_, loc, root_);
                         data_.hazardsByUsr[usr].push_back(LayoutHazard{
                             "positional-init",
                             iloc.file,
@@ -1444,7 +1241,7 @@ private:
                 if (!usr.empty()) {
                     auto toks = cursorTokens(lib_, tu_, cursor);
                     if (isStructuredBindingTokens(toks)) {
-                        LayoutLocation sloc = expansionLocation(lib_, loc, root_);
+                        CursorLocation sloc = expansionLocation(lib_, loc, root_);
                         data_.hazardsByUsr[usr].push_back(LayoutHazard{
                             "structured-binding",
                             sloc.file,
@@ -1468,7 +1265,7 @@ private:
                 if (mentionsLayout) {
                     std::set<std::string> usrs;
                     collectRecordTypeRefs(cursor, usrs);
-                    LayoutLocation aloc = expansionLocation(lib_, loc, root_);
+                    CursorLocation aloc = expansionLocation(lib_, loc, root_);
                     for (const std::string& usr : usrs) {
                         data_.hazardsByUsr[usr].push_back(LayoutHazard{
                             "static-assert",
@@ -1496,7 +1293,7 @@ private:
                     std::set<std::string> usrs;
                     collectRecordTypeRefs(cursor, usrs);
                     if (!usrs.empty()) {
-                        LayoutLocation oloc = expansionLocation(lib_, loc, root_);
+                        CursorLocation oloc = expansionLocation(lib_, loc, root_);
                         for (const std::string& usr : usrs) {
                             data_.hazardsByUsr[usr].push_back(LayoutHazard{
                                 "offsetof",
@@ -1518,15 +1315,15 @@ private:
     }
 };
 
-std::expected<UnitLayoutData, std::string> analyzeTranslationUnit(const LayoutLibClang& lib, const CompileCommand& command,
+std::expected<UnitLayoutData, std::string> analyzeTranslationUnit(const LibClangApi& lib, const CompileCommand& command,
                                                                   std::string_view root, bool includeAll)
 {
-    std::vector<std::string> args = layoutParseArguments(lib, command);
+    std::vector<std::string> args = libClangApiArguments(lib, command);
     std::string source = isAbsolutePath(command.file) ? command.file : joinPath(command.directory, command.file);
     CXIndex index = lib.clang_createIndex(0, 0);
     CXTranslationUnit tu = nullptr;
     struct Guard {
-        const LayoutLibClang* lib;
+        const LibClangApi* lib;
         CXIndex* idx;
         CXTranslationUnit* unit;
         ~Guard()
@@ -1780,7 +1577,7 @@ int layoutCommand(std::span<const std::string_view> args, Sink out, Sink err)
     if (lcPath.empty())
         return fail("toolchain cache environment variable is unset; bash toolkit/fetchLlvm.sh puts LLVM " +
                     std::string(clangFormatVersion) + " in the toolchain cache");
-    auto lib = loadLayoutLibClang(lcPath, clangFormatVersion);
+    auto lib = loadLibClangApi(lcPath, clangFormatVersion);
     if (!lib)
         return fail(lib.error());
 
