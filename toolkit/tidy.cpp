@@ -277,13 +277,33 @@ std::string tidyHeaderFilter(const std::vector<std::string>& paths, std::string_
             regex += c;
         }
     };
+    // The header paths come from git (long names) and directory from compile_commands.json, which
+    // can spell the same folder another way (a Windows 8.3 short name such as RUNNER~1 in CI's
+    // TEMP), so relative paths are taken both as written and between canonical forms.
+    std::vector<std::string> added;
+    auto addPath = [&](const std::string& path) {
+        if (std::find(added.begin(), added.end(), path) == added.end()) {
+            added.push_back(path);
+            add(path);
+        }
+    };
+    auto canonical = [](std::string_view path) {
+        std::error_code ec;
+        auto full = std::filesystem::weakly_canonical(pathFromUtf8(path), ec);
+        return ec ? pathFromUtf8(path) : full;
+    };
+    const auto canonicalDirectory = canonical(directory);
     for (const auto& path : paths) {
-        add(slashes(path));
-        const auto relative = pathFromUtf8(path).lexically_relative(pathFromUtf8(directory));
-        if (!relative.empty()) {
-            auto local = slashes(pathToUtf8(relative));
-            add(local);
-            add("./" + local);
+        const auto canonicalPath = canonical(path);
+        addPath(slashes(path));
+        addPath(slashes(pathToUtf8(canonicalPath)));
+        for (const auto& relative : { pathFromUtf8(path).lexically_relative(pathFromUtf8(directory)),
+                                      canonicalPath.lexically_relative(canonicalDirectory) }) {
+            if (!relative.empty()) {
+                auto local = slashes(pathToUtf8(relative));
+                addPath(local);
+                addPath("./" + local);
+            }
         }
     }
     return regex + ")$";
