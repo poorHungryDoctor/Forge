@@ -1385,7 +1385,6 @@ std::optional<bool> grepIgnoreDecision(std::span<const GrepIgnoreRule> rules, st
 
 namespace {
 
-constexpr std::size_t binarySniffBytes = 8192;
 constexpr std::size_t defaultLimit = 1000;
 constexpr std::size_t maxCountArg = 1000000000;
 

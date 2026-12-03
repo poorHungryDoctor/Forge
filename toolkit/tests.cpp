@@ -17002,6 +17002,7 @@ int runAllTests()
     failures += runOdrTests();
     failures += runHeadersTests();
     failures += runFileTests();
+    failures += runLinesTests();
     inspectReadsPeAndElfInOneRun();
     inspectHelpAndMissingPaths();
     inspectJsonEscapesAndWritesAnEmptyList();
@@ -17199,6 +17200,7 @@ int wmain(int argc, wchar_t** argv)
     if (args == std::vector<std::string>{ "--odr" }) return runOdrTests() == 0 ? 0 : 1;
     if (args == std::vector<std::string>{ "--headers" }) return runHeadersTests() == 0 ? 0 : 1;
     if (args == std::vector<std::string>{ "--file" }) return runFileTests() == 0 ? 0 : 1;
+    if (args == std::vector<std::string>{ "--lines" }) return runLinesTests() == 0 ? 0 : 1;
     if (args == std::vector<std::string>{ "--seek-benchmark" }) return benchmarkSeek();
     if (auto childMode = getEnvVar(childModeEnvVar))
         return runChildMode(std::vector<std::string>{ "--child", *childMode });
@@ -17242,6 +17244,7 @@ int main(int argc, char** argv)
     if (args == std::vector<std::string>{ "--odr" }) return runOdrTests() == 0 ? 0 : 1;
     if (args == std::vector<std::string>{ "--headers" }) return runHeadersTests() == 0 ? 0 : 1;
     if (args == std::vector<std::string>{ "--file" }) return runFileTests() == 0 ? 0 : 1;
+    if (args == std::vector<std::string>{ "--lines" }) return runLinesTests() == 0 ? 0 : 1;
     if (args == std::vector<std::string>{ "--seek-benchmark" }) return benchmarkSeek();
     if (auto childMode = getEnvVar(childModeEnvVar))
         return runChildMode(std::vector<std::string>{ "--child", *childMode });

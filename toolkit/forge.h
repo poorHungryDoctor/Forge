@@ -2364,3 +2364,16 @@ int runFileTests();
 // (tests.cpp).
 std::string fixturesDirectory();
 #endif
+
+// --- forge lines: line ranges, head, tail and counts ---
+
+// Bytes searched for a NUL to call a file binary (grep, lines --count), forge grep's value since it
+// was written; git sniffs the first 8000 bytes by the same rule.
+inline constexpr std::size_t binarySniffBytes = 8192;
+
+// Runs `forge lines` with injectable stdin (JsonIo, shared with json); used by tests and
+// linesCommand. Exit 0: done; 1: a range reached past the end of its input; 2: bad arguments or
+// unreadable input.
+int runLinesWithIo(std::span<const std::string_view> args, Sink out, Sink err, const JsonIo& io);
+int linesCommand(std::span<const std::string_view> args, Sink out, Sink err);
+int runLinesTests();
