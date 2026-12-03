@@ -27,9 +27,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -583,7 +587,7 @@ std::string usage()
            "  ps                  list, filter, inspect, manage, wait on, or watch processes; forge ps --help (Windows)\n"
            "  locks               find processes locking files or build directories, with guarded --kill; forge locks --help\n"
            "  json                query, shape, format, validate, diff, and atomically edit JSON; forge json --help\n"
-           "  plan                DAG validation, waves, critical path, diff, cuts, scheduling, optimize, and whatif; forge plan --help\n"
+           "  plan                DAG validation, waves, critical path, diff, cuts, scheduling, optimize, whatif, and run; forge plan --help\n"
            "  deps                polyglot source dependency graph, cycles, lock groups, and --emit-plan; forge deps --help\n"
            "  impact              change blast radius, affected tests/targets, and --emit-plan from git/paths; forge impact --help\n"
            "  sort                sort, unique and count lines: numeric, human, version, keys, --top, --freq; forge sort --help\n"
@@ -1178,7 +1182,8 @@ std::string startError(std::string_view program, int code)
 // posix_spawnp takes mutable argv pointers but does not write to the argument strings.
 std::expected<pid_t, int> spawnProgram(std::string_view program, std::span<const std::string> arguments,
                                        const posix_spawn_file_actions_t& actions,
-                                       std::span<const std::pair<std::string, std::string>> envOverrides = {})
+                                       std::span<const std::pair<std::string, std::string>> envOverrides = {},
+                                       const posix_spawnattr_t* attributes = nullptr)
 {
     const std::string programOwned(program);
     std::vector<char*> argv;
@@ -1217,7 +1222,7 @@ std::expected<pid_t, int> spawnProgram(std::string_view program, std::span<const
     }
 
     pid_t pid = 0;
-    if (int error = posix_spawnp(&pid, programOwned.c_str(), &actions, nullptr, argv.data(), childEnv))
+    if (int error = posix_spawnp(&pid, programOwned.c_str(), &actions, attributes, argv.data(), childEnv))
         return std::unexpected(error);
     return pid;
 }
@@ -1347,26 +1352,49 @@ std::expected<LoadedCliInput, std::pair<int, std::string>> loadCliInput(std::str
 std::expected<ProcessResult, std::string>
 runProcess(std::string_view program, std::span<const std::string> arguments, std::string_view input,
            std::string_view workingDirectory,
-           std::span<const std::pair<std::string, std::string>> envOverrides)
+           std::span<const std::pair<std::string, std::string>> envOverrides, const ProcessControl& control)
 {
+    if (control.timeoutMs && (*control.timeoutMs == 0 || *control.timeoutMs > 4294967294u))
+        return std::unexpected("timeout for " + std::string(program) + " must be 1..4294967294 ms");
+    const bool capture = control.outputPath.empty();
 #ifdef _WIN32
-    // Pipes are created one at a time so a failure reports its own error and closes only what exists.
+    // Pipes are created one at a time so a failure reports its own error and closes only what
+    // exists. Redirecting output instead takes one inheritable file handle for both stdout and
+    // stderr.
     auto stdinPipe = makePipe(true);
     if (!stdinPipe)
         return std::unexpected(startError(program, stdinPipe.error()));
-    auto stdoutPipe = makePipe(false);
-    if (!stdoutPipe)
-    {
-        closePipe(*stdinPipe);
-        return std::unexpected(startError(program, stdoutPipe.error()));
+    PipeEnds stdoutPipe{ nullptr, nullptr };
+    PipeEnds stderrPipe{ nullptr, nullptr };
+    Handle outputFile;
+    if (capture) {
+        auto outPipe = makePipe(false);
+        if (!outPipe) {
+            closePipe(*stdinPipe);
+            return std::unexpected(startError(program, outPipe.error()));
+        }
+        auto errPipe = makePipe(false);
+        if (!errPipe) {
+            closePipe(*stdinPipe);
+            closePipe(*outPipe);
+            return std::unexpected(startError(program, errPipe.error()));
+        }
+        stdoutPipe = *outPipe;
+        stderrPipe = *errPipe;
+    } else {
+        SECURITY_ATTRIBUTES inheritable{ sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE };
+        outputFile.reset(CreateFileW(utf8ToUtf16(control.outputPath).c_str(), GENERIC_WRITE,
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &inheritable, CREATE_ALWAYS,
+                                     FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (!outputFile) {
+            DWORD code = GetLastError();
+            closePipe(*stdinPipe);
+            return std::unexpected("cannot open " + std::string(control.outputPath) + ": Windows error " +
+                                   std::to_string(code));
+        }
     }
-    auto stderrPipe = makePipe(false);
-    if (!stderrPipe)
-    {
-        closePipe(*stdinPipe);
-        closePipe(*stdoutPipe);
-        return std::unexpected(startError(program, stderrPipe.error()));
-    }
+    HANDLE childOut = capture ? stdoutPipe.child : outputFile.value;
+    HANDLE childErr = capture ? stderrPipe.child : outputFile.value;
 
     std::wstring commandLine = buildCommandLine(utf8ToUtf16(program), arguments);
     std::wstring cwd = workingDirectory.empty() ? std::wstring() : utf8ToUtf16(workingDirectory);
@@ -1429,47 +1457,115 @@ runProcess(std::string_view program, std::span<const std::string> arguments, std
         creationFlags |= CREATE_UNICODE_ENVIRONMENT;
     }
 
-    STARTUPINFOW startupInfo{};
-    startupInfo.cb = sizeof(startupInfo);
-    startupInfo.dwFlags = STARTF_USESTDHANDLES;
-    startupInfo.hStdInput = stdinPipe->child;
-    startupInfo.hStdOutput = stdoutPipe->child;
-    startupInfo.hStdError = stderrPipe->child;
+    // Only the child's three standard handles pass to it (PROC_THREAD_ATTRIBUTE_HANDLE_LIST). With
+    // plain bInheritHandles it would inherit every inheritable handle forge holds at that moment,
+    // including the pipe ends and log file of a child another thread is starting, and would then
+    // hold that other child's output open past its exit.
+    HANDLE inherited[3] = { stdinPipe->child, childOut, childErr };
+    const std::size_t inheritedCount = childOut == childErr ? 2 : 3;
+    SIZE_T attributeSize = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attributeSize);
+    std::vector<unsigned char> attributeBuffer(attributeSize);
+    auto* attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributeBuffer.data());
+    const bool attributesInitialized = InitializeProcThreadAttributeList(attributes, 1, 0, &attributeSize) != 0;
+    const bool attributesReady =
+        attributesInitialized && UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited,
+                                                           inheritedCount * sizeof(HANDLE), nullptr, nullptr) != 0;
+
+    // A timeout puts the child in a Job Object before it runs (created suspended, resumed once
+    // assigned), so its descendants join the job and TerminateJobObject kills the whole tree.
+    Handle job;
+    if (control.timeoutMs) {
+        job.reset(CreateJobObjectW(nullptr, nullptr));
+        creationFlags |= CREATE_SUSPENDED;
+    }
+
+    STARTUPINFOEXW startupInfo{};
+    startupInfo.StartupInfo.cb = sizeof(startupInfo);
+    startupInfo.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startupInfo.StartupInfo.hStdInput = stdinPipe->child;
+    startupInfo.StartupInfo.hStdOutput = childOut;
+    startupInfo.StartupInfo.hStdError = childErr;
+    startupInfo.lpAttributeList = attributes;
     PROCESS_INFORMATION processInfo{};
 
-    BOOL started = CreateProcessW(nullptr, commandLine.data(), nullptr, nullptr, TRUE, creationFlags,
-                                  envBlock.empty() ? nullptr : envBlock.data(),
-                                  cwd.empty() ? nullptr : cwd.c_str(), &startupInfo, &processInfo);
-    DWORD startCode = started ? 0 : GetLastError();
+    BOOL started = FALSE;
+    DWORD startCode = 0;
+    if (!attributesReady || (control.timeoutMs && !job)) {
+        startCode = GetLastError();
+    } else {
+        started = CreateProcessW(nullptr, commandLine.data(), nullptr, nullptr, TRUE,
+                                 creationFlags | EXTENDED_STARTUPINFO_PRESENT, envBlock.empty() ? nullptr : envBlock.data(),
+                                 cwd.empty() ? nullptr : cwd.c_str(), &startupInfo.StartupInfo, &processInfo);
+        startCode = started ? 0 : GetLastError();
+    }
+    if (attributesInitialized)
+        DeleteProcThreadAttributeList(attributes);
 
     // The child's ends are only needed by the child; close them in the parent right after the
     // call so the parent's read of stdout/stderr can see end of file once the child exits.
     CloseHandle(stdinPipe->child);
-    CloseHandle(stdoutPipe->child);
-    CloseHandle(stderrPipe->child);
+    if (capture) {
+        CloseHandle(stdoutPipe.child);
+        CloseHandle(stderrPipe.child);
+    }
+    outputFile.reset();
 
+    auto closeParentEnds = [&] {
+        if (capture) {
+            CloseHandle(stdoutPipe.parent);
+            CloseHandle(stderrPipe.parent);
+        }
+    };
     if (!started)
     {
         CloseHandle(stdinPipe->parent);
-        CloseHandle(stdoutPipe->parent);
-        CloseHandle(stderrPipe->parent);
+        closeParentEnds();
         return std::unexpected(startError(program, startCode));
+    }
+    if (job) {
+        if (!AssignProcessToJobObject(job.value, processInfo.hProcess)) {
+            DWORD code = GetLastError();
+            TerminateProcess(processInfo.hProcess, 1);
+            WaitForSingleObject(processInfo.hProcess, INFINITE);
+            CloseHandle(stdinPipe->parent);
+            closeParentEnds();
+            CloseHandle(processInfo.hProcess);
+            CloseHandle(processInfo.hThread);
+            return std::unexpected("cannot put " + std::string(program) + " in a job object: Windows error " +
+                                   std::to_string(code));
+        }
+        ResumeThread(processInfo.hThread);
     }
 
     ProcessResult result{};
-    std::thread outThread([&] { readAll(stdoutPipe->parent, result.out); });
-    std::thread errThread([&] { readAll(stderrPipe->parent, result.err); });
-    writeAllThenClose(stdinPipe->parent, input); // runs while outThread and errThread drain the output pipes
-    outThread.join();
-    errThread.join();
+    std::thread outThread;
+    std::thread errThread;
+    if (capture) {
+        outThread = std::thread([&] { readAll(stdoutPipe.parent, result.out); });
+        errThread = std::thread([&] { readAll(stderrPipe.parent, result.err); });
+    }
+    // On its own thread, so the timed wait below starts even while a child that never reads its
+    // stdin blocks this write.
+    std::thread inThread([&] { writeAllThenClose(stdinPipe->parent, input); });
 
-    WaitForSingleObject(processInfo.hProcess, INFINITE);
+    DWORD waitMs = control.timeoutMs ? static_cast<DWORD>(*control.timeoutMs) : INFINITE;
+    if (WaitForSingleObject(processInfo.hProcess, waitMs) == WAIT_TIMEOUT) {
+        result.timedOut = true;
+        TerminateJobObject(job.value, 1);
+        WaitForSingleObject(processInfo.hProcess, INFINITE);
+    }
+    inThread.join();
+    if (capture) {
+        outThread.join();
+        errThread.join();
+    }
+
     DWORD exitCode = 0;
     GetExitCodeProcess(processInfo.hProcess, &exitCode);
     result.exitCode = static_cast<int>(exitCode);
 
-    CloseHandle(stdoutPipe->parent);
-    CloseHandle(stderrPipe->parent);
+    closeParentEnds();
     CloseHandle(processInfo.hProcess);
     CloseHandle(processInfo.hThread);
     return result;
@@ -1477,25 +1573,36 @@ runProcess(std::string_view program, std::span<const std::string> arguments, std
     // Pipes are created one at a time so a failure reports its own error and closes only what
     // exists. Each is [readEnd, writeEnd]; O_CLOEXEC so the parent's ends do not leak into
     // unrelated children spawned from another thread between here and posix_spawn_file_actions
-    // taking the ones this child needs.
+    // taking the ones this child needs. Redirecting output instead opens the file here, also
+    // O_CLOEXEC, so an open failure is named as such rather than as a failure to start.
     int stdinFds[2];
-    int stdoutFds[2];
-    int stderrFds[2];
+    int stdoutFds[2] = { -1, -1 };
+    int stderrFds[2] = { -1, -1 };
+    int outputFd = -1;
     if (pipe2(stdinFds, O_CLOEXEC) != 0)
         return std::unexpected(startError(program, errno));
-    if (pipe2(stdoutFds, O_CLOEXEC) != 0)
-    {
-        close(stdinFds[0]);
-        close(stdinFds[1]);
-        return std::unexpected(startError(program, errno));
-    }
-    if (pipe2(stderrFds, O_CLOEXEC) != 0)
-    {
-        close(stdinFds[0]);
-        close(stdinFds[1]);
-        close(stdoutFds[0]);
-        close(stdoutFds[1]);
-        return std::unexpected(startError(program, errno));
+    if (capture) {
+        if (pipe2(stdoutFds, O_CLOEXEC) != 0) {
+            close(stdinFds[0]);
+            close(stdinFds[1]);
+            return std::unexpected(startError(program, errno));
+        }
+        if (pipe2(stderrFds, O_CLOEXEC) != 0) {
+            close(stdinFds[0]);
+            close(stdinFds[1]);
+            close(stdoutFds[0]);
+            close(stdoutFds[1]);
+            return std::unexpected(startError(program, errno));
+        }
+    } else {
+        std::string outputOwned(control.outputPath);
+        outputFd = open(outputOwned.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (outputFd < 0) {
+            int code = errno;
+            close(stdinFds[0]);
+            close(stdinFds[1]);
+            return std::unexpected("cannot open " + outputOwned + ": " + std::strerror(code));
+        }
     }
 
     // dup2 in the child clears O_CLOEXEC on 0/1/2, so the child's own stdin/stdout/stderr survive
@@ -1506,37 +1613,88 @@ runProcess(std::string_view program, std::span<const std::string> arguments, std
     if (!cwdOwned.empty())
         posix_spawn_file_actions_addchdir_np(&actions, cwdOwned.c_str());
     posix_spawn_file_actions_adddup2(&actions, stdinFds[0], 0);
-    posix_spawn_file_actions_adddup2(&actions, stdoutFds[1], 1);
-    posix_spawn_file_actions_adddup2(&actions, stderrFds[1], 2);
+    posix_spawn_file_actions_adddup2(&actions, capture ? stdoutFds[1] : outputFd, 1);
+    posix_spawn_file_actions_adddup2(&actions, capture ? stderrFds[1] : outputFd, 2);
 
-    auto started = spawnProgram(program, arguments, actions, envOverrides);
+    // A timeout gives the child a process group of its own, so one kill(-pid) reaches it and every
+    // descendant that has not left the group.
+    posix_spawnattr_t attributes;
+    posix_spawnattr_init(&attributes);
+    if (control.timeoutMs) {
+        posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP);
+        posix_spawnattr_setpgroup(&attributes, 0);
+    }
+
+    auto started = spawnProgram(program, arguments, actions, envOverrides, &attributes);
     posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attributes);
 
     // The child's ends are only needed by the child; close them in the parent right after the call
     // so the parent's read of stdout/stderr can see end of file once the child exits.
     close(stdinFds[0]);
-    close(stdoutFds[1]);
-    close(stderrFds[1]);
+    if (capture) {
+        close(stdoutFds[1]);
+        close(stderrFds[1]);
+    } else {
+        close(outputFd);
+    }
 
     if (!started) {
         close(stdinFds[1]);
-        close(stdoutFds[0]);
-        close(stderrFds[0]);
+        if (capture) {
+            close(stdoutFds[0]);
+            close(stderrFds[0]);
+        }
         return std::unexpected(startError(program, started.error()));
     }
+    const pid_t pid = *started;
 
     ProcessResult result{};
-    std::thread outThread([&] { readAll(stdoutFds[0], result.out); });
-    std::thread errThread([&] { readAll(stderrFds[0], result.err); });
-    writeAllThenClose(stdinFds[1], input); // runs while outThread and errThread drain the output pipes
-    outThread.join();
-    errThread.join();
+    std::thread outThread;
+    std::thread errThread;
+    if (capture) {
+        outThread = std::thread([&] { readAll(stdoutFds[0], result.out); });
+        errThread = std::thread([&] { readAll(stderrFds[0], result.err); });
+    }
+    // On its own thread, so the timed wait below starts even while a child that never reads its
+    // stdin blocks this write.
+    std::thread inThread([&] { writeAllThenClose(stdinFds[1], input); });
 
-    close(stdoutFds[0]);
-    close(stderrFds[0]);
+    if (control.timeoutMs) {
+        // waitid with WNOWAIT leaves the exited child a zombie, so its pid, which is also its
+        // process group id, cannot be reused before the kill below; waitpid reaps it afterwards.
+        std::mutex mutex;
+        std::condition_variable exitedChanged;
+        bool exited = false;
+        std::thread waiter([&] {
+            siginfo_t info{};
+            while (waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOWAIT) != 0 && errno == EINTR) {
+            }
+            {
+                std::lock_guard lock(mutex);
+                exited = true;
+            }
+            exitedChanged.notify_one();
+        });
+        {
+            std::unique_lock lock(mutex);
+            if (!exitedChanged.wait_for(lock, std::chrono::milliseconds(*control.timeoutMs), [&] { return exited; })) {
+                result.timedOut = true;
+                kill(-pid, SIGKILL);
+            }
+        }
+        waiter.join();
+    }
+    inThread.join();
+    if (capture) {
+        outThread.join();
+        errThread.join();
+        close(stdoutFds[0]);
+        close(stderrFds[0]);
+    }
 
     int status = 0;
-    waitpid(*started, &status, 0);
+    waitpid(pid, &status, 0);
     // The shell's convention for a signalled child (design "Processes"), since ProcessResult has no
     // separate field for "killed by a signal": callers only compare exitCode to 0.
     result.exitCode = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
@@ -2545,6 +2703,15 @@ std::expected<void, std::string> replaceFileContents(std::string_view path, std:
     }
     return {};
 #endif
+}
+
+std::expected<void, std::string> writeFileAtomically(std::string_view path, std::string_view bytes)
+{
+    std::ofstream initial(pathFromUtf8(path), std::ios::binary | std::ios::app);
+    initial.close();
+    if (!initial)
+        return std::unexpected("cannot create " + std::string(path));
+    return replaceFileContents(path, bytes);
 }
 
 #ifndef FORGE_TESTS

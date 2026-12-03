@@ -240,6 +240,7 @@ forge plan cut      [--vertex|--edge] [--weight unit|duration|cost] [--from <id>
 forge plan schedule [-j N] [--deadline T] [--pin <id>:<start>...] [--exact-limit N] [--max-nodes N] [--reach <id>...] [--group <name>] [--width N] [--text|--mermaid] [file|-]
 forge plan optimize (--deadline T | --budget B | --pareto [--deadline T] [--budget B] [--max-points N]) [--max-states N] [--max-nodes N] [--reach <id>...] [--emit-plan|--text] [file|-]
 forge plan whatif   [-j N] [--pin <id>:<start>...] [--trace <file>] [--scale <id>:<pct>...] [--set <id>:<dur>...] [--drop-lock <name>...] [--drop-edge <u->v>...] [--workers-to <N|unbounded>] [--sweep-workers <list>] [--top N] [--reach <id>...] [--text] [file|-]
+forge plan run      [-j N] [--keep-going] [--dry-run] [--trace <file>] [--json] [--state-dir <dir>] [--reach <id>...] [file|-]
 ```
 
 Schema & arithmetic: strict 64-bit integer durations, costs, workers, capacities, and paired
@@ -280,6 +281,19 @@ report-only filter on full-graph results.
   makespan saved while flagging `falseBottleneck: true` tasks whose optimization saves 0 wall time,
   ranks shared locks (`lockLeverage`), and sweeps worker counts (`workerSweep`; 32.2 ms on a 50-task
   locked DAG, i5-1035G4, Windows 11).
+- `run`: executes each task's `"run": [argv...]` (no shell) in the plan file's directory: at most
+  `-j N` tasks at once (default `workers`, else the logical CPU count), `locks`/`uses`/`capacities`
+  exactly as `schedule` models them, ready tasks started by least CPM latest start then id (so the
+  `--dry-run` order is the exact `-j 1` order). A failure blocks its dependants and stops new
+  starts unless `--keep-going`. `"timeoutMs": N` kills the task's whole process tree (Job Object on
+  Windows, process group on Linux) and reports `timeout`. With `"inputs"` and `"outputs"` (paths or
+  globs, both or neither) a task is `skipped` when the FNV-1a hash of its argv, patterns and every
+  matched input file's path and bytes equals the hash stored after its last successful run and
+  every output pattern matches a file; an input pattern matching nothing fails the task. State and
+  per-task logs (stdout+stderr) live in `<plan>.run/` (`--state-dir`). `--trace` writes observed ms
+  durations as JSONL that `whatif --trace` reads; `--json` prints status, exitCode, durationMs,
+  log and reason per task. Exit 3 when any task failed, timed out, was blocked or was not run.
+  Tasks without `run` are no-ops; every other subcommand ignores these fields.
 
 Benchmark (Windows 11, 5 cold-spawn rounds, minima, 2026-11-28): 10,000-task sparse DAG `check`
 59.9 ms / `waves` 64.9 ms / `critical` 73.7 ms; 1,000-task dense DAG (10k edges + bitset reduction/

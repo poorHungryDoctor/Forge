@@ -45,6 +45,7 @@
 #include <queue>
 #include <random>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -890,6 +891,53 @@ int runChildMode(const std::vector<std::string>& args)
         ofs.close();
         std::fputs("ok\n", stdout);
         return ofs ? 0 : 5;
+    }
+    if (mode == "plan-step" && args.size() >= 6) {
+        // A `forge plan run` task: args[2] the directory for <name>.times, args[3] the name,
+        // args[4] the ms to sleep, args[5] the exit code, args[6..] files to write. <name>.times
+        // holds the steady-clock start and end in ns, system-wide on both platforms
+        // (QueryPerformanceCounter, CLOCK_MONOTONIC), so the tests can compare intervals across
+        // processes.
+        auto nowNs = [] {
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        };
+        const long long start = nowNs();
+        std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(args[4].c_str())));
+        for (std::size_t i = 6; i < args.size(); ++i) {
+            std::error_code ec;
+            std::filesystem::create_directories(pathFromUtf8(args[i]).parent_path(), ec);
+            std::ofstream(pathFromUtf8(args[i]), std::ios::binary) << args[3];
+        }
+        const long long end = nowNs();
+        std::ofstream(pathFromUtf8(args[2] + args[3] + ".times"), std::ios::binary) << start << " " << end << "\n";
+        std::printf("step %s\n", args[3].c_str());
+        return std::atoi(args[5].c_str());
+    }
+    if (mode == "plan-sleep" && args.size() == 3) {
+        // Publishes its pid in args[2] (written aside, then renamed, so a reader never sees half of
+        // it) and sleeps far past any test's timeout.
+#ifdef _WIN32
+        const unsigned long pid = GetCurrentProcessId();
+#else
+        const unsigned long pid = static_cast<unsigned long>(getpid());
+#endif
+        std::ofstream(pathFromUtf8(args[2] + ".tmp"), std::ios::binary) << pid;
+        std::error_code ec;
+        std::filesystem::rename(pathFromUtf8(args[2] + ".tmp"), pathFromUtf8(args[2]), ec);
+        std::this_thread::sleep_for(std::chrono::seconds(60));
+        return 0;
+    }
+    if (mode == "plan-tree" && args.size() == 3) {
+        // Starts a plan-sleep grandchild, waits until it has published its pid, then sleeps: a
+        // timeout must kill both.
+        std::thread([pidFile = args[2]] {
+            (void)runProcess(testExecutablePath(), std::vector<std::string>{ "--child", "plan-sleep", pidFile }, "");
+        }).detach();
+        std::error_code ec;
+        for (int i = 0; i < 1000 && !std::filesystem::exists(pathFromUtf8(args[2]), ec); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        std::this_thread::sleep_for(std::chrono::seconds(60));
+        return 0;
     }
     if (mode == "cpu-busy") {
         int ms = args.size() > 2 ? std::atoi(args[2].c_str()) : 150;
@@ -15237,6 +15285,310 @@ void planWhatifTests()
     }
 }
 
+// --- plan run: every task is this test binary's "plan-step" child, which records its start and end
+// ---
+
+std::string planQuote(std::string_view text)
+{
+    JsonWriter w;
+    w.string(text);
+    return w.text();
+}
+
+// One plan-step task. fields: more JSON members, each followed by a comma. writes: files the step
+// writes, relative to the plan's directory.
+std::string planStepJson(const std::string& dir, const std::string& id, int sleepMs, int exitCode,
+                         const std::string& fields = {}, const std::vector<std::string>& writes = {})
+{
+    std::string run = "[" + planQuote(testExecutablePath()) + ",\"--child\",\"plan-step\"," + planQuote(dir) + "," +
+                      planQuote(id) + ",\"" + std::to_string(sleepMs) + "\",\"" + std::to_string(exitCode) + "\"";
+    for (const std::string& w : writes)
+        run += "," + planQuote(w);
+    return "{\"id\":" + planQuote(id) + "," + fields + "\"run\":" + run + "]}";
+}
+
+std::string planOf(const std::vector<std::string>& tasks)
+{
+    std::string text = "{\"tasks\":[";
+    for (std::size_t i = 0; i < tasks.size(); ++i)
+        text += (i ? "," : "") + tasks[i];
+    return text + "]}";
+}
+
+PlanRunCapture runPlanArgs(const std::vector<std::string>& args)
+{
+    std::vector<std::string_view> views(args.begin(), args.end());
+    return runPlan(std::span<const std::string_view>(views));
+}
+
+// The {start, end} steady-clock ns a plan-step wrote, or nothing when it did not run.
+std::optional<std::pair<long long, long long>> planStepTimes(const std::string& dir, const std::string& name)
+{
+    auto text = readFile(dir + name + ".times");
+    long long start = 0;
+    long long end = 0;
+    std::istringstream fields(text.value_or(""));
+    if (!(fields >> start >> end))
+        return std::nullopt;
+    return std::make_pair(start, end);
+}
+
+void planClearTimes(const std::string& dir, std::initializer_list<const char*> names)
+{
+    std::error_code ec;
+    for (const char* name : names)
+        std::filesystem::remove(pathFromUtf8(dir + name + ".times"), ec);
+}
+
+// The most intervals open at once; one ending exactly when another starts does not overlap it.
+int planMaxOverlap(const std::vector<std::pair<long long, long long>>& intervals)
+{
+    std::vector<std::pair<long long, int>> events;
+    for (auto [s, e] : intervals) {
+        events.emplace_back(s, 1);
+        events.emplace_back(e, -1);
+    }
+    std::sort(events.begin(), events.end());
+    int open = 0;
+    int most = 0;
+    for (auto [t, delta] : events) {
+        open += delta;
+        most = std::max(most, open);
+    }
+    return most;
+}
+
+// A task's field from a `plan run --json` summary, "" when absent.
+std::string planRunField(const std::optional<JsonValue>& summary, std::string_view id, const char* field)
+{
+    const JsonValue* tasks = summary ? summary->get("tasks") : nullptr;
+    for (std::size_t i = 0; tasks && i < tasks->arrVal.size(); ++i) {
+        const JsonValue& t = tasks->arrVal[i];
+        if (t.get("id")->strOr() == id && t.get(field))
+            return t.get(field)->isString() ? std::string(t.get(field)->strOr()) : std::to_string(t.get(field)->intOr(-1));
+    }
+    return {};
+}
+
+bool planProcessGone(unsigned long pid)
+{
+#ifdef _WIN32
+    HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (!process)
+        return true;
+    bool gone = WaitForSingleObject(process, 5000) == WAIT_OBJECT_0;
+    CloseHandle(process);
+    return gone;
+#else
+    for (int i = 0; i < 500; ++i) {
+        if (kill(static_cast<pid_t>(pid), 0) != 0 && errno == ESRCH)
+            return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return false;
+#endif
+}
+
+void planRunTests()
+{
+    // 1. Dispatch order at -j 1: least CPM latest start, then id (a, c, b, d; id order or the
+    //    waves order would be a, b, c, d), and --dry-run reports that order and the waves without
+    //    running anything.
+    {
+        const std::string dir = makeTempDir();
+        const std::string planPath = dir + "plan.json";
+        writeFixture(planPath, planOf({ planStepJson(dir, "a", 0, 0, "\"duration\":1,"),
+                                        planStepJson(dir, "b", 0, 0, "\"duration\":1,\"after\":[\"a\"],"),
+                                        planStepJson(dir, "c", 0, 0, "\"duration\":5,\"after\":[\"a\"],"),
+                                        planStepJson(dir, "d", 0, 0, "\"duration\":1,") }));
+        auto dry = runPlanArgs({ "run", "--dry-run", "--json", planPath });
+        auto dj = parseJson(dry.out);
+        CHECK(dry.code == 0 && dj.has_value());
+        if (dj) {
+            std::string order;
+            for (const JsonValue& v : dj->get("order")->arrVal)
+                order += std::string(v.strOr()) + " ";
+            CHECK(order == "a c b d ");
+            CHECK(dj->get("waves")->arrVal.size() == 2 && dj->get("waves")->arrVal[0].arrVal.size() == 2 &&
+                  dj->get("waves")->arrVal[0].arrVal[1].strOr() == "d");
+            CHECK(dj->get("tasks")->arrVal[0].get("decision")->strOr() == "run");
+        }
+        CHECK(!planStepTimes(dir, "a") && !std::filesystem::exists(pathFromUtf8(planPath + ".run")));
+
+        auto r = runPlanArgs({ "run", "-j", "1", planPath });
+        CHECK(r.code == 0);
+        std::vector<std::pair<long long, std::string>> starts;
+        for (const char* id : { "a", "b", "c", "d" }) {
+            auto t = planStepTimes(dir, id);
+            CHECK(t.has_value());
+            if (t)
+                starts.emplace_back(t->first, id);
+        }
+        std::sort(starts.begin(), starts.end());
+        std::string actual;
+        for (const auto& s : starts)
+            actual += s.second + " ";
+        CHECK(actual == "a c b d ");
+        CHECK(r.err.find("[4/4] ok") != std::string::npos);
+        removeAll(dir);
+    }
+
+    // 2. -j 2 caps four 300 ms independent tasks at two at once (and uses both slots).
+    {
+        const std::string dir = makeTempDir();
+        const std::string planPath = dir + "plan.json";
+        writeFixture(planPath, planOf({ planStepJson(dir, "p1", 300, 0), planStepJson(dir, "p2", 300, 0),
+                                        planStepJson(dir, "p3", 300, 0), planStepJson(dir, "p4", 300, 0) }));
+        auto r = runPlanArgs({ "run", "-j", "2", planPath });
+        CHECK(r.code == 0);
+        std::vector<std::pair<long long, long long>> intervals;
+        for (const char* id : { "p1", "p2", "p3", "p4" })
+            if (auto t = planStepTimes(dir, id))
+                intervals.push_back(*t);
+        CHECK(intervals.size() == 4 && planMaxOverlap(intervals) == 2);
+        removeAll(dir);
+    }
+
+    // 3. Tasks sharing lock L never overlap, while an unlocked task runs alongside them.
+    {
+        const std::string dir = makeTempDir();
+        const std::string planPath = dir + "plan.json";
+        writeFixture(planPath, planOf({ planStepJson(dir, "l1", 150, 0, "\"locks\":[\"L\"],"),
+                                        planStepJson(dir, "l2", 150, 0, "\"locks\":[\"L\"],"),
+                                        planStepJson(dir, "l3", 150, 0, "\"locks\":[\"L\"],"),
+                                        planStepJson(dir, "free", 450, 0) }));
+        auto r = runPlanArgs({ "run", "-j", "4", planPath });
+        CHECK(r.code == 0);
+        std::vector<std::pair<long long, long long>> locked;
+        for (const char* id : { "l1", "l2", "l3" })
+            if (auto t = planStepTimes(dir, id))
+                locked.push_back(*t);
+        CHECK(locked.size() == 3 && planMaxOverlap(locked) == 1);
+        auto free = planStepTimes(dir, "free");
+        CHECK(free && planMaxOverlap({ *free, locked.empty() ? *free : locked[0] }) == 2);
+        removeAll(dir);
+    }
+
+    // 4. A failure blocks its dependants; without --keep-going nothing new starts, with it the
+    //    independent task still runs. Exit 3 either way.
+    {
+        const std::string dir = makeTempDir();
+        const std::string planPath = dir + "plan.json";
+        writeFixture(planPath, planOf({ planStepJson(dir, "a", 0, 3, "\"duration\":10,"),
+                                        planStepJson(dir, "b", 0, 0, "\"after\":[\"a\"],"),
+                                        planStepJson(dir, "c", 0, 0, "\"duration\":1,") }));
+        auto r = runPlanArgs({ "run", "-j", "1", "--json", planPath });
+        auto j = parseJson(r.out);
+        CHECK(r.code == 3);
+        CHECK(planRunField(j, "a", "status") == "failed" && planRunField(j, "a", "exitCode") == "3");
+        CHECK(planRunField(j, "b", "status") == "blocked" && planRunField(j, "c", "status") == "not-run");
+        CHECK(!planStepTimes(dir, "b") && !planStepTimes(dir, "c"));
+        CHECK(r.err.find("failed a (exit code 3") != std::string::npos && r.err.find("; log: ") != std::string::npos);
+
+        auto k = runPlanArgs({ "run", "-j", "1", "--keep-going", "--json", planPath });
+        auto kj = parseJson(k.out);
+        CHECK(k.code == 3);
+        CHECK(planRunField(kj, "b", "status") == "blocked" && planRunField(kj, "c", "status") == "ok");
+        CHECK(!planStepTimes(dir, "b") && planStepTimes(dir, "c"));
+        // The failed step's stdout went to its log.
+        const JsonValue* tasks = kj ? kj->get("tasks") : nullptr;
+        CHECK(tasks && readFile(std::string(tasks->arrVal[0].get("log")->strOr())).value_or("") == "step a\n");
+        removeAll(dir);
+    }
+
+    // 5. timeoutMs kills the task's whole process tree: the child and the grandchild it started.
+    {
+        const std::string dir = makeTempDir();
+        const std::string planPath = dir + "plan.json";
+        const std::string pidFile = dir + "grandchild.pid";
+        writeFixture(planPath, "{\"tasks\":[{\"id\":\"t\",\"timeoutMs\":1500,\"run\":[" + planQuote(testExecutablePath()) +
+                                   ",\"--child\",\"plan-tree\"," + planQuote(pidFile) + "]}]}");
+        auto started = std::chrono::steady_clock::now();
+        auto r = runPlanArgs({ "run", "--json", planPath });
+        auto elapsed = std::chrono::steady_clock::now() - started;
+        auto j = parseJson(r.out);
+        CHECK(r.code == 3 && planRunField(j, "t", "status") == "timeout");
+        CHECK(elapsed < std::chrono::seconds(20));
+        auto pidText = readFile(pidFile);
+        CHECK(pidText.has_value());
+        if (pidText)
+            CHECK(planProcessGone(std::stoul(*pidText)));
+        removeAll(dir);
+    }
+
+    // 6. Content-hash skipping: skipped while argv, inputs and outputs are unchanged; rerun when an
+    //    input's bytes change, an output disappears, or a file joins an input glob.
+    {
+        const std::string dir = makeTempDir();
+        const std::string planPath = dir + "plan.json";
+        writeFixture(planPath, planOf({ planStepJson(dir, "gen", 0, 0, "\"inputs\":[\"in/*.txt\"],\"outputs\":[\"out/gen.txt\"],",
+                                                     { "out/gen.txt" }) }));
+        std::filesystem::create_directories(pathFromUtf8(dir + "in"));
+        writeFixture(dir + "in/a.txt", "one");
+        auto runGen = [&] {
+            planClearTimes(dir, { "gen" });
+            auto r = runPlanArgs({ "run", "--json", planPath });
+            return planRunField(parseJson(r.out), "gen", "status") + (planStepTimes(dir, "gen") ? "+ran" : "");
+        };
+        CHECK(runGen() == "ok+ran");
+        CHECK(runGen() == "skipped");
+        auto dry = runPlanArgs({ "run", "--dry-run", planPath });
+        CHECK(dry.code == 0 && dry.out.find("gen  skip") != std::string::npos);
+        writeFixture(dir + "in/a.txt", "two");
+        CHECK(runGen() == "ok+ran");
+        std::filesystem::remove(pathFromUtf8(dir + "out/gen.txt"));
+        CHECK(runGen() == "ok+ran");
+        writeFixture(dir + "in/b.txt", "new");
+        CHECK(runGen() == "ok+ran");
+        CHECK(runGen() == "skipped");
+
+        // An input pattern that matches nothing fails the task instead of hashing nothing.
+        writeFixture(planPath, planOf({ planStepJson(dir, "gen", 0, 0, "\"inputs\":[\"in/*.c\"],\"outputs\":[],") }));
+        auto missing = runPlanArgs({ "run", "--json", planPath });
+        CHECK(missing.code == 3 && missing.out.find("matches no file") != std::string::npos);
+        removeAll(dir);
+    }
+
+    // 7. A run's --trace feeds straight into whatif --trace: chain x -> y, so the whatif baseline
+    //    makespan is the sum of the two observed durations.
+    {
+        const std::string dir = makeTempDir();
+        const std::string planPath = dir + "plan.json";
+        const std::string tracePath = dir + "trace.jsonl";
+        writeFixture(planPath, planOf({ planStepJson(dir, "x", 50, 0), planStepJson(dir, "y", 100, 0, "\"after\":[\"x\"],") }));
+        auto r = runPlanArgs({ "run", "--trace", tracePath, planPath });
+        CHECK(r.code == 0);
+        std::int64_t sum = 0;
+        const std::string traceText = readFile(tracePath).value_or("");
+        for (std::string_view line : splitLines(traceText)) {
+            if (auto row = parseJson(line); row && row->get("duration"))
+                sum += row->get("duration")->intOr();
+        }
+        CHECK(sum >= 150);
+        auto w = runPlanArgs({ "whatif", "--trace", tracePath, planPath });
+        auto wj = parseJson(w.out);
+        CHECK(w.code == 0 && wj && wj->get("baseline")->get("makespan")->intOr() == sum);
+        removeAll(dir);
+    }
+
+    // 8. The run fields: other subcommands ignore them and --reduce keeps them; malformed ones and
+    //    a stdin plan without --state-dir are rejected.
+    {
+        const std::string plan = R"({"tasks":[{"id":"a","run":["x","-y"],"inputs":["i"],"outputs":["o"],"timeoutMs":5},
+                                              {"id":"b","after":["a"]}]})";
+        CHECK(runPlan({ "waves" }, plan).code == 0);
+        auto reduced = parseJson(runPlan({ "check", "--reduce" }, plan).out);
+        CHECK(reduced && reduced->get("tasks")->arrVal[0].get("run")->arrVal.size() == 2 &&
+              reduced->get("tasks")->arrVal[0].get("timeoutMs")->intOr() == 5);
+        CHECK(runPlan({ "waves" }, R"({"tasks":[{"id":"a","run":["x"],"inputs":["i"]}]})").code == 2);
+        CHECK(runPlan({ "waves" }, R"({"tasks":[{"id":"a","run":[]}]})").code == 2);
+        CHECK(runPlan({ "waves" }, R"({"tasks":[{"id":"a","run":["x"],"timeoutMs":0}]})").code == 2);
+        CHECK(runPlan({ "waves" }, R"({"tasks":[{"id":"a","timeoutMs":10}]})").code == 2);
+        CHECK(runPlan({ "run" }, plan).code == 2);
+        CHECK(runPlan({ "run", "--help" }).code == 0);
+    }
+}
+
 } // namespace
 
 int runPlanTests()
@@ -15252,6 +15604,7 @@ int runPlanTests()
     planMcfCrashTests();
     planParetoTests();
     planWhatifTests();
+    planRunTests();
     std::fprintf(stderr, "plan: %d checks, %d failures\n", checks - before, failures - failedBefore);
     return failures == failedBefore ? 0 : 1;
 }

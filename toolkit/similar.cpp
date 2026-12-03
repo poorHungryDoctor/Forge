@@ -2405,12 +2405,7 @@ std::string checksum(std::string_view bytes)
 
 void writeAtomicIndexFile(std::string_view path, std::string_view bytes)
 {
-    // The shared atomic replacement helper needs an existing file; opening in append mode never
-    // truncates one.
-    std::ofstream initial(pathFromUtf8(path), std::ios::binary | std::ios::app);
-    initial.close();
-    if (initial)
-        (void)replaceFileContents(path, bytes);
+    (void)writeFileAtomically(path, bytes);
 }
 
 std::string corpusFingerprintHex(std::span<const DatabaseUnit> units, std::span<const PassResult> passes)
