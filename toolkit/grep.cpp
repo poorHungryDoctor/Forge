@@ -207,11 +207,20 @@ private:
 // A node of the parsed pattern.
 struct Node
 {
-    enum class Kind : std::uint8_t { Empty, Char, Any, Class, Cat, Alt, Repeat, Assert };
+    enum class Kind : std::uint8_t { Empty,
+                                     Char,
+                                     Any,
+                                     Class,
+                                     Cat,
+                                     Alt,
+                                     Repeat,
+                                     Assert,
+                                     Save };
     Kind kind = Kind::Empty;
-    std::uint32_t value = 0; // Char: code point; Class: class index; Assert: an Op
+    std::uint32_t value = 0; // Char: code point; Class: class index; Assert: an Op; Save: capture slot
     int min = 0;             // Repeat: least copies
     int max = 0;             // Repeat: most copies, -1 for no limit
+    bool lazy = false;       // Repeat: prefer fewer copies
     std::vector<int> kids;
 };
 
@@ -228,6 +237,7 @@ enum class Op : std::uint8_t {
     NotWordEdge, // \B
     NoWordBefore,
     NoWordAfter,
+    Save,        // x: capture slot to set to the current offset (only GrepMatcher::find records it)
     Match,
 };
 
@@ -249,11 +259,18 @@ struct PatternError
     std::size_t offset;
 };
 
-// Recursive-descent parser: alternation > concatenation > repetition > atom. Groups never capture.
+// Recursive-descent parser: alternation > concatenation > repetition > atom. With captures, each
+// '(' that is not '(?:' opens group 1, 2, ... in pattern order, bracketed by Save nodes for slots
+// 2k and 2k + 1; without, groups only group.
 class PatternParser
 {
 public:
-    PatternParser(std::string_view pattern, bool ignoreCase) : pattern_(pattern), ignoreCase_(ignoreCase) {}
+    PatternParser(std::string_view pattern, bool ignoreCase, bool captures)
+        : pattern_(pattern), ignoreCase_(ignoreCase), captures_(captures)
+    {
+    }
+
+    std::size_t groups = 0; // capturing groups seen
 
     // Parses the whole pattern and returns the root node; throws PatternError.
     int parse()
@@ -286,6 +303,7 @@ public:
 private:
     std::string_view pattern_;
     bool ignoreCase_;
+    bool captures_;
     std::size_t pos_ = 0;
 
     [[noreturn]] void fail(std::string message) const { throw PatternError{ std::move(message), pos_ }; }
@@ -391,8 +409,10 @@ private:
         }
         if (isAssert)
             fail("a quantifier cannot follow an anchor or \\b");
-        // A lazy '?' picks the same lines as the greedy form, so it is accepted and ignored.
-        if (!atEnd() && peek() == '?')
+        // A lazy '?' picks the same lines as the greedy form; it changes only the span find
+        // reports.
+        bool lazy = !atEnd() && peek() == '?';
+        if (lazy)
             ++pos_;
         if (!atEnd() && (peek() == '*' || peek() == '+' || peek() == '?' || (peek() == '{' && braceStartsCount())))
             fail("nested or possessive quantifiers are not supported");
@@ -400,6 +420,7 @@ private:
         n.kind = Node::Kind::Repeat;
         n.min = min;
         n.max = max;
+        n.lazy = lazy;
         n.kids = { atom };
         return add(std::move(n));
     }
@@ -410,17 +431,25 @@ private:
         char c = peek();
         if (c == '(') {
             ++pos_;
+            bool capturing = captures_;
             if (!atEnd() && peek() == '?') {
                 if (pos_ + 1 < pattern_.size() && pattern_[pos_ + 1] == ':')
                     pos_ += 2;
                 else
                     fail("unsupported group syntax (only (?: ) is supported; no lookaround, named groups or flags)");
+                capturing = false;
             }
+            std::uint32_t group = capturing ? static_cast<std::uint32_t>(++groups) : 0; // numbered at its '('
             int inner = parseAlt(depth + 1);
             if (atEnd() || peek() != ')')
                 fail("unclosed '('");
             ++pos_;
-            return inner;
+            if (group == 0)
+                return inner;
+            Node cat;
+            cat.kind = Node::Kind::Cat;
+            cat.kids = { addSave(2 * group), inner, addSave(2 * group + 1) };
+            return add(std::move(cat));
         }
         if (c == '[')
             return parseClass();
@@ -445,6 +474,15 @@ private:
         std::uint32_t cp = decodeAt(pattern_, pos_, length);
         pos_ += length;
         return addChar(cp);
+    }
+
+    // Adds a node that records the current offset in capture slot.
+    int addSave(std::uint32_t slot)
+    {
+        Node n;
+        n.kind = Node::Kind::Save;
+        n.value = slot;
+        return add(std::move(n));
     }
 
     // Adds a zero-width node for op.
@@ -629,6 +667,7 @@ std::size_t programSize(const std::vector<Node>& nodes, int index)
     case Node::Kind::Any:
     case Node::Kind::Class:
     case Node::Kind::Assert:
+    case Node::Kind::Save:
         return 1;
     case Node::Kind::Cat:
         for (int k : n.kids)
@@ -675,6 +714,9 @@ public:
         case Node::Kind::Assert:
             prog.push_back({ static_cast<Op>(n.value), 0, 0 });
             break;
+        case Node::Kind::Save:
+            prog.push_back({ Op::Save, n.value, 0 });
+            break;
         case Node::Kind::Cat:
             for (int k : n.kids)
                 emit(k);
@@ -701,14 +743,16 @@ public:
             int child = n.kids[0];
             for (int i = 0; i < n.min; ++i)
                 emit(child);
+            // Split's x is the preferred branch: another copy, unless the repeat is lazy.
+            std::vector<std::size_t> splits;
             if (n.max == -1) {
                 std::size_t split = prog.size();
+                splits.push_back(split);
                 prog.push_back({ Op::Split, static_cast<std::uint32_t>(split + 1), 0 });
                 emit(child);
                 prog.push_back({ Op::Jump, static_cast<std::uint32_t>(split), 0 });
                 prog[split].y = static_cast<std::uint32_t>(prog.size());
             } else {
-                std::vector<std::size_t> splits;
                 for (int i = n.min; i < n.max; ++i) {
                     splits.push_back(prog.size());
                     prog.push_back({ Op::Split, static_cast<std::uint32_t>(prog.size() + 1), 0 });
@@ -717,6 +761,9 @@ public:
                 for (std::size_t s : splits)
                     prog[s].y = static_cast<std::uint32_t>(prog.size());
             }
+            if (n.lazy)
+                for (std::size_t s : splits)
+                    std::swap(prog[s].x, prog[s].y);
             break;
         }
         }
@@ -756,6 +803,7 @@ void collectLiteral(const std::vector<Node>& nodes, int index, bool ignoreCase, 
     };
     switch (n.kind) {
     case Node::Kind::Empty:
+    case Node::Kind::Save:
         break;
     case Node::Kind::Char:
         if (ignoreCase && n.value >= 0x80 && otherCase(n.value) != n.value) {
@@ -793,6 +841,20 @@ struct PikeScratch
     std::uint32_t generation = 0;
 };
 
+// Per-thread scratch for find's VM, whose threads carry capture slots: n slots per thread, so
+// thread i's are slots[i * n, (i + 1) * n), beside pcs[i].
+struct CaptureScratch {
+    std::vector<std::uint32_t> currentPcs;
+    std::vector<std::uint32_t> nextPcs;
+    std::vector<std::size_t> currentSlots;
+    std::vector<std::size_t> nextSlots;
+    std::vector<std::size_t> work;                            // slot sets made by Save instructions
+    std::vector<std::pair<std::uint32_t, std::size_t>> stack; // pc, offset of its slot set in work
+    std::vector<std::size_t> fresh;                           // a new thread's slots
+    std::vector<std::uint32_t> marks;
+    std::uint32_t generation = 0;
+};
+
 // What the VM needs to run a pattern.
 struct PikeProgram
 {
@@ -807,19 +869,81 @@ struct GrepMatcher::Impl : PikeProgram
 {
     std::string literal;
     bool pureLiteral = false;
+    std::size_t groups = 0;
 };
 
 namespace {
 
 // Starts a fresh visited generation, so a new thread list is deduplicated on its own.
-void newGeneration(PikeScratch& s, std::size_t programSize)
+void newGeneration(std::vector<std::uint32_t>& marks, std::uint32_t& generation, std::size_t programSize)
 {
-    if (s.marks.size() < programSize)
-        s.marks.resize(programSize, 0);
-    if (++s.generation == 0) {
-        std::fill(s.marks.begin(), s.marks.end(), 0);
-        s.generation = 1;
+    if (marks.size() < programSize)
+        marks.resize(programSize, 0);
+    if (++generation == 0) {
+        std::fill(marks.begin(), marks.end(), 0);
+        generation = 1;
     }
+}
+
+// The zero-width tests at offset pos of line; each look at a neighbouring word character is made at
+// most once.
+class EdgeTest
+{
+public:
+    EdgeTest(std::string_view line, std::size_t pos) : line_(line), pos_(pos) {}
+
+    // Whether the zero-width instruction op (LineStart to NoWordAfter) holds here.
+    bool holds(Op op)
+    {
+        switch (op) {
+        case Op::LineStart:
+            return pos_ == 0;
+        case Op::LineEnd:
+            return pos_ == line_.size();
+        case Op::WordEdge:
+            return before() != after();
+        case Op::NotWordEdge:
+            return before() == after();
+        case Op::NoWordBefore:
+            return !before();
+        case Op::NoWordAfter:
+            return !after();
+        default:
+            return false;
+        }
+    }
+
+private:
+    std::string_view line_;
+    std::size_t pos_;
+    int before_ = -1; // -1: not yet looked at
+    int after_ = -1;
+
+    bool before()
+    {
+        if (before_ < 0)
+            before_ = wordBefore(line_, pos_) ? 1 : 0;
+        return before_ == 1;
+    }
+
+    bool after()
+    {
+        if (after_ < 0) {
+            std::size_t length = 0;
+            after_ = pos_ < line_.size() && isWordCp(decodeAt(line_, pos_, length)) ? 1 : 0;
+        }
+        return after_ == 1;
+    }
+};
+
+// Whether the consuming instruction in (Char, Any or Class) takes the code point cp.
+bool consumes(const PikeProgram& m, const Inst& in, std::uint32_t cp)
+{
+    if (in.op == Op::Char)
+        return (m.ignoreCase ? foldKey(cp) : cp) == in.x;
+    if (in.op == Op::Any)
+        return true;
+    return m.classes[in.x].matches(cp);
 }
 
 // Adds the threads reachable from pc0 without consuming input at offset pos of line to list, in
@@ -828,25 +952,7 @@ void newGeneration(PikeScratch& s, std::size_t programSize)
 void addThreads(const PikeProgram& m, PikeScratch& s, std::vector<PikeThread>& list, std::uint32_t pc0, std::size_t start,
     std::string_view line, std::size_t pos)
 {
-    bool wordBeforeKnown = false;
-    bool wordBeforeValue = false;
-    bool wordAfterKnown = false;
-    bool wordAfterValue = false;
-    auto before = [&] {
-        if (!wordBeforeKnown) {
-            wordBeforeValue = wordBefore(line, pos);
-            wordBeforeKnown = true;
-        }
-        return wordBeforeValue;
-    };
-    auto after = [&] {
-        if (!wordAfterKnown) {
-            std::size_t length = 0;
-            wordAfterValue = pos < line.size() && isWordCp(decodeAt(line, pos, length));
-            wordAfterKnown = true;
-        }
-        return wordAfterValue;
-    };
+    EdgeTest edge(line, pos);
     s.stack.push_back(pc0);
     while (!s.stack.empty()) {
         std::uint32_t pc = s.stack.back();
@@ -855,39 +961,28 @@ void addThreads(const PikeProgram& m, PikeScratch& s, std::vector<PikeThread>& l
             continue;
         s.marks[pc] = s.generation;
         const Inst& in = m.prog[pc];
-        bool pass = true;
         switch (in.op) {
         case Op::Jump:
             s.stack.push_back(in.x);
-            continue;
+            break;
         case Op::Split:
             s.stack.push_back(in.y);
             s.stack.push_back(in.x);
-            continue;
-        case Op::LineStart:
-            pass = pos == 0;
             break;
-        case Op::LineEnd:
-            pass = pos == line.size();
+        case Op::Save:
+            s.stack.push_back(pc + 1);
             break;
-        case Op::WordEdge:
-            pass = before() != after();
-            break;
-        case Op::NotWordEdge:
-            pass = before() == after();
-            break;
-        case Op::NoWordBefore:
-            pass = !before();
-            break;
-        case Op::NoWordAfter:
-            pass = !after();
+        case Op::Char:
+        case Op::Any:
+        case Op::Class:
+        case Op::Match:
+            list.push_back({ pc, start });
             break;
         default:
-            list.push_back({ pc, start });
-            continue;
+            if (edge.holds(in.op))
+                s.stack.push_back(pc + 1);
+            break;
         }
-        if (pass)
-            s.stack.push_back(pc + 1);
     }
 }
 
@@ -899,7 +994,7 @@ bool runPike(const PikeProgram& m, std::string_view line, std::size_t* column)
     s.current.clear();
     s.next.clear();
     s.stack.clear();
-    newGeneration(s, m.prog.size());
+    newGeneration(s.marks, s.generation, m.prog.size());
     addThreads(m, s, s.current, 0, 0, line, 0);
     bool found = false;
     std::size_t best = 0;
@@ -909,11 +1004,10 @@ bool runPike(const PikeProgram& m, std::string_view line, std::size_t* column)
         std::size_t length = 0;
         if (pos < line.size())
             cp = decodeAt(line, pos, length);
-        newGeneration(s, m.prog.size());
+        newGeneration(s.marks, s.generation, m.prog.size());
         s.next.clear();
         for (const PikeThread& t : s.current) {
             const Inst& in = m.prog[t.pc];
-            bool take = false;
             if (in.op == Op::Match) {
                 if (column == nullptr)
                     return true;
@@ -922,15 +1016,7 @@ bool runPike(const PikeProgram& m, std::string_view line, std::size_t* column)
                 found = true;
                 break;
             }
-            if (cp == endOfLine)
-                continue;
-            if (in.op == Op::Char)
-                take = (m.ignoreCase ? foldKey(cp) : cp) == in.x;
-            else if (in.op == Op::Any)
-                take = true;
-            else
-                take = m.classes[in.x].matches(cp);
-            if (take)
+            if (cp != endOfLine && consumes(m, in, cp))
                 addThreads(m, s, s.next, t.pc + 1, t.start, line, pos + length);
         }
         if (pos >= line.size())
@@ -944,6 +1030,104 @@ bool runPike(const PikeProgram& m, std::string_view line, std::size_t* column)
     }
     if (found && column != nullptr)
         *column = best;
+    return found;
+}
+
+// addThreads for find's VM: each thread added carries n capture slots, copied from slots0 and set
+// by the Save instructions on its way to the instruction it waits at.
+void addCaptureThreads(const PikeProgram& m, CaptureScratch& s, std::vector<std::uint32_t>& pcs, std::vector<std::size_t>& slots,
+                       std::uint32_t pc0, const std::size_t* slots0, std::size_t n, std::string_view line, std::size_t pos)
+{
+    EdgeTest edge(line, pos);
+    s.work.assign(slots0, slots0 + n);
+    s.stack.push_back({ pc0, 0 });
+    while (!s.stack.empty()) {
+        auto [pc, at] = s.stack.back();
+        s.stack.pop_back();
+        if (s.marks[pc] == s.generation)
+            continue;
+        s.marks[pc] = s.generation;
+        const Inst& in = m.prog[pc];
+        switch (in.op) {
+        case Op::Jump:
+            s.stack.push_back({ in.x, at });
+            break;
+        case Op::Split:
+            s.stack.push_back({ in.y, at });
+            s.stack.push_back({ in.x, at });
+            break;
+        case Op::Save: {
+            std::size_t copy = s.work.size();
+            s.work.resize(copy + n);
+            std::copy_n(s.work.data() + at, n, s.work.data() + copy);
+            s.work[copy + in.x] = pos;
+            s.stack.push_back({ pc + 1, copy });
+            break;
+        }
+        case Op::Char:
+        case Op::Any:
+        case Op::Class:
+        case Op::Match:
+            pcs.push_back(pc);
+            slots.insert(slots.end(), s.work.data() + at, s.work.data() + at + n);
+            break;
+        default:
+            if (edge.holds(in.op))
+                s.stack.push_back({ pc + 1, at });
+            break;
+        }
+    }
+}
+
+// find's VM: the leftmost-first match in line starting at or after from, with its n capture slots
+// (slot 0 its start, 1 its end) in spans. Threads run in priority order; a thread reaching Match
+// ends every thread after it, so the last match recorded is the preferred one of the leftmost
+// start.
+bool runPikeCaptures(const PikeProgram& m, std::size_t n, std::string_view line, std::size_t from, std::vector<std::size_t>& spans)
+{
+    thread_local CaptureScratch s;
+    s.currentPcs.clear();
+    s.currentSlots.clear();
+    s.stack.clear();
+    auto startThread = [&](std::vector<std::uint32_t>& pcs, std::vector<std::size_t>& slots, std::size_t at) {
+        s.fresh.assign(n, std::string_view::npos);
+        s.fresh[0] = at;
+        addCaptureThreads(m, s, pcs, slots, 0, s.fresh.data(), n, line, at);
+    };
+    newGeneration(s.marks, s.generation, m.prog.size());
+    startThread(s.currentPcs, s.currentSlots, from);
+    bool found = false;
+    std::size_t pos = from;
+    for (;;) {
+        std::uint32_t cp = endOfLine;
+        std::size_t length = 0;
+        if (pos < line.size())
+            cp = decodeAt(line, pos, length);
+        newGeneration(s.marks, s.generation, m.prog.size());
+        s.nextPcs.clear();
+        s.nextSlots.clear();
+        for (std::size_t t = 0; t < s.currentPcs.size(); ++t) {
+            const Inst& in = m.prog[s.currentPcs[t]];
+            const std::size_t* slots = s.currentSlots.data() + t * n;
+            if (in.op == Op::Match) {
+                spans.assign(slots, slots + n);
+                spans[1] = pos;
+                found = true;
+                break;
+            }
+            if (cp != endOfLine && consumes(m, in, cp))
+                addCaptureThreads(m, s, s.nextPcs, s.nextSlots, s.currentPcs[t] + 1, slots, n, line, pos + length);
+        }
+        if (pos >= line.size())
+            break;
+        if (!found)
+            startThread(s.nextPcs, s.nextSlots, pos + length);
+        std::swap(s.currentPcs, s.nextPcs);
+        std::swap(s.currentSlots, s.nextSlots);
+        pos += length;
+        if (found && s.currentPcs.empty())
+            break;
+    }
     return found;
 }
 
@@ -1003,7 +1187,7 @@ std::expected<GrepMatcher, std::string> compileGrepPattern(std::string_view patt
         return std::unexpected("invalid pattern: pattern is not valid UTF-8");
     auto impl = std::make_shared<GrepMatcher::Impl>();
     impl->ignoreCase = options.ignoreCase;
-    PatternParser parser(pattern, options.ignoreCase);
+    PatternParser parser(pattern, options.ignoreCase, options.captures);
     int root;
     try {
         if (options.fixed) {
@@ -1051,6 +1235,7 @@ std::expected<GrepMatcher, std::string> compileGrepPattern(std::string_view patt
     builder.prog.push_back({ Op::Match, 0, 0 });
     impl->prog = std::move(builder.prog);
     impl->classes = std::move(parser.classes);
+    impl->groups = parser.groups;
     GrepMatcher matcher;
     matcher.impl_ = std::move(impl);
     return matcher;
@@ -1116,6 +1301,20 @@ std::string_view GrepMatcher::requiredLiteral() const
 bool GrepMatcher::isPureLiteral() const
 {
     return impl_->pureLiteral;
+}
+
+bool GrepMatcher::find(std::string_view line, std::size_t from, std::vector<std::size_t>& spans) const
+{
+    const Impl& m = *impl_;
+    // A match starting at or after from lies in line[from, end), so it holds the required literal.
+    if (!m.literal.empty() && grepFindLiteral(line.substr(from), m.literal, m.ignoreCase) == std::string_view::npos)
+        return false;
+    return runPikeCaptures(m, 2 * (m.groups + 1), line, from, spans);
+}
+
+std::size_t GrepMatcher::groupCount() const
+{
+    return impl_->groups;
 }
 
 GrepFileHits searchGrepBuffer(std::string_view bytes, const GrepMatcher& matcher, const GrepSearchOptions& options)
@@ -1206,6 +1405,146 @@ GrepFileHits searchGrepBuffer(std::string_view bytes, const GrepMatcher& matcher
     if (options.collect)
         flushAfter(size);
     return hits;
+}
+
+std::expected<GrepReplaceTemplate, std::string> parseGrepReplaceTemplate(std::string_view text, bool literal, std::size_t groups)
+{
+    if (text.find_first_of("\r\n") != std::string_view::npos)
+        return std::unexpected("--replace: a replacement cannot contain a line break");
+    if (auto valid = validateUtf8(text); !valid)
+        return std::unexpected("--replace: the replacement is not valid UTF-8: " + valid.error());
+    GrepReplaceTemplate t;
+    auto addText = [&](std::string_view piece) {
+        if (t.pieces.empty() || t.pieces.back().group != -1)
+            t.pieces.push_back({});
+        t.pieces.back().text.append(piece);
+    };
+    if (literal) {
+        addText(text);
+        return t;
+    }
+    for (std::size_t i = 0; i < text.size();) {
+        std::size_t dollar = text.find('$', i);
+        addText(text.substr(i, dollar == std::string_view::npos ? std::string_view::npos : dollar - i));
+        if (dollar == std::string_view::npos)
+            break;
+        i = dollar + 1;
+        if (i < text.size() && text[i] == '$') {
+            addText("$");
+            ++i;
+            continue;
+        }
+        bool braced = i < text.size() && text[i] == '{';
+        std::size_t digits = braced ? i + 1 : i;
+        std::size_t end = digits;
+        while (end < text.size() && text[end] >= '0' && text[end] <= '9')
+            ++end;
+        if (end == digits || (braced && (end >= text.size() || text[end] != '}')))
+            return std::unexpected("--replace: '$' at byte " + std::to_string(dollar) +
+                                   " must be followed by a group number, {number} or '$' (write $$ for a literal '$')");
+        std::string_view number = text.substr(digits, end - digits);
+        std::size_t group = 0;
+        auto [ptr, error] = std::from_chars(number.data(), number.data() + number.size(), group);
+        if (error != std::errc() || group > groups)
+            return std::unexpected("--replace: $" + std::string(number) + " refers to group " + std::string(number) + ", but the pattern has " +
+                                   std::to_string(groups) + (groups == 1 ? " capture group" : " capture groups"));
+        t.pieces.push_back({ {}, static_cast<int>(group) });
+        i = braced ? end + 1 : end;
+    }
+    return t;
+}
+
+GrepReplaceResult grepReplaceBuffer(std::string_view bytes, const GrepReplaceSpec& spec)
+{
+    GrepReplaceResult result;
+    const GrepMatcher& matcher = *spec.matcher;
+    const std::size_t bom = bytes.starts_with("\xEF\xBB\xBF") ? 3 : 0;
+    const std::string_view body = bytes.substr(bom);
+    for (const GrepMatcher& g : spec.whenFile)
+        if (!g.nextMatchingLine(body, 0, false))
+            return result;
+    for (const GrepMatcher& g : spec.unlessFile)
+        if (g.nextMatchingLine(body, 0, false))
+            return result;
+
+    std::size_t copied = 0; // body bytes before this offset are in result.text already
+    std::size_t lineOffset = 0;
+    std::uint64_t lineNumber = 1; // of the line starting at lineOffset
+    std::vector<std::size_t> spans;
+    std::string rewritten;
+    for (std::size_t from = 0; from < body.size();) {
+        std::optional<GrepLineRange> hit = matcher.nextMatchingLine(body, from, false);
+        if (!hit)
+            break;
+        from = hit->end + 1;
+        lineNumber += static_cast<std::uint64_t>(std::count(body.begin() + static_cast<std::ptrdiff_t>(lineOffset),
+                                                            body.begin() + static_cast<std::ptrdiff_t>(hit->start), '\n'));
+        lineOffset = hit->start;
+        if (lineNumber > spec.lastLine)
+            break;
+        if (lineNumber < spec.firstLine)
+            continue;
+        std::string_view line = body.substr(hit->start, hit->end - hit->start);
+        if (!line.empty() && line.back() == '\r')
+            line.remove_suffix(1);
+        bool selected = std::all_of(spec.whenLine.begin(), spec.whenLine.end(), [&](const GrepMatcher& g) { return g.matchLine(line); }) &&
+                        std::none_of(spec.unlessLine.begin(), spec.unlessLine.end(), [&](const GrepMatcher& g) { return g.matchLine(line); });
+        if (!selected)
+            continue;
+
+        rewritten.clear();
+        std::uint64_t made = 0;
+        std::size_t kept = 0;                            // line bytes before this offset are in rewritten
+        std::size_t previousEnd = std::string_view::npos; // where the last replaced match ended
+        for (std::size_t pos = 0; pos <= line.size() && matcher.find(line, pos, spans);) {
+            std::size_t start = spans[0];
+            std::size_t end = spans[1];
+            std::size_t step = 0;
+            if (start < line.size())
+                decodeAt(line, start, step);
+            if (start == end && start == previousEnd) {
+                if (start >= line.size())
+                    break;
+                pos = start + step;
+                continue;
+            }
+            rewritten.append(line.substr(kept, start - kept));
+            for (const GrepReplaceTemplate::Piece& piece : spec.replacement.pieces) {
+                if (piece.group < 0) {
+                    rewritten.append(piece.text);
+                } else {
+                    std::size_t s = spans[2 * static_cast<std::size_t>(piece.group)];
+                    std::size_t e = spans[2 * static_cast<std::size_t>(piece.group) + 1];
+                    if (s != std::string_view::npos && e != std::string_view::npos)
+                        rewritten.append(line.substr(s, e - s));
+                }
+            }
+            ++made;
+            kept = end;
+            previousEnd = end;
+            if (start != end) {
+                pos = end;
+            } else {
+                if (start >= line.size())
+                    break;
+                pos = start + step;
+            }
+        }
+        if (made == 0)
+            continue;
+        rewritten.append(line.substr(kept));
+        if (result.replacements == 0) {
+            result.text.reserve(bytes.size() + bytes.size() / 8);
+            result.text.append(bytes.substr(0, bom));
+        }
+        result.text.append(body.substr(copied, hit->start - copied));
+        result.text.append(rewritten);
+        copied = hit->start + line.size();
+        result.replacements += made;
+    }
+    if (result.replacements > 0)
+        result.text.append(body.substr(copied));
+    return result;
 }
 
 namespace {
@@ -1409,6 +1748,15 @@ struct GrepArgs
     unsigned threads = 0;
     std::vector<std::string> globs;
     std::vector<std::string> types;
+    std::optional<std::string> replace;  // --replace: the template
+    bool apply = false;
+    std::vector<std::string> whenLine;    // --when
+    std::vector<std::string> unlessLine;  // --unless
+    std::vector<std::string> whenFile;    // --when-file
+    std::vector<std::string> unlessFile;  // --unless-file
+    std::uint64_t firstLine = 1;          // --lines A:B
+    std::uint64_t lastLine = UINT64_MAX;
+    bool haveLines = false;
     bool help = false;
 };
 
@@ -1455,7 +1803,28 @@ constexpr std::string_view grepHelpText =
     "  -w            match whole words only             -v  select the lines that do not match\n"
     "  -e PATTERN    PATTERN (use for patterns that start with '-')\n"
     "  regex: literals . [a-z] [^..] [[:alpha:]] \\d \\w \\s \\D \\W \\S \\b \\B ^ $ (..) (?:..) | * + ? {m} {m,} {m,n}\n"
-    "  backreferences, lookaround, named groups and inline flags are rejected (exit 2).\n"
+    "  and lazy *? +? ?? {..}?; backreferences, lookaround, named groups and inline flags are rejected (exit 2).\n"
+    "\n"
+    "replace (forge grep --replace T PATTERN PATH...; nothing is written without --apply):\n"
+    "  --replace T   replace every match on the selected lines with T and print a unified diff (3 lines of\n"
+    "                context, labels a/PATH b/PATH). In T, $N and ${N} insert group N (groups are numbered\n"
+    "                by their '(' from the left; (?:..) does not count), $0 the whole match, $$ one '$'; any\n"
+    "                other '$', a group the pattern lacks, or a line break is an error. With -F, T is literal.\n"
+    "                A group that took no part inserts nothing. Matches on a line do not overlap; an empty\n"
+    "                match where the previous match ended is skipped (x* on abc gives -a-b-c-).\n"
+    "  --apply       write the changes: each file atomically (temporary file, then rename), keeping a UTF-8\n"
+    "                byte-order mark, every line ending (LF, CRLF, mixed) and every byte outside a match.\n"
+    "                A file changed on disk since it was read is not written. A binary file (NUL in its\n"
+    "                first 8 KiB), invalid UTF-8 or an unreadable file that would change is refused, and\n"
+    "                then --apply writes nothing.\n"
+    "  --when PAT    only lines that also match PAT       --unless PAT  never lines that match PAT\n"
+    "  --when-file PAT, --unless-file PAT   only files that have / do not have a line matching PAT\n"
+    "  --lines A:B   only lines A to B (1-based, inclusive). Guards repeat (every --when must match, any\n"
+    "                --unless excludes) and read PAT with the same -F -i -w as PATTERN.\n"
+    "  --json        a summary: applied, filesScanned, filesChanged, replacements, files[] {path,\n"
+    "                replacements}, skipped[] {path, reason} and the skip counters; no diff.\n"
+    "  exit 0: something to replace (or replaced), 1: nothing, 2: bad arguments or a file refused or\n"
+    "  not written. Not with stdin, -v, -l, -c, -a, -A, -B, -C, -m or --limit.\n"
     "\n"
     "output (default: path:line:text; the exit code is 0 for a match, 1 for none, 2 for bad arguments):\n"
     "  --json        one JSON object: matches[], total (exact), returned, truncated and the skip counters\n"
@@ -1513,6 +1882,33 @@ std::expected<GrepArgs, std::string> parseGrepArgs(std::span<const std::string_v
             a.types.emplace_back(value);
             return std::nullopt;
         }
+        if (name == "--replace") {
+            a.replace = std::string(value);
+            return std::nullopt;
+        }
+        if (name == "--when" || name == "--unless" || name == "--when-file" || name == "--unless-file") {
+            auto& list = name == "--when" ? a.whenLine : name == "--unless"  ? a.unlessLine
+                                                     : name == "--when-file" ? a.whenFile
+                                                                             : a.unlessFile;
+            list.emplace_back(value);
+            return std::nullopt;
+        }
+        if (name == "--lines") {
+            std::size_t colon = value.find(':');
+            std::uint64_t first = 0;
+            std::uint64_t last = 0;
+            auto number = [](std::string_view text, std::uint64_t& out) {
+                auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), out);
+                return !text.empty() && error == std::errc() && end == text.data() + text.size();
+            };
+            if (colon == std::string_view::npos || !number(value.substr(0, colon), first) || !number(value.substr(colon + 1), last) || first == 0 ||
+                last < first)
+                return "forge grep: --lines needs A:B with 1 <= A <= B, got '" + std::string(value) + "'";
+            a.firstLine = first;
+            a.lastLine = last;
+            a.haveLines = true;
+            return std::nullopt;
+        }
         if (auto e = setNumber(name, value, n))
             return e;
         if (name == "-A")
@@ -1535,8 +1931,7 @@ std::expected<GrepArgs, std::string> parseGrepArgs(std::span<const std::string_v
         return std::nullopt;
     };
     auto isValueOption = [](std::string_view name) {
-        return name == "-e" || name == "--glob" || name == "--type" || name == "-A" || name == "-B" || name == "-C" || name == "--context"
-            || name == "--limit" || name == "-m" || name == "--max-per-file" || name == "--threads";
+        return name == "-e" || name == "--glob" || name == "--type" || name == "-A" || name == "-B" || name == "-C" || name == "--context" || name == "--limit" || name == "-m" || name == "--max-per-file" || name == "--threads" || name == "--replace" || name == "--when" || name == "--unless" || name == "--when-file" || name == "--unless-file" || name == "--lines";
     };
     for (std::size_t i = 0; i < args.size(); ++i) {
         std::string_view arg = args[i];
@@ -1594,6 +1989,8 @@ std::expected<GrepArgs, std::string> parseGrepArgs(std::span<const std::string_v
                 a.pattern_.wholeWord = true;
             else if (name == "--invert-match")
                 a.invert = true;
+            else if (name == "--apply")
+                a.apply = true;
             else
                 return std::unexpected("forge grep: unknown option '" + std::string(name) + "'");
             continue;
@@ -1632,6 +2029,15 @@ std::expected<GrepArgs, std::string> parseGrepArgs(std::span<const std::string_v
         return std::unexpected("forge grep: no pattern given (usage: forge grep [options] PATTERN [PATH...])");
     if (a.filesOnly && a.count)
         return std::unexpected("forge grep: --files and --count cannot be combined");
+    bool guarded = !a.whenLine.empty() || !a.unlessLine.empty() || !a.whenFile.empty() || !a.unlessFile.empty() || a.haveLines;
+    if (!a.replace && (a.apply || guarded))
+        return std::unexpected("forge grep: --apply, --when, --unless, --when-file, --unless-file and --lines need --replace");
+    if (a.replace) {
+        if (a.invert || a.filesOnly || a.count || a.binary || a.before != 0 || a.after != 0 || a.limit != defaultLimit || a.maxPerFile != SIZE_MAX)
+            return std::unexpected("forge grep: --replace cannot be combined with -v, -l, -c, -a, -A, -B, -C, -m or --limit");
+        if (a.paths.empty() || std::find(a.paths.begin(), a.paths.end(), "-") != a.paths.end())
+            return std::unexpected("forge grep: --replace needs file or directory paths (it does not read stdin)");
+    }
     for (const std::string& t : a.types) {
         bool known = std::any_of(grepTypes().begin(), grepTypes().end(), [&](const GrepType& g) { return g.name == t; });
         if (!known)
@@ -1990,32 +2396,41 @@ FileResult searchBytes(std::string_view bytes, const GrepMatcher& matcher, const
     return r;
 }
 
-// Searches every file on up to threads workers; results[i] belongs to files[i], so the output order
-// never depends on which worker got there first.
-std::vector<FileResult> searchFiles(const std::vector<GrepFile>& files, const GrepMatcher& matcher, const GrepArgs& args,
-    const GrepSearchOptions& options, unsigned threads)
+// Calls work(i) once for every i in [0, count) on up to threads workers, each taking the next i.
+template <class Work>
+void forEachIndex(std::size_t count, unsigned threads, const Work& work)
 {
-    std::vector<FileResult> results(files.size());
     std::atomic<std::size_t> next{ 0 };
     auto worker = [&] {
-        for (std::size_t i = next.fetch_add(1); i < files.size(); i = next.fetch_add(1)) {
-            auto mapped = mapFile(files[i].osPath);
-            if (!mapped) {
-                results[i].status = FileResult::Status::Unreadable;
-                continue;
-            }
-            results[i] = searchBytes(mapped->bytes(), matcher, args, options);
-        }
+        for (std::size_t i = next.fetch_add(1); i < count; i = next.fetch_add(1))
+            work(i);
     };
-    unsigned count = static_cast<unsigned>(std::min<std::size_t>(threads, files.size()));
+    unsigned workers = static_cast<unsigned>(std::min<std::size_t>(threads, count));
     std::vector<std::thread> pool;
-    for (unsigned t = 1; t < count; ++t)
+    for (unsigned t = 1; t < workers; ++t)
         pool.emplace_back(worker);
     worker();
     for (std::thread& t : pool)
         t.join();
+}
+
+// Searches every file on up to threads workers; results[i] belongs to files[i], so the output order
+// never depends on which worker got there first.
+std::vector<FileResult> searchFiles(const std::vector<GrepFile>& files, const GrepMatcher& matcher, const GrepArgs& args,
+                                    const GrepSearchOptions& options, unsigned threads)
+{
+    std::vector<FileResult> results(files.size());
+    forEachIndex(files.size(), threads, [&](std::size_t i) {
+        auto mapped = mapFile(files[i].osPath);
+        if (!mapped) {
+            results[i].status = FileResult::Status::Unreadable;
+            return;
+        }
+        results[i] = searchBytes(mapped->bytes(), matcher, args, options);
+    });
     return results;
 }
+
 
 // A directory argument as a display prefix: '/' separators, no leading "./", one trailing '/', empty for "." or "./".
 std::string displayPrefixOf(std::string_view path)
@@ -2081,6 +2496,150 @@ void emitText(Sink sink, std::string& buffer, std::string_view text)
     }
 }
 
+// What --replace made of one file.
+struct ReplaceOutcome {
+    enum class Status : std::uint8_t { Unchanged,
+                                       Changed,
+                                       SkippedBinary,
+                                       Refused } status = Status::Unchanged;
+    std::string original;      // Changed: the bytes read
+    GrepReplaceResult result;  // Changed: the bytes to write
+    std::string reason;        // Refused: why
+};
+
+// Runs --replace over files (sorted, from the walk; walk: its counters): previews or, with --apply,
+// writes. Returns the exit code.
+int runGrepReplace(const GrepArgs& a, const GrepMatcher& matcher, const std::vector<GrepFile>& files, const WalkStats& walk, unsigned threads,
+                   Sink out, Sink err)
+{
+    GrepReplaceSpec spec;
+    spec.matcher = &matcher;
+    auto replacement = parseGrepReplaceTemplate(*a.replace, a.pattern_.fixed, matcher.groupCount());
+    if (!replacement) {
+        say(err, "forge grep: " + replacement.error() + "\n");
+        return 2;
+    }
+    spec.replacement = std::move(*replacement);
+    spec.firstLine = a.firstLine;
+    spec.lastLine = a.lastLine;
+    for (auto [patterns, guards] : { std::pair{ &a.whenLine, &spec.whenLine }, std::pair{ &a.unlessLine, &spec.unlessLine },
+                                     std::pair{ &a.whenFile, &spec.whenFile }, std::pair{ &a.unlessFile, &spec.unlessFile } }) {
+        for (const std::string& p : *patterns) {
+            auto guard = compileGrepPattern(p, a.pattern_);
+            if (!guard) {
+                say(err, "forge grep: guard " + guard.error() + "\n");
+                return 2;
+            }
+            guards->push_back(std::move(*guard));
+        }
+    }
+
+    std::vector<ReplaceOutcome> outcomes(files.size());
+    forEachIndex(files.size(), threads, [&](std::size_t i) {
+        ReplaceOutcome& o = outcomes[i];
+        auto mapped = mapFile(files[i].osPath);
+        if (!mapped) {
+            o.status = ReplaceOutcome::Status::Refused;
+            o.reason = "unreadable: " + mapped.error();
+            return;
+        }
+        std::string_view bytes = mapped->bytes();
+        GrepReplaceResult r = grepReplaceBuffer(bytes, spec);
+        bool binary = std::memchr(bytes.data(), 0, std::min(bytes.size(), binarySniffBytes)) != nullptr;
+        if (r.replacements == 0) {
+            if (binary)
+                o.status = ReplaceOutcome::Status::SkippedBinary;
+            return;
+        }
+        o.status = ReplaceOutcome::Status::Refused;
+        if (binary) {
+            o.reason = "binary (a NUL byte in its first 8 KiB)";
+            return;
+        }
+        if (auto valid = validateUtf8(bytes.substr(bytes.starts_with("\xEF\xBB\xBF") ? 3 : 0)); !valid) {
+            o.reason = "not valid UTF-8: " + valid.error();
+            return;
+        }
+        o.status = ReplaceOutcome::Status::Changed;
+        o.original.assign(bytes);
+        o.result = std::move(r);
+    });
+
+    std::uint64_t scanned = 0;
+    std::uint64_t replacements = 0;
+    std::uint64_t skippedBinary = 0;
+    std::vector<std::size_t> changed;
+    std::vector<std::pair<std::size_t, std::string>> skipped; // file index, reason
+    for (std::size_t i = 0; i < outcomes.size(); ++i) {
+        const ReplaceOutcome& o = outcomes[i];
+        if (o.status == ReplaceOutcome::Status::SkippedBinary) {
+            ++skippedBinary;
+            continue;
+        }
+        if (o.status == ReplaceOutcome::Status::Refused) {
+            skipped.push_back({ i, o.reason });
+            continue;
+        }
+        ++scanned;
+        if (o.status == ReplaceOutcome::Status::Changed)
+            changed.push_back(i);
+    }
+    const bool refused = !skipped.empty();
+    bool applied = false;
+    std::vector<std::size_t> done; // the files changed (preview) or written (--apply)
+    std::string diff;
+    if (!a.apply) {
+        done = changed;
+        if (!a.json)
+            for (std::size_t i : changed)
+                emitText(out, diff, unifiedDiff("a/" + files[i].display, "b/" + files[i].display, outcomes[i].original, outcomes[i].result.text));
+    } else if (!refused) {
+        applied = true;
+        for (std::size_t i : changed) {
+            auto written = replaceFileContentsIfUnchanged(files[i].osPath, outcomes[i].original, outcomes[i].result.text);
+            if (written)
+                done.push_back(i);
+            else
+                skipped.push_back({ i, "not written: " + written.error() });
+        }
+    }
+    for (std::size_t i : done)
+        replacements += outcomes[i].result.replacements;
+    if (!diff.empty())
+        say(out, diff);
+
+    if (a.json) {
+        JsonWriter w;
+        w.beginObject().key("applied").boolean(applied);
+        w.key("filesScanned").integer(scanned).key("filesChanged").integer(done.size()).key("replacements").integer(replacements);
+        w.key("files").beginArray();
+        for (std::size_t i : done)
+            w.beginObject().key("path").string(sanitizeUtf8ForJson(files[i].display)).key("replacements").integer(outcomes[i].result.replacements).endObject();
+        w.endArray().key("skipped").beginArray();
+        for (const auto& [i, reason] : skipped)
+            w.beginObject().key("path").string(sanitizeUtf8ForJson(files[i].display)).key("reason").string(sanitizeUtf8ForJson(reason)).endObject();
+        w.endArray();
+        w.key("skippedBinary").integer(skippedBinary).key("skippedIgnored").integer(walk.skippedIgnored);
+        w.key("skippedLinks").integer(walk.skippedLinks).key("skippedFiltered").integer(walk.skippedFiltered);
+        w.key("accessDeniedCount").integer(walk.accessDenied);
+        w.endObject();
+        say(out, w.text() + "\n");
+    } else {
+        for (const auto& [i, reason] : skipped)
+            say(err, "forge grep: " + files[i].display + ": " + reason + "\n");
+        if (a.apply && refused)
+            say(err, "forge grep: --apply wrote nothing: " + std::to_string(skipped.size()) + " files would change but cannot be rewritten\n");
+        else
+            say(err, "forge grep: " + std::to_string(replacements) + (a.apply ? " replacements written in " : " replacements in ") +
+                         std::to_string(done.size()) + (a.apply ? " files\n" : " files (preview; --apply writes them)\n"));
+        if (walk.accessDenied > 0)
+            say(err, "forge grep: " + std::to_string(walk.accessDenied) + " paths could not be read\n");
+    }
+    if (!skipped.empty())
+        return 2;
+    return replacements > 0 ? 0 : 1;
+}
+
 } // namespace
 
 int runGrepWithIo(std::span<const std::string_view> args, Sink out, Sink err, const JsonIo& io)
@@ -2096,7 +2655,9 @@ int runGrepWithIo(std::span<const std::string_view> args, Sink out, Sink err, co
         sayHelp(out, grepHelpText);
         return 0;
     }
-    auto matcher = compileGrepPattern(a.pattern, a.pattern_);
+    GrepPatternOptions patternOptions = a.pattern_;
+    patternOptions.captures = a.replace.has_value();
+    auto matcher = compileGrepPattern(a.pattern, patternOptions);
     if (!matcher) {
         say(err, "forge grep: " + matcher.error() + "\n");
         return 2;
@@ -2170,6 +2731,9 @@ int runGrepWithIo(std::span<const std::string_view> args, Sink out, Sink err, co
     files = std::move(walker.files);
     std::sort(files.begin(), files.end(), [](const GrepFile& x, const GrepFile& y) { return x.display < y.display; });
     files.erase(std::unique(files.begin(), files.end(), [](const GrepFile& x, const GrepFile& y) { return x.display == y.display; }), files.end());
+
+    if (a.replace)
+        return runGrepReplace(a, *matcher, files, walker.stats, threads, out, err);
 
     std::vector<FileResult> results = searchFiles(files, *matcher, a, options, threads);
     std::vector<std::string> names;

@@ -615,6 +615,36 @@ background load 5-15%, so noisy): `include` in 18,597 files (61,269 lines, count
 PowerShell `Select-String` 11,431 ms. forge is **not** clearly faster than `git grep` (97 vs 106 ms on a
 1,671-file repository, within noise). Test selector: `bash toolkit/build.sh --grep`.
 
+### Search and replace: `--replace`
+
+```
+forge grep --replace TEMPLATE [--apply] [--when PAT] [--unless PAT] [--when-file PAT] [--unless-file PAT]
+           [--lines A:B] [-F] [-i] [-w] [--glob PAT] [--type NAME] [--json] PATTERN PATH...
+```
+
+Replaces every match on the selected lines through the same walker, filters and matcher as the search.
+Without `--apply` nothing is written: stdout is a unified diff (`---`/`+++`/`@@`, 3 context lines,
+labels `a/PATH` `b/PATH`, so `git apply` takes it for relative paths). In the template `$N` and `${N}`
+insert capture group N (numbered by `(` from the left; `(?:..)` does not count), `$0` the whole match,
+`$$` a `$`; any other `$`, a group the pattern lacks, or a line break is exit 2. With `-F` the template is
+literal. Matching is leftmost-first: an earlier alternative wins, greedy repeats take the most and lazy
+ones (`*?`) the least. Matches on a line do not overlap, and an empty match where the previous one ended
+is skipped (`x*` on `abc` gives `-a-b-c-`).
+
+`--apply` writes each changed file atomically (temporary file beside it, then `ReplaceFileW` / `rename`)
+and keeps a UTF-8 byte-order mark, every line ending (LF, CRLF or mixed) and every byte outside a
+replaced match. A file is re-read and compared just before it is replaced, so an edit made since it was
+read is reported and not overwritten (a write in the instant between that check and the rename is not
+detected). A file that would change but is binary (a NUL in its first 8 KiB), invalid UTF-8 or
+unreadable is refused by name, and then `--apply` writes nothing. Guards: `--when`/`--unless` select
+lines (repeatable: every `--when` must match, any `--unless` excludes), `--when-file`/`--unless-file`
+select files by whether any line matches, `--lines A:B` limits the line range; guard patterns take the
+same `-F -i -w`. `--json` prints `applied`, `filesScanned`, `filesChanged`, `replacements`,
+`files[] {path, replacements}`, `skipped[] {path, reason}` and the walk's skip counters. Exit 0 something
+to replace (or replaced), 1 nothing, 2 bad arguments or any file refused or not written. Not with stdin,
+`-v -l -c -a -A -B -C -m --limit`. The diff routine (`unifiedDiff` in `format.cpp`) uses the Myers diff
+of `forge format`; it compares line endings too, so a CRLF-to-LF change shows as a change.
+
 ## forge du (Windows)
 
 Fast parallel disk-usage and space-hog analyzer. Directories are listed with

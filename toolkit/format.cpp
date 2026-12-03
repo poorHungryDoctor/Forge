@@ -242,12 +242,14 @@ std::pair<std::size_t, std::size_t> findMiddleSnake(const std::vector<int>& a, s
     std::unreachable(); // a middle snake always exists within maxD rounds when n>=1 and m>=1
 }
 
-// Marks, in unmatched, every 0-based index of b[bLo,bHi) that no longest common subsequence of
-// a[aLo,aHi) and b[bLo,bHi) matches to a[aLo,aHi) (Myers 1986 section 4b: find the middle snake,
-// recurse on both halves). Trimming a matching prefix and suffix first both speeds up the common
-// case and resolves it without a middle-snake search when the two ranges are equal.
+// Marks, in unmatchedA and unmatchedB, every 0-based index of a[aLo,aHi) and b[bLo,bHi) that one
+// longest common subsequence of the two leaves unmatched (Myers 1986 section 4b: find the middle
+// snake, recurse on both halves); the matched indices of a and b pair up in order. Trimming a
+// matching prefix and suffix first both speeds up the common case and resolves it without a
+// middle-snake search when the two ranges are equal.
 void diffRecurse(const std::vector<int>& a, std::size_t aLo, std::size_t aHi, const std::vector<int>& b,
-                 std::size_t bLo, std::size_t bHi, DiffScratch& scratch, std::vector<bool>& unmatched)
+                 std::size_t bLo, std::size_t bHi, DiffScratch& scratch, std::vector<bool>& unmatchedA,
+                 std::vector<bool>& unmatchedB)
 {
     while (aLo < aHi && bLo < bHi && a[aLo] == b[bLo])
     {
@@ -259,18 +261,34 @@ void diffRecurse(const std::vector<int>& a, std::size_t aLo, std::size_t aHi, co
         --aHi;
         --bHi;
     }
-    if (aLo == aHi)
-    {
+    if (aLo == aHi || bLo == bHi) {
+        for (std::size_t i = aLo; i < aHi; ++i)
+            unmatchedA[i] = true;
         for (std::size_t i = bLo; i < bHi; ++i)
-            unmatched[i] = true;
+            unmatchedB[i] = true;
         return;
     }
-    if (bLo == bHi)
-        return;
 
     auto [mx, my] = findMiddleSnake(a, aLo, aHi, b, bLo, bHi, scratch);
-    diffRecurse(a, aLo, mx, b, bLo, my, scratch, unmatched);
-    diffRecurse(a, mx, aHi, b, my, bHi, scratch, unmatched);
+    diffRecurse(a, aLo, mx, b, bLo, my, scratch, unmatchedA, unmatchedB);
+    diffRecurse(a, mx, aHi, b, my, bHi, scratch, unmatchedA, unmatchedB);
+}
+
+// The lines of base and of current (as unmatched flags, in that order) that a longest common
+// subsequence of the two leaves unmatched; every line of one side when the other is empty.
+std::pair<std::vector<bool>, std::vector<bool>> unmatchedLines(std::span<const std::string_view> base,
+                                                               std::span<const std::string_view> current)
+{
+    auto [baseIds, currentIds] = internLines(base, current);
+    std::pair<std::vector<bool>, std::vector<bool>> unmatched{ std::vector<bool>(baseIds.size(), false),
+                                                               std::vector<bool>(currentIds.size(), false) };
+    DiffScratch scratch;
+    std::size_t bufferSize = 2 * (baseIds.size() + currentIds.size()) + 1;
+    scratch.forward.assign(bufferSize, 0);
+    scratch.backward.assign(bufferSize, 0);
+    diffRecurse(baseIds, 0, baseIds.size(), currentIds, 0, currentIds.size(), scratch, unmatched.first,
+                unmatched.second);
+    return unmatched;
 }
 } // namespace
 
@@ -278,23 +296,9 @@ std::vector<LineRange> changedLines(std::string_view base, std::string_view curr
 {
     std::vector<std::string_view> baseLines = splitLines(base);
     std::vector<std::string_view> currentLines = splitLines(current);
-    auto [baseIds, currentIds] = internLines(baseLines, currentLines);
-
-    std::vector<bool> unmatched(currentIds.size(), false);
-    if (baseIds.empty() || currentIds.empty())
-    {
-        // A line only in base gives no range; a line only in current (including every line, when
-        // base is empty: design "Changed-lines mode", whole files) is unmatched.
-        std::fill(unmatched.begin(), unmatched.end(), true);
-    }
-    else
-    {
-        DiffScratch scratch;
-        std::size_t bufferSize = 2 * (baseIds.size() + currentIds.size()) + 1;
-        scratch.forward.assign(bufferSize, 0);
-        scratch.backward.assign(bufferSize, 0);
-        diffRecurse(baseIds, 0, baseIds.size(), currentIds, 0, currentIds.size(), scratch, unmatched);
-    }
+    // A line only in base gives no range; a line only in current (including every line, when base
+    // is empty: design "Changed-lines mode", whole files) is unmatched.
+    std::vector<bool> unmatched = unmatchedLines(baseLines, currentLines).second;
 
     std::vector<LineRange> ranges;
     for (std::size_t i = 0; i < unmatched.size();)
@@ -310,6 +314,84 @@ std::vector<LineRange> changedLines(std::string_view base, std::string_view curr
         ranges.push_back(LineRange{static_cast<int>(start + 1), static_cast<int>(i)});
     }
     return ranges;
+}
+
+std::string unifiedDiff(std::string_view oldLabel, std::string_view newLabel, std::string_view oldText, std::string_view newText,
+                        std::size_t context)
+{
+    if (oldText == newText)
+        return {};
+    // Each line keeps its LF, so a line ending is part of what is compared.
+    auto linesOf = [](std::string_view text) {
+        std::vector<std::string_view> lines;
+        for (std::size_t start = 0; start < text.size();) {
+            std::size_t end = text.find('\n', start);
+            end = end == std::string_view::npos ? text.size() : end + 1;
+            lines.push_back(text.substr(start, end - start));
+            start = end;
+        }
+        return lines;
+    };
+    std::vector<std::string_view> a = linesOf(oldText);
+    std::vector<std::string_view> b = linesOf(newText);
+    auto [gone, added] = unmatchedLines(a, b);
+
+    // The edit script in order: a deleted run before the added run it is replaced by, as git
+    // prints.
+    struct Edit {
+        char kind; // ' ', '-' or '+'
+        std::size_t oldBefore; // old lines before this one
+        std::size_t newBefore; // new lines before this one
+    };
+    std::vector<Edit> edits;
+    for (std::size_t i = 0, j = 0; i < a.size() || j < b.size();) {
+        if (i < a.size() && gone[i])
+            edits.push_back({ '-', i++, j });
+        else if (j < b.size() && added[j])
+            edits.push_back({ '+', i, j++ });
+        else
+            edits.push_back({ ' ', i++, j++ });
+    }
+
+    std::string out = "--- " + std::string(oldLabel) + "\n+++ " + std::string(newLabel) + "\n";
+    // "start,count" for a hunk side; ",1" is left out, and an empty side names the line before it.
+    auto range = [](std::size_t before, std::size_t count) {
+        std::string text = std::to_string(count == 0 ? before : before + 1);
+        if (count != 1)
+            text += "," + std::to_string(count);
+        return text;
+    };
+    std::size_t k = 0;
+    while (k < edits.size()) {
+        while (k < edits.size() && edits[k].kind == ' ')
+            ++k;
+        if (k == edits.size())
+            break;
+        std::size_t first = k >= context ? k - context : 0;
+        // Extend through every change whose gap to the next one is at most 2 * context unchanged
+        // lines.
+        std::size_t last = k; // the last change in the hunk
+        for (std::size_t probe = k + 1; probe < edits.size() && probe - last <= 2 * context + 1; ++probe)
+            if (edits[probe].kind != ' ')
+                last = probe;
+        std::size_t end = std::min(edits.size(), last + 1 + context);
+        std::size_t oldCount = 0;
+        std::size_t newCount = 0;
+        for (std::size_t e = first; e < end; ++e) {
+            oldCount += edits[e].kind != '+';
+            newCount += edits[e].kind != '-';
+        }
+        out += "@@ -" + range(edits[first].oldBefore, oldCount) + " +" + range(edits[first].newBefore, newCount) + " @@\n";
+        for (std::size_t e = first; e < end; ++e) {
+            std::string_view line = edits[e].kind == '+' ? b[edits[e].newBefore] : a[edits[e].oldBefore];
+            out += edits[e].kind;
+            out += line;
+            if (line.empty() || line.back() != '\n')
+                out += "\n\\ No newline at end of file\n";
+        }
+        k = end;
+    }
+    return out;
 }
 
 namespace
