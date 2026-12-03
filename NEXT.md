@@ -617,4 +617,46 @@ diff `forge grep --replace` previews with.
 - **Tradeoff:** Shell command classification uses heuristic command-head/pattern matching,
   so counts are directional workflow signals rather than exact AST telemetry.
 
+### 47. `forge hardware --require` & ISA Use in `forge inspect` — CPUID/OS ISA Gate and Binary-vs-Fleet Check
 
+**Idea, not committed.** Nothing here is built or measured.
+
+- **Today:** `forge hardware` (`cpu.usableInstructions`, Windows only) lists an extension
+  only when CPUID reports it and, for AVX-class ones, the OS has enabled the register state
+  (OSXSAVE, AVX bits, and XCR0 via `_xgetbv(0)`; AVX-512 additionally needs the opmask and
+  ZMM XCR0 bits). Listed: sse2, sse3, ssse3, sse4.1, sse4.2, pclmulqdq, popcnt, aes, rdrand,
+  bmi1, bmi2, rdseed, sha, lzcnt, avx, fma, f16c, avx2, avx512f/dq/bw/vl. It runs on the
+  executing core only, and a missing entry does not say whether the CPU lacks it or the OS
+  hides it. `forge inspect` reads PE/ELF headers, imports, needed libraries and machine
+  (x86-64, aarch64); it does not decode machine code, so it cannot say which ISA a binary uses.
+- **Motivation:** Any wider-ISA path needs runtime CPUID dispatch, tests that force each path,
+  and a record of which machines and CI runners have which ISA. The dev laptop (Intel Ice Lake
+  i5-1035G4) has AVX2 and AVX-512BW; GitHub-hosted runners are not guaranteed to have AVX-512
+  (reasoned, not measured here). The first candidate, the JSON string scan in `forge.cpp`, was
+  measured and stays SSE2: AVX2 and AVX-512BW versions gave no gain on that laptop (numbers in
+  the comment on `jsonPlainRunEnd`), so no dispatch exists yet to check.
+- **Option A, gate:** `forge hardware --require avx2,avx512bw` exits non-zero and names each
+  missing extension, saying whether the CPU lacks it or the OS has it disabled (needs the raw
+  CPUID bit reported next to the OS-state check). Use: CI runner preflight, choosing which SIMD
+  paths a test run can exercise. Case against: the dispatch code already asks CPUID at run
+  time, so the gate only helps tests decide to skip a path, and a skipped path is silent
+  coverage loss unless the skip is reported.
+- **Option B, binary side:** an `inspect` option listing the ISA classes a binary's code uses,
+  to answer "would this fault with an illegal instruction on machine X". Mechanisms: LLVM's MC
+  disassembler from the pinned LLVM (an explicit dependency decision: link size and build cost
+  unmeasured), or a small decoder recognising VEX (`C4`/`C5`) and EVEX (`62`) prefixes for
+  coarse classes only. Case against: code behind runtime dispatch (target attributes) is
+  present but runs only when CPUID allows, so presence is not requirement; a coarse prefix
+  scan over-reports, and a linear scan of `.text` can misread data and padding as prefixes.
+  Per-function attribution would need symbols, which stripped binaries lack.
+- **Option C, must not get wrong:** hybrid parts whose cores differ in ISA, and features
+  disabled by the OS or hypervisor. Checking the executing core alone, as now, can pass or fail
+  a machine incorrectly; a per-core check needs pinning to each logical processor
+  (`GetLogicalProcessorInformationEx` already supplies the topology and efficiency classes).
+  Case against: per-core pinning is more code for a case the owner's machines may not exhibit
+  (unmeasured).
+- **Why Forge:** `forge hardware` already holds the CPUID and XCR0 logic and `forge inspect`
+  already owns PE/ELF parsing, so a gate and a binary check share both without a new tool.
+- **Tradeoff:** Option A is small and testable on any machine by requiring a known-present
+  and a known-absent extension; B is the large part and should wait until a wider-ISA path
+  exists to check. Do A first, and only if a second ISA path is actually written.
