@@ -17397,6 +17397,34 @@ int runTraitsCommandTests()
         Result probeFailure = runForge({ "traits", "b.cpp" });
         CHECK(probeFailure.code == 2 && probeFailure.err.find("outside its probe lines") != std::string::npos &&
               probeFailure.err.find("instantiated by the probe") != std::string::npos);
+
+        // MSVC's STL from VS 17.10 on wraps namespace std in extern "C++" under C++20
+        // (_USE_EXTERN_CXX_EVERYWHERE_FOR_STL), so std's semantic parent is a linkage spec, not the
+        // unit. Declared here rather than included so the case does not depend on the local STL.
+        writeFixture(dir + "b.cpp",
+                     "extern \"C++\" {\n"
+                     "namespace std {\n"
+                     "template <class T> struct remove_reference { using type = T; };\n"
+                     "template <class T> struct remove_reference<T&> { using type = T; };\n"
+                     "template <class T> constexpr typename remove_reference<T>::type&& move(T&& t) noexcept\n"
+                     "{\n"
+                     "    return static_cast<typename remove_reference<T>::type&&>(t);\n"
+                     "}\n"
+                     "} // namespace std\n"
+                     "}\n"
+                     "struct Resource {\n"
+                     "    Resource();\n"
+                     "    Resource(const Resource&);\n"
+                     "    ~Resource();\n"
+                     "};\n"
+                     "void use()\n"
+                     "{\n"
+                     "    Resource a;\n"
+                     "    Resource b = std::move(a);\n"
+                     "}\n");
+        Result linkage = runForge({ "traits", "b.cpp" });
+        auto linkageDoc = parseJson(linkage.out);
+        CHECK(linkage.code == 0 && linkageDoc && findings(*linkageDoc, "move-call-copies", "Resource").size() == 1);
     });
     removeAll(dir);
     return failures == before ? 0 : 1;

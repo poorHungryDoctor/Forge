@@ -377,7 +377,8 @@ CXCursor strippedExpression(const LibClangApi& lib, CXCursor cursor)
 }
 
 // Whether cursor is a call of the one-argument std::move (inline namespaces such as libc++'s __1
-// are looked through).
+// are looked through, and so are linkage specifications around std: MSVC's STL from VS 17.10 on
+// opens it as `extern "C++" { namespace std {` under C++20).
 bool isStdMoveCall(const LibClangApi& lib, CXCursor cursor)
 {
     if (lib.clang_getCursorKind(cursor) != CXCursor_CallExpr || lib.clang_Cursor_getNumArguments(cursor) != 1)
@@ -389,9 +390,13 @@ bool isStdMoveCall(const LibClangApi& lib, CXCursor cursor)
     CXCursor parent = lib.clang_getCursorSemanticParent(callee);
     while (lib.clang_getCursorKind(parent) == CXCursor_Namespace && lib.clang_Cursor_isInlineNamespace(parent) != 0)
         parent = lib.clang_getCursorSemanticParent(parent);
-    return lib.clang_getCursorKind(parent) == CXCursor_Namespace &&
-           takeCxString(lib, lib.clang_getCursorSpelling(parent)) == "std" &&
-           lib.clang_getCursorKind(lib.clang_getCursorSemanticParent(parent)) == CXCursor_TranslationUnit;
+    if (lib.clang_getCursorKind(parent) != CXCursor_Namespace ||
+        takeCxString(lib, lib.clang_getCursorSpelling(parent)) != "std")
+        return false;
+    CXCursor outer = lib.clang_getCursorSemanticParent(parent);
+    while (lib.clang_getCursorKind(outer) == CXCursor_LinkageSpec)
+        outer = lib.clang_getCursorSemanticParent(outer);
+    return lib.clang_getCursorKind(outer) == CXCursor_TranslationUnit;
 }
 
 CXType strippedArrays(const LibClangApi& lib, CXType type)
