@@ -511,6 +511,9 @@ Ideas surfaced by mining 138 local Claude Code, Copilot CLI, and VS Code Chat se
 
 ### 40. `forge grep --replace` — Safe Previewable & Conditional Search-and-Replace
 
+**Implemented:** [`forge grep --replace`](toolkit/README.md#search-and-replace---replace);
+`--changed` not built (the existing changed-file lister returns only C/C++ files).
+
 - **Mechanism:** Extend `forge grep` with `--replace <template>` (supporting literal `-F`
   and linear-time regex capture groups), defaulting to a read-only unified diff preview and
   requiring `--apply` for atomic writes that preserve UTF-8 BOM and CRLF/LF line endings.
@@ -523,6 +526,9 @@ Ideas surfaced by mining 138 local Claude Code, Copilot CLI, and VS Code Chat se
   dry-run diffs and `--when`/`--unless` guards keep edits auditable and bounded.
 
 ### 41. `forge lines` — Fast Cross-Platform Line Slicing, Counting (`wc`) & Diffing
+
+**Implemented:** [`forge lines`](toolkit/README.md#forge-lines), with `--diff` on the unified
+diff `forge grep --replace` previews with.
 
 - **Mechanism:** Single native command replacing slow PowerShell `Get-Content` /
   `Select-Object` / `Measure-Object` and POSIX `head`/`tail`/`sed -n`/`wc` across
@@ -538,6 +544,8 @@ Ideas surfaced by mining 138 local Claude Code, Copilot CLI, and VS Code Chat se
 
 ### 42. `forge flow` (`forge plan run`) — Local Deterministic DAG Workflow Runner
 
+**Implemented:** [`forge plan run`](toolkit/README.md#forge-plan).
+
 - **Mechanism:** Execute declarative `forge plan` JSON/YAML DAGs locally with parallel wave
   scheduling, resource `locks` mutual exclusion, content-hash input/output step skipping,
   per-step timeouts and structured JSON logs, `--dry-run`, and `--trace` output that pipes
@@ -551,6 +559,8 @@ Ideas surfaced by mining 138 local Claude Code, Copilot CLI, and VS Code Chat se
 
 ### 43. `forge table` — Streaming JSONL / CSV / TSV Query & Aggregation
 
+**Implemented:** [`forge table`](toolkit/README.md#forge-table).
+
 - **Mechanism:** Zero-dependency streaming processor for JSONL, CSV, and TSV (or a `--jsonl`
   mode in `forge json`) supporting field projection, predicate filtering (`--where`),
   `--group-by` / counts / numeric aggregates (`sum`/`min`/`max`/`p50`/`p95`), sorting,
@@ -563,6 +573,8 @@ Ideas surfaced by mining 138 local Claude Code, Copilot CLI, and VS Code Chat se
 
 ### 44. `forge file` — Zero-Dep Magic-Byte, Encoding, BOM & Line-Ending Inspector
 
+**Implemented:** [`forge file`](toolkit/README.md#forge-file).
+
 - **Mechanism:** Fast cross-platform replacement for Unix `file` with zero `libmagic`
   dependency: inspects magic bytes (PE/ELF/Mach-O, ZIP/tar/gzip/zstd, PNG/JPEG/PDF/SQLite),
   detects binary vs. UTF-8/UTF-16 text, reports BOM, CRLF/LF/mixed line endings, and emits
@@ -573,6 +585,8 @@ Ideas surfaced by mining 138 local Claude Code, Copilot CLI, and VS Code Chat se
   maintaining thousands of obscure `libmagic` signatures.
 
 ### 45. `forge run` — Cached Single-File & Inline C, C++23 & Python Script Runner
+
+**Implemented:** [`forge run`](toolkit/README.md#forge-run).
 
 - **Mechanism:** Execute standalone `.c`/`.cpp` scripts (with `#!/usr/bin/env -S forge run`
   shebang support and optional `// forge: std=c++23 libs=...` header directives) or inline
@@ -587,6 +601,9 @@ Ideas surfaced by mining 138 local Claude Code, Copilot CLI, and VS Code Chat se
   probes while `forge run` wins for reusable scripts and custom transforms.
 
 ### 46. `forge retro --tools` — Cross-Host Session Tool & Shell-Command Frequency Miner
+
+**Implemented:** [`forge retro --tools`](toolkit/README.md#forge-retro); VS Code
+`chatSessions/*.json` (the older format) is not read.
 
 - **Mechanism:** Extend `forge retro`'s existing Claude Code, Copilot CLI, and VS Code Chat
   transcript readers (covering both VS Code `chatSessions/*.json` and newer `*.jsonl`) to
