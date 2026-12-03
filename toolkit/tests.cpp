@@ -6745,7 +6745,23 @@ void retroToolsEmitsOneRecordPerCallWithCommandHeads()
     Result mixed = runForge({ "retro", "--tools", "--json" });
     CHECK(mixed.code == 2 && mixed.err == "forge retro: --tools writes JSONL to stdout; --json, --stdout, --watch, --threshold and --live-path do not apply\n");
 
+    // A transcript last written before --since is not read (no event in it can be newer), even
+    // though these fixtures' timestamps lie inside the window; written again, it is read.
     std::error_code ec;
+    auto setWritten = [&](std::filesystem::file_time_type when) {
+        for (const std::string& root : { claudeRoot, copRoot, vscRoot })
+            for (const auto& entry : std::filesystem::recursive_directory_iterator(pathFromUtf8(root), ec))
+                if (entry.is_regular_file())
+                    std::filesystem::last_write_time(entry.path(), when, ec);
+    };
+    const std::size_t windowed = records(withArgs({})).size();
+    CHECK(windowed > 0);
+    setWritten(std::chrono::clock_cast<std::chrono::file_clock>(
+        std::chrono::sys_days{ std::chrono::year{ 2026 } / 10 / 1 }));
+    CHECK(records(withArgs({})).empty());
+    setWritten(std::filesystem::file_time_type::clock::now());
+    CHECK(records(withArgs({})).size() == windowed);
+
     std::filesystem::remove_all(tmp, ec);
 }
 
@@ -13015,6 +13031,68 @@ void jsonParserDetailedDiagnosticsAndNumRaw()
         auto badCtrl = parseJsonDetailed(withCtrl);
         CHECK(!badCtrl.has_value());
         if (!badCtrl) CHECK(badCtrl.error().line == 1 && badCtrl.error().column == 3);
+    }
+    // Strings are scanned 16 bytes at a time: the closing quote, an escape, a control byte and a
+    // byte >= 0x80 (which must not read as a control byte when compared unsigned) are each found
+    // at every offset across two 16-byte blocks and the scalar tail.
+    for (std::size_t k = 0; k < 40; ++k) {
+        const std::string run(k, 'a');
+        auto plain = parseJson("\"" + run + "\"");
+        CHECK(plain && plain->strVal == run);
+        auto escaped = parseJson("\"" + run + "\\n" + run + "\"");
+        CHECK(escaped && escaped->strVal == run + "\n" + run);
+        auto high = parseJson("\"" + run + "\xC3\xA9" + run + "\"");
+        CHECK(high && high->strVal == run + "\xC3\xA9" + run);
+        auto ctrl = parseJsonDetailed("\"" + run + "\x1F" + run + "\"");
+        CHECK(!ctrl && ctrl.error().column == k + 2);
+        auto open = parseJsonDetailed("\"" + run);
+        CHECK(!open && open.error().message == "unterminated string");
+        std::string written;
+        appendJsonString(written, run + "\"\\\x01\n\xC3\xA9" + run);
+        CHECK(written == "\"" + run + "\\\"\\\\\\u0001\\n\xC3\xA9" + run + "\"");
+    }
+    // JsonDocument: lookups, iteration and lazy decoding on the flat node array; parsing the next
+    // text into the same document reuses it, and toValue matches parseJson.
+    {
+        JsonDocument doc;
+        const std::string first = R"({"a":[1,{"b":"x\ny"},true],"key":"v","n":-2.5e1,"s":"42abc","e":{},"z":null})";
+        auto root = doc.parse(first);
+        CHECK(root && root->isObject() && root->size() == 6);
+        if (root) {
+            JsonRef a = root->get("a");
+            CHECK(a.isArray() && a.size() == 3);
+            CHECK(a.at(0).intOr(-1) == 1 && a.at(2).boolOr(false) && !a.at(3));
+            CHECK(a.at(1).get("b").str() == "x\ny");     // escaped: decoded on read
+            CHECK(a.at(1).get("b").str() == "x\ny");     // read twice: the same decoded slot
+            CHECK(root->get("key").str() == "v");        // escaped key matches decoded
+            CHECK(root->get("n").doubleOr() == -25.0 && root->get("n").intOr(7) == -25);
+            CHECK(root->get("s").intOr() == 42);         // a string's leading integer, as JsonValue
+            CHECK(root->get("e").isObject() && root->get("e").size() == 0);
+            CHECK(root->get("z").isNull());
+            JsonRef none = root->get("missing");
+            CHECK(!none && !none.isNull() && !none.isObject() && none.str().empty() && none.size() == 0);
+            CHECK(!root->get("a").get("b") && !root->get("n").at(0)); // wrong kinds give none
+            std::string order;
+            for (auto [key, value] : root->members())
+                order += std::string(key) + (value.isArray() ? "[]" : "") + ",";
+            CHECK(order == "a[],key,n,s,e,z,");
+            std::size_t count = 0;
+            for (JsonRef item : a.items())
+                count += item ? 1 : 0;
+            CHECK(count == 3);
+
+            auto owned = parseJson(first);
+            JsonValue copy = root->toValue();
+            CHECK(owned && copy.objKeys == owned->objKeys);
+            CHECK(copy.get("a")->arrVal[1].get("b")->strVal == "x\ny");
+            CHECK(copy.get("n")->numRaw == "-2.5e1" && copy.get("n")->intVal == -25);
+        }
+        auto second = doc.parse(R"(["p\tq", "r"])");
+        CHECK(second && second->at(0).str() == "p\tq" && second->at(1).str() == "r" && second->size() == 2);
+        auto bad = doc.parse("[1,]");
+        auto badValue = parseJsonDetailed("[1,]");
+        CHECK(!bad && !badValue && bad.error().offset == badValue.error().offset &&
+              bad.error().message == badValue.error().message);
     }
     // Depth limit (>128) gives named error
     {

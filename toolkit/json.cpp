@@ -59,33 +59,6 @@ std::string jsonUsage()
            "            2 invalid arguments, missing concrete target path, or diff error.\n";
 }
 
-void appendEscapedString(std::string& out, std::string_view text)
-{
-    constexpr char hex[] = "0123456789abcdef";
-    out.push_back('"');
-    for (unsigned char c : text) {
-        switch (c) {
-        case '"': out += "\\\""; break;
-        case '\\': out += "\\\\"; break;
-        case '\b': out += "\\b"; break;
-        case '\f': out += "\\f"; break;
-        case '\n': out += "\\n"; break;
-        case '\r': out += "\\r"; break;
-        case '\t': out += "\\t"; break;
-        default:
-            if (c < 0x20) {
-                out += "\\u00";
-                out.push_back(hex[c >> 4]);
-                out.push_back(hex[c & 15]);
-            } else {
-                out.push_back(static_cast<char>(c));
-            }
-            break;
-        }
-    }
-    out.push_back('"');
-}
-
 void appendNumber(std::string& out, const JsonValue& v)
 {
     if (!v.numRaw.empty()) {
@@ -124,7 +97,7 @@ void formatInto(const JsonValue& v, int indent, bool sortKeys, int depth, std::s
         appendNumber(out, v);
         return;
     case JsonValue::Kind::string:
-        appendEscapedString(out, v.strVal);
+        appendJsonString(out, v.strVal);
         return;
     case JsonValue::Kind::array:
         if (v.arrVal.empty()) {
@@ -166,7 +139,7 @@ void formatInto(const JsonValue& v, int indent, bool sortKeys, int depth, std::s
             std::size_t idx = order[i];
             if (indent > 0)
                 out.append(static_cast<std::size_t>((depth + 1) * indent), ' ');
-            appendEscapedString(out, v.objKeys[idx]);
+            appendJsonString(out, v.objKeys[idx]);
             out.push_back(':');
             if (indent > 0)
                 out.push_back(' ');
@@ -380,7 +353,7 @@ std::string appendCanonicalKey(const std::string& base, std::string_view key)
     }
     std::string out = base;
     out.push_back('[');
-    appendEscapedString(out, key);
+    appendJsonString(out, key);
     out.push_back(']');
     return out;
 }
@@ -1421,7 +1394,8 @@ int cmdCheck(std::span<const std::string_view> args, Sink out, Sink err, const J
             return;
         }
 
-        auto parsed = parseJsonDetailed(input->bytes());
+        JsonDocument document; // validation only: no tree to build
+        auto parsed = document.parse(input->bytes());
         if (parsed) {
             entry.valid = true;
             ++validCount;

@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -40,16 +41,59 @@
 #include <thread>
 #include <vector>
 
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 #ifndef _WIN32
 extern char** environ; // POSIX (not declared by any header) so posix_spawnp can pass it through
 #endif
 
-// --- Minimal RFC 8259 JSON DOM parser ---
+// --- RFC 8259 JSON parser: fills a JsonDocument; parseJsonDetailed copies that into a JsonValue ---
 
 namespace {
+// The offset of the first byte at or after from that ends a plain run of JSON string bytes: '"',
+// '\\' or a control byte below 0x20, the bytes a parser must interpret and a writer must escape;
+// text.size() when there is none. Sixteen bytes per step with SSE2 (baseline on x86-64): parsing
+// strings byte by byte was 48% of forge retro's time, and escaping them 51% of forge json compact's.
+// AVX2 (32 bytes) and AVX-512BW (64 bytes) versions behind a runtime switch gave no gain on an Ice
+// Lake i5-1035G4 (interleaved medians vs this: retro all history +3.7% and +5.5%, json compact
+// +2.0% and 0.0%, json check +0.9% and +4.0%; every 95% interval reached zero or above), so there
+// is no dispatch. The likely cause, unmeasured: plain runs in these strings are short.
+std::size_t jsonPlainRunEnd(std::string_view text, std::size_t from)
+{
+    std::size_t i = from;
+#if defined(__SSE2__)
+    const __m128i quote = _mm_set1_epi8('"');
+    const __m128i backslash = _mm_set1_epi8('\\');
+    const __m128i control = _mm_set1_epi8(0x1F);
+    for (; i + 16 <= text.size(); i += 16) {
+        __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(text.data() + i));
+        __m128i stop = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(bytes, quote), _mm_cmpeq_epi8(bytes, backslash)),
+                                    _mm_cmpeq_epi8(_mm_min_epu8(bytes, control), bytes)); // unsigned byte <= 0x1F
+        if (int mask = _mm_movemask_epi8(stop))
+            return i + static_cast<std::size_t>(std::countr_zero(static_cast<unsigned>(mask)));
+    }
+#endif
+    for (; i < text.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(text[i]);
+        if (c == '"' || c == '\\' || c < 0x20)
+            return i;
+    }
+    return i;
+}
+} // namespace
+
+// One parse over src. nodes: the document's node array to fill, or null when only decoding one
+// string (JsonDocument::decode). Values are appended in document order with their subtree end and
+// member/item count, so reading a document allocates nothing per value.
 struct JsonParser {
+    using Node = JsonDocument::Node;
+    using Kind = JsonValue::Kind;
+
     std::string_view src;
     std::size_t pos = 0;
+    std::vector<Node>* nodes = nullptr;
 
     std::size_t errOffset = 0;
     std::string errMsg;
@@ -110,60 +154,100 @@ struct JsonParser {
         return true;
     }
 
-    bool parseString(std::string& out)
+    // Parses the string at pos. out: receives the decoded value, or null to validate only;
+    // escaped: set when the string holds an escape sequence.
+    bool parseString(std::string* out, bool& escaped)
     {
         if (pos >= src.size() || src[pos] != '"')
             return fail(pos, "expected '\"' to start string");
         std::size_t openPos = pos;
         ++pos;
-        out.clear();
+        if (out)
+            out->clear();
+        escaped = false;
         while (pos < src.size()) {
+            if (std::size_t end = jsonPlainRunEnd(src, pos); end != pos) {
+                if (out)
+                    out->append(src.data() + pos, end - pos);
+                pos = end;
+                continue;
+            }
+            // jsonPlainRunEnd stopped here, so c is '"', '\\' or a control byte.
             std::size_t charPos = pos;
             char c = src[pos++];
             if (c == '"')
                 return true;
-            if (static_cast<unsigned char>(c) < 0x20)
+            if (c != '\\')
                 return fail(charPos, "unescaped control character in string");
-            if (c == '\\') {
-                if (pos >= src.size())
-                    return fail(pos, "unterminated escape sequence in string");
-                std::size_t escPos = pos;
-                char esc = src[pos++];
-                switch (esc) {
-                case '"':  out.push_back('"'); break;
-                case '\\': out.push_back('\\'); break;
-                case '/':  out.push_back('/'); break;
-                case 'b':  out.push_back('\b'); break;
-                case 'f':  out.push_back('\f'); break;
-                case 'n':  out.push_back('\n'); break;
-                case 'r':  out.push_back('\r'); break;
-                case 't':  out.push_back('\t'); break;
-                case 'u':  {
-                    std::uint32_t cp = 0;
-                    if (!parseHex4(cp))
+            escaped = true;
+            if (pos >= src.size())
+                return fail(pos, "unterminated escape sequence in string");
+            std::size_t escPos = pos;
+            char esc = src[pos++];
+            char plain = 0;
+            switch (esc) {
+            case '"':  plain = '"'; break;
+            case '\\': plain = '\\'; break;
+            case '/':  plain = '/'; break;
+            case 'b':  plain = '\b'; break;
+            case 'f':  plain = '\f'; break;
+            case 'n':  plain = '\n'; break;
+            case 'r':  plain = '\r'; break;
+            case 't':  plain = '\t'; break;
+            case 'u':  {
+                std::uint32_t cp = 0;
+                if (!parseHex4(cp))
+                    return false;
+                if (cp >= 0xD800 && cp <= 0xDBFF && pos + 2 <= src.size() && src[pos] == '\\' && src[pos + 1] == 'u') {
+                    pos += 2;
+                    std::uint32_t low = 0;
+                    if (!parseHex4(low))
                         return false;
-                    if (cp >= 0xD800 && cp <= 0xDBFF && pos + 2 <= src.size() && src[pos] == '\\' && src[pos + 1] == 'u') {
-                        pos += 2;
-                        std::uint32_t low = 0;
-                        if (!parseHex4(low))
-                            return false;
-                        if (low >= 0xDC00 && low <= 0xDFFF)
-                            cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
-                    }
-                    appendUtf8(out, cp);
-                    break;
+                    if (low >= 0xDC00 && low <= 0xDFFF)
+                        cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
                 }
-                default:
-                    return fail(escPos, std::string("invalid escape sequence '\\") + esc + "'");
-                }
-            } else {
-                out.push_back(c);
+                if (out)
+                    appendUtf8(*out, cp);
+                continue;
             }
+            default:
+                return fail(escPos, std::string("invalid escape sequence '\\") + esc + "'");
+            }
+            if (out)
+                out->push_back(plain);
         }
         return fail(openPos, "unterminated string");
     }
 
-    bool parseValue(JsonValue& val, int depth = 0)
+    // Appends a node of kind; its index, or nullopt past the 32-bit node indices.
+    std::optional<std::uint32_t> push(Kind kind)
+    {
+        if (nodes->size() >= JsonDocument::notDecoded) {
+            fail(pos, "document has more than 2^32 - 1 values");
+            return std::nullopt;
+        }
+        nodes->emplace_back().kind = kind;
+        return static_cast<std::uint32_t>(nodes->size() - 1);
+    }
+
+    // Appends the string at pos as a node: its raw bytes between the quotes, decoded on read.
+    bool parseStringNode()
+    {
+        auto index = push(Kind::string);
+        if (!index)
+            return false;
+        std::size_t start = pos + 1;
+        bool escaped = false;
+        if (!parseString(nullptr, escaped))
+            return false;
+        Node& node = (*nodes)[*index];
+        node.text = src.substr(start, pos - 1 - start);
+        node.escaped = escaped;
+        node.end = *index + 1;
+        return true;
+    }
+
+    bool parseValue(int depth = 0)
     {
         if (depth > 128)
             return fail(pos, "maximum nesting depth (128) exceeded");
@@ -171,100 +255,66 @@ struct JsonParser {
         if (pos >= src.size())
             return fail(pos, "unexpected end of input");
         char c = src[pos];
-        if (c == '"') {
-            val.kind = JsonValue::Kind::string;
-            return parseString(val.strVal);
-        }
-        if (c == '{') {
+        if (c == '"')
+            return parseStringNode();
+        if (c == '{' || c == '[') {
+            const bool object = c == '{';
+            const char close = object ? '}' : ']';
+            auto index = push(object ? Kind::object : Kind::array);
+            if (!index)
+                return false;
             ++pos;
-            val.kind = JsonValue::Kind::object;
-            val.objKeys.clear();
-            val.objVals.clear();
-            skipWs();
-            if (pos < src.size() && src[pos] == '}') {
+            std::uint32_t count = 0;
+            auto finish = [&] {
                 ++pos;
+                (*nodes)[*index].count = count;
+                (*nodes)[*index].end = static_cast<std::uint32_t>(nodes->size());
                 return true;
-            }
+            };
+            skipWs();
+            if (pos < src.size() && src[pos] == close)
+                return finish();
             while (pos < src.size()) {
-                skipWs();
-                std::string key;
-                if (!parseString(key))
+                if (object) {
+                    skipWs();
+                    if (!parseStringNode())
+                        return false;
+                    skipWs();
+                    if (pos >= src.size() || src[pos] != ':')
+                        return fail(pos, "expected ':' after object key");
+                    ++pos;
+                }
+                if (!parseValue(depth + 1))
                     return false;
-                skipWs();
-                if (pos >= src.size() || src[pos] != ':')
-                    return fail(pos, "expected ':' after object key");
-                ++pos;
-                JsonValue child;
-                if (!parseValue(child, depth + 1))
-                    return false;
-                val.objKeys.push_back(std::move(key));
-                val.objVals.push_back(std::move(child));
+                ++count;
                 skipWs();
                 if (pos < src.size() && src[pos] == ',') {
                     ++pos;
                     continue;
                 }
-                if (pos < src.size() && src[pos] == '}') {
-                    ++pos;
-                    return true;
-                }
-                return fail(pos, "expected ',' or '}' in object");
+                if (pos < src.size() && src[pos] == close)
+                    return finish();
+                return fail(pos, object ? "expected ',' or '}' in object" : "expected ',' or ']' in array");
             }
-            return fail(pos, "unterminated object");
+            return fail(pos, object ? "unterminated object" : "unterminated array");
         }
-        if (c == '[') {
-            ++pos;
-            val.kind = JsonValue::Kind::array;
-            val.arrVal.clear();
-            skipWs();
-            if (pos < src.size() && src[pos] == ']') {
-                ++pos;
-                return true;
-            }
-            while (pos < src.size()) {
-                JsonValue child;
-                if (!parseValue(child, depth + 1))
-                    return false;
-                val.arrVal.push_back(std::move(child));
-                skipWs();
-                if (pos < src.size() && src[pos] == ',') {
-                    ++pos;
-                    continue;
-                }
-                if (pos < src.size() && src[pos] == ']') {
-                    ++pos;
-                    return true;
-                }
-                return fail(pos, "expected ',' or ']' in array");
-            }
-            return fail(pos, "unterminated array");
-        }
-        if (c == 't') {
-            if (src.substr(pos, 4) == "true") {
-                pos += 4;
-                val.kind = JsonValue::Kind::boolean;
-                val.boolVal = true;
-                return true;
-            }
-            return fail(pos, "invalid literal (expected 'true')");
-        }
-        if (c == 'f') {
-            if (src.substr(pos, 5) == "false") {
-                pos += 5;
-                val.kind = JsonValue::Kind::boolean;
-                val.boolVal = false;
-                return true;
-            }
-            return fail(pos, "invalid literal (expected 'false')");
-        }
-        if (c == 'n') {
-            if (src.substr(pos, 4) == "null") {
-                pos += 4;
-                val.kind = JsonValue::Kind::nullValue;
-                return true;
-            }
-            return fail(pos, "invalid literal (expected 'null')");
-        }
+        auto literal = [&](std::string_view word, Kind kind, bool value) {
+            if (src.substr(pos, word.size()) != word)
+                return fail(pos, "invalid literal (expected '" + std::string(word) + "')");
+            auto index = push(kind);
+            if (!index)
+                return false;
+            pos += word.size();
+            (*nodes)[*index].boolVal = value;
+            (*nodes)[*index].end = *index + 1;
+            return true;
+        };
+        if (c == 't')
+            return literal("true", Kind::boolean, true);
+        if (c == 'f')
+            return literal("false", Kind::boolean, false);
+        if (c == 'n')
+            return literal("null", Kind::nullValue, false);
         if (c == '-' || (c >= '0' && c <= '9')) {
             std::size_t start = pos;
             if (src[pos] == '-')
@@ -301,48 +351,220 @@ struct JsonParser {
             }
             const char* first = src.data() + start;
             const char* last = src.data() + pos;
-            auto [end, error] = std::from_chars(first, last, val.numVal, std::chars_format::general);
-            if (error != std::errc() || end != last || !std::isfinite(val.numVal))
+            double num = 0.0;
+            auto [end, error] = std::from_chars(first, last, num, std::chars_format::general);
+            if (error != std::errc() || end != last || !std::isfinite(num))
                 return fail(start, "number out of finite double range");
-            val.kind = JsonValue::Kind::number;
-            val.numRaw.assign(first, last);
-            val.intVal.reset();
+            auto index = push(Kind::number);
+            if (!index)
+                return false;
+            Node& node = (*nodes)[*index];
+            node.text = src.substr(start, pos - start);
+            node.num = num;
+            node.end = *index + 1;
             if (!isFloat) {
-                std::int64_t iv = 0;
-                auto [p, ec] = std::from_chars(first, last, iv);
-                if (ec == std::errc() && p == last)
-                    val.intVal = iv;
-            } else if (val.numVal >= -0x1p63 && val.numVal < 0x1p63) {
+                auto [p, ec] = std::from_chars(first, last, node.intVal);
+                node.hasInt = ec == std::errc() && p == last;
+            } else if (num >= -0x1p63 && num < 0x1p63) {
                 // INT64_MAX rounds up to 2^63 as a double, so the upper bound is exclusive.
-                val.intVal = static_cast<std::int64_t>(val.numVal);
+                node.intVal = static_cast<std::int64_t>(num);
+                node.hasInt = true;
             }
             return true;
         }
         return fail(pos, std::string("unexpected character '") + c + "'");
     }
 };
-} // namespace
+
+std::expected<JsonRef, JsonParseError> JsonDocument::parse(std::string_view text)
+{
+    nodes_.clear();
+    decodedUsed_ = 0;
+    JsonParser p;
+    p.src = text;
+    p.nodes = &nodes_;
+    auto error = [&](std::size_t offset, std::string message) {
+        JsonParseError err;
+        err.offset = offset;
+        JsonParser::computeLineCol(text, offset, err.line, err.column);
+        err.message = std::move(message);
+        return std::unexpected(std::move(err));
+    };
+    if (!p.parseValue())
+        return error(p.errOffset, p.errMsg.empty() ? "invalid JSON" : std::move(p.errMsg));
+    p.skipWs();
+    if (p.pos != text.size())
+        return error(p.pos, "unexpected trailing content");
+    return JsonRef(this, 0);
+}
+
+void JsonDocument::decodeInto(const Node& node, std::string& out)
+{
+    // The quotes around node.text are still in the parsed text, which parse validated.
+    JsonParser p;
+    p.src = std::string_view(node.text.data() - 1, node.text.size() + 2);
+    bool escaped = false;
+    p.parseString(&out, escaped);
+}
+
+std::string_view JsonDocument::decode(const Node& node) const
+{
+    if (node.decoded == notDecoded) {
+        if (decodedUsed_ == decoded_.size())
+            decoded_.emplace_back();
+        decodeInto(node, decoded_[decodedUsed_]);
+        node.decoded = static_cast<std::uint32_t>(decodedUsed_++);
+    }
+    return decoded_[node.decoded];
+}
+
+bool JsonRef::is(JsonValue::Kind kind) const
+{
+    return doc_ && doc_->nodes_[index_].kind == kind;
+}
+
+JsonRef JsonRef::get(std::string_view key) const
+{
+    for (auto [name, value] : members())
+        if (name == key)
+            return value;
+    return {};
+}
+
+JsonRef JsonRef::at(std::size_t i) const
+{
+    for (JsonRef item : items())
+        if (i-- == 0)
+            return item;
+    return {};
+}
+
+std::string_view JsonRef::str() const
+{
+    if (!isString())
+        return {};
+    const auto& node = doc_->nodes_[index_];
+    return node.escaped ? doc_->decode(node) : node.text;
+}
+
+std::int64_t JsonRef::intOr(std::int64_t fallback) const
+{
+    if (isNumber()) {
+        const auto& node = doc_->nodes_[index_];
+        return node.hasInt ? node.intVal : fallback;
+    }
+    if (isString()) {
+        std::int64_t v = fallback;
+        std::string_view s = str();
+        std::from_chars(s.data(), s.data() + s.size(), v);
+        return v;
+    }
+    return fallback;
+}
+
+double JsonRef::doubleOr(double fallback) const
+{
+    return isNumber() ? doc_->nodes_[index_].num : fallback;
+}
+
+bool JsonRef::boolOr(bool fallback) const
+{
+    return isBool() ? doc_->nodes_[index_].boolVal : fallback;
+}
+
+std::size_t JsonRef::size() const
+{
+    return isObject() || isArray() ? doc_->nodes_[index_].count : 0;
+}
+
+JsonRef::Items JsonRef::items() const
+{
+    Items range;
+    if (isArray()) {
+        range.doc_ = doc_;
+        range.first_ = index_ + 1;
+        range.last_ = doc_->nodes_[index_].end;
+    }
+    return range;
+}
+
+JsonRef::Items::Iterator& JsonRef::Items::Iterator::operator++()
+{
+    index = doc->nodes_[index].end;
+    return *this;
+}
+
+JsonRef::Members JsonRef::members() const
+{
+    Members range;
+    if (isObject()) {
+        range.doc_ = doc_;
+        range.first_ = index_ + 1;
+        range.last_ = doc_->nodes_[index_].end;
+    }
+    return range;
+}
+
+JsonRef::Members::Member JsonRef::Members::Iterator::operator*() const
+{
+    return { JsonRef(doc, index).str(), JsonRef(doc, index + 1) };
+}
+
+JsonRef::Members::Iterator& JsonRef::Members::Iterator::operator++()
+{
+    index = doc->nodes_[index + 1].end;
+    return *this;
+}
+
+JsonValue JsonRef::toValue() const
+{
+    JsonValue v;
+    if (!doc_)
+        return v;
+    const auto& node = doc_->nodes_[index_];
+    v.kind = node.kind;
+    switch (node.kind) {
+    case JsonValue::Kind::nullValue:
+        break;
+    case JsonValue::Kind::boolean:
+        v.boolVal = node.boolVal;
+        break;
+    case JsonValue::Kind::number:
+        v.numVal = node.num;
+        v.numRaw = node.text;
+        if (node.hasInt)
+            v.intVal = node.intVal;
+        break;
+    case JsonValue::Kind::string:
+        if (node.escaped)
+            JsonDocument::decodeInto(node, v.strVal); // straight into the copy, not via decoded_
+        else
+            v.strVal = node.text;
+        break;
+    case JsonValue::Kind::array:
+        v.arrVal.reserve(node.count);
+        for (JsonRef item : items())
+            v.arrVal.push_back(item.toValue());
+        break;
+    case JsonValue::Kind::object:
+        v.objKeys.reserve(node.count);
+        v.objVals.reserve(node.count);
+        for (auto [key, value] : members()) {
+            v.objKeys.emplace_back(key);
+            v.objVals.push_back(value.toValue());
+        }
+        break;
+    }
+    return v;
+}
 
 std::expected<JsonValue, JsonParseError> parseJsonDetailed(std::string_view text)
 {
-    JsonParser p{ text, 0, 0, {} };
-    JsonValue v;
-    if (!p.parseValue(v)) {
-        JsonParseError err;
-        err.offset = p.errOffset;
-        JsonParser::computeLineCol(text, p.errOffset, err.line, err.column);
-        err.message = p.errMsg.empty() ? "invalid JSON" : std::move(p.errMsg);
-        return std::unexpected(std::move(err));
-    }
-    p.skipWs();
-    if (p.pos != text.size()) {
-        JsonParseError err;
-        err.offset = p.pos;
-        JsonParser::computeLineCol(text, p.pos, err.line, err.column);
-        err.message = "unexpected trailing content";
-        return std::unexpected(std::move(err));
-    }
-    return v;
+    JsonDocument doc;
+    auto root = doc.parse(text);
+    if (!root)
+        return std::unexpected(std::move(root.error()));
+    return root->toValue();
 }
 
 std::optional<JsonValue> parseJson(std::string_view text)
@@ -396,44 +618,52 @@ void JsonWriter::end(bool isObject)
     endValue();
 }
 
-void JsonWriter::appendString(std::string_view text)
+void appendJsonString(std::string& out, std::string_view text)
 {
     constexpr char hex[] = "0123456789abcdef";
-    text_ += '"';
-    for (unsigned char c : text) {
+    out += '"';
+    std::size_t i = 0;
+    while (true) {
+        std::size_t end = jsonPlainRunEnd(text, i);
+        out.append(text.data() + i, end - i);
+        if (end == text.size())
+            break;
+        unsigned char c = static_cast<unsigned char>(text[end]);
+        i = end + 1;
         switch (c) {
         case '"':
-            text_ += "\\\"";
+            out += "\\\"";
             break;
         case '\\':
-            text_ += "\\\\";
+            out += "\\\\";
             break;
         case '\b':
-            text_ += "\\b";
+            out += "\\b";
             break;
         case '\f':
-            text_ += "\\f";
+            out += "\\f";
             break;
         case '\n':
-            text_ += "\\n";
+            out += "\\n";
             break;
         case '\r':
-            text_ += "\\r";
+            out += "\\r";
             break;
         case '\t':
-            text_ += "\\t";
+            out += "\\t";
             break;
-        default:
-            if (c < 0x20) {
-                text_ += "\\u00";
-                text_ += hex[c >> 4];
-                text_ += hex[c & 15];
-            } else {
-                text_ += static_cast<char>(c);
-            }
+        default: // the other control bytes below 0x20
+            out += "\\u00";
+            out += hex[c >> 4];
+            out += hex[c & 15];
         }
     }
-    text_ += '"';
+    out += '"';
+}
+
+void JsonWriter::appendString(std::string_view text)
+{
+    appendJsonString(text_, text);
 }
 
 JsonWriter& JsonWriter::beginObject()

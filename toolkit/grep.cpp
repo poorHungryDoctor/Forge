@@ -2390,24 +2390,6 @@ FileResult searchBytes(std::string_view bytes, const GrepMatcher& matcher, const
     return r;
 }
 
-// Calls work(i) once for every i in [0, count) on up to threads workers, each taking the next i.
-template <class Work>
-void forEachIndex(std::size_t count, unsigned threads, const Work& work)
-{
-    std::atomic<std::size_t> next{ 0 };
-    auto worker = [&] {
-        for (std::size_t i = next.fetch_add(1); i < count; i = next.fetch_add(1))
-            work(i);
-    };
-    unsigned workers = static_cast<unsigned>(std::min<std::size_t>(threads, count));
-    std::vector<std::thread> pool;
-    for (unsigned t = 1; t < workers; ++t)
-        pool.emplace_back(worker);
-    worker();
-    for (std::thread& t : pool)
-        t.join();
-}
-
 // Searches every file on up to threads workers; results[i] belongs to files[i], so the output order
 // never depends on which worker got there first.
 std::vector<FileResult> searchFiles(const std::vector<GrepFile>& files, const GrepMatcher& matcher, const GrepArgs& args,

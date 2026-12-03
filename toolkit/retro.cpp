@@ -137,10 +137,10 @@ struct TokenUsage {
 // The usage of a Copilot usage object. input counts only the tokens not read from or written to the
 // cache, since inputTokens in the log includes both. usage: an object with inputTokens,
 // outputTokens, cacheReadTokens, cacheWriteTokens and reasoningTokens, each optional.
-TokenUsage usageFromObject(const JsonValue& usage)
+TokenUsage usageFromObject(JsonRef usage)
 {
     auto field = [&](const char* key) -> std::int64_t {
-        const JsonValue* value = usage.get(key);
+        JsonRef value = usage.get(key);
         return value ? value->intOr() : 0;
     };
     std::int64_t cacheRead = field("cacheReadTokens");
@@ -152,11 +152,11 @@ TokenUsage usageFromObject(const JsonValue& usage)
 // The usage of a Copilot tokenDetails object. tokenDetails: an object whose input, output,
 // cache_read and cache_write members each hold a tokenCount. reasoningTokens: tokenDetails has no
 // reasoning count, so the caller passes the one from the sibling usage object.
-TokenUsage usageFromTokenDetails(const JsonValue& tokenDetails, std::int64_t reasoningTokens)
+TokenUsage usageFromTokenDetails(JsonRef tokenDetails, std::int64_t reasoningTokens)
 {
     auto count = [&](const char* key) -> std::int64_t {
-        if (auto* sub = tokenDetails.get(key); sub && sub->isObject())
-            if (auto* tokens = sub->get("tokenCount"))
+        if (auto sub = tokenDetails.get(key); sub && sub->isObject())
+            if (auto tokens = sub->get("tokenCount"))
                 return tokens->intOr();
         return 0;
     };
@@ -712,88 +712,95 @@ struct ParsedClaudeStream {
     std::vector<ClaudeEvent> events;
 };
 
-std::string flattenToolResultContent(const JsonValue* content)
+std::string flattenToolResultContent(JsonRef content)
 {
     if (!content)
         return {};
     if (content->isString())
-        return content->strVal;
+        return std::string(content->str());
     if (!content->isArray())
         return {};
     std::string out;
-    for (const auto& block : content->arrVal) {
+    for (JsonRef block : content->items()) {
         if (block.isString())
-            out += block.strVal;
+            out += block.str();
         else if (block.isObject()) {
-            if (auto* t = block.get("text"); t && t->isString())
-                out += t->strVal;
-            else if (auto* c = block.get("content"); c && c->isString())
-                out += c->strVal;
+            if (auto t = block.get("text"); t && t->isString())
+                out += t->str();
+            else if (auto c = block.get("content"); c && c->isString())
+                out += c->str();
         }
     }
     return out;
 }
 
-// Calls onObject for each line of a JSON-lines text that parses to an object; blank lines,
-// unparseable lines and non-object lines are skipped.
+// Calls onObject(object, line) for each line of a JSON-lines text that parses to an object; blank
+// lines, unparseable lines and non-object lines are skipped. object is valid only during the call
+// (one document is reused for every line, so reading allocates nothing per value); line, a view
+// into text, outlives it.
 template <typename F>
 void forEachJsonObject(std::string_view text, F&& onObject)
 {
+    // Finding line ends first is a second pass over the text, but parsing each line in place
+    // instead (newline-terminated whitespace, resync on a bad line) measured 862 -> 865 ms on all
+    // history: the search's samples were the first touch of each mapped page, which then moved
+    // into the parser, so it was dropped.
+    JsonDocument doc;
     for (std::string_view line : splitLines(text)) {
         line = trim(line);
         if (line.empty())
             continue;
-        auto parsed = parseJson(line);
+        auto parsed = doc.parse(line);
         if (parsed && parsed->isObject())
-            onObject(*parsed);
+            onObject(*parsed, line);
     }
 }
 
 ParsedClaudeStream parseClaudeJsonlFile(const fs::path& jsonlPath)
 {
     ParsedClaudeStream out;
-    auto bytes = readFile(toUtf8(jsonlPath));
+    auto bytes = mapFile(toUtf8(jsonlPath)); // mapped: readFile's zero-fill and copy were 10% of forge retro
     if (!bytes)
         return out;
 
     std::unordered_map<std::string, std::size_t> reqTurnIdx;
-    std::string_view text = *bytes;
-    forEachJsonObject(text, [&](const JsonValue& obj) {
+    std::string_view text = bytes->bytes();
+    forEachJsonObject(text, [&](JsonRef obj, std::string_view) {
         if (out.sessionId.empty())
-            if (auto* sid = obj.get("sessionId"); sid && sid->isString() && !sid->strVal.empty())
-                out.sessionId = sid->strVal;
+            if (auto sid = obj.get("sessionId"); sid && sid->isString() && !sid->str().empty())
+                out.sessionId = sid->str();
         if (out.cwd.empty())
-            if (auto* c = obj.get("cwd"); c && c->isString() && !c->strVal.empty()) {
-                out.cwd = c->strVal;
+            if (auto c = obj.get("cwd"); c && c->isString() && !c->str().empty()) {
+                out.cwd = c->str();
                 out.project = basenameOf(out.cwd);
             }
         if (out.branch.empty())
-            if (auto* b = obj.get("gitBranch"); b && b->isString() && !b->strVal.empty())
-                out.branch = b->strVal;
+            if (auto b = obj.get("gitBranch"); b && b->isString() && !b->str().empty())
+                out.branch = b->str();
 
         std::string_view ltype = obj.get("type") ? obj.get("type")->strOr() : "";
         if (ltype == "cost-state") {
             // Cumulative running totals (measured: 2.0508, 2.0508, 15.7737, 15.7737 in one
             // transcript), so the last line is the session total; adding them would double count.
-            if (auto* c = obj.get("totalCostUSD"); c && c->isNumber()) {
-                out.costUsd = c->numVal;
+            if (auto c = obj.get("totalCostUSD"); c && c->isNumber()) {
+                out.costUsd = c->doubleOr();
                 out.unknownModelCost = obj.get("hasUnknownModelCost") && obj.get("hasUnknownModelCost")->boolOr(false);
             }
             return;
         }
         if (ltype != "user" && ltype != "assistant")
             return;
-        if (auto* isMeta = obj.get("isMeta"); isMeta && isMeta->boolOr(false)) {
+        if (auto isMeta = obj.get("isMeta"); isMeta && isMeta->boolOr(false)) {
             // Claude records the injected prompt separately from the Skill tool acknowledgement.
-            const auto* message = obj.get("message");
-            std::string prompt = flattenToolResultContent(message ? message->get("content") : nullptr);
+            JsonRef message = obj.get("message");
+            std::string prompt = flattenToolResultContent(message ? message->get("content") : JsonRef{});
             if (ltype == "user" && prompt.starts_with("Base directory for this skill:")) {
                 ClaudeEvent ev{};
                 ev.type = ClaudeEvent::Type::skillPrompt;
                 ev.text = std::move(prompt);
-                if (auto* id = obj.get("sourceToolUseID"))
+                if (auto id = obj.get("sourceToolUseID"))
                     ev.id = id->strOr();
-                if (auto* parent = obj.get("parentUuid"))
+                if (auto parent = obj.get("parentUuid"))
                     ev.messageId = parent->strOr();
                 out.events.push_back(std::move(ev));
             }
@@ -801,40 +808,40 @@ ParsedClaudeStream parseClaudeJsonlFile(const fs::path& jsonlPath)
         }
 
         std::string lineTs;
-        if (auto* tsV = obj.get("timestamp"); tsV && tsV->isString() && !tsV->strVal.empty()) {
+        if (auto tsV = obj.get("timestamp"); tsV && tsV->isString() && !tsV->str().empty()) {
             if (out.firstTs.empty())
-                out.firstTs = tsV->strVal;
-            out.lastTs = tsV->strVal;
-            lineTs = tsV->strVal;
+                out.firstTs = tsV->str();
+            out.lastTs = tsV->str();
+            lineTs = tsV->str();
         }
 
         std::string commandName;
-        if (auto* tur = obj.get("toolUseResult"); tur && tur->isObject())
-            if (auto* cn = tur->get("commandName"); cn && cn->isString())
-                commandName = cn->strVal;
+        if (auto tur = obj.get("toolUseResult"); tur && tur->isObject())
+            if (auto cn = tur->get("commandName"); cn && cn->isString())
+                commandName = cn->str();
 
-        const JsonValue* message = obj.get("message");
+        JsonRef message = obj.get("message");
         std::string_view role = ltype;
         if (message && message->isObject())
-            if (auto* r = message->get("role"); r && r->isString())
-                role = r->strVal;
+            if (auto r = message->get("role"); r && r->isString())
+                role = r->str();
 
-        const JsonValue* content = (message && message->isObject()) ? message->get("content") : nullptr;
+        JsonRef content = (message && message->isObject()) ? message->get("content") : JsonRef{};
         if (content && content->isString()) {
-            if (!content->strVal.empty()) {
-                auto tagStart = content->strVal.find("<command-name>/");
-                auto tagEnd = content->strVal.find("</command-name>");
+            if (!content->str().empty()) {
+                auto tagStart = content->str().find("<command-name>/");
+                auto tagEnd = content->str().find("</command-name>");
                 if (role == "user" && tagStart != std::string::npos && tagEnd != std::string::npos && tagEnd > tagStart + 15) {
                     ClaudeEvent ev{};
                     ev.ts = lineTs;
                     ev.type = ClaudeEvent::Type::toolResult;
-                    ev.commandName = std::string(trim(std::string_view(content->strVal).substr(tagStart + 15, tagEnd - (tagStart + 15))));
+                    ev.commandName = std::string(trim(std::string_view(content->str()).substr(tagStart + 15, tagEnd - (tagStart + 15))));
                     out.events.push_back(std::move(ev));
                 } else if (role == "user") {
                     ClaudeEvent ev{};
                     ev.ts = lineTs;
                     ev.type = ClaudeEvent::Type::userMsg;
-                    ev.text = content->strVal;
+                    ev.text = content->str();
                     out.events.push_back(std::move(ev));
                 }
             }
@@ -843,7 +850,7 @@ ParsedClaudeStream parseClaudeJsonlFile(const fs::path& jsonlPath)
         if (!content || !content->isArray())
             return;
 
-        for (const auto& block : content->arrVal) {
+        for (JsonRef block : content->items()) {
             if (!block.isObject())
                 continue;
             std::string_view btype = block.get("type") ? block.get("type")->strOr() : "";
@@ -851,50 +858,50 @@ ParsedClaudeStream parseClaudeJsonlFile(const fs::path& jsonlPath)
                 ClaudeEvent ev{};
                 ev.ts = lineTs;
                 ev.type = ClaudeEvent::Type::userMsg;
-                if (auto* t = block.get("text"); t && t->isString())
-                    ev.text = t->strVal;
+                if (auto t = block.get("text"); t && t->isString())
+                    ev.text = t->str();
                 out.events.push_back(std::move(ev));
             } else if (btype == "thinking") {
                 ClaudeEvent ev{};
                 ev.ts = lineTs;
                 ev.type = ClaudeEvent::Type::thinking;
-                if (auto* t = block.get("thinking"); t && t->isString())
-                    ev.text = t->strVal;
+                if (auto t = block.get("thinking"); t && t->isString())
+                    ev.text = t->str();
                 out.events.push_back(std::move(ev));
             } else if (btype == "tool_use") {
                 ClaudeEvent ev{};
                 ev.ts = lineTs;
                 ev.type = ClaudeEvent::Type::toolCall;
-                if (auto* idV = block.get("id"); idV && idV->isString())
-                    ev.id = idV->strVal;
-                if (auto* nV = block.get("name"); nV && nV->isString())
-                    ev.name = nV->strVal;
-                if (auto* inp = block.get("input"); inp && inp->isObject()) {
-                    if (auto* fp = inp->get("file_path"); fp && fp->isString())
-                        ev.filePath = fp->strVal;
-                    if (auto* sk = inp->get("skill"); sk && sk->isString())
-                        ev.skillName = sk->strVal;
-                    if (auto* ag = inp->get("subagent_type"); ag && ag->isString())
-                        ev.subagentType = ag->strVal;
-                    if (auto* cmd = inp->get("command"); cmd && cmd->isString())
-                        ev.command = cmd->strVal;
+                if (auto idV = block.get("id"); idV && idV->isString())
+                    ev.id = idV->str();
+                if (auto nV = block.get("name"); nV && nV->isString())
+                    ev.name = nV->str();
+                if (auto inp = block.get("input"); inp && inp->isObject()) {
+                    if (auto fp = inp->get("file_path"); fp && fp->isString())
+                        ev.filePath = fp->str();
+                    if (auto sk = inp->get("skill"); sk && sk->isString())
+                        ev.skillName = sk->str();
+                    if (auto ag = inp->get("subagent_type"); ag && ag->isString())
+                        ev.subagentType = ag->str();
+                    if (auto cmd = inp->get("command"); cmd && cmd->isString())
+                        ev.command = cmd->str();
                 }
                 out.events.push_back(std::move(ev));
             } else if (btype == "tool_result") {
                 ClaudeEvent ev{};
                 ev.ts = lineTs;
                 ev.type = ClaudeEvent::Type::toolResult;
-                if (auto* tid = block.get("tool_use_id"); tid && tid->isString())
-                    ev.id = tid->strVal;
-                if (auto* id = obj.get("uuid"))
+                if (auto tid = block.get("tool_use_id"); tid && tid->isString())
+                    ev.id = tid->str();
+                if (auto id = obj.get("uuid"))
                     ev.messageId = id->strOr();
                 ev.commandName = commandName;
                 // Bash and PowerShell report a non-zero exit as an error whose text starts "Exit
                 // code N" (measured: every such result in this machine's transcripts); success
                 // states no code.
-                if (auto* e = block.get("is_error"); e && e->isBool()) {
-                    ev.isError = e->boolVal;
-                    std::string text = e->boolVal ? flattenToolResultContent(block.get("content")) : std::string();
+                if (auto e = block.get("is_error"); e && e->isBool()) {
+                    ev.isError = e->boolOr();
+                    std::string text = e->boolOr() ? flattenToolResultContent(block.get("content")) : std::string();
                     std::int64_t code = 0;
                     if (std::string_view t = text; t.starts_with("Exit code ")) {
                         t.remove_prefix(10);
@@ -908,30 +915,30 @@ ParsedClaudeStream parseClaudeJsonlFile(const fs::path& jsonlPath)
         }
 
         if (role == "assistant" && message && message->isObject()) {
-            const JsonValue* usage = message->get("usage");
-            const JsonValue* modelV = message->get("model");
-            const JsonValue* stopV = message->get("stop_reason");
-            const JsonValue* durV = obj.get("durationMs");
+            JsonRef usage = message->get("usage");
+            JsonRef modelV = message->get("model");
+            JsonRef stopV = message->get("stop_reason");
+            JsonRef durV = obj.get("durationMs");
             if (modelV || usage || durV || stopV) {
                 ClaudeEvent meta{};
                 meta.ts = lineTs;
                 meta.type = ClaudeEvent::Type::turnMeta;
                 if (modelV && modelV->isString())
-                    meta.model = modelV->strVal;
+                    meta.model = modelV->str();
                 if (durV && durV->isNumber())
                     meta.durationMs = durV->intOr();
                 if (usage && usage->isObject()) {
-                    if (auto* v = usage->get("input_tokens")) meta.usage.inputTokens = v->intOr();
-                    if (auto* v = usage->get("output_tokens")) meta.usage.outputTokens = v->intOr();
-                    if (auto* v = usage->get("cache_read_input_tokens")) meta.usage.cacheReadTokens = v->intOr();
-                    if (auto* v = usage->get("cache_creation_input_tokens")) meta.usage.cacheCreationTokens = v->intOr();
+                    if (auto v = usage->get("input_tokens")) meta.usage.inputTokens = v->intOr();
+                    if (auto v = usage->get("output_tokens")) meta.usage.outputTokens = v->intOr();
+                    if (auto v = usage->get("cache_read_input_tokens")) meta.usage.cacheReadTokens = v->intOr();
+                    if (auto v = usage->get("cache_creation_input_tokens")) meta.usage.cacheCreationTokens = v->intOr();
                 }
 
                 std::string reqId;
-                if (auto* r = obj.get("requestId"); r && r->isString())
-                    reqId = r->strVal;
-                else if (auto* mid = message->get("id"); mid && mid->isString())
-                    reqId = mid->strVal;
+                if (auto r = obj.get("requestId"); r && r->isString())
+                    reqId = r->str();
+                else if (auto mid = message->get("id"); mid && mid->isString())
+                    reqId = mid->str();
 
                 if (!reqId.empty()) {
                     auto it = reqTurnIdx.find(reqId);
@@ -1154,7 +1161,7 @@ bool isCopilotAgentWork(std::string_view etype)
 
 std::pair<std::string, std::optional<SessionFacts>> parseCopilotSession(const fs::path& eventsPath)
 {
-    auto bytes = readFile(toUtf8(eventsPath));
+    auto bytes = mapFile(toUtf8(eventsPath)); // mapped: readFile's zero-fill and copy were 10% of forge retro
     if (!bytes)
         return { "", std::nullopt };
 
@@ -1170,7 +1177,7 @@ std::pair<std::string, std::optional<SessionFacts>> parseCopilotSession(const fs
         double premiumReq = 0.0;
     };
     std::vector<UsageRec> usageRecs;
-    std::optional<JsonValue> shutdownData;
+    std::string_view shutdownLine; // the last session.shutdown event, reparsed after the scan
     std::int64_t lastCheckpointNano = 0;
     double lastCheckpointReq = 0.0;
 
@@ -1183,40 +1190,40 @@ std::pair<std::string, std::optional<SessionFacts>> parseCopilotSession(const fs
     std::unordered_map<std::string, std::size_t> callIdx; // toolCallId -> index in sf.toolCalls
     std::vector<std::pair<std::string, bool>> marks;      // (timestamp, isPrompt) for activeMs
 
-    std::string_view text = *bytes;
-    forEachJsonObject(text, [&](const JsonValue& obj) {
+    std::string_view text = bytes->bytes();
+    forEachJsonObject(text, [&](JsonRef obj, std::string_view line) {
         std::string_view etype = obj.get("type") ? obj.get("type")->strOr() : "";
-        const JsonValue* data = obj.get("data");
+        JsonRef data = obj.get("data");
         if (!data || !data->isObject())
             return;
 
-        if (auto* tsV = obj.get("timestamp"); tsV && tsV->isString() && !tsV->strVal.empty()) {
+        if (auto tsV = obj.get("timestamp"); tsV && tsV->isString() && !tsV->str().empty()) {
             if (sf.startedAt.empty())
-                sf.startedAt = tsV->strVal;
-            sf.endedAt = tsV->strVal;
+                sf.startedAt = tsV->str();
+            sf.endedAt = tsV->str();
             if (etype == "user.message")
-                marks.emplace_back(tsV->strVal, true);
+                marks.emplace_back(tsV->str(), true);
             else if (isCopilotAgentWork(etype))
-                marks.emplace_back(tsV->strVal, false);
+                marks.emplace_back(tsV->str(), false);
         }
 
         if (etype == "session.start") {
-            if (auto* sid = data->get("sessionId"); sid && sid->isString() && !sid->strVal.empty())
-                sf.sessionId = sid->strVal;
+            if (auto sid = data->get("sessionId"); sid && sid->isString() && !sid->str().empty())
+                sf.sessionId = sid->str();
             if (sf.startedAt.empty())
-                if (auto* st = data->get("startTime"); st && st->isString())
-                    sf.startedAt = st->strVal;
-            if (auto* sm = data->get("selectedModel"); sm && sm->isString())
-                selectedModel = sm->strVal;
-            if (auto* ctx = data->get("context"); ctx && ctx->isObject()) {
-                if (auto* gr = ctx->get("gitRoot"); gr && gr->isString() && !gr->strVal.empty())
-                    cwd = gr->strVal;
-                else if (auto* c = ctx->get("cwd"); c && c->isString() && !c->strVal.empty())
-                    cwd = c->strVal;
-                if (auto* br = ctx->get("branch"); br && br->isString() && !br->strVal.empty())
-                    sf.branch = br->strVal;
+                if (auto st = data->get("startTime"); st && st->isString())
+                    sf.startedAt = st->str();
+            if (auto sm = data->get("selectedModel"); sm && sm->isString())
+                selectedModel = sm->str();
+            if (auto ctx = data->get("context"); ctx && ctx->isObject()) {
+                if (auto gr = ctx->get("gitRoot"); gr && gr->isString() && !gr->str().empty())
+                    cwd = gr->str();
+                else if (auto c = ctx->get("cwd"); c && c->isString() && !c->str().empty())
+                    cwd = c->str();
+                if (auto br = ctx->get("branch"); br && br->isString() && !br->str().empty())
+                    sf.branch = br->str();
             }
-            if (data->get("githubMcpToolConfig") != nullptr)
+            if (data->get("githubMcpToolConfig"))
                 sf.source = "vscode-agent";
         } else if (etype == "user.message") {
             if (activeSpanIdx < sf.skillSpans.size()) {
@@ -1237,25 +1244,25 @@ std::pair<std::string, std::optional<SessionFacts>> parseCopilotSession(const fs
             std::string m = data->get("model") ? std::string(data->get("model")->strOr()) : selectedModel;
             if (!m.empty())
                 sf.models[m]++;
-            const JsonValue* rblocks = data->get("reasoningBlocks");
-            const JsonValue* bList = nullptr;
+            JsonRef rblocks = data->get("reasoningBlocks");
+            JsonRef bList;
             if (rblocks && rblocks->isObject())
                 bList = rblocks->get("blocks");
             else if (rblocks && rblocks->isArray())
                 bList = rblocks;
-            if (bList && bList->isArray() && !bList->arrVal.empty()) {
-                for (const auto& rb : bList->arrVal) {
+            if (bList && bList->isArray() && bList->size() > 0) {
+                for (JsonRef rb : bList->items()) {
                     sf.thinkingBlocks++;
                     if (rb.isObject()) {
                         bool hasText = false;
-                        if (auto* t = rb.get("text"); t && t->isString() && !trim(t->strVal).empty())
+                        if (auto t = rb.get("text"); t && t->isString() && !trim(t->str()).empty())
                             hasText = true;
-                        if (auto* ec = rb.get("encrypted_content"); ec && ec->isString() && !trim(ec->strVal).empty())
+                        if (auto ec = rb.get("encrypted_content"); ec && ec->isString() && !trim(ec->str()).empty())
                             hasText = true;
-                        if (auto* c = rb.get("content")) {
-                            if (c->isString() && !trim(c->strVal).empty())
+                        if (auto c = rb.get("content")) {
+                            if (c->isString() && !trim(c->str()).empty())
                                 hasText = true;
-                            else if (c->isArray() && !c->arrVal.empty())
+                            else if (c->isArray() && c->size() > 0)
                                 hasText = true;
                         }
                         if (hasText)
@@ -1274,7 +1281,7 @@ std::pair<std::string, std::optional<SessionFacts>> parseCopilotSession(const fs
             if (tname.empty())
                 tname = "?";
             sf.toolCounts[tname]++;
-            const JsonValue* args = data->get("arguments");
+            JsonRef args = data->get("arguments");
             // A subagent's calls carry a top-level agentId (measured); powershell is the shell tool
             // on Windows, bash its POSIX counterpart.
             ToolCall call;
@@ -1285,8 +1292,8 @@ std::pair<std::string, std::optional<SessionFacts>> parseCopilotSession(const fs
             call.isShell = tname == "powershell" || tname == "bash";
             call.powershell = tname == "powershell";
             if (call.isShell && args && args->isObject())
-                if (auto* c = args->get("command"); c && c->isString())
-                    call.command = c->strVal;
+                if (auto c = args->get("command"); c && c->isString())
+                    call.command = c->str();
             if (!call.id.empty())
                 callIdx[call.id] = sf.toolCalls.size();
             sf.toolCalls.push_back(std::move(call));
@@ -1310,19 +1317,19 @@ std::pair<std::string, std::optional<SessionFacts>> parseCopilotSession(const fs
             std::string id = data->get("toolCallId") ? std::string(data->get("toolCallId")->strOr()) : std::string();
             if (auto it = callIdx.find(id); it != callIdx.end()) {
                 ToolCall& call = sf.toolCalls[it->second];
-                if (auto* s = data->get("success"); s && s->isBool())
-                    call.error = !s->boolVal;
-                if (auto* se = data->get("shellExecution"); se && se->isObject())
-                    if (auto* code = se->get("exitCode"); code && code->isNumber())
+                if (auto s = data->get("success"); s && s->isBool())
+                    call.error = !s->boolOr();
+                if (auto se = data->get("shellExecution"); se && se->isObject())
+                    if (auto code = se->get("exitCode"); code && code->isNumber())
                         call.exitCode = code->intOr();
             }
         } else if (etype == "skill.invoked" || etype == "skill.invoked_ref") {
             std::string sname = data->get("name") ? std::string(data->get("name")->strOr("?")) : "?";
             std::int64_t chars = 0;
-            if (auto* cl = data->get("contentLength"); cl && cl->isNumber())
+            if (auto cl = data->get("contentLength"); cl && cl->isNumber())
                 chars = cl->intOr();
-            else if (auto* c = data->get("content"); c && c->isString())
-                chars = utf8CodePointCount(c->strVal);
+            else if (auto c = data->get("content"); c && c->isString())
+                chars = utf8CodePointCount(c->str());
             sf.skills[sname]++;
             if (activeSpanIdx < sf.skillSpans.size()) {
                 auto& prev = sf.skillSpans[activeSpanIdx];
@@ -1351,8 +1358,8 @@ std::pair<std::string, std::optional<SessionFacts>> parseCopilotSession(const fs
             SubagentRun sr;
             sr.agentId = aid;
             sr.agentType = atype;
-            if (auto* m = data->get("model"); m && m->isString())
-                sr.model = m->strVal;
+            if (auto m = data->get("model"); m && m->isString())
+                sr.model = m->str();
             subById[aid] = std::move(sr);
             if (!tcid.empty())
                 callToAgentId[tcid] = aid;
@@ -1368,18 +1375,18 @@ std::pair<std::string, std::optional<SessionFacts>> parseCopilotSession(const fs
                 sr.agentId = aid;
                 sr.agentType = data->get("agentName") ? std::string(data->get("agentName")->strOr("general-purpose")) : "general-purpose";
             }
-            if (auto* m = data->get("model"); m && m->isString())
-                sr.model = m->strVal;
-            if (auto* tc = data->get("totalToolCalls"); tc && tc->isNumber())
+            if (auto m = data->get("model"); m && m->isString())
+                sr.model = m->str();
+            if (auto tc = data->get("totalToolCalls"); tc && tc->isNumber())
                 sr.toolCalls = tc->intOr();
-            if (auto* d = data->get("durationMs"); d && d->isNumber())
+            if (auto d = data->get("durationMs"); d && d->isNumber())
                 sr.durationMs = d->intOr();
-            if (auto* tt = data->get("totalTokens"); tt && tt->isNumber() && sr.usage.totalTokens() == 0)
+            if (auto tt = data->get("totalTokens"); tt && tt->isNumber() && sr.usage.totalTokens() == 0)
                 sr.usage.inputTokens = tt->intOr();
         } else if (etype == "session.usage_record") {
-            if (auto* u = data->get("usage"); u && u->isObject()) {
+            if (auto u = data->get("usage"); u && u->isObject()) {
                 double cost = u->get("cost") ? u->get("cost")->doubleOr() : 0.0;
-                TokenUsage tu = usageFromObject(*u);
+                TokenUsage tu = usageFromObject(u);
                 usageRecs.push_back(UsageRec{
                     u->get("model") ? std::string(u->get("model")->strOr()) : "",
                     tu,
@@ -1390,17 +1397,22 @@ std::pair<std::string, std::optional<SessionFacts>> parseCopilotSession(const fs
                 }
             }
         } else if (etype == "session.usage_checkpoint") {
-            if (auto* n = data->get("totalNanoAiu"); n && n->isNumber())
+            if (auto n = data->get("totalNanoAiu"); n && n->isNumber())
                 lastCheckpointNano = n->intOr();
-            if (auto* p = data->get("totalPremiumRequests"); p && p->isNumber())
-                lastCheckpointReq = p->numVal;
+            if (auto p = data->get("totalPremiumRequests"); p && p->isNumber())
+                lastCheckpointReq = p->doubleOr();
         } else if (etype == "session.compaction_complete") {
             if (!data->get("success") || data->get("success")->boolOr(true))
                 sf.compactions++;
         } else if (etype == "session.shutdown") {
-            shutdownData = *data;
+            shutdownLine = line;
         }
     });
+    JsonDocument shutdownDoc;
+    JsonRef shutdownData;
+    if (!shutdownLine.empty())
+        if (auto root = shutdownDoc.parse(shutdownLine))
+            shutdownData = root->get("data");
 
     if (activeSpanIdx < sf.skillSpans.size()) {
         auto& sp = sf.skillSpans[activeSpanIdx];
@@ -1422,38 +1434,34 @@ std::pair<std::string, std::optional<SessionFacts>> parseCopilotSession(const fs
         sf.usageGap = "Copilot wrote no session.shutdown or session.usage_record events for this session (typically one that was never closed); only nano-AIU checkpoints exist";
 
     if (shutdownData) {
-        if (auto* p = shutdownData->get("totalPremiumRequests"); p && p->isNumber())
-            sf.premiumRequests = p->numVal;
-        if (auto* n = shutdownData->get("totalNanoAiu"); n && n->isNumber())
+        if (auto p = shutdownData->get("totalPremiumRequests"); p && p->isNumber())
+            sf.premiumRequests = p->doubleOr();
+        if (auto n = shutdownData->get("totalNanoAiu"); n && n->isNumber())
             sf.nanoAiu = n->intOr();
-        if (auto* am = shutdownData->get("agentMetrics"); am && am->isObject() && !am->objKeys.empty()) {
-            for (std::size_t ai = 0; ai < am->objKeys.size(); ++ai) {
-                const std::string& agentKey = am->objKeys[ai];
-                const JsonValue& aVal = am->objVals[ai];
+        if (auto am = shutdownData->get("agentMetrics"); am && am->isObject() && am->size() > 0) {
+            for (auto [agentKey, aVal] : am->members()) {
                 if (!aVal.isObject())
                     continue;
                 TokenUsage aUsage;
                 std::int64_t aTurns = 0;
                 std::int64_t aNano = 0;
                 std::string aModel;
-                if (auto* mm = aVal.get("modelMetrics"); mm && mm->isObject()) {
-                    for (std::size_t mi = 0; mi < mm->objKeys.size(); ++mi) {
-                        const std::string& mName = mm->objKeys[mi];
-                        const JsonValue& mData = mm->objVals[mi];
+                if (auto mm = aVal.get("modelMetrics"); mm && mm->isObject()) {
+                    for (auto [mName, mData] : mm->members()) {
                         aModel = mName;
                         // Per-agent nano-AIU lives here. shutdown.accountingSnapshot (newer Copilot
                         // versions) was checked and carries the same totals as the top-level fields
                         // in every session on this machine (2026-10-20), so it is not read.
-                        if (auto* n = mData.get("totalNanoAiu"); n && n->isNumber())
+                        if (auto n = mData.get("totalNanoAiu"); n && n->isNumber())
                             aNano += n->intOr();
-                        if (auto* reqs = mData.get("requests"); reqs && reqs->isObject())
-                            if (auto* c = reqs->get("count"); c && c->isNumber())
+                        if (auto reqs = mData.get("requests"); reqs && reqs->isObject())
+                            if (auto c = reqs->get("count"); c && c->isNumber())
                                 aTurns += c->intOr();
-                        const JsonValue* td = mData.get("tokenDetails");
-                        const JsonValue* u = mData.get("usage");
-                        TokenUsage fromUsage = (u && u->isObject()) ? usageFromObject(*u) : TokenUsage{};
+                        JsonRef td = mData.get("tokenDetails");
+                        JsonRef u = mData.get("usage");
+                        TokenUsage fromUsage = (u && u->isObject()) ? usageFromObject(u) : TokenUsage{};
                         if (td && td->isObject()) {
-                            aUsage.add(usageFromTokenDetails(*td, fromUsage.reasoningTokens));
+                            aUsage.add(usageFromTokenDetails(td, fromUsage.reasoningTokens));
                         } else if (u && u->isObject()) {
                             aUsage.add(fromUsage);
                         }
@@ -1463,7 +1471,7 @@ std::pair<std::string, std::optional<SessionFacts>> parseCopilotSession(const fs
                     sf.usage.add(aUsage);
                 } else {
                     sf.subagentUsage.add(aUsage);
-                    auto& sr = subById[agentKey];
+                    auto& sr = subById[std::string(agentKey)];
                     if (sr.agentId.empty()) {
                         sr.agentId = agentKey;
                         sr.agentType = aVal.get("agentName") ? std::string(aVal.get("agentName")->strOr("general-purpose")) : "general-purpose";
@@ -1472,14 +1480,14 @@ std::pair<std::string, std::optional<SessionFacts>> parseCopilotSession(const fs
                         sr.turns = aTurns;
                     if (!aModel.empty())
                         sr.model = aModel;
-                    if (auto* d = aVal.get("totalApiDurationMs"); d && d->isNumber())
+                    if (auto d = aVal.get("totalApiDurationMs"); d && d->isNumber())
                         sr.durationMs = d->intOr();
                     sr.usage = aUsage;
                     sr.nanoAiu = aNano;
                 }
             }
-        } else if (auto* td = shutdownData->get("tokenDetails"); td && td->isObject()) {
-            sf.usage = usageFromTokenDetails(*td, 0);
+        } else if (auto td = shutdownData->get("tokenDetails"); td && td->isObject()) {
+            sf.usage = usageFromTokenDetails(td, 0);
         }
     } else if (!usageRecs.empty()) {
         sf.models.clear();
@@ -1502,7 +1510,7 @@ std::pair<std::string, std::optional<SessionFacts>> parseCopilotSession(const fs
     sf.outputTokens = sf.usage.outputTokens + sf.subagentUsage.outputTokens;
     sf.durationMs = spanMs(sf.startedAt, sf.endedAt);
     if (!sf.durationMs && shutdownData)
-        if (auto* d = shutdownData->get("totalApiDurationMs"); d && d->isNumber())
+        if (auto d = shutdownData->get("totalApiDurationMs"); d && d->isNumber())
             sf.durationMs = d->intOr();
     sf.activeMs = activeMsOf(marks);
     sf.projectPath = cwd;
@@ -1526,7 +1534,7 @@ std::optional<std::string> skillNameFromPath(std::string_view fp)
 
 std::optional<SessionFacts> parseVscodeChatSession(const fs::path& jsonlPath)
 {
-    auto bytes = readFile(toUtf8(jsonlPath));
+    auto bytes = mapFile(toUtf8(jsonlPath)); // mapped: readFile's zero-fill and copy were 10% of forge retro
     if (!bytes)
         return std::nullopt;
 
@@ -1547,71 +1555,76 @@ std::optional<SessionFacts> parseVscodeChatSession(const fs::path& jsonlPath)
     };
     std::unordered_map<std::string, ResponsePart> parts;
     std::map<int, std::vector<std::string>> partOrder; // request index -> toolCallIds, first seen first
-    auto scanParts = [&](int reqIdx, const JsonValue* response) {
+    auto scanParts = [&](int reqIdx, JsonRef response) {
         if (!response || !response->isArray())
             return;
-        for (const auto& part : response->arrVal) {
-            const JsonValue* idV = part.get("toolCallId");
-            if (!idV || !idV->isString() || idV->strVal.empty())
+        for (JsonRef part : response->items()) {
+            JsonRef idV = part.get("toolCallId");
+            if (!idV || !idV->isString() || idV->str().empty())
                 continue;
-            auto [it, inserted] = parts.try_emplace(idV->strVal);
+            auto [it, inserted] = parts.try_emplace(std::string(idV->str()));
             if (inserted)
-                partOrder[reqIdx].push_back(idV->strVal);
+                partOrder[reqIdx].emplace_back(idV->str());
             ResponsePart& p = it->second;
-            if (auto* t = part.get("toolId"); t && t->isString())
-                p.toolId = t->strVal;
-            if (auto* s = part.get("subAgentInvocationId"); s && s->isString() && !s->strVal.empty())
+            if (auto t = part.get("toolId"); t && t->isString())
+                p.toolId = t->str();
+            if (auto s = part.get("subAgentInvocationId"); s && s->isString() && !s->str().empty())
                 p.subagent = true;
-            const JsonValue* tsd = part.get("toolSpecificData");
+            JsonRef tsd = part.get("toolSpecificData");
             if (!tsd || !tsd->get("kind") || tsd->get("kind")->strOr() != "terminal")
                 continue;
             p.terminal = true;
-            if (auto* lang = tsd->get("language"); lang && lang->isString())
-                p.powershell = lang->strVal == "pwsh" || lang->strVal == "powershell";
-            if (auto* cl = tsd->get("commandLine"))
-                if (auto* o = cl->get("original"); o && o->isString())
-                    p.command = o->strVal;
-            if (auto* st = tsd->get("terminalCommandState"))
-                if (auto* code = st->get("exitCode"); code && code->isNumber())
+            if (auto lang = tsd->get("language"); lang && lang->isString())
+                p.powershell = lang->str() == "pwsh" || lang->str() == "powershell";
+            if (auto cl = tsd->get("commandLine"))
+                if (auto o = cl->get("original"); o && o->isString())
+                    p.command = o->str();
+            if (auto st = tsd->get("terminalCommandState"))
+                if (auto code = st->get("exitCode"); code && code->isNumber())
                     p.exitCode = code->intOr();
         }
     };
 
-    std::string_view text = *bytes;
-    forEachJsonObject(text, [&](const JsonValue& obj) {
+    std::string_view text = bytes->bytes();
+    forEachJsonObject(text, [&](JsonRef obj, std::string_view) {
         std::int64_t kind = obj.get("kind") ? obj.get("kind")->intOr(-1) : -1;
-        const JsonValue* k = obj.get("k");
-        const JsonValue* v = obj.get("v");
+        JsonRef k = obj.get("k");
+        JsonRef v = obj.get("v");
 
         if (kind == 0 && v && v->isObject()) {
-            if (auto* sid = v->get("sessionId"); sid && sid->isString() && !sid->strVal.empty())
-                sessionId = sid->strVal;
-            if (auto* cd = v->get("creationDate"); cd && cd->isNumber())
+            if (auto sid = v->get("sessionId"); sid && sid->isString() && !sid->str().empty())
+                sessionId = sid->str();
+            if (auto cd = v->get("creationDate"); cd && cd->isNumber())
                 creationMs = cd->intOr();
-            if (auto* rlist = v->get("requests"); rlist && rlist->isArray()) {
-                for (std::size_t i = 0; i < rlist->arrVal.size(); ++i)
-                    if (rlist->arrVal[i].isObject()) {
-                        reqs[static_cast<int>(i)] = rlist->arrVal[i];
-                        scanParts(static_cast<int>(i), rlist->arrVal[i].get("response"));
+            if (auto rlist = v->get("requests"); rlist && rlist->isArray()) {
+                int i = 0;
+                for (JsonRef req : rlist->items()) {
+                    if (req.isObject()) {
+                        reqs[i] = req.toValue();
+                        scanParts(i, req.get("response"));
                     }
-            }
-        } else if (kind == 2 && k && k->isArray() && k->arrVal.size() == 1 &&
-                   k->arrVal[0].strOr() == "requests" && v && v->isArray()) {
-            int startIdx = reqs.empty() ? 0 : (reqs.rbegin()->first + 1);
-            for (std::size_t i = 0; i < v->arrVal.size(); ++i)
-                if (v->arrVal[i].isObject()) {
-                    reqs[startIdx + static_cast<int>(i)] = v->arrVal[i];
-                    scanParts(startIdx + static_cast<int>(i), v->arrVal[i].get("response"));
+                    ++i;
                 }
-        } else if (kind == 2 && k && k->isArray() && k->arrVal.size() == 3 && k->arrVal[0].strOr() == "requests" &&
-                   k->arrVal[1].isNumber() && k->arrVal[2].strOr() == "response") {
-            scanParts(static_cast<int>(k->arrVal[1].intOr()), v);
-        } else if (kind == 1 && k && k->isArray() && k->arrVal.size() == 3 &&
-                   k->arrVal[0].strOr() == "requests" && k->arrVal[1].isNumber() &&
-                   k->arrVal[2].isString() && v) {
-            int idx = static_cast<int>(k->arrVal[1].intOr());
-            reqs[idx].setKey(k->arrVal[2].strVal, *v);
-            if (k->arrVal[2].strVal == "response")
+            }
+        } else if (kind == 2 && k && k->isArray() && k->size() == 1 &&
+                   k->at(0).strOr() == "requests" && v && v->isArray()) {
+            int i = reqs.empty() ? 0 : (reqs.rbegin()->first + 1);
+            for (JsonRef req : v->items()) {
+                if (req.isObject()) {
+                    reqs[i] = req.toValue();
+                    scanParts(i, req.get("response"));
+                }
+                ++i;
+            }
+        } else if (kind == 2 && k && k->isArray() && k->size() == 3 && k->at(0).strOr() == "requests" &&
+                   k->at(1).isNumber() && k->at(2).strOr() == "response") {
+            scanParts(static_cast<int>(k->at(1).intOr()), v);
+        } else if (kind == 1 && k && k->isArray() && k->size() == 3 &&
+                   k->at(0).strOr() == "requests" && k->at(1).isNumber() &&
+                   k->at(2).isString() && v) {
+            int idx = static_cast<int>(k->at(1).intOr());
+            reqs[idx].setKey(std::string(k->at(2).str()), v.toValue());
+            if (k->at(2).str() == "response")
                 scanParts(idx, v);
         }
     });
@@ -1845,6 +1858,23 @@ std::optional<SessionFacts> parseVscodeChatSession(const fs::path& jsonlPath)
 
 // --- Multi-Store Session Collector ---
 
+// Whether file was last written before since (an ISO timestamp; empty: never). No event in a
+// transcript is newer than the file's last write, so such a file holds no session inside the
+// window and need not be read: most of the Copilot history is older than a --since week.
+bool lastWrittenBefore(const fs::path& file, std::string_view since)
+{
+    if (since.empty())
+        return false;
+    std::error_code ec;
+    auto written = fs::last_write_time(file, ec);
+    if (ec)
+        return false;
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::clock_cast<std::chrono::system_clock>(written).time_since_epoch())
+                  .count();
+    return msToIso(ms) < since;
+}
+
 std::vector<SessionFacts> collectAllSessions(
     std::string_view projectPath,
     std::string_view projectName,
@@ -1856,17 +1886,16 @@ std::vector<SessionFacts> collectAllSessions(
     std::string_view sourceFilter,
     bool allProjects = false)
 {
-    std::vector<SessionFacts> out;
-    std::error_code ec;
-
-    auto inWindow = [&](const SessionFacts& s) -> bool {
-        std::string_view ref = !s.endedAt.empty() ? std::string_view(s.endedAt) : std::string_view(s.startedAt);
-        if (!ref.empty() && !since.empty() && ref < since)
-            return false;
-        if (!ref.empty() && !until.empty() && ref > until)
-            return false;
-        return true;
+    // Transcripts are listed in a fixed order and parsed on all cores, each worker writing only its
+    // own slot; sessions are kept in list order, so the result does not depend on scheduling.
+    enum class Host { claude, copilot, vscode };
+    struct Transcript {
+        Host host;
+        fs::path path;
+        std::string folderUri; // vscode: the workspace's folder, which the transcript does not name
     };
+    std::vector<Transcript> transcripts;
+    std::error_code ec;
 
     if (sourceFilter == "all" || sourceFilter == "claude") {
         fs::path cRoot = claudeProjectsDir.empty() ? (homeDir() / ".claude" / "projects") : fromUtf8(claudeProjectsDir);
@@ -1881,25 +1910,18 @@ std::vector<SessionFacts> collectAllSessions(
         std::vector<fs::path> files;
         for (const auto& projDir : projDirs)
             for (const auto& entry : fs::directory_iterator(projDir, ec))
-                if (entry.is_regular_file() && entry.path().extension() == ".jsonl")
+                if (entry.is_regular_file() && entry.path().extension() == ".jsonl" &&
+                    !lastWrittenBefore(entry.path(), since))
                     files.push_back(entry.path());
         std::sort(files.begin(), files.end());
-        for (const auto& f : files) {
-            SessionFacts sf = parseClaudeSession(f);
-            if (sf.sessionId.empty() || !inWindow(sf))
-                continue;
-            std::string project = basenameOf(sf.projectPath);
-            if (!allProjects && !projectName.empty() && !project.empty() && project != projectName)
-                continue;
-            out.push_back(std::move(sf));
-        }
+        for (auto& f : files)
+            transcripts.push_back({ Host::claude, std::move(f), {} });
     }
 
     if (sourceFilter == "all" || sourceFilter == "copilot") {
         fs::path copRoot = copilotDir.empty() ? (homeDir() / ".copilot") : fromUtf8(copilotDir);
         fs::path ssDir = copRoot / "session-state";
         if (fs::is_directory(ssDir, ec)) {
-            std::string targetNorm = normPathCompare(projectPath);
             std::vector<fs::path> dirs;
             for (const auto& entry : fs::directory_iterator(ssDir, ec))
                 if (entry.is_directory() && !toUtf8(entry.path().filename()).starts_with("."))
@@ -1907,18 +1929,13 @@ std::vector<SessionFacts> collectAllSessions(
             std::sort(dirs.begin(), dirs.end());
             for (const auto& d : dirs) {
                 fs::path ef = d / "events.jsonl";
-                if (!fs::is_regular_file(ef, ec))
-                    continue;
-                auto [cwd, sfOpt] = parseCopilotSession(ef);
-                if (!sfOpt || (!allProjects && (cwd.empty() || normPathCompare(cwd) != targetNorm)))
-                    continue;
-                if (!inWindow(*sfOpt))
-                    continue;
-                out.push_back(std::move(*sfOpt));
+                if (fs::is_regular_file(ef, ec) && !lastWrittenBefore(ef, since))
+                    transcripts.push_back({ Host::copilot, std::move(ef), {} });
             }
         }
     }
 
+    const std::string targetNorm = normPathCompare(projectPath);
     if (sourceFilter == "all" || sourceFilter == "vscode") {
         fs::path vscRoot;
         if (!vscodeStorageDir.empty())
@@ -1933,7 +1950,6 @@ std::vector<SessionFacts> collectAllSessions(
 #endif
         }
         if (fs::is_directory(vscRoot, ec)) {
-            std::string targetNorm = normPathCompare(projectPath);
             std::vector<fs::path> wsDirs;
             for (const auto& entry : fs::directory_iterator(vscRoot, ec))
                 if (entry.is_directory())
@@ -1955,19 +1971,72 @@ std::vector<SessionFacts> collectAllSessions(
                     continue;
                 std::vector<fs::path> chatFiles;
                 for (const auto& ce : fs::directory_iterator(cs, ec))
-                    if (ce.is_regular_file() && ce.path().extension() == ".jsonl")
+                    if (ce.is_regular_file() && ce.path().extension() == ".jsonl" &&
+                        !lastWrittenBefore(ce.path(), since))
                         chatFiles.push_back(ce.path());
                 std::sort(chatFiles.begin(), chatFiles.end());
-                for (const auto& cf : chatFiles) {
-                    auto sfOpt = parseVscodeChatSession(cf);
-                    if (!sfOpt || !inWindow(*sfOpt))
-                        continue;
-                    sfOpt->projectPath = folderUri.empty() ? std::string() : uriToPath(folderUri);
-                    out.push_back(std::move(*sfOpt));
-                }
+                for (auto& cf : chatFiles)
+                    transcripts.push_back({ Host::vscode, std::move(cf), std::string(folderUri) });
             }
         }
     }
+
+    auto inWindow = [&](const SessionFacts& s) -> bool {
+        std::string_view ref = !s.endedAt.empty() ? std::string_view(s.endedAt) : std::string_view(s.startedAt);
+        if (!ref.empty() && !since.empty() && ref < since)
+            return false;
+        if (!ref.empty() && !until.empty() && ref > until)
+            return false;
+        return true;
+    };
+    auto parse = [&](const Transcript& t) -> std::optional<SessionFacts> {
+        switch (t.host) {
+        case Host::claude: {
+            SessionFacts sf = parseClaudeSession(t.path);
+            if (sf.sessionId.empty() || !inWindow(sf))
+                return std::nullopt;
+            std::string project = basenameOf(sf.projectPath);
+            if (!allProjects && !projectName.empty() && !project.empty() && project != projectName)
+                return std::nullopt;
+            return sf;
+        }
+        case Host::copilot: {
+            auto [cwd, sfOpt] = parseCopilotSession(t.path);
+            if (!sfOpt || (!allProjects && (cwd.empty() || normPathCompare(cwd) != targetNorm)) || !inWindow(*sfOpt))
+                return std::nullopt;
+            return std::move(sfOpt);
+        }
+        case Host::vscode: {
+            auto sfOpt = parseVscodeChatSession(t.path);
+            if (!sfOpt || !inWindow(*sfOpt))
+                return std::nullopt;
+            sfOpt->projectPath = t.folderUri.empty() ? std::string() : uriToPath(t.folderUri);
+            return sfOpt;
+        }
+        }
+        return std::nullopt;
+    };
+    // Largest first, so the biggest transcript is not the last one started: one 242 MB Copilot
+    // transcript took 355-376 ms alone, about the whole run's CPU time divided among the cores.
+    // Reading it differently did not help (all history, warm, interleaved medians on this laptop):
+    // PrefetchVirtualMemory on the mapping 887 -> 908 ms, ReadFile into a reused buffer 898 -> 959 ms.
+    std::vector<std::uintmax_t> sizes(transcripts.size());
+    for (std::size_t i = 0; i < transcripts.size(); ++i) {
+        sizes[i] = fs::file_size(transcripts[i].path, ec);
+        if (ec)
+            sizes[i] = 0;
+    }
+    std::vector<std::size_t> order(transcripts.size());
+    for (std::size_t i = 0; i < order.size(); ++i)
+        order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return sizes[a] > sizes[b]; });
+    std::vector<std::optional<SessionFacts>> parsed(transcripts.size());
+    forEachIndex(order.size(), std::max(1u, std::thread::hardware_concurrency()),
+                 [&](std::size_t k) { parsed[order[k]] = parse(transcripts[order[k]]); });
+    std::vector<SessionFacts> out;
+    for (auto& sf : parsed)
+        if (sf)
+            out.push_back(std::move(*sf));
 
     std::sort(out.begin(), out.end(), [](const SessionFacts& a, const SessionFacts& b) {
         if (a.startedAt != b.startedAt)

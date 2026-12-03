@@ -1,11 +1,14 @@
 // Declarations shared by forge's sources.
 #pragma once
 
+#include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <expected>
 #include <filesystem>
 #include <functional>
@@ -18,6 +21,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -593,6 +597,135 @@ std::expected<JsonValue, JsonParseError> parseJsonDetailed(std::string_view text
 // Parses one JSON document. text: the whole document in UTF-8. Delegates to parseJsonDetailed.
 std::optional<JsonValue> parseJson(std::string_view text);
 
+// Appends text to out as a quoted JSON string: '"', '\\' and control bytes escaped (\b \f \n \r \t,
+// else \u00XX), every other byte copied as is. text: UTF-8.
+void appendJsonString(std::string& out, std::string_view text);
+
+class JsonDocument;
+
+// A value inside a JsonDocument, or none: a missing key or a non-container lookup, false in a test
+// and answering every is*() with false. Valid until its document parses another text; `->` reads
+// like the JsonValue pointers get() returns. Not for concurrent use with the same document.
+class JsonRef {
+public:
+    JsonRef() = default;
+    explicit operator bool() const { return doc_ != nullptr; }
+    const JsonRef* operator->() const { return this; }
+
+    bool isNull() const { return is(JsonValue::Kind::nullValue); }
+    bool isBool() const { return is(JsonValue::Kind::boolean); }
+    bool isNumber() const { return is(JsonValue::Kind::number); }
+    bool isString() const { return is(JsonValue::Kind::string); }
+    bool isArray() const { return is(JsonValue::Kind::array); }
+    bool isObject() const { return is(JsonValue::Kind::object); }
+
+    // The member named key of an object; none otherwise.
+    JsonRef get(std::string_view key) const;
+    // An array's item i, found by stepping over the items before it; none past the end or for
+    // anything else. Iterate items() to visit them all.
+    JsonRef at(std::size_t i) const;
+    // A string's value, escapes decoded on first read; "" for anything else.
+    std::string_view str() const;
+    std::string_view strOr(std::string_view fallback = "") const { return isString() ? str() : fallback; }
+    // As JsonValue: an integral number, or a string holding a leading integer.
+    std::int64_t intOr(std::int64_t fallback = 0) const;
+    double doubleOr(double fallback = 0.0) const;
+    bool boolOr(bool fallback = false) const;
+    // An object's member count or an array's item count; 0 for anything else.
+    std::size_t size() const;
+    // An owning copy, for a value kept after the document moves on.
+    JsonValue toValue() const;
+
+    // An array's items in order (empty for anything else).
+    class Items {
+    public:
+        struct Iterator {
+            const JsonDocument* doc;
+            std::uint32_t index;
+            JsonRef operator*() const { return JsonRef(doc, index); }
+            Iterator& operator++();
+            bool operator==(const Iterator&) const = default;
+        };
+        Iterator begin() const { return { doc_, first_ }; }
+        Iterator end() const { return { doc_, last_ }; }
+
+    private:
+        friend class JsonRef;
+        const JsonDocument* doc_ = nullptr;
+        std::uint32_t first_ = 0;
+        std::uint32_t last_ = 0;
+    };
+    Items items() const;
+
+    // An object's members in order (empty for anything else).
+    class Members {
+    public:
+        struct Member; // defined after JsonRef, which it holds
+        struct Iterator {
+            const JsonDocument* doc;
+            std::uint32_t index; // the key's node
+            Member operator*() const;
+            Iterator& operator++();
+            bool operator==(const Iterator&) const = default;
+        };
+        Iterator begin() const { return { doc_, first_ }; }
+        Iterator end() const { return { doc_, last_ }; }
+
+    private:
+        friend class JsonRef;
+        const JsonDocument* doc_ = nullptr;
+        std::uint32_t first_ = 0;
+        std::uint32_t last_ = 0;
+    };
+    Members members() const;
+
+private:
+    friend class JsonDocument;
+    JsonRef(const JsonDocument* doc, std::uint32_t index) : doc_(doc), index_(index) {}
+    bool is(JsonValue::Kind kind) const;
+    const JsonDocument* doc_ = nullptr;
+    std::uint32_t index_ = 0;
+};
+
+struct JsonRef::Members::Member {
+    std::string_view key;
+    JsonRef value;
+};
+
+// One parsed JSON text as a flat array of nodes in document order (an object's node is followed by
+// key, value, key, value...) that refer into the text. Parsing allocates nothing per value, and
+// parsing the next text reuses the storage: reading a JSON-lines file line by line allocates only
+// while the arrays grow to the largest line. Same syntax, limits and errors as parseJsonDetailed,
+// which builds its JsonValue from this. The text must outlive every JsonRef into it.
+class JsonDocument {
+public:
+    std::expected<JsonRef, JsonParseError> parse(std::string_view text);
+
+private:
+    friend class JsonRef;
+    friend struct JsonParser; // forge.cpp: fills nodes_
+    static constexpr std::uint32_t notDecoded = 0xFFFFFFFF;
+    struct Node {
+        std::string_view text; // string: the bytes between the quotes, still escaped; number: its lexeme
+        double num = 0.0;
+        std::int64_t intVal = 0;
+        std::uint32_t end = 0;   // index one past this value's subtree
+        std::uint32_t count = 0; // members of an object, items of an array
+        mutable std::uint32_t decoded = notDecoded; // escaped string: its slot in decoded_
+        JsonValue::Kind kind = JsonValue::Kind::nullValue;
+        bool escaped = false; // a string with escapes, decoded on first read
+        bool hasInt = false;  // as JsonValue::intVal
+        bool boolVal = false;
+    };
+    std::string_view decode(const Node& node) const;
+    static void decodeInto(const Node& node, std::string& out);
+    std::vector<Node> nodes_;
+    // Decoded escaped strings; a deque so earlier slots never move, reused (capacity kept) by the
+    // next parse.
+    mutable std::deque<std::string> decoded_;
+    mutable std::size_t decodedUsed_ = 0;
+};
+
 // --- forge json: cross-platform JSON query, shape, format, diff, check, set, and del ---
 
 struct JsonIo {
@@ -954,6 +1087,26 @@ struct WalkedFiles {
 // false, and always skipping .git and links; any other path is kept as named. paths: UTF-8, without
 // "-". Returns the files, or "path not found: <path>".
 std::expected<WalkedFiles, std::string> walkPaths(std::span<const std::string> paths, bool useIgnore, unsigned threads);
+
+// Calls work(i) once for every i in [0, count) on up to threads workers, each taking the next i
+// (grep, retro); work must write only state owned by i so the result never depends on scheduling.
+template <class Work>
+void forEachIndex(std::size_t count, unsigned threads, const Work& work)
+{
+    std::atomic<std::size_t> next{ 0 };
+    auto worker = [&] {
+        for (std::size_t i = next.fetch_add(1); i < count; i = next.fetch_add(1))
+            work(i);
+    };
+    unsigned workers = static_cast<unsigned>(std::min<std::size_t>(threads, count));
+    std::vector<std::thread> pool;
+    for (unsigned t = 1; t < workers; ++t)
+        pool.emplace_back(worker);
+    worker();
+    for (std::thread& t : pool)
+        t.join();
+}
+
 
 // Runs `forge grep` with injectable stdin (JsonIo, shared with json); used by tests and grepCommand.
 int runGrepWithIo(std::span<const std::string_view> args, Sink out, Sink err, const JsonIo& io);
