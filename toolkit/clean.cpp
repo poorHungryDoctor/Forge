@@ -962,19 +962,7 @@ std::string formatCsvRow(std::span<const std::string> fields)
     for (std::size_t i = 0; i < fields.size(); ++i) {
         if (i > 0)
             out.push_back(',');
-        bool needsQuotes = fields[i].find_first_of(",\"\r\n") != std::string::npos;
-        if (!needsQuotes) {
-            out.append(fields[i]);
-        } else {
-            out.push_back('"');
-            for (char c : fields[i]) {
-                if (c == '"')
-                    out.append("\"\"");
-                else
-                    out.push_back(c);
-            }
-            out.push_back('"');
-        }
+        appendCsvField(out, fields[i]);
     }
     return out;
 }

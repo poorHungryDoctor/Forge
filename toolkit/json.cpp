@@ -705,6 +705,42 @@ std::optional<std::size_t> resolveIndex(std::int64_t idx, std::size_t len)
     return static_cast<std::size_t>(resolved);
 }
 
+// Follows Field and Index segments from root (last-write for duplicate keys). Returns the value, or
+// nullptr with *why (when why is given) naming the step that did not resolve. segs: concrete only.
+const JsonValue* walkConcretePath(const JsonValue& root, std::span<const PathSegment> segs, std::string* why)
+{
+    const JsonValue* cur = &root;
+    for (const PathSegment& s : segs) {
+        if (s.kind == PathSegment::Kind::Field) {
+            if (!cur->isObject()) {
+                if (why)
+                    *why = "cannot access field '" + s.key + "' on non-object";
+                return nullptr;
+            }
+            cur = lastValueForKey(*cur, s.key);
+            if (!cur) {
+                if (why)
+                    *why = "key not found: " + s.key;
+                return nullptr;
+            }
+        } else if (s.kind == PathSegment::Kind::Index) {
+            if (!cur->isArray()) {
+                if (why)
+                    *why = "cannot index non-array with [" + std::to_string(s.index) + "]";
+                return nullptr;
+            }
+            auto idx = resolveIndex(s.index, cur->arrVal.size());
+            if (!idx) {
+                if (why)
+                    *why = "array index out of range: [" + std::to_string(s.index) + "]";
+                return nullptr;
+            }
+            cur = &cur->arrVal[*idx];
+        }
+    }
+    return cur;
+}
+
 bool isTruthy(const JsonValue& v)
 {
     switch (v.kind) {
@@ -1709,6 +1745,28 @@ JsonDiffResult jsonDiff(const JsonValue& a, const JsonValue& b, std::optional<st
     return out;
 }
 
+struct JsonPath::Impl {
+    std::vector<PathSegment> segs;
+};
+
+std::expected<JsonPath, std::string> compileJsonPath(std::string_view expr)
+{
+    auto segs = parseJsonPath(expr);
+    if (!segs)
+        return std::unexpected(segs.error());
+    for (const PathSegment& s : *segs)
+        if (s.isMulti() || s.kind == PathSegment::Kind::Append)
+            return std::unexpected("path must name one value (no [], .*, slices, filters or [-]): " + std::string(expr));
+    JsonPath path;
+    path.impl_ = std::make_shared<const JsonPath::Impl>(JsonPath::Impl{ std::move(*segs) });
+    return path;
+}
+
+const JsonValue* JsonPath::find(const JsonValue& root) const
+{
+    return walkConcretePath(root, impl_->segs, nullptr);
+}
+
 std::expected<JsonQueryResult, std::string> jsonQuery(const JsonValue& root, std::string_view pathExpr)
 {
     auto segs = parseJsonPath(pathExpr);
@@ -1726,23 +1784,10 @@ std::expected<JsonQueryResult, std::string> jsonQuery(const JsonValue& root, std
     JsonQueryResult res;
     res.isMulti = hasMulti;
     if (!hasMulti) {
-        const JsonValue* cur = &root;
-        for (const PathSegment& s : *segs) {
-            if (s.kind == PathSegment::Kind::Field) {
-                if (!cur->isObject())
-                    return std::unexpected("cannot access field '" + s.key + "' on non-object");
-                cur = lastValueForKey(*cur, s.key);
-                if (!cur)
-                    return std::unexpected("key not found: " + s.key);
-            } else if (s.kind == PathSegment::Kind::Index) {
-                if (!cur->isArray())
-                    return std::unexpected("cannot index non-array with [" + std::to_string(s.index) + "]");
-                auto idx = resolveIndex(s.index, cur->arrVal.size());
-                if (!idx)
-                    return std::unexpected("array index out of range: [" + std::to_string(s.index) + "]");
-                cur = &cur->arrVal[*idx];
-            }
-        }
+        std::string why;
+        const JsonValue* cur = walkConcretePath(root, *segs, &why);
+        if (!cur)
+            return std::unexpected(why);
         res.values.push_back(cur);
         return res;
     }

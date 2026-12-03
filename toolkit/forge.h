@@ -605,6 +605,24 @@ struct JsonQueryResult {
 // or a named error for invalid path syntax or a missing concrete target.
 std::expected<JsonQueryResult, std::string> jsonQuery(const JsonValue& root, std::string_view pathExpr);
 
+// A forge json path naming one value, parsed once to look it up in many documents (forge table).
+class JsonPath
+{
+public:
+    // The value the path names in root (last-write for duplicate keys), or nullptr when a key is
+    // absent, an index is out of range, or a step meets the wrong kind of value.
+    const JsonValue* find(const JsonValue& root) const;
+
+private:
+    struct Impl;
+    std::shared_ptr<const Impl> impl_;
+    friend std::expected<JsonPath, std::string> compileJsonPath(std::string_view expr);
+};
+
+// Parses expr with `forge json get`'s syntax (.a.b, ["key"], [i], [-i]); rejects a path that can
+// name more than one value ([], .*, slices, filters) or [-] with a named error.
+std::expected<JsonPath, std::string> compileJsonPath(std::string_view expr);
+
 // Sets an object key (creating if absent) or replaces/appends (`[-]`) an array element at pathExpr.
 // Rejects wildcards, slices, filters, and missing parent containers with a named error.
 std::expected<void, std::string> jsonSet(JsonValue& root, std::string_view pathExpr, JsonValue newValue);
@@ -877,6 +895,28 @@ int runBloatTests();
 int runBuildtimeTests();
 int runOdrTests();
 int runHeadersTests();
+
+// --- forge table: streaming JSONL / CSV / TSV query and aggregation ---
+
+// Where forge table's stdin comes from: real stdin in forge.exe, a string served in pieces in
+// tests.
+struct TableIo {
+    // Reads up to buffer.size() bytes into buffer: the count, 0 at the end of input, or a named
+    // error.
+    std::function<std::expected<std::size_t, std::string>(std::span<char> buffer)> readStdin;
+    std::function<bool()> stdinIsTty;
+};
+
+// Runs `forge table` with injectable stdin. args: the arguments after "table".
+int runTableWithIo(std::span<const std::string_view> args, Sink out, Sink err, const TableIo& io);
+
+// Implements `forge table`. args: arguments after "table".
+int tableCommand(std::span<const std::string_view> args, Sink out, Sink err);
+int runTableTests();
+
+// Appends field to out as one RFC 4180 CSV field: as is, or in double quotes (inner quotes doubled)
+// when it holds a comma, quote, CR or LF.
+void appendCsvField(std::string& out, std::string_view field);
 
 // Writes one compact JSON document as it is called ({"a":1,"b":[2]}: no spaces, no newlines).
 // Every method throws std::logic_error naming the misuse: a value in an object without a key, a key

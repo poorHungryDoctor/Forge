@@ -587,6 +587,7 @@ std::string usage()
            "  deps                polyglot source dependency graph, cycles, lock groups, and --emit-plan; forge deps --help\n"
            "  impact              change blast radius, affected tests/targets, and --emit-plan from git/paths; forge impact --help\n"
            "  sort                sort, unique and count lines: numeric, human, version, keys, --top, --freq; forge sort --help\n"
+           "  table               query and aggregate JSONL/CSV/TSV streams: --where, --select, --group-by, p95, --sort, --top; forge table --help\n"
            "  clean               stream-audit and clean AI training data (UTF-8, quality, PII, MinHash dedup, eval contamination); forge clean --help\n"
            "  pack                split JSONL by group and pack records into token windows; forge pack --help\n"
            "  eval                compare paired JSONL evaluation runs with cluster bootstrap CI and gate; forge eval --help\n"
@@ -960,6 +961,8 @@ int run(std::span<const std::string_view> args, Sink out, Sink err)
         return impactCommand(args.subspan(1), out, err);
     if (args[0] == "du")
         return duCommand(args.subspan(1), out, err);
+    if (args[0] == "table")
+        return tableCommand(args.subspan(1), out, err);
     if (args[0] == "sort")
         return sortCommand(args.subspan(1), out, err);
     if (args[0] == "clean")
@@ -2561,7 +2564,7 @@ int wmain(int argc, wchar_t** argv)
     // Binary mode: stdout carries file paths for other tools, so "\n" must not become "\r\n".
     _setmode(_fileno(stdout), _O_BINARY);
     _setmode(_fileno(stderr), _O_BINARY);
-    if (argc >= 2 && (std::wstring_view(argv[1]) == L"claims" || std::wstring_view(argv[1]) == L"json" || std::wstring_view(argv[1]) == L"plan" || std::wstring_view(argv[1]) == L"deps" || std::wstring_view(argv[1]) == L"impact" || std::wstring_view(argv[1]) == L"sort" || std::wstring_view(argv[1]) == L"grep" || std::wstring_view(argv[1]) == L"pack" || std::wstring_view(argv[1]) == L"eval"))
+    if (argc >= 2 && (std::wstring_view(argv[1]) == L"claims" || std::wstring_view(argv[1]) == L"json" || std::wstring_view(argv[1]) == L"plan" || std::wstring_view(argv[1]) == L"deps" || std::wstring_view(argv[1]) == L"impact" || std::wstring_view(argv[1]) == L"sort" || std::wstring_view(argv[1]) == L"table" || std::wstring_view(argv[1]) == L"grep" || std::wstring_view(argv[1]) == L"pack" || std::wstring_view(argv[1]) == L"eval"))
         _setmode(_fileno(stdin), _O_BINARY);
     SetConsoleOutputCP(CP_UTF8);
     if (argc >= 2 && std::wstring_view(argv[1]) == L"memory")

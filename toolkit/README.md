@@ -344,6 +344,54 @@ Agrees byte for byte with Git Bash `sort` (`LC_ALL=C`) on 42 of 42 cross-checks.
 than Git Bash `sort` for `-n` on 30,000 lines (67 vs 63 ms) and is slower on a 600,000-line file
 (531 vs 325 ms; single-threaded). Test selector: `bash toolkit/build.sh --sort`.
 
+## forge table
+
+Streaming query and aggregation over JSONL, CSV (RFC 4180) and TSV records, from files or stdin,
+for the log, transcript and dataset slicing otherwise done with inline Python, `jq` or
+`ConvertFrom-Json`.
+
+```
+forge table [file... | -] [--format jsonl|csv|tsv] [--skip-bad] [--where <pred>]...
+            [--select f1,f2] [--group-by f1,f2] [--count]
+            [--sum|--min|--max|--mean|--p50|--p95 f1,f2] [--sort f[:desc],...] [--top N]
+            [--json | --csv | --text [--width N]]
+```
+
+- Format from the extension (`.jsonl .ndjson .csv .tsv .tab`), `--format` to override; stdin is
+  JSONL unless told otherwise. BOM and CRLF accepted; blank lines are not records.
+- Fields: JSONL takes a `forge json` path without the leading dot (`a.b.c`, `a[0]`, `a[-1]`,
+  `["key with spaces"]`, one value per field); CSV/TSV take a header name (a name the header
+  lacks is exit 2).
+- `--where` (repeatable, ANDed): `f=v` `f!=v` (numeric when both are numbers, else text),
+  `f>n` `f>=n` `f<n` `f<=n` (a missing or non-numeric `f` does not match and is counted on
+  stderr), `f~re` (`forge grep` regex on any line of the value), `f?` (present, not null or empty).
+- Aggregates per `--group-by` group (one group without it), columns `count`, `sum(f)`, ...:
+  a number is a JSON number or a string/cell holding one decimal number; anything else is left
+  out and counted in `skipped(f)`. `--p50`/`--p95` are exact nearest-rank percentiles (the
+  ceil(p/100*n)-th smallest). Groups keep first-seen order.
+- `--sort` is stable: numbers by value before strings, strings bytewise, null and missing last
+  in both directions. `--top N` without `--sort` stops reading after N rows.
+- Output: JSONL by default (a JSONL record without `--select` passes through byte for byte), so
+  `forge table` pipes into itself; `--json` one array, `--csv`, `--text` aligned table with cells
+  cut at `--width` code points (default 40) with `…`.
+- Malformed records (bad JSON, non-object, invalid UTF-8, broken CSV quoting, wrong field count)
+  stop with `<file>:<line>: <reason>`, exit 1; `--skip-bad` counts them and reports the first.
+- Memory: the longest record plus what is kept (groups and every number of a percentile field;
+  2N rows for `--sort --top N`; all output rows for `--sort` or `--text` without `--top`).
+  Single-threaded.
+
+Exit 0 ok, 1 malformed input or read error, 2 bad arguments. Test selector:
+`bash toolkit/build.sh --table`.
+
+Measured (i5-1035G4, Windows 11, 2026-12-03, other builds running): counting 24,075 Claude Code
+transcript records (19 files, 82.9 MB) by `type` gives the same 23 counts as a PowerShell 7.7
+`ConvertFrom-Json` script, in 1,974 ms vs 11,500 ms (`forge bench`, 5 interleaved pairs, minima).
+Peak working set stays flat with input size: `--group-by group --count --sum v --mean v --max v`
+peaks at 9.07 MB on 23.6 MB (200,000 records, 1.10 s) and 9.08 MB on 236 MB (2,000,000 records,
+10.7 s) (`forge memory --monitor`), about 5.5 us per 118-byte record. A `forge cpu --sample-child`
+profile of that run puts 62% of samples in the shared JSON parser building each line's value,
+14% in group-key formatting and 7% in UTF-8 validation.
+
 ## forge clean
 
 Cross-platform streaming AI training data auditor and cleaner over memory-mapped or stdin
