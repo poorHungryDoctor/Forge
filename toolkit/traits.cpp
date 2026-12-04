@@ -109,7 +109,9 @@ std::expected<TraitsOptions, std::string> parseTraitsArgs(std::span<const std::s
                 return std::unexpected("--class requires a qualified record name");
             opts.classes.emplace_back(args[++i]);
         } else if (arg == "--jobs") {
-            if (i + 1 >= args.size() || !parseJobs(args[++i]))
+            if (i + 1 >= args.size())
+                return std::unexpected("--jobs requires a positive integer");
+            if (!parseJobs(args[++i]))
                 return std::unexpected("--jobs requires a positive integer");
         } else if (arg.starts_with("--jobs=")) {
             if (!parseJobs(arg.substr(7)))
@@ -1374,33 +1376,13 @@ int traitsCommand(std::span<const std::string_view> args, Sink out, Sink err)
         return 0;
     }
 
-    auto position = compileTargetPosition(opts.targets);
-    if (!position)
-        return traitsFailure(err, position.error());
-    auto database = readDatabaseUnits(position->root);
-    if (!database)
-        return traitsFailure(err, database.error());
-    auto selected = selectCompileUnits(*database, *position, opts.targets, "forge traits", err);
-    if (!selected)
-        return traitsFailure(err, selected.error());
+    auto setup = prepareLibClangCommand(opts.targets, opts.jobs, "forge traits", err,
+                                        LibClangProgressTiming::afterLoad);
+    if (!setup)
+        return traitsFailure(err, setup.error());
 
-    std::unique_ptr<LibClangApi> lib;
-    if (!selected->empty()) {
-        const std::string libraryPath = libClangPath(toolchainCacheRoot());
-        if (libraryPath.empty())
-            return traitsFailure(err, "toolchain cache environment variable is unset; bash toolkit/fetchLlvm.sh puts LLVM " +
-                                          std::string(clangFormatVersion) + " in the toolchain cache");
-        auto loaded = loadLibClangApi(libraryPath, clangFormatVersion);
-        if (!loaded)
-            return traitsFailure(err, loaded.error());
-        lib = std::move(*loaded);
-    }
-
-    const std::size_t total = selected->size();
-    const std::size_t workers = std::max<std::size_t>(
-        1, std::min(opts.jobs == 0 ? std::thread::hardware_concurrency() : opts.jobs, std::max<std::size_t>(total, 1)));
-    say(err, "forge traits: analyzing " + std::to_string(total) + " translation unit" + (total == 1 ? "" : "s") + " with " +
-                 std::to_string(workers) + " job" + (workers == 1 ? "" : "s") + "\n");
+    const std::size_t total = setup->units.size();
+    const std::size_t workers = setup->jobs;
     const auto started = std::chrono::steady_clock::now();
     std::vector<UnitTraits> units(total);
     std::atomic<std::size_t> next{ 0 };
@@ -1409,19 +1391,19 @@ int traitsCommand(std::span<const std::string_view> args, Sink out, Sink err)
     std::vector<std::thread> threads;
     for (std::size_t w = 0; w < (total == 0 ? 0 : workers); ++w) {
         threads.emplace_back([&] {
-            CXIndex index = lib->clang_createIndex(0, 0);
+            CXIndex index = setup->lib->clang_createIndex(0, 0);
             for (std::size_t i = next.fetch_add(1); i < total; i = next.fetch_add(1)) {
-                units[i] = analyzeUnit(*lib, index, *(*selected)[i], position->root, opts.includeAll);
+                units[i] = analyzeUnit(*setup->lib, index, *setup->units[i], setup->position.root, opts.includeAll);
                 char timing[96];
                 std::snprintf(timing, sizeof timing, " (pass 1 %.2f s, pass 2 %.2f s)", units[i].pass1Seconds,
                               units[i].pass2Seconds);
                 std::lock_guard lock(progress);
                 say(err, "forge traits: [" + std::to_string(done.fetch_add(1) + 1) + "/" + std::to_string(total) + "] " +
-                             (*selected)[i]->file + (units[i].isC ? " (C, skipped)" : units[i].error.empty() ? timing
-                                                                                                             : " (failed)") +
+                             setup->units[i]->file + (units[i].isC ? " (C, skipped)" : units[i].error.empty() ? timing
+                                                                                                              : " (failed)") +
                              "\n");
             }
-            lib->clang_disposeIndex(index);
+            setup->lib->clang_disposeIndex(index);
         });
     }
     for (std::thread& thread : threads)
@@ -1443,7 +1425,7 @@ int traitsCommand(std::span<const std::string_view> args, Sink out, Sink err)
     for (std::size_t u = 0; u < total; ++u) {
         const UnitTraits& unit = units[u];
         if (!unit.error.empty())
-            return traitsFailure(err, (*selected)[u]->file + ": " + unit.error);
+            return traitsFailure(err, setup->units[u]->file + ": " + unit.error);
         if (unit.isC) {
             ++report.skipped["cUnits"];
             continue;
@@ -1462,9 +1444,9 @@ int traitsCommand(std::span<const std::string_view> args, Sink out, Sink err)
             }
             auto variant = std::find_if(entry.variants.begin(), entry.variants.end(), [&](const auto& v) { return v.first == probe; });
             if (variant == entry.variants.end())
-                entry.variants.push_back({ probe, { (*selected)[u]->file } });
+                entry.variants.push_back({ probe, { setup->units[u]->file } });
             else
-                variant->second.push_back((*selected)[u]->file);
+                variant->second.push_back(setup->units[u]->file);
         }
         for (const auto& [usr, body] : unit.constructorBodies)
             bodies.emplace(usr, &body);

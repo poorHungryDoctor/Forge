@@ -107,14 +107,16 @@ std::optional<std::expected<LineSelection, std::string>> parseRange(std::string_
     std::size_t dash = text.find('-');
     std::string_view a = text.substr(0, dash);
     std::string_view b = dash == std::string_view::npos ? std::string_view() : text.substr(dash + 1);
-    bool aOk = !a.empty() && parseCount(a).has_value();
-    bool bOk = !b.empty() && parseCount(b).has_value();
+    auto aVal = parseCount(a);
+    auto bVal = parseCount(b);
+    bool aOk = aVal.has_value();
+    bool bOk = bVal.has_value();
     if (dash == std::string_view::npos ? !aOk : (!(aOk || a.empty()) || !(bOk || b.empty()) || (a.empty() && b.empty())))
         return std::nullopt;
     LineSelection s;
     s.kind = LineSelection::Kind::range;
-    s.first = aOk ? *parseCount(a) : 1;
-    s.last = dash == std::string_view::npos ? s.first : bOk ? *parseCount(b)
+    s.first = aOk ? *aVal : 1;
+    s.last = dash == std::string_view::npos ? s.first : bOk ? *bVal
                                                             : UINT64_MAX;
     if (s.first == 0 || s.last == 0)
         return std::expected<LineSelection, std::string>(std::unexpected("line numbers start at 1: '" + std::string(text) + "'"));

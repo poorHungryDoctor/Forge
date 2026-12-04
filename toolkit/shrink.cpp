@@ -2,9 +2,7 @@
 // content caching.
 #include "forge.h"
 
-#include <algorithm>
 #include <atomic>
-#include <charconv>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -214,6 +212,9 @@ std::expected<void, std::string> writeFileBinary(const std::filesystem::path& p,
 
 struct TempScratchDir {
     std::filesystem::path dir;
+    TempScratchDir() = default;
+    TempScratchDir(const TempScratchDir&) = delete;
+    TempScratchDir& operator=(const TempScratchDir&) = delete;
     ~TempScratchDir() noexcept
     {
         try {

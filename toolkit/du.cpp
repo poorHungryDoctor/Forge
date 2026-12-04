@@ -103,18 +103,18 @@ struct DirNode {
 enum class SortKey { Allocated, Logical };
 
 struct Options {
+    std::optional<std::string> olderThan;
+    std::vector<std::string> exts;
+    std::vector<std::string> roots;
     std::uint64_t depth = 1;
     std::uint64_t top = defaultTop;
     std::uint64_t largestFiles = 0;
-    std::vector<std::string> exts;
-    bool byExt = false;
-    std::optional<std::string> olderThan;
     SortKey sort = SortKey::Allocated;
     unsigned threads = 0;
+    bool byExt = false;
     bool text = false;
     bool pretty = false;
     bool help = false;
-    std::vector<std::string> roots;
 };
 
 char lowerAscii(char c)

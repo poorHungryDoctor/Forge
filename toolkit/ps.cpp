@@ -27,7 +27,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -39,7 +38,6 @@
 #include <set>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -2500,6 +2498,10 @@ struct TopConsoleGuard {
     DWORD origInMode = 0;
     DWORD origOutMode = 0;
     bool active = false;
+
+    TopConsoleGuard() = default;
+    TopConsoleGuard(const TopConsoleGuard&) = delete;
+    TopConsoleGuard& operator=(const TopConsoleGuard&) = delete;
 
     ~TopConsoleGuard()
     {

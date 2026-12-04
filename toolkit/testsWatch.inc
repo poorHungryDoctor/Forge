@@ -14,6 +14,8 @@ struct WatchTempFile {
         std::error_code ec;
         std::filesystem::remove(path, ec);
     }
+    WatchTempFile(const WatchTempFile&) = delete;
+    WatchTempFile& operator=(const WatchTempFile&) = delete;
     ~WatchTempFile()
     {
         std::error_code ec;

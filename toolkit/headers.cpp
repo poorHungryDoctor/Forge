@@ -1,7 +1,7 @@
 // forge headers: audit C/C++ unused direct #includes and heavy header blast-radius via libclang.
 #include "forge.h"
 
-#include <clang-c/Index.h>
+#include "libclang.h"
 
 #include <algorithm>
 #include <array>
@@ -12,7 +12,6 @@
 #include <iomanip>
 #include <limits>
 #include <map>
-#include <memory>
 #include <queue>
 #include <set>
 #include <sstream>
@@ -329,75 +328,6 @@ bool isImplementationChildOf(std::string_view parentKey, std::string_view childK
     return false;
 }
 
-#define FORGE_HEADERS_LIBCLANG_FUNCTIONS(X) \
-    X(clang_createIndex)                    \
-    X(clang_disposeIndex)                   \
-    X(clang_disposeTranslationUnit)         \
-    X(clang_getTranslationUnitCursor)       \
-    X(clang_visitChildren)                  \
-    X(clang_getInclusions)                  \
-    X(clang_getIncludedFile)                \
-    X(clang_getFileName)                    \
-    X(clang_getCursorKind)                  \
-    X(clang_getCursorSpelling)              \
-    X(clang_getCursorLocation)              \
-    X(clang_getCursorReferenced)            \
-    X(clang_getCanonicalCursor)             \
-    X(clang_getCursorType)                  \
-    X(clang_getPointeeType)                 \
-    X(clang_getArrayElementType)            \
-    X(clang_Type_getNamedType)              \
-    X(clang_getTypeSpelling)                \
-    X(clang_getCanonicalType)               \
-    X(clang_getTypeDeclaration)             \
-    X(clang_getNumOverloadedDecls)          \
-    X(clang_getOverloadedDecl)              \
-    X(clang_Cursor_isNull)                  \
-    X(clang_isDeclaration)                  \
-    X(clang_Location_isFromMainFile)        \
-    X(clang_Location_isInSystemHeader)      \
-    X(clang_getExpansionLocation)           \
-    X(clang_getSpellingLocation)            \
-    X(clang_getCString)                     \
-    X(clang_disposeString)
-
-struct HeadersLibClang {
-    LibClangModuleHandle module;
-    std::string resourceDirectory;
-#define FORGE_HEADERS_LC_FIELD(fn) decltype(&::fn) fn{};
-    FORGE_HEADERS_LIBCLANG_FUNCTIONS(FORGE_HEADERS_LC_FIELD)
-#undef FORGE_HEADERS_LC_FIELD
-};
-
-std::string takeHeadersString(const HeadersLibClang& lib, CXString value)
-{
-    const char* raw = lib.clang_getCString(value);
-    std::string result = raw ? raw : "";
-    lib.clang_disposeString(value);
-    return result;
-}
-
-std::string headersFileName(const HeadersLibClang& lib, CXFile file)
-{
-    return file ? takeHeadersString(lib, lib.clang_getFileName(file)) : std::string();
-}
-
-std::expected<std::unique_ptr<HeadersLibClang>, std::string> loadHeadersLibClang(std::string_view path,
-                                                                                 std::string_view version)
-{
-    auto lib = std::make_unique<HeadersLibClang>();
-    std::vector<LibClangSymbolSlot> slots;
-#define FORGE_HEADERS_LC_SLOT(fn) slots.push_back({ #fn, reinterpret_cast<void**>(&lib->fn) });
-    FORGE_HEADERS_LIBCLANG_FUNCTIONS(FORGE_HEADERS_LC_SLOT)
-#undef FORGE_HEADERS_LC_SLOT
-    auto opened = openLibClangModule(path, version, slots);
-    if (!opened)
-        return std::unexpected(opened.error());
-    lib->resourceDirectory = std::string(libClangResourceDirectory(**opened));
-    lib->module = std::move(*opened);
-    return lib;
-}
-
 struct DirectInclude {
     std::string spelling;
     std::string resolvedPath;
@@ -506,21 +436,19 @@ std::unordered_set<std::string> computeTransitiveClosure(
     return visited;
 }
 
-void analyzeHeaderUnit(const HeadersLibClang& lib, CXIndex index, const DatabaseUnit& unit, std::string_view root,
+void analyzeHeaderUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit& unit, std::string_view root,
                        const std::unordered_set<std::string>& heavyWatchlist, UnitHeaderReport& report)
 {
     report = UnitHeaderReport{};
     report.unitFile = unit.file;
 
-    std::vector<std::string> arguments = libClangArguments(unit.command);
-    arguments.erase(std::remove(arguments.begin(), arguments.end(), std::string("-DFORGE_KEYS")), arguments.end());
-    arguments.push_back("-resource-dir=" + lib.resourceDirectory);
+    std::vector<std::string> arguments = libClangApiArguments(lib, unit.command);
     const std::string source =
         isAbsolutePath(unit.command.file) ? unit.command.file : joinPath(unit.command.directory, unit.command.file);
 
     CXTranslationUnit tu = nullptr;
     struct TuGuard {
-        const HeadersLibClang* lib;
+        const LibClangApi* lib;
         CXTranslationUnit* tu;
         ~TuGuard()
         {
@@ -570,7 +498,7 @@ void analyzeHeaderUnit(const HeadersLibClang& lib, CXIndex index, const Database
 
     // 1. Collect complete inclusion graph via clang_getInclusions.
     struct InclusionCtx {
-        const HeadersLibClang* lib;
+        const LibClangApi* lib;
         std::string_view root;
         const std::string* mainKey;
         std::unordered_map<std::string, HeaderNodeMeta>* fileMeta;
@@ -585,7 +513,7 @@ void analyzeHeaderUnit(const HeadersLibClang& lib, CXIndex index, const Database
         tu,
         [](CXFile includedFile, CXSourceLocation* inclusionStack, unsigned includeLen, CXClientData clientData) {
             auto* ctx = static_cast<InclusionCtx*>(clientData);
-            const std::string incPath = headersFileName(*ctx->lib, includedFile);
+            const std::string incPath = cxFileName(*ctx->lib, includedFile, false);
             if (incPath.empty())
                 return;
             if (includeLen == 0) {
@@ -595,7 +523,7 @@ void analyzeHeaderUnit(const HeadersLibClang& lib, CXIndex index, const Database
             CXFile parentFile = nullptr;
             unsigned parentLine = 0;
             ctx->lib->clang_getExpansionLocation(inclusionStack[0], &parentFile, &parentLine, nullptr, nullptr);
-            const std::string parentPath = headersFileName(*ctx->lib, parentFile);
+            const std::string parentPath = cxFileName(*ctx->lib, parentFile, false);
             const bool isSys =
                 ctx->lib->clang_Location_isInSystemHeader(inclusionStack[0]) != 0 ||
                 !compilePathUnderRoot(incPath, ctx->root).has_value();
@@ -613,7 +541,7 @@ void analyzeHeaderUnit(const HeadersLibClang& lib, CXIndex index, const Database
                     CXFile ancFile = nullptr;
                     unsigned ancLine = 0;
                     ctx->lib->clang_getExpansionLocation(inclusionStack[k], &ancFile, &ancLine, nullptr, nullptr);
-                    const std::string ancPath = headersFileName(*ctx->lib, ancFile);
+                    const std::string ancPath = cxFileName(*ctx->lib, ancFile, false);
                     if (ancPath.empty())
                         continue;
                     const std::string ancKey = normalizeHeaderKey(ancPath);
@@ -637,14 +565,14 @@ void analyzeHeaderUnit(const HeadersLibClang& lib, CXIndex index, const Database
         CXFile expFile = nullptr;
         lib.clang_getExpansionLocation(loc, &expFile, nullptr, nullptr, nullptr);
         if (expFile) {
-            const std::string p = headersFileName(lib, expFile);
+            const std::string p = cxFileName(lib, expFile, false);
             if (!p.empty())
                 referencedFiles.insert(normalizeHeaderKey(p));
         }
         CXFile spellFile = nullptr;
         lib.clang_getSpellingLocation(loc, &spellFile, nullptr, nullptr, nullptr);
         if (spellFile && spellFile != expFile) {
-            const std::string p = headersFileName(lib, spellFile);
+            const std::string p = cxFileName(lib, spellFile, false);
             if (!p.empty())
                 referencedFiles.insert(normalizeHeaderKey(p));
         }
@@ -667,7 +595,7 @@ void analyzeHeaderUnit(const HeadersLibClang& lib, CXIndex index, const Database
             else if (type.kind == CXType_Unexposed || type.kind == CXType_Elaborated) {
                 // Clang 16+ represents `using ::uint64_t;` in <cstdint>/<cstddef> as UsingType,
                 // which libclang exposes as CXType_Unexposed with no declaration cursor.
-                const std::string sp = takeHeadersString(lib, lib.clang_getTypeSpelling(type));
+                const std::string sp = takeCxString(lib, lib.clang_getTypeSpelling(type));
                 auto hasStdIntType = [](std::string_view s) {
                     static constexpr std::array<std::string_view, 12> names{
                         "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t",
@@ -706,7 +634,7 @@ void analyzeHeaderUnit(const HeadersLibClang& lib, CXIndex index, const Database
     };
 
     struct WalkCtx {
-        const HeadersLibClang* lib;
+        const LibClangApi* lib;
         std::string_view root;
         const std::string* mainKey;
         const std::vector<std::string_view>* sourceLines;
@@ -718,63 +646,60 @@ void analyzeHeaderUnit(const HeadersLibClang& lib, CXIndex index, const Database
     };
     WalkCtx walkCtx{ &lib, root, &mainKey, &sourceLines, &directIncludes, &edges, registerFile, markCursor, markType };
 
-    lib.clang_visitChildren(
-        lib.clang_getTranslationUnitCursor(tu),
-        [](CXCursor cursor, CXCursor, CXClientData data) -> CXChildVisitResult {
-            auto* ctx = static_cast<WalkCtx*>(data);
-            const CXSourceLocation loc = ctx->lib->clang_getCursorLocation(cursor);
-            if (ctx->lib->clang_Location_isFromMainFile(loc) == 0)
-                return CXChildVisit_Continue;
+    visitCursorChildren(lib, lib.clang_getTranslationUnitCursor(tu), [&](CXCursor cursor) {
+        const WalkCtx* ctx = &walkCtx;
+        const CXSourceLocation loc = ctx->lib->clang_getCursorLocation(cursor);
+        if (ctx->lib->clang_Location_isFromMainFile(loc) == 0)
+            return CXChildVisit_Continue;
 
-            const CXCursorKind kind = ctx->lib->clang_getCursorKind(cursor);
-            if (kind == CXCursor_InclusionDirective) {
-                CXFile incFile = ctx->lib->clang_getIncludedFile(cursor);
-                if (incFile) {
-                    const std::string incPath = headersFileName(*ctx->lib, incFile);
-                    if (!incPath.empty()) {
-                        unsigned line = 0;
-                        ctx->lib->clang_getExpansionLocation(loc, nullptr, &line, nullptr, nullptr);
-                        const std::string rawSpelling =
-                            takeHeadersString(*ctx->lib, ctx->lib->clang_getCursorSpelling(cursor));
-                        const std::string spelling = extractIncludeSpelling(*ctx->sourceLines, line, rawSpelling);
-                        const bool isSys = spelling.starts_with('<') ||
-                                           !compilePathUnderRoot(incPath, ctx->root).has_value();
-                        const std::string key = ctx->registerFile(incPath, isSys);
-                        (*ctx->edges)[*ctx->mainKey].insert(key);
-                        ctx->directIncludes->push_back(DirectInclude{
-                            spelling, slashes(incPath), key, line, isSys,
-                            lineHasKeepPragma(*ctx->sourceLines, line) });
-                    }
+        const CXCursorKind kind = ctx->lib->clang_getCursorKind(cursor);
+        if (kind == CXCursor_InclusionDirective) {
+            CXFile incFile = ctx->lib->clang_getIncludedFile(cursor);
+            if (incFile) {
+                const std::string incPath = cxFileName(*ctx->lib, incFile, false);
+                if (!incPath.empty()) {
+                    unsigned line = 0;
+                    ctx->lib->clang_getExpansionLocation(loc, nullptr, &line, nullptr, nullptr);
+                    const std::string rawSpelling =
+                        takeCxString(*ctx->lib, ctx->lib->clang_getCursorSpelling(cursor));
+                    const std::string spelling = extractIncludeSpelling(*ctx->sourceLines, line, rawSpelling);
+                    const bool isSys = spelling.starts_with('<') ||
+                                       !compilePathUnderRoot(incPath, ctx->root).has_value();
+                    const std::string key = ctx->registerFile(incPath, isSys);
+                    (*ctx->edges)[*ctx->mainKey].insert(key);
+                    ctx->directIncludes->push_back(DirectInclude{
+                        spelling, slashes(incPath), key, line, isSys,
+                        lineHasKeepPragma(*ctx->sourceLines, line) });
                 }
-                return CXChildVisit_Continue;
             }
+            return CXChildVisit_Continue;
+        }
 
-            if (kind == CXCursor_MacroExpansion) {
-                ctx->markCursor(ctx->lib->clang_getCursorReferenced(cursor));
-                return CXChildVisit_Continue;
-            }
+        if (kind == CXCursor_MacroExpansion) {
+            ctx->markCursor(ctx->lib->clang_getCursorReferenced(cursor));
+            return CXChildVisit_Continue;
+        }
 
-            if (kind == CXCursor_OverloadedDeclRef) {
-                const unsigned n = ctx->lib->clang_getNumOverloadedDecls(cursor);
-                for (unsigned i = 0; i < n; ++i)
-                    ctx->markCursor(ctx->lib->clang_getOverloadedDecl(cursor, i));
-                return CXChildVisit_Recurse;
-            }
-
-            const CXCursor ref = ctx->lib->clang_getCursorReferenced(cursor);
-            if (!ctx->lib->clang_Cursor_isNull(ref))
-                ctx->markCursor(ref);
-
-            if (ctx->lib->clang_isDeclaration(kind) != 0)
-                ctx->markCursor(ctx->lib->clang_getCanonicalCursor(cursor));
-
-            const CXType type = ctx->lib->clang_getCursorType(cursor);
-            if (type.kind != CXType_Invalid)
-                ctx->markType(type);
-
+        if (kind == CXCursor_OverloadedDeclRef) {
+            const unsigned n = ctx->lib->clang_getNumOverloadedDecls(cursor);
+            for (unsigned i = 0; i < n; ++i)
+                ctx->markCursor(ctx->lib->clang_getOverloadedDecl(cursor, i));
             return CXChildVisit_Recurse;
-        },
-        &walkCtx);
+        }
+
+        const CXCursor ref = ctx->lib->clang_getCursorReferenced(cursor);
+        if (!ctx->lib->clang_Cursor_isNull(ref))
+            ctx->markCursor(ref);
+
+        if (ctx->lib->clang_isDeclaration(kind) != 0)
+            ctx->markCursor(ctx->lib->clang_getCanonicalCursor(cursor));
+
+        const CXType type = ctx->lib->clang_getCursorType(cursor);
+        if (type.kind != CXType_Invalid)
+            ctx->markType(type);
+
+        return CXChildVisit_Recurse;
+    });
 
     // 3. Compute transitive closures for the TU and each direct include.
     const auto allIncluded = computeTransitiveClosure(mainKey, edges);
@@ -1210,53 +1135,33 @@ int headersCommand(std::span<const std::string_view> args, Sink out, Sink err)
         return 0;
     }
 
-    auto position = compileTargetPosition(opts.targets);
-    if (!position)
-        return headersFailure(err, position.error());
-    auto database = readDatabaseUnits(position->root);
-    if (!database)
-        return headersFailure(err, database.error());
-    auto selected = selectCompileUnits(*database, *position, opts.targets, "forge headers", err);
-    if (!selected)
-        return headersFailure(err, selected.error());
-
-    const std::size_t jobs = std::max<std::size_t>(
-        1, std::min(opts.jobs == 0 ? std::thread::hardware_concurrency() : opts.jobs,
-                    selected->empty() ? std::size_t{ 1 } : selected->size()));
-    say(err, "forge headers: analyzing " + std::to_string(selected->size()) + " translation unit" +
-                 (selected->size() == 1 ? "" : "s") + " with " + std::to_string(jobs) + " job" +
-                 (jobs == 1 ? "" : "s") + "\n");
-    if (selected->empty()) {
+    auto setup = prepareLibClangCommand(opts.targets, opts.jobs, "forge headers", err,
+                                        LibClangProgressTiming::beforeLoad);
+    if (!setup)
+        return headersFailure(err, setup.error());
+    if (setup->units.empty()) {
         HeadersAnalysis empty;
         opts.text ? writeHeadersText(out, empty, opts.top) : writeHeadersJson(out, empty);
         return 0;
     }
 
-    const std::string libraryPath = libClangPath(toolchainCacheRoot());
-    if (libraryPath.empty())
-        return headersFailure(err, "toolchain cache environment variable is unset; bash toolkit/fetchLlvm.sh puts LLVM " +
-                                       std::string(clangFormatVersion) + " in the toolchain cache");
-    auto library = loadHeadersLibClang(libraryPath, clangFormatVersion);
-    if (!library)
-        return headersFailure(err, library.error());
-
     const auto watchlist = buildHeavyWatchlist(opts.extraHeavy);
-    std::vector<const DatabaseUnit*> unitPointers(*selected);
+    const std::vector<const DatabaseUnit*>& unitPointers = setup->units;
     std::vector<UnitHeaderReport> reports(unitPointers.size());
     std::atomic<std::size_t> next{ 0 };
     std::vector<std::thread> threads;
-    threads.reserve(jobs);
-    for (std::size_t worker = 0; worker < jobs; ++worker) {
+    threads.reserve(setup->jobs);
+    for (std::size_t worker = 0; worker < setup->jobs; ++worker) {
         threads.emplace_back([&] {
-            CXIndex index = (*library)->clang_createIndex(0, 0);
+            CXIndex index = setup->lib->clang_createIndex(0, 0);
             for (;;) {
                 const std::size_t current = next.fetch_add(1, std::memory_order_relaxed);
                 if (current >= unitPointers.size())
                     break;
-                analyzeHeaderUnit(**library, index, *unitPointers[current], position->root, watchlist,
+                analyzeHeaderUnit(*setup->lib, index, *unitPointers[current], setup->position.root, watchlist,
                                   reports[current]);
             }
-            (*library)->clang_disposeIndex(index);
+            setup->lib->clang_disposeIndex(index);
         });
     }
     for (std::thread& thread : threads)

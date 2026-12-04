@@ -1,29 +1,28 @@
 // forge odr: detect cross-translation-unit ODR and ABI layout drift with pinned libclang.
 #include "forge.h"
 
-#include <clang-c/Index.h>
+#include "libclang.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <cctype>
 #include <cstdint>
-#include <cstdio>
-#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <map>
-#include <memory>
 #include <set>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
-#include <type_traits>
-#include <unordered_map>
 #include <utility>
 #include <vector>
+
+#ifdef FORGE_TESTS
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#endif
 
 namespace {
 
@@ -412,87 +411,6 @@ OdrAnalysis analyzeOdrObservations(std::span<const OdrObservation> observations,
     return result;
 }
 
-#define FORGE_ODR_LIBCLANG_FUNCTIONS(X)     \
-    X(clang_getClangVersion)                \
-    X(clang_getCString)                     \
-    X(clang_disposeString)                  \
-    X(clang_createIndex)                    \
-    X(clang_disposeIndex)                   \
-    X(clang_parseTranslationUnit2)          \
-    X(clang_disposeTranslationUnit)         \
-    X(clang_getNumDiagnostics)              \
-    X(clang_getDiagnostic)                  \
-    X(clang_disposeDiagnostic)              \
-    X(clang_getDiagnosticSeverity)          \
-    X(clang_getDiagnosticLocation)          \
-    X(clang_getDiagnosticSpelling)          \
-    X(clang_getSpellingLocation)            \
-    X(clang_getExpansionLocation)           \
-    X(clang_getFileName)                    \
-    X(clang_File_tryGetRealPathName)        \
-    X(clang_Location_isInSystemHeader)      \
-    X(clang_getTranslationUnitCursor)       \
-    X(clang_visitChildren)                  \
-    X(clang_getCursorKind)                  \
-    X(clang_getCursorSpelling)              \
-    X(clang_getCursorUSR)                   \
-    X(clang_getCursorLocation)              \
-    X(clang_getCursorSemanticParent)        \
-    X(clang_getCursorType)                  \
-    X(clang_getCanonicalCursor)             \
-    X(clang_isCursorDefinition)             \
-    X(clang_Cursor_isNull)                  \
-    X(clang_Cursor_isAnonymous)             \
-    X(clang_Cursor_isAnonymousRecordDecl)   \
-    X(clang_Cursor_isBitField)              \
-    X(clang_getFieldDeclBitWidth)           \
-    X(clang_Cursor_getOffsetOfField)        \
-    X(clang_isVirtualBase)                  \
-    X(clang_getTypeSpelling)                \
-    X(clang_getCanonicalType)               \
-    X(clang_Type_getSizeOf)                 \
-    X(clang_Type_getAlignOf)
-
-struct OdrLibClang {
-    LibClangModuleHandle module;
-    std::string resourceDirectory;
-#define FORGE_ODR_LC_MEMBER(name) decltype(&name) name = nullptr;
-    FORGE_ODR_LIBCLANG_FUNCTIONS(FORGE_ODR_LC_MEMBER)
-#undef FORGE_ODR_LC_MEMBER
-};
-
-std::string takeOdrString(const OdrLibClang& lib, CXString string)
-{
-    const char* text = lib.clang_getCString(string);
-    std::string result = text == nullptr ? std::string() : std::string(text);
-    lib.clang_disposeString(string);
-    return result;
-}
-
-std::string odrFileName(const OdrLibClang& lib, CXFile file)
-{
-    if (file == nullptr)
-        return {};
-    std::string real = takeOdrString(lib, lib.clang_File_tryGetRealPathName(file));
-    return real.empty() ? takeOdrString(lib, lib.clang_getFileName(file)) : real;
-}
-
-std::expected<std::unique_ptr<OdrLibClang>, std::string> loadOdrLibClang(std::string_view path,
-                                                                          std::string_view version)
-{
-    auto lib = std::make_unique<OdrLibClang>();
-    std::vector<LibClangSymbolSlot> slots;
-#define FORGE_ODR_LC_SLOT(fn) slots.push_back({ #fn, reinterpret_cast<void**>(&lib->fn) });
-    FORGE_ODR_LIBCLANG_FUNCTIONS(FORGE_ODR_LC_SLOT)
-#undef FORGE_ODR_LC_SLOT
-    auto opened = openLibClangModule(path, version, slots);
-    if (!opened)
-        return std::unexpected(opened.error());
-    lib->resourceDirectory = std::string(libClangResourceDirectory(**opened));
-    lib->module = std::move(*opened);
-    return lib;
-}
-
 std::vector<std::string> relevantFlags(const CompileCommand& command)
 {
     std::set<std::string> flags;
@@ -520,18 +438,9 @@ std::vector<std::string> relevantFlags(const CompileCommand& command)
     return { flags.begin(), flags.end() };
 }
 
-template <class Visitor>
-void visitOdrChildren(const OdrLibClang& lib, CXCursor parent, Visitor&& visitor)
+std::string qualifiedOdrName(const LibClangApi& lib, CXCursor cursor)
 {
-    auto trampoline = [](CXCursor cursor, CXCursor, CXClientData data) -> CXChildVisitResult {
-        return (*static_cast<std::remove_reference_t<Visitor>*>(data))(cursor);
-    };
-    lib.clang_visitChildren(parent, trampoline, &visitor);
-}
-
-std::string qualifiedOdrName(const OdrLibClang& lib, CXCursor cursor)
-{
-    std::string leaf = takeOdrString(lib, lib.clang_getCursorSpelling(cursor));
+    std::string leaf = takeCxString(lib, lib.clang_getCursorSpelling(cursor));
     if (leaf.empty())
         return {};
     std::vector<std::string> parts{ std::move(leaf) };
@@ -541,7 +450,7 @@ std::string qualifiedOdrName(const OdrLibClang& lib, CXCursor cursor)
         const CXCursorKind kind = lib.clang_getCursorKind(parent);
         if (kind == CXCursor_TranslationUnit || kind == CXCursor_LinkageSpec)
             break;
-        std::string name = takeOdrString(lib, lib.clang_getCursorSpelling(parent));
+        std::string name = takeCxString(lib, lib.clang_getCursorSpelling(parent));
         if (!name.empty())
             parts.push_back(std::move(name));
     }
@@ -555,7 +464,7 @@ std::string qualifiedOdrName(const OdrLibClang& lib, CXCursor cursor)
     return result;
 }
 
-bool hasOdrExcludedAncestor(const OdrLibClang& lib, CXCursor cursor)
+bool hasOdrExcludedAncestor(const LibClangApi& lib, CXCursor cursor)
 {
     for (CXCursor parent = lib.clang_getCursorSemanticParent(cursor);
          !lib.clang_Cursor_isNull(parent);
@@ -567,7 +476,7 @@ bool hasOdrExcludedAncestor(const OdrLibClang& lib, CXCursor cursor)
             return true;
         if (kind == CXCursor_Namespace &&
             (lib.clang_Cursor_isAnonymous(parent) != 0 ||
-             takeOdrString(lib, lib.clang_getCursorSpelling(parent)).empty()))
+             takeCxString(lib, lib.clang_getCursorSpelling(parent)).empty()))
             return true;
     }
     return false;
@@ -575,7 +484,7 @@ bool hasOdrExcludedAncestor(const OdrLibClang& lib, CXCursor cursor)
 
 class OdrTuWalker {
 public:
-    OdrTuWalker(const OdrLibClang& lib, CXTranslationUnit tu, std::string root, bool includeAll)
+    OdrTuWalker(const LibClangApi& lib, CXTranslationUnit tu, std::string root, bool includeAll)
         : lib_(lib), tu_(tu), root_(std::move(root)), includeAll_(includeAll)
     {
     }
@@ -587,7 +496,7 @@ public:
     }
 
 private:
-    const OdrLibClang& lib_;
+    const LibClangApi& lib_;
     CXTranslationUnit tu_;
     std::string root_;
     bool includeAll_;
@@ -595,24 +504,11 @@ private:
 
     bool inScope(CXSourceLocation location, std::string& displayPath)
     {
-        if (lib_.clang_Location_isInSystemHeader(location) != 0)
+        auto path = scopedFilePath(lib_, location, root_, includeAll_);
+        if (!path)
             return false;
-        CXFile file = nullptr;
-        unsigned line = 0;
-        unsigned column = 0;
-        lib_.clang_getExpansionLocation(location, &file, &line, &column, nullptr);
-        std::string path = odrFileName(lib_, file);
-        if (path.empty())
-            return false;
-        if (auto relative = compilePathUnderRoot(path, root_)) {
-            displayPath = *relative;
-            return true;
-        }
-        if (includeAll_) {
-            displayPath = slashes(path);
-            return true;
-        }
-        return false;
+        displayPath = std::move(*path);
+        return true;
     }
 
     void inspectRecord(CXCursor cursor)
@@ -635,24 +531,25 @@ private:
         record.name = qualifiedOdrName(lib_, cursor);
         if (record.name.empty())
             return;
-        record.usr = takeOdrString(lib_, lib_.clang_getCursorUSR(lib_.clang_getCanonicalCursor(cursor)));
+        record.usr = takeCxString(lib_, lib_.clang_getCursorUSR(lib_.clang_getCanonicalCursor(cursor)));
         if (record.usr.empty())
             return;
         const CXCursorKind cursorKind = lib_.clang_getCursorKind(cursor);
         record.kind = cursorKind == CXCursor_ClassDecl ? "class" : cursorKind == CXCursor_UnionDecl ? "union" : "struct";
         record.file = std::move(displayPath);
-        CXFile file = nullptr;
-        lib_.clang_getExpansionLocation(location, &file, &record.line, &record.column, nullptr);
+        const CursorLocation cursorLocation = expansionLocation(lib_, location, root_);
+        record.line = cursorLocation.line;
+        record.column = cursorLocation.column;
         record.sizeBytes = static_cast<std::uint64_t>(size);
         record.alignBytes = static_cast<std::uint64_t>(align);
 
         bool invalidLayout = false;
-        visitOdrChildren(lib_, cursor, [&](CXCursor child) {
+        visitCursorChildren(lib_, cursor, [&](CXCursor child) {
             const CXCursorKind kind = lib_.clang_getCursorKind(child);
             if (kind == CXCursor_CXXBaseSpecifier) {
                 CXType canonical = lib_.clang_getCanonicalType(lib_.clang_getCursorType(child));
                 OdrBase base;
-                base.type = takeOdrString(lib_, lib_.clang_getTypeSpelling(canonical));
+                base.type = takeCxString(lib_, lib_.clang_getTypeSpelling(canonical));
                 base.isVirtual = lib_.clang_isVirtualBase(child) != 0;
                 record.bases.push_back(std::move(base));
             } else if (kind == CXCursor_FieldDecl) {
@@ -665,9 +562,9 @@ private:
                     return CXChildVisit_Continue;
                 }
                 OdrField field;
-                field.name = takeOdrString(lib_, lib_.clang_getCursorSpelling(child));
+                field.name = takeCxString(lib_, lib_.clang_getCursorSpelling(child));
                 field.type =
-                    takeOdrString(lib_, lib_.clang_getTypeSpelling(lib_.clang_getCanonicalType(fieldType)));
+                    takeCxString(lib_, lib_.clang_getTypeSpelling(lib_.clang_getCanonicalType(fieldType)));
                 field.offsetBits = static_cast<std::uint64_t>(offset);
                 field.sizeBytes = static_cast<std::uint64_t>(fieldSize);
                 field.alignBytes = static_cast<std::uint64_t>(fieldAlign);
@@ -693,10 +590,10 @@ private:
 
     void walk(CXCursor parent)
     {
-        visitOdrChildren(lib_, parent, [&](CXCursor child) {
+        visitCursorChildren(lib_, parent, [&](CXCursor child) {
             const CXCursorKind kind = lib_.clang_getCursorKind(child);
             if (kind == CXCursor_Namespace) {
-                const std::string spelling = takeOdrString(lib_, lib_.clang_getCursorSpelling(child));
+                const std::string spelling = takeCxString(lib_, lib_.clang_getCursorSpelling(child));
                 if (spelling.empty() || lib_.clang_Cursor_isAnonymous(child) != 0)
                     return CXChildVisit_Continue;
                 walk(child);
@@ -718,17 +615,15 @@ struct OdrUnitResult {
 };
 
 std::expected<std::map<std::string, OdrRecordSnapshot>, std::string>
-analyzeOdrUnit(const OdrLibClang& lib, CXIndex index, const DatabaseUnit& unit, std::string_view root,
+analyzeOdrUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit& unit, std::string_view root,
                bool includeAll)
 {
-    std::vector<std::string> arguments = libClangArguments(unit.command);
-    arguments.erase(std::remove(arguments.begin(), arguments.end(), std::string("-DFORGE_KEYS")), arguments.end());
-    arguments.push_back("-resource-dir=" + lib.resourceDirectory);
+    std::vector<std::string> arguments = libClangApiArguments(lib, unit.command);
     std::string source =
         isAbsolutePath(unit.command.file) ? unit.command.file : joinPath(unit.command.directory, unit.command.file);
     CXTranslationUnit tu = nullptr;
     struct TuGuard {
-        const OdrLibClang* lib;
+        const LibClangApi* lib;
         CXTranslationUnit* tu;
         ~TuGuard()
         {
@@ -744,8 +639,8 @@ analyzeOdrUnit(const OdrLibClang& lib, CXIndex index, const DatabaseUnit& unit, 
     return OdrTuWalker(lib, tu, std::string(root), includeAll).run();
 }
 
-std::vector<OdrUnitResult> parseOdrUnits(const OdrLibClang& lib, std::span<const DatabaseUnit* const> units,
-                                        std::string_view root, bool includeAll, std::size_t jobs)
+std::vector<OdrUnitResult> parseOdrUnits(const LibClangApi& lib, std::span<const DatabaseUnit* const> units,
+                                         std::string_view root, bool includeAll, std::size_t jobs)
 {
     std::vector<OdrUnitResult> results(units.size());
     std::atomic<std::size_t> next{ 0 };
@@ -938,42 +833,22 @@ int odrCommand(std::span<const std::string_view> args, Sink out, Sink err)
         return 0;
     }
 
-    auto position = compileTargetPosition(opts.targets);
-    if (!position)
-        return odrFailure(err, position.error());
-    auto database = readDatabaseUnits(position->root);
-    if (!database)
-        return odrFailure(err, database.error());
-    auto selected = selectCompileUnits(*database, *position, opts.targets, "forge odr", err);
-    if (!selected)
-        return odrFailure(err, selected.error());
-
-    const std::size_t jobs = std::max<std::size_t>(
-        1, std::min(opts.jobs == 0 ? std::thread::hardware_concurrency() : opts.jobs,
-                    selected->empty() ? std::size_t{ 1 } : selected->size()));
-    say(err, "forge odr: analyzing " + std::to_string(selected->size()) + " translation unit" +
-                 (selected->size() == 1 ? "" : "s") + " with " + std::to_string(jobs) + " job" +
-                 (jobs == 1 ? "" : "s") + "\n");
-    if (selected->empty()) {
+    auto setup = prepareLibClangCommand(opts.targets, opts.jobs, "forge odr", err,
+                                        LibClangProgressTiming::beforeLoad);
+    if (!setup)
+        return odrFailure(err, setup.error());
+    if (setup->units.empty()) {
         OdrAnalysis empty;
         opts.text ? writeOdrText(out, empty) : writeOdrJson(out, empty);
         return 0;
     }
 
-    const std::string libraryPath = libClangPath(toolchainCacheRoot());
-    if (libraryPath.empty())
-        return odrFailure(err, "toolchain cache environment variable is unset; bash toolkit/fetchLlvm.sh puts LLVM " +
-                                   std::string(clangFormatVersion) + " in the toolchain cache");
-    auto library = loadOdrLibClang(libraryPath, clangFormatVersion);
-    if (!library)
-        return odrFailure(err, library.error());
-
-    std::vector<const DatabaseUnit*> unitPointers(*selected);
+    const std::vector<const DatabaseUnit*>& unitPointers = setup->units;
     for (std::size_t i = 0; i < unitPointers.size(); ++i)
         say(err, "forge odr: [" + std::to_string(i + 1) + "/" + std::to_string(unitPointers.size()) + "] " +
                      unitPointers[i]->file + "\n");
     std::vector<OdrUnitResult> results =
-        parseOdrUnits(**library, unitPointers, position->root, opts.includeAll, jobs);
+        parseOdrUnits(*setup->lib, unitPointers, setup->position.root, opts.includeAll, setup->jobs);
     std::vector<OdrObservation> observations;
     for (std::size_t i = 0; i < results.size(); ++i) {
         if (!results[i].error.empty())

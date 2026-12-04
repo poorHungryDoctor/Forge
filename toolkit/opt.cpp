@@ -2,7 +2,6 @@
 
 #include <array>
 #include <chrono>
-#include <iterator>
 #include <system_error>
 
 namespace {
@@ -489,6 +488,9 @@ std::expected<std::vector<std::string>, std::string> optCompileArguments(
 
 struct TempDirGuard {
     std::filesystem::path dir;
+    explicit TempDirGuard(std::filesystem::path value) : dir(std::move(value)) {}
+    TempDirGuard(const TempDirGuard&) = delete;
+    TempDirGuard& operator=(const TempDirGuard&) = delete;
     ~TempDirGuard()
     {
         if (!dir.empty()) {

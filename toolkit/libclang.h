@@ -1,6 +1,5 @@
-// The run-time loaded libclang C API and the cursor helpers shared by forge layout and forge traits,
-// which both walk the records of compile_commands.json units. forge.h stays free of libclang's
-// header; only these two sources include this one.
+// The run-time loaded libclang C API and shared helpers for commands that walk compile database
+// units. forge.h stays free of libclang's header; only layout, traits, headers, and odr include it.
 #pragma once
 
 #include "forge.h"
@@ -13,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -38,6 +38,8 @@
     X(clang_Location_isInSystemHeader)           \
     X(clang_getTranslationUnitCursor)            \
     X(clang_visitChildren)                       \
+    X(clang_getInclusions)                       \
+    X(clang_getIncludedFile)                     \
     X(clang_getCursorKind)                       \
     X(clang_getCursorSpelling)                   \
     X(clang_getCursorUSR)                        \
@@ -63,6 +65,9 @@
     X(clang_getCanonicalType)                    \
     X(clang_getPointeeType)                      \
     X(clang_getTypeDeclaration)                  \
+    X(clang_Type_getNamedType)                   \
+    X(clang_getNumOverloadedDecls)               \
+    X(clang_getOverloadedDecl)                   \
     X(clang_Type_getSizeOf)                      \
     X(clang_Type_getAlignOf)                     \
     X(clang_tokenize)                            \
@@ -76,6 +81,7 @@
     X(clang_Cursor_getNumArguments)              \
     X(clang_Cursor_getArgument)                  \
     X(clang_Cursor_getVarDeclInitializer)        \
+    X(clang_isDeclaration)                       \
     X(clang_Cursor_getStorageClass)              \
     X(clang_getCursorTLSKind)                    \
     X(clang_getCursorBinaryOperatorKind)         \
@@ -94,7 +100,7 @@
     X(clang_PrintingPolicy_dispose)              \
     X(clang_getCursorPrettyPrinted)
 
-// The libclang functions forge layout and forge traits call, resolved at run time.
+// The libclang functions shared by forge's compiler analysis commands, resolved at run time.
 struct LibClangApi {
     LibClangModuleHandle module;
     std::string resourceDirectory;
@@ -112,13 +118,18 @@ inline std::string takeCxString(const LibClangApi& lib, CXString str)
     return copy;
 }
 
-// The path of file: its real path, else the name it was reached by; empty for no file.
-inline std::string cxFileName(const LibClangApi& lib, CXFile file)
+// The path of file; optionally prefer its real path, else the name it was reached by. Empty for no
+// file.
+inline std::string cxFileName(const LibClangApi& lib, CXFile file, bool preferRealPath = true)
 {
     if (file == nullptr)
         return {};
-    std::string real = takeCxString(lib, lib.clang_File_tryGetRealPathName(file));
-    return real.empty() ? takeCxString(lib, lib.clang_getFileName(file)) : real;
+    if (preferRealPath) {
+        std::string real = takeCxString(lib, lib.clang_File_tryGetRealPathName(file));
+        if (!real.empty())
+            return real;
+    }
+    return takeCxString(lib, lib.clang_getFileName(file));
 }
 
 // Loads libclang at path, checks it reports version, and resolves every function of LibClangApi.
@@ -145,6 +156,71 @@ inline std::vector<std::string> libClangApiArguments(const LibClangApi& lib, con
     args.erase(std::remove(args.begin(), args.end(), std::string("-DFORGE_KEYS")), args.end());
     args.push_back("-resource-dir=" + lib.resourceDirectory);
     return args;
+}
+
+enum class LibClangProgressTiming : std::uint8_t {
+    none,
+    beforeLoad,
+    afterLoad,
+};
+
+struct LibClangCommandSetup {
+    RepositoryPosition position;
+    std::vector<DatabaseUnit> database;
+    std::vector<const DatabaseUnit*> units;
+    std::size_t jobs = 0;
+    std::unique_ptr<LibClangApi> lib;
+};
+
+// Resolves and selects compile database units, calculates the worker count, and loads libclang.
+// Progress can be emitted on either side of loading to preserve each command's established output.
+inline std::expected<LibClangCommandSetup, std::string> prepareLibClangCommand(
+    const CompileTargets& targets, std::size_t requestedJobs, std::string_view command, Sink err,
+    LibClangProgressTiming progressTiming)
+{
+    auto position = compileTargetPosition(targets);
+    if (!position)
+        return std::unexpected(position.error());
+    auto database = readDatabaseUnits(position->root);
+    if (!database)
+        return std::unexpected(database.error());
+    auto units = selectCompileUnits(*database, *position, targets, command, err);
+    if (!units)
+        return std::unexpected(units.error());
+
+    LibClangCommandSetup setup;
+    setup.position = std::move(*position);
+    setup.database = std::move(*database);
+    setup.units = std::move(*units);
+    setup.jobs = std::max<std::size_t>(
+        1, std::min(requestedJobs == 0 ? std::thread::hardware_concurrency() : requestedJobs,
+                    setup.units.empty() ? std::size_t{ 1 } : setup.units.size()));
+
+    const auto announce = [&] {
+        if (progressTiming == LibClangProgressTiming::none)
+            return;
+        say(err, std::string(command) + ": analyzing " + std::to_string(setup.units.size()) +
+                     " translation unit" + (setup.units.size() == 1 ? "" : "s") + " with " +
+                     std::to_string(setup.jobs) + " job" + (setup.jobs == 1 ? "" : "s") + "\n");
+    };
+    if (progressTiming == LibClangProgressTiming::beforeLoad)
+        announce();
+
+    if (!setup.units.empty()) {
+        const std::string libraryPath = libClangPath(toolchainCacheRoot());
+        if (libraryPath.empty())
+            return std::unexpected(
+                "toolchain cache environment variable is unset; bash toolkit/fetchLlvm.sh puts LLVM " +
+                std::string(clangFormatVersion) + " in the toolchain cache");
+        auto library = loadLibClangApi(libraryPath, clangFormatVersion);
+        if (!library)
+            return std::unexpected(library.error());
+        setup.lib = std::move(*library);
+    }
+
+    if (progressTiming == LibClangProgressTiming::afterLoad)
+        announce();
+    return setup;
 }
 
 // A place in a source file. file: relative to the repository root when under it, else absolute,

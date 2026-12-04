@@ -1450,6 +1450,10 @@ bool cancelled(HANDLE input)
 
 struct Environment {
     std::vector<std::pair<std::wstring, std::optional<std::wstring>>> previous;
+    Environment() = default;
+    Environment(const Environment&) = delete;
+    Environment& operator=(const Environment&) = delete;
+
     void set(const std::wstring& name, const std::wstring& value)
     {
         const DWORD size = GetEnvironmentVariableW(name.c_str(), nullptr, 0);

@@ -8,7 +8,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <bit>
 #include <condition_variable>
 #include <cstring>
@@ -1730,31 +1729,31 @@ constexpr std::size_t maxCountArg = 1000000000;
 // Everything the command line can say.
 struct GrepArgs
 {
+    std::optional<std::string> replace;  // --replace: the template
     std::string pattern;
-    bool havePattern = false;
     std::vector<std::string> paths;
+    std::vector<std::string> globs;
+    std::vector<std::string> types;
+    std::vector<std::string> whenLine;    // --when
+    std::vector<std::string> unlessLine;  // --unless
+    std::vector<std::string> whenFile;    // --when-file
+    std::vector<std::string> unlessFile;  // --unless-file
+    std::size_t before = 0;
+    std::size_t after = 0;
+    std::size_t limit = defaultLimit; // SIZE_MAX: no limit
+    std::size_t maxPerFile = SIZE_MAX;
+    std::uint64_t firstLine = 1;          // --lines A:B
+    std::uint64_t lastLine = UINT64_MAX;
+    unsigned threads = 0;
     GrepPatternOptions pattern_;
+    bool havePattern = false;
     bool json = false;
     bool filesOnly = false;
     bool count = false;
     bool noIgnore = false;
     bool binary = false;
     bool invert = false;
-    std::size_t before = 0;
-    std::size_t after = 0;
-    std::size_t limit = defaultLimit; // SIZE_MAX: no limit
-    std::size_t maxPerFile = SIZE_MAX;
-    unsigned threads = 0;
-    std::vector<std::string> globs;
-    std::vector<std::string> types;
-    std::optional<std::string> replace;  // --replace: the template
     bool apply = false;
-    std::vector<std::string> whenLine;    // --when
-    std::vector<std::string> unlessLine;  // --unless
-    std::vector<std::string> whenFile;    // --when-file
-    std::vector<std::string> unlessFile;  // --unless-file
-    std::uint64_t firstLine = 1;          // --lines A:B
-    std::uint64_t lastLine = UINT64_MAX;
     bool haveLines = false;
     bool help = false;
 };

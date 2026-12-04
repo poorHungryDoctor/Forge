@@ -1586,9 +1586,12 @@ std::expected<std::string, std::string> walkSnapshot(std::span<const std::string
     std::vector<SeekVolume> volumes;
     std::vector<SeekName> names;
     for (const auto& directory : directories) {
-        if (directory.size() < 2 || !driveBit(directory[0]) || directory[1] != ':')
+        if (directory.size() < 2)
             return std::unexpected("cannot list " + directory + ": expected a drive such as C: or a path on one");
-        char drive = static_cast<char>('A' + *driveBit(directory[0]));
+        auto bit = driveBit(directory[0]);
+        if (!bit || directory[1] != ':')
+            return std::unexpected("cannot list " + directory + ": expected a drive such as C: or a path on one");
+        char drive = static_cast<char>('A' + *bit);
         if (std::none_of(volumes.begin(), volumes.end(), [&](const SeekVolume& volume) { return volume.drive == drive; })) {
             auto journal = openJournal(drive);
             if (!journal) return std::unexpected(journal.error());

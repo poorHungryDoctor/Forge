@@ -1015,6 +1015,10 @@ struct FileWriter {
     std::FILE* file = nullptr;
     Sink* sink = nullptr;
 
+    FileWriter() = default;
+    FileWriter(const FileWriter&) = delete;
+    FileWriter& operator=(const FileWriter&) = delete;
+
     ~FileWriter()
     {
         if (file)

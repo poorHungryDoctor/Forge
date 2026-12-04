@@ -74,6 +74,7 @@ Wunused
 
 # Programming and numerical terms
 accessor
+accessors
 alloc
 async
 backend
@@ -135,6 +136,7 @@ tessellator
 tetrahedralisation
 TODO
 ULP
+undecorate
 undecoded
 UNK
 validator
@@ -159,6 +161,7 @@ microbenchmark
 mistokenize
 nonsmooth
 overridable
+prefetch
 prefetches
 preimage
 prescan
@@ -167,6 +170,7 @@ recurse
 redeclaration
 reimplementation
 reimplemented
+resync
 retriangulate
 retriangulation
 signedness

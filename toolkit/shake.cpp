@@ -507,14 +507,14 @@ void writeComparisonJson(JsonWriter& jw, const SnapshotComparison& cmp)
 
 struct TempRootGuard {
     std::filesystem::path dir;
+    TempRootGuard() = default;
+    TempRootGuard(const TempRootGuard&) = delete;
+    TempRootGuard& operator=(const TempRootGuard&) = delete;
     ~TempRootGuard() noexcept
     {
-        try {
-            if (!dir.empty()) {
-                std::error_code ec;
-                std::filesystem::remove_all(dir, ec);
-            }
-        } catch (...) {
+        if (!dir.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
         }
     }
 };

@@ -2999,8 +2999,9 @@ void seekSnapshotsCarryFileIdsAndVolumeCheckpoints()
                               { 40 + 16 + 7, '\x80' },                // a negative checkpoint
                               // D: becomes E:, a valid table, but D:'s entry is then on no volume in it.
                               { 40 + 24, 'E' },
-                              // Entries are in path order, which catching up relies on to find what is
-                              // below a directory by bisection. "work" becomes "zork", after the next path.
+                              // Entries are in path order, which catching up relies on to find what
+                              // is below a directory by bisection. "work" becomes `zork`, after the
+                              // next path.
                               { static_cast<std::size_t>(firstPath) + 3, 'z' } }) {
         if (at >= snapshot->size()) continue;
         std::string damaged = seekDamaged(*snapshot, at, value);

@@ -1556,39 +1556,24 @@ int layoutCommand(std::span<const std::string_view> args, Sink out, Sink err)
         return 0;
     }
 
-    auto position = compileTargetPosition(opts.targets);
-    if (!position)
-        return fail(position.error());
-    const std::string& root = position->root;
-
-    auto database = readDatabaseUnits(root);
-    if (!database)
-        return fail(database.error());
-    auto selected = selectCompileUnits(*database, *position, opts.targets, "forge layout", err);
-    if (!selected)
-        return fail(selected.error());
-
-    if (selected->empty()) {
+    auto setup = prepareLibClangCommand(opts.targets, 1, "forge layout", err,
+                                        LibClangProgressTiming::none);
+    if (!setup)
+        return fail(setup.error());
+    const std::string& root = setup->position.root;
+    if (setup->units.empty()) {
         emitLayoutReport(opts, 0, 0, 0, {}, false, out, err);
         return 0;
     }
 
-    std::string lcPath = libClangPath(toolchainCacheRoot());
-    if (lcPath.empty())
-        return fail("toolchain cache environment variable is unset; bash toolkit/fetchLlvm.sh puts LLVM " +
-                    std::string(clangFormatVersion) + " in the toolchain cache");
-    auto lib = loadLibClangApi(lcPath, clangFormatVersion);
-    if (!lib)
-        return fail(lib.error());
-
     std::map<std::string, LayoutRecord> mergedRecords;
     std::map<std::string, std::vector<LayoutHazard>> mergedHazards;
-    const std::size_t totalUnits = selected->size();
+    const std::size_t totalUnits = setup->units.size();
 
     for (std::size_t i = 0; i < totalUnits; ++i) {
-        const DatabaseUnit& unit = *(*selected)[i];
+        const DatabaseUnit& unit = *setup->units[i];
         say(err, "forge layout: [" + std::to_string(i + 1) + "/" + std::to_string(totalUnits) + "] " + unit.file + "\n");
-        auto unitData = analyzeTranslationUnit(**lib, unit.command, root, opts.includeAll);
+        auto unitData = analyzeTranslationUnit(*setup->lib, unit.command, root, opts.includeAll);
         if (!unitData)
             return fail(unitData.error());
         for (auto& [usr, rec] : unitData->records) {
@@ -1639,7 +1624,7 @@ int layoutCommand(std::span<const std::string_view> args, Sink out, Sink err)
     });
 
     emitLayoutReport(opts, totalUnits, all.size(), shrinkableCount, reported,
-                     layoutCoverageIsPartial(*database, totalUnits, opts.targets.all), out, err);
+                     layoutCoverageIsPartial(setup->database, totalUnits, opts.targets.all), out, err);
     return 0;
 }
 

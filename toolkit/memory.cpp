@@ -22,7 +22,6 @@
 #include <exception>
 #include <future>
 #include <map>
-#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -1099,6 +1098,8 @@ struct MemoryInvocation
 {
     bool handler = false;
     MemoryInvocation() { InterlockedExchange(&interrupted, 0); }
+    MemoryInvocation(const MemoryInvocation&) = delete;
+    MemoryInvocation& operator=(const MemoryInvocation&) = delete;
     ~MemoryInvocation()
     {
         if (handler) SetConsoleCtrlHandler(consoleHandler, FALSE);
@@ -1188,6 +1189,8 @@ struct InheritedEnvironment
 {
     wchar_t* block = GetEnvironmentStringsW();
     InheritedEnvironment() { if (!block) throw winError("GetEnvironmentStringsW"); }
+    InheritedEnvironment(const InheritedEnvironment&) = delete;
+    InheritedEnvironment& operator=(const InheritedEnvironment&) = delete;
     ~InheritedEnvironment() { FreeEnvironmentStringsW(block); }
 };
 
@@ -2156,6 +2159,9 @@ struct Attributes
 {
     std::vector<unsigned char> storage;
     LPPROC_THREAD_ATTRIBUTE_LIST list = nullptr;
+    Attributes() = default;
+    Attributes(const Attributes&) = delete;
+    Attributes& operator=(const Attributes&) = delete;
     ~Attributes() { if (list) DeleteProcThreadAttributeList(list); }
 };
 
@@ -2615,6 +2621,8 @@ struct NoDebugTarget
     DWORD exitCode = STILL_ACTIVE;
     bool exited = false;
     explicit NoDebugTarget(Capture& owner) : capture(owner) {}
+    NoDebugTarget(const NoDebugTarget&) = delete;
+    NoDebugTarget& operator=(const NoDebugTarget&) = delete;
     ~NoDebugTarget() { cleanup(); }
 
     void create(const std::wstring& path, const std::wstring& arguments)
@@ -2978,6 +2986,8 @@ struct DebugTarget
     bool owned = false, exited = false, consumedLoader = false;
     bool windowDiagnostics = false;
     explicit DebugTarget(Capture& owner) : capture(owner) {}
+    DebugTarget(const DebugTarget&) = delete;
+    DebugTarget& operator=(const DebugTarget&) = delete;
     ~DebugTarget() { cleanup(); }
 
     void create(const std::wstring& path, const std::wstring& arguments, bool noDebugHeap = false)

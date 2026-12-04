@@ -13,6 +13,9 @@ struct TempDirGuard {
         std::filesystem::create_directories(dir);
     }
 
+    TempDirGuard(const TempDirGuard&) = delete;
+    TempDirGuard& operator=(const TempDirGuard&) = delete;
+
     ~TempDirGuard()
     {
         std::error_code ec;

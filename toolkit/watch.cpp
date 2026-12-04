@@ -23,8 +23,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -158,27 +156,27 @@ struct FailPatternRule {
 };
 
 struct WatchOptions {
-    bool help = false;
-    std::optional<std::uint64_t> pid;
     std::optional<std::string> logPath;
-    std::vector<std::string> childCmd;
-    bool tree = false;
-    bool once = false;
-    std::uint64_t intervalMs = 2000;
-    bool gpu = false;
     std::optional<std::string> slurmJobId;
+    std::optional<std::string> outPath;
+    std::optional<std::string> onAlertCmd;
+    std::vector<std::string> childCmd;
     std::vector<CustomMetricRule> customMetrics;
+    std::vector<FailPatternRule> failPatterns;
+    std::optional<std::uint64_t> pid;
     std::optional<std::uint64_t> totalSteps;
+    std::uint64_t intervalMs = 2000;
     double spikeFactor = 5.0;
     double stallTimeoutSec = 0.0;
     double memWarnMb = 0.0;
     std::size_t memLeakWindow = 0;
-    std::vector<FailPatternRule> failPatterns;
+    bool help = false;
+    bool tree = false;
+    bool once = false;
+    bool gpu = false;
     bool detectOom = false;
-    std::optional<std::string> outPath;
     bool json = false;
     bool strict = false;
-    std::optional<std::string> onAlertCmd;
 };
 
 std::expected<WatchOptions, std::string> parseWatchArgs(std::span<const std::string_view> args)

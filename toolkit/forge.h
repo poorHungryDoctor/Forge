@@ -1461,7 +1461,7 @@ struct Paragraph
 // A comment-only // run or /* */ block, the unit the reflow works on.
 struct CommentUnit
 {
-    CommentKind kind;
+    CommentKind kind = CommentKind::line;
     std::string_view opener;   // "/*" or "/**" for a block; empty for a line run
     std::string_view prefix;   // "//", "///" or "//!" for a line run; "*" or "" for a block's continuation lines
     std::vector<Paragraph> paragraphs;
