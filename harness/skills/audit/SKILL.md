@@ -4,7 +4,8 @@ description: >-
   Run Forge's deterministic code-analysis suite across changed files, a branch,
   named paths, or a whole repository and return a concise, triaged findings
   report. Use whenever the user asks to "audit this branch", "run Forge
-  analysis", "run all checks", "dogfood our tools", "pre-PR review", "check
+  analysis", "run all checks", "review recent commits", "try out our new tools
+  on the repo", "dogfood our tools", "pre-PR review", "check
   clones/headers/layout/ODR/tidy", or verify code quality and performance
   before committing. Runs read-only by default; reports findings before making
   any edits.
@@ -53,7 +54,7 @@ aborting on the first non-zero result.
 
 ### A. Polyglot checks (any repo)
 
-1. **Dependency cycles:** `forge deps --cycles --text`
+1. **Dependency cycles:** `forge deps --fail-on-cycle --text`
 2. **Blast radius & affected tests (diff/branch scopes):**
    `forge impact --text` (or `forge impact --base <rev> --text`)
 

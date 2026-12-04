@@ -27,6 +27,11 @@ def setup(tmp_path):
         f"chmod +x build/{binary}\n",
         newline="\n",
     )
+    (root / "harness").mkdir()
+    shutil.copy2(source / "harness/bootstrap.sh", root / "harness/bootstrap.sh")
+    (root / "harness/.claude-plugin").mkdir()
+    shutil.copy2(source / "harness/.claude-plugin/plugin.json",
+                 root / "harness/.claude-plugin/plugin.json")
     skill = root / "harness/skills/fixture"
     skill.mkdir(parents=True)
     (skill / "SKILL.md").write_text("fixture skill\n")
@@ -57,3 +62,18 @@ def test_setup_can_link_copilot_twice_from_a_path_with_quotes(setup):
         result = run("--cli-only", "--copilot", "--no-path")
         assert result.returncode == 0, result.stderr
         assert (home / ".copilot/skills/fixture").samefile(root / "harness/skills/fixture")
+
+
+def test_bootstrap_links_forge_and_individual_claude_skills_idempotently(setup):
+    _, root, home = setup
+    bash = r"C:\Program Files\Git\bin\bash.exe" if os.name == "nt" else shutil.which("bash")
+    assert bash
+    for _ in range(2):
+        result = subprocess.run(
+            [bash, "harness/bootstrap.sh"], cwd=root,
+            env={**os.environ, "HOME": home.as_posix()},
+            check=False, capture_output=True, text=True, timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+        assert (home / ".claude/skills/forge").samefile(root / "harness")
+        assert (home / ".claude/skills/fixture").samefile(root / "harness/skills/fixture")

@@ -78,6 +78,42 @@ linkDir() {
     echo "linked $link -> $target" >&2
 }
 
+cleanBrokenHarnessSkillLink() {
+    local link="$1" skillsRoot="$2"
+    if [ "$IS_WIN" -eq 1 ]; then
+        FORGE_SETUP_LINK="$(cygpath -w "$link")" FORGE_SETUP_SKILLS="$(cygpath -w "$skillsRoot")" \
+            powershell.exe -NoProfile -NonInteractive -Command '
+                $ErrorActionPreference = "Stop"
+                $link = $env:FORGE_SETUP_LINK
+                $skillsRoot = [IO.Path]::GetFullPath($env:FORGE_SETUP_SKILLS).TrimEnd("\")
+                $item = Get-Item -LiteralPath $link -Force -ErrorAction SilentlyContinue
+                if ($item -and (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                    $target = $item.Target
+                    if ($target -is [array]) { $target = $target[0] }
+                    if ($target) {
+                        $target = [IO.Path]::GetFullPath($target)
+                        if ($target.StartsWith($skillsRoot + "\", [StringComparison]::OrdinalIgnoreCase) -and
+                            -not (Test-Path -LiteralPath $target)) {
+                            Remove-Item -LiteralPath $link -Force
+                        }
+                    }
+                }
+            '
+    elif [ -L "$link" ]; then
+        local target resolved
+        target="$(readlink "$link" 2>/dev/null)" || return 0
+        case "$target" in
+            /*) resolved="$target" ;;
+            *) resolved="$(cd "$(dirname "$link")" 2>/dev/null && pwd -P)/$target" ;;
+        esac
+        case "$resolved" in
+            "$skillsRoot"/*)
+                [ -e "$resolved" ] || rm -f -- "$link"
+                ;;
+        esac
+    fi
+}
+
 addToBashRc() {
     local rc="$1"
     local line
@@ -100,7 +136,7 @@ addToWindowsUserPath() {
         if ($current) { $parts = $current -split ";" | Where-Object { $_ -ne "" } }
         $already = $parts | Where-Object { $_.TrimEnd("\") -ieq $target.TrimEnd("\") }
         if (-not $already) {
-            $newPath = (($parts + $target) -join ";")
+            $newPath = ((@($target) + $parts) -join ";")
             [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
             Write-Host "added $target to Windows User PATH"
         }
@@ -150,6 +186,12 @@ if [ "$wantCopilot" != 0 ]; then
     fi
     if [ "$wantCopilot" = 1 ] || [ "$hasCopilot" -eq 1 ]; then
         echo "==> Linking GitHub Copilot skills" >&2
+        if [ -d "$HOME/.copilot/skills" ]; then
+            for staleLink in "$HOME"/.copilot/skills/*; do
+                [ -e "$staleLink" ] || [ -L "$staleLink" ] || continue
+                cleanBrokenHarnessSkillLink "$staleLink" "$ROOT/harness/skills"
+            done
+        fi
         for skillDir in "$ROOT"/harness/skills/*/; do
             [ -d "$skillDir" ] || continue
             skillName="$(basename "$skillDir")"
