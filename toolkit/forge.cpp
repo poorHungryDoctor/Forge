@@ -843,6 +843,7 @@ std::string usage()
            "  odr                 detect cross-TU C/C++ ODR and ABI layout drift via libclang; forge odr --help\n"
            "  traits              find C++ moves that copy or are not noexcept and fields left indeterminate; forge traits --help\n"
            "  headers             audit C/C++ unused direct #includes and heavy header blast-radius via libclang; forge headers --help\n"
+           "  traps               audit noexcept-throw, object slicing, dangling views, and boundary narrowing via libclang; forge traps --help\n"
            "  run                 compile a C/C++23 script or snippet once into a cache and run it (.py via uv); forge run --help\n"
            "  file                what files are by their bytes: PE/ELF/Mach-O, archives, images, text encoding, line endings; forge file --help\n"
            "  lines               print line ranges, --head or --tail byte for byte, or --count lines/words/bytes; forge lines --help\n"
@@ -1245,6 +1246,8 @@ int run(std::span<const std::string_view> args, Sink out, Sink err)
         return fileCommand(args.subspan(1), out, err);
     if (args[0] == "headers")
         return headersCommand(args.subspan(1), out, err);
+    if (args[0] == "traps")
+        return trapsCommand(args.subspan(1), out, err);
     if (args[0] == "bounds")
         return boundsCommand(args.subspan(1), out, err);
     if (args[0] == "hardware")
@@ -1305,7 +1308,7 @@ std::wstring utf8ToUtf16(std::string_view text)
     return result;
 }
 
-void closeNativeHandle(void* handle)
+void closeNativeHandle(void* handle) noexcept
 {
     CloseHandle(handle);
 }

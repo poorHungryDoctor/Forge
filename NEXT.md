@@ -385,6 +385,8 @@ project".
 
 ### 31. `forge traps` — `noexcept`→`terminate`, Object Slicing, Dangling Views & Boundary Narrowing
 
+**Implemented:** [`forge traps`](toolkit/README.md#forge-traps).
+
 - **Mechanism:** Focused `libclang` audit for high-bug-rate C++ footguns that compilers
   either ignore or warn on too noisily: `noexcept` functions calling potentially-throwing
   callees (silent `std::terminate`), pass/assign-by-value object slicing of polymorphic

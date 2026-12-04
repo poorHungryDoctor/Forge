@@ -6,18 +6,15 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
 #include <map>
-#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -896,19 +893,6 @@ Selection probedSelection(const LibClangApi& lib, CXCursor constant, bool assign
     return selection;
 }
 
-struct ParsedTu {
-    const LibClangApi* lib = nullptr;
-    CXTranslationUnit tu = nullptr;
-    explicit ParsedTu(const LibClangApi* api) : lib(api) {}
-    ParsedTu(const ParsedTu&) = delete; // a copy would dispose the unit twice
-    ParsedTu& operator=(const ParsedTu&) = delete;
-    ~ParsedTu()
-    {
-        if (tu != nullptr)
-            lib->clang_disposeTranslationUnit(tu);
-    }
-};
-
 bool samePath(std::string a, std::string b)
 {
     a = slashes(std::move(a));
@@ -925,13 +909,12 @@ UnitTraits analyzeUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit
 {
     UnitTraits out;
     std::vector<std::string> arguments = libClangApiArguments(lib, unit.command);
-    const std::string source =
-        isAbsolutePath(unit.command.file) ? unit.command.file : joinPath(unit.command.directory, unit.command.file);
+    const std::string source = unitSourcePath(unit.command);
     std::map<std::string, TypeRequest> requests;
 
     auto started = std::chrono::steady_clock::now();
     {
-        ParsedTu parsed(&lib);
+        ParsedLibClangTu parsed(&lib);
         void* raw = nullptr;
         auto ok = parseLibClangTu(*lib.module, index, source, arguments, raw);
         parsed.tu = static_cast<CXTranslationUnit>(raw);
@@ -973,7 +956,7 @@ UnitTraits analyzeUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit
         // Every probe line may fail with its matching trait 0; without a limit clang stops
         // reporting after 20 errors.
         arguments.push_back(isClStyle(unit.command) ? "/clang:-ferror-limit=0" : "-ferror-limit=0");
-        ParsedTu parsed(&lib);
+        ParsedLibClangTu parsed(&lib);
         void* raw = nullptr;
         auto errors = parseLibClangTuErrors(*lib.module, index, source, arguments, raw, 0, &text);
         parsed.tu = static_cast<CXTranslationUnit>(raw);
@@ -1382,32 +1365,23 @@ int traitsCommand(std::span<const std::string_view> args, Sink out, Sink err)
         return traitsFailure(err, setup.error());
 
     const std::size_t total = setup->units.size();
-    const std::size_t workers = setup->jobs;
     const auto started = std::chrono::steady_clock::now();
     std::vector<UnitTraits> units(total);
-    std::atomic<std::size_t> next{ 0 };
-    std::atomic<std::size_t> done{ 0 };
-    std::mutex progress;
-    std::vector<std::thread> threads;
-    for (std::size_t w = 0; w < (total == 0 ? 0 : workers); ++w) {
-        threads.emplace_back([&] {
-            CXIndex index = setup->lib->clang_createIndex(0, 0);
-            for (std::size_t i = next.fetch_add(1); i < total; i = next.fetch_add(1)) {
-                units[i] = analyzeUnit(*setup->lib, index, *setup->units[i], setup->position.root, opts.includeAll);
-                char timing[96];
-                std::snprintf(timing, sizeof timing, " (pass 1 %.2f s, pass 2 %.2f s)", units[i].pass1Seconds,
-                              units[i].pass2Seconds);
-                std::lock_guard lock(progress);
-                say(err, "forge traits: [" + std::to_string(done.fetch_add(1) + 1) + "/" + std::to_string(total) + "] " +
-                             setup->units[i]->file + (units[i].isC ? " (C, skipped)" : units[i].error.empty() ? timing
-                                                                                                              : " (failed)") +
-                             "\n");
-            }
-            setup->lib->clang_disposeIndex(index);
+    runLibClangUnits(
+        *setup,
+        [&](const LibClangApi& lib, CXIndex index, std::size_t i) {
+            units[i] = analyzeUnit(lib, index, *setup->units[i], setup->position.root, opts.includeAll);
+        },
+        [&](std::size_t doneCount, std::size_t i) {
+            char timing[96];
+            std::snprintf(timing, sizeof timing, " (pass 1 %.2f s, pass 2 %.2f s)", units[i].pass1Seconds,
+                          units[i].pass2Seconds);
+            say(err, "forge traits: [" + std::to_string(doneCount) + "/" + std::to_string(total) + "] " +
+                         setup->units[i]->file +
+                         (units[i].isC ? " (C, skipped)" : units[i].error.empty() ? timing
+                                                                                  : " (failed)") +
+                         "\n");
         });
-    }
-    for (std::thread& thread : threads)
-        thread.join();
 
     TraitsReport report;
     for (std::string_view reason : { "cUnits", "template", "local", "unnamed", "unnameable", "unnameableMemberTypes", "unnameableSites" })

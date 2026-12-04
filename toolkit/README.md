@@ -1588,6 +1588,34 @@ Stdout is compact JSON (`unusedIncludes`, `heavyHeaders`, `heaviestUnits`) or a 
 table with `--text`. Read-only and advisory (never edits source files). Exit 0 on complete
 analysis, 2 on invalid arguments or parse errors.
 
+## forge traps
+
+```bash
+forge traps [--changed|--base <rev>|--all|<path>...] [--check <kind>]... [--include-all] [--jobs <N>] [--text]
+forge traps --all --text
+forge traps src/parser.cpp --check dangling-view --check boundary-narrowing
+```
+
+Parses selected `compile_commands.json` C++ translation units in parallel with runtime-loaded
+pinned `libclang` 23.1.1 (skipping C units) to audit four high-bug-rate footguns:
+- `noexcept-throw` — `noexcept` / `throw()` functions (including `noexcept(expr)` when evaluated
+  non-throwing) calling potentially-throwing C++ functions or executing `throw` outside a
+  `try { ... } catch (...)` block (`extern "C"` functions are excluded)
+- `object-slicing` — pass-by-value, return-by-value, initialization, or assignment of a polymorphic
+  base class from a derived object without an explicit cast
+- `dangling-view` — `std::basic_string_view` / `std::span` bound to temporaries, local variables, or
+  by-value parameters across function returns, constructor member initializers, default member
+  initializers, member assignments, or immediate local temporary initialization (including through
+  `.substr()` / `.subspan()` / `.first()` / `.last()`)
+- `boundary-narrowing` — lossy implicit conversions (`size_t`→`int`, `double`→`float`,
+  `pointer`→`bool`, out-of-range or negative-to-unsigned constants) at function call arguments,
+  return statements, struct aggregate/designated initializers, and constructor member initializers,
+  while ignoring explicit casts and in-range compile-time constants (and runtime widening `int`→`size_t`)
+
+Stdout is compact JSON (`units`, `skipped`, `findings`, `summary`) or a human-readable list with
+`--text`. Read-only. Exit 0 when clean, 1 when findings exist, and 2 for invalid arguments or parse
+errors.
+
 ## forge run
 
 ```bash

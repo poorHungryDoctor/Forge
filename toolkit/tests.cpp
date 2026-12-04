@@ -138,7 +138,7 @@ void helpPrintsUsageToStdoutAndSucceeds()
 
 void helpStylingChangesOnlyPresentation()
 {
-    for (const auto& args : std::vector<std::vector<std::string_view>>{ { "help" }, { "seek", "--help" }, { "retro", "--help" }, { "tidy", "--help" }, { "opt", "--help" }, { "layout", "--help" }, { "bloat", "--help" }, { "buildtime", "--help" }, { "odr", "--help" }, { "traits", "--help" }, { "locks", "--help" }, { "eval", "--help" }, { "shrink", "--help" }, { "shake", "--help" }
+    for (const auto& args : std::vector<std::vector<std::string_view>>{ { "help" }, { "seek", "--help" }, { "retro", "--help" }, { "tidy", "--help" }, { "opt", "--help" }, { "layout", "--help" }, { "bloat", "--help" }, { "buildtime", "--help" }, { "odr", "--help" }, { "traits", "--help" }, { "traps", "--help" }, { "locks", "--help" }, { "eval", "--help" }, { "shrink", "--help" }, { "shake", "--help" }
 #ifdef _WIN32
                                                                         ,
                                                                         { "memory", "--help" }
@@ -18457,6 +18457,7 @@ int runAllTests()
     failures += runBuildtimeTests();
     failures += runOdrTests();
     failures += runHeadersTests();
+    failures += runTrapsTests();
     failures += runTableTests();
     failures += runRunTests();
     failures += runFileTests();
@@ -18658,6 +18659,7 @@ int wmain(int argc, wchar_t** argv)
     if (args == std::vector<std::string>{ "--buildtime" }) return runBuildtimeTests() == 0 ? 0 : 1;
     if (args == std::vector<std::string>{ "--odr" }) return runOdrTests() == 0 ? 0 : 1;
     if (args == std::vector<std::string>{ "--headers" }) return runHeadersTests() == 0 ? 0 : 1;
+    if (args == std::vector<std::string>{ "--traps" }) return runTrapsTests() == 0 ? 0 : 1;
     if (args == std::vector<std::string>{ "--table" }) return runTableTests() == 0 ? 0 : 1;
     if (args == std::vector<std::string>{ "--run" }) return runRunTests() == 0 ? 0 : 1;
     if (args == std::vector<std::string>{ "--file" }) return runFileTests() == 0 ? 0 : 1;
@@ -18705,6 +18707,7 @@ int main(int argc, char** argv)
     if (args == std::vector<std::string>{ "--buildtime" }) return runBuildtimeTests() == 0 ? 0 : 1;
     if (args == std::vector<std::string>{ "--odr" }) return runOdrTests() == 0 ? 0 : 1;
     if (args == std::vector<std::string>{ "--headers" }) return runHeadersTests() == 0 ? 0 : 1;
+    if (args == std::vector<std::string>{ "--traps" }) return runTrapsTests() == 0 ? 0 : 1;
     if (args == std::vector<std::string>{ "--table" }) return runTableTests() == 0 ? 0 : 1;
     if (args == std::vector<std::string>{ "--run" }) return runRunTests() == 0 ? 0 : 1;
     if (args == std::vector<std::string>{ "--file" }) return runFileTests() == 0 ? 0 : 1;

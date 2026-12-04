@@ -79,7 +79,9 @@ aborting on the first non-zero result.
    default-initialization site leaves indeterminate)
 9. **Header weight & unused `#include`s (advisory):**
    `forge headers <scope> --top 20 --text`
-10. **Clone & similarity triage:**
+10. **C++ footguns (`noexcept`, slicing, dangling views, narrowing):**
+   `forge traps <scope> --text`
+11. **Clone & similarity triage:**
    - `forge similar <scope> --cross-file --top 15 --text`
    - `forge similar <scope> --top 15 --text`
    Focus on high-bit clones (typically > 150–200 bits) that represent genuine
@@ -110,7 +112,7 @@ of tool logs. Use this structure:
 ### 1. Must-Fix (Correctness & Hygiene)
 - Exact `file:line`, tool name, issue, and concrete fix (ODR drift, unresolved
   deps/cycles, formatting diffs, unknown comment words, new clang-tidy bugs,
-  `traits` indeterminate fields and inconsistent records).
+  `traps` findings, `traits` indeterminate fields and inconsistent records).
   If none: "None."
 
 ### 2. Structure (Clones & Headers)

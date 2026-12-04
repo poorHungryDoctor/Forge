@@ -18,8 +18,11 @@ struct TempDirGuard {
 
     ~TempDirGuard()
     {
-        std::error_code ec;
-        std::filesystem::remove_all(dir, ec);
+        try {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        } catch (...) {
+        }
     }
 
     std::string path(std::string_view name) const { return pathToUtf8(dir / pathFromUtf8(name)); }

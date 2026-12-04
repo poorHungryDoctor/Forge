@@ -619,24 +619,14 @@ analyzeOdrUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit& unit, 
                bool includeAll)
 {
     std::vector<std::string> arguments = libClangApiArguments(lib, unit.command);
-    std::string source =
-        isAbsolutePath(unit.command.file) ? unit.command.file : joinPath(unit.command.directory, unit.command.file);
-    CXTranslationUnit tu = nullptr;
-    struct TuGuard {
-        const LibClangApi* lib;
-        CXTranslationUnit* tu;
-        ~TuGuard()
-        {
-            if (*tu != nullptr)
-                lib->clang_disposeTranslationUnit(*tu);
-        }
-    } guard{ &lib, &tu };
+    std::string source = unitSourcePath(unit.command);
+    ParsedLibClangTu parsed(&lib);
     void* rawTu = nullptr;
     auto ok = parseLibClangTu(*lib.module, index, source, arguments, rawTu);
-    tu = static_cast<CXTranslationUnit>(rawTu);
+    parsed.tu = static_cast<CXTranslationUnit>(rawTu);
     if (!ok)
         return std::unexpected(ok.error());
-    return OdrTuWalker(lib, tu, std::string(root), includeAll).run();
+    return OdrTuWalker(lib, parsed.tu, std::string(root), includeAll).run();
 }
 
 std::vector<OdrUnitResult> parseOdrUnits(const LibClangApi& lib, std::span<const DatabaseUnit* const> units,

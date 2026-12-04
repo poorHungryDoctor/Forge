@@ -1,5 +1,6 @@
 // The run-time loaded libclang C API and shared helpers for commands that walk compile database
-// units. forge.h stays free of libclang's header; only layout, traits, headers, and odr include it.
+// units. forge.h stays free of libclang's header; only layout, traits, headers, odr, and traps
+// include it.
 #pragma once
 
 #include "forge.h"
@@ -7,8 +8,11 @@
 #include <clang-c/Index.h>
 
 #include <algorithm>
+#include <atomic>
 #include <expected>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -95,6 +99,26 @@
     X(clang_CXXMethod_isDeleted)                 \
     X(clang_CXXMethod_isCopyAssignmentOperator)  \
     X(clang_CXXMethod_isMoveAssignmentOperator)  \
+    X(clang_CXXMethod_isPureVirtual)             \
+    X(clang_CXXRecord_isAbstract)                \
+    X(clang_getExceptionSpecificationType)       \
+    X(clang_getCursorExceptionSpecificationType) \
+    X(clang_Cursor_Evaluate)                     \
+    X(clang_EvalResult_getKind)                  \
+    X(clang_EvalResult_getAsInt)                 \
+    X(clang_EvalResult_getAsLongLong)            \
+    X(clang_EvalResult_isUnsignedInt)            \
+    X(clang_EvalResult_getAsDouble)              \
+    X(clang_EvalResult_dispose)                  \
+    X(clang_getUnqualifiedType)                  \
+    X(clang_getNonReferenceType)                 \
+    X(clang_getResultType)                       \
+    X(clang_getNumArgTypes)                      \
+    X(clang_getArgType)                          \
+    X(clang_isConstQualifiedType)                \
+    X(clang_getTypedefName)                      \
+    X(clang_Type_getNumTemplateArguments)        \
+    X(clang_Type_getTemplateArgumentAsType)      \
     X(clang_getCursorPrintingPolicy)             \
     X(clang_PrintingPolicy_setProperty)          \
     X(clang_PrintingPolicy_dispose)              \
@@ -327,4 +351,62 @@ inline std::string qualifiedRecordName(const LibClangApi& lib, CXCursor cursor)
         full += parts[i];
     }
     return full;
+}
+
+// RAII owner for a parsed CXTranslationUnit.
+struct ParsedLibClangTu {
+    const LibClangApi* lib = nullptr;
+    CXTranslationUnit tu = nullptr;
+    explicit ParsedLibClangTu(const LibClangApi* api) : lib(api) {}
+    ParsedLibClangTu(const ParsedLibClangTu&) = delete;
+    ParsedLibClangTu& operator=(const ParsedLibClangTu&) = delete;
+    ~ParsedLibClangTu()
+    {
+        if (lib != nullptr && tu != nullptr)
+            lib->clang_disposeTranslationUnit(tu);
+    }
+};
+
+// Source path of command, resolved against command.directory when relative.
+inline std::string unitSourcePath(const CompileCommand& command)
+{
+    return isAbsolutePath(command.file) ? command.file : joinPath(command.directory, command.file);
+}
+
+// Parses a positive worker count for --jobs / --jobs=<N>, or nullopt when invalid.
+inline std::optional<std::size_t> parsePositiveJobs(std::string_view raw)
+{
+    auto parsed = parseUnsignedInt64(raw);
+    if (!parsed || *parsed == 0 || *parsed > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
+        return std::nullopt;
+    return static_cast<std::size_t>(*parsed);
+}
+
+// Runs perUnit(lib, index, unitIndex) across setup.jobs workers and serializes onDone(doneCount,
+// unitIndex) under a mutex for progress reporting.
+template <class PerUnit, class OnDone>
+void runLibClangUnits(const LibClangCommandSetup& setup, PerUnit&& perUnit, OnDone&& onDone)
+{
+    const std::size_t total = setup.units.size();
+    if (total == 0)
+        return;
+    std::atomic<std::size_t> next{ 0 };
+    std::atomic<std::size_t> done{ 0 };
+    std::mutex progress;
+    std::vector<std::thread> threads;
+    threads.reserve(setup.jobs);
+    for (std::size_t w = 0; w < setup.jobs; ++w) {
+        threads.emplace_back([&] {
+            CXIndex index = setup.lib->clang_createIndex(0, 0);
+            for (std::size_t i = next.fetch_add(1); i < total; i = next.fetch_add(1)) {
+                perUnit(*setup.lib, index, i);
+                const std::size_t completed = done.fetch_add(1) + 1;
+                std::lock_guard lock(progress);
+                onDone(completed, i);
+            }
+            setup.lib->clang_disposeIndex(index);
+        });
+    }
+    for (std::thread& t : threads)
+        t.join();
 }

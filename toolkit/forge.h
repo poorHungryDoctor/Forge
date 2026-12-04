@@ -366,7 +366,7 @@ std::string formatGuidLower(const _GUID& guid);
 std::wstring utf8ToUtf16(std::string_view text);
 
 // Closes a Windows HANDLE (CloseHandle), so this header needs no windows.h. handle: an open handle.
-void closeNativeHandle(void* handle);
+void closeNativeHandle(void* handle) noexcept;
 
 // An owned Windows HANDLE (a void*), closed when the owner goes. Empty means nullptr or
 // INVALID_HANDLE_VALUE: CreateFileW fails with the second, OpenProcess and CreateEventW with the
@@ -386,10 +386,13 @@ struct Handle {
         return *this;
     }
     ~Handle() { reset(); }
-    explicit operator bool() const { return value != nullptr && value != reinterpret_cast<void*>(std::intptr_t{ -1 }); }
+    explicit operator bool() const noexcept
+    {
+        return value != nullptr && value != reinterpret_cast<void*>(std::intptr_t{ -1 });
+    }
 
     // Closes what is owned and takes handle (default: nothing).
-    void reset(void* handle = nullptr)
+    void reset(void* handle = nullptr) noexcept
     {
         if (*this)
             closeNativeHandle(value);
@@ -1148,6 +1151,7 @@ int odrCommand(std::span<const std::string_view> args, Sink out, Sink err);
 // Implements `forge traits` (traits design, "forge traits"). args: the arguments after "traits".
 int traitsCommand(std::span<const std::string_view> args, Sink out, Sink err);
 int headersCommand(std::span<const std::string_view> args, Sink out, Sink err);
+int trapsCommand(std::span<const std::string_view> args, Sink out, Sink err);
 int runCommand(std::span<const std::string_view> args, Sink out, Sink err);
 int runTidyTests();
 int runOptTests();
@@ -1156,6 +1160,7 @@ int runBloatTests();
 int runBuildtimeTests();
 int runOdrTests();
 int runHeadersTests();
+int runTrapsTests();
 int runRunTests();
 
 // --- forge table: streaming JSONL / CSV / TSV query and aggregation ---
