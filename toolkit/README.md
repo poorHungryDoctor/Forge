@@ -298,12 +298,14 @@ report-only filter on full-graph results.
   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` that only forge holds, so the kernel kills the tree when
   forge's handle closes however forge ends, `TerminateProcess` included; it nests inside a job
   forge already runs in (CI, VS Code terminals). Once a task exits on its own the limit is lifted,
-  so a daemon it started survives, as before. Linux (written, compiled only by CI, unverified): the
-  task gets its own process group and `prctl(PR_SET_PDEATHSIG, SIGKILL)`, and forge's SIGTERM,
-  SIGHUP and SIGINT handlers SIGKILL every task group, so those signals kill the whole tree.
-  SIGKILL of forge kills only the direct child (the kernel signals it), not its descendants, which
-  are orphaned; `PDEATHSIG` fires when the forking thread exits, and forge keeps that thread alive
-  until the task is reaped.
+  so a daemon it started survives, as before. Linux (verified by CI's test only): each task runs
+  under a small supervisor, a forked copy of forge that leads a new process group, asks for
+  `prctl(PR_SET_PDEATHSIG, SIGTERM)`, runs the task inside the group and exits with its status.
+  When forge dies, even by SIGKILL, the kernel sends the supervisor SIGTERM and its handler SIGKILLs
+  the group: the task and every descendant that stayed in it (one that calls `setsid` or `setpgid`
+  leaves). `PDEATHSIG` alone would reach only the direct child: it is not inherited. forge's
+  SIGTERM, SIGHUP and SIGINT handlers also SIGKILL every task group. `PDEATHSIG` fires when the
+  forking thread exits, and forge keeps that thread alive until the task is reaped.
   Tasks without `run` are no-ops; every other subcommand ignores these fields.
 
 Benchmark (Windows 11, 5 cold-spawn rounds, minima, 2026-11-28): 10,000-task sparse DAG `check`

@@ -1511,13 +1511,24 @@ std::expected<pid_t, int> spawnProgram(std::string_view program, std::span<const
     return pid;
 }
 
-// Starts program like spawnProgram, but by fork and exec so the child can ask the kernel for
-// PR_SET_PDEATHSIG SIGKILL (posix_spawn cannot), and in a process group of its own so a kill of the
-// group reaches its descendants. The caveat of PDEATHSIG: it fires when the thread that forked
-// exits, not the process; callers keep that thread alive until the child is reaped.
+// The supervisor's PDEATHSIG handler: SIGKILL its whole process group (the task and every
+// descendant that stayed in it, and the supervisor itself). Async-signal-safe.
+void killOwnGroup(int)
+{
+    kill(0, SIGKILL);
+}
+
+// Starts program like spawnProgram, but under a supervisor so that the death of forge, even by
+// SIGKILL, kills the program and its descendants. The forked child (the supervisor) leads a new
+// process group, asks the kernel for PR_SET_PDEATHSIG SIGTERM, whose handler SIGKILLs the group,
+// then forks and execs the program inside the group and exits with its status. PDEATHSIG alone
+// would kill only the direct child: it is not inherited, and a SIGKILLed forge runs no handler. The
+// caveat of PDEATHSIG: it fires when the thread that forked exits, not the process; callers keep
+// that thread alive until the child is reaped. A program that exits normally leaves descendants it
+// started running, as on Windows.
 // workingDirectory: empty keeps forge's. in, out, err: descriptors that become the child's 0, 1 and
 // 2. An exec failure comes back as its errno through a close-on-exec pipe, as posix_spawnp reports
-// it.
+// it. Returns the supervisor's pid, which is also the group id.
 std::expected<pid_t, int> forkProgram(std::string_view program, std::span<const std::string> arguments,
                                       std::string_view workingDirectory, int in, int out, int err,
                                       std::span<const std::pair<std::string, std::string>> envOverrides)
@@ -1545,25 +1556,50 @@ std::expected<pid_t, int> forkProgram(std::string_view program, std::span<const 
         return std::unexpected(code);
     }
     if (pid == 0) {
-        // Only async-signal-safe calls (and execvp, which glibc implements without allocating)
-        // until exec.
+        // The supervisor. Only async-signal-safe calls (and execvp, which glibc implements without
+        // allocating) until exec: forge is multithreaded.
         int code = 0;
         setpgid(0, 0);
-        if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0)
+        struct sigaction action{};
+        action.sa_handler = killOwnGroup;
+        sigemptyset(&action.sa_mask);
+        pid_t task = -1;
+        if (sigaction(SIGTERM, &action, nullptr) != 0 || prctl(PR_SET_PDEATHSIG, SIGTERM) != 0)
             code = errno;
         else if (getppid() != parent)
             code = ESRCH; // forge died before the prctl took effect
-        else if (!cwdOwned.empty() && chdir(cwdOwned.c_str()) != 0)
+        else if ((task = fork()) < 0)
             code = errno;
-        else if (dup2(in, 0) < 0 || dup2(out, 1) < 0 || dup2(err, 2) < 0)
-            code = errno;
-        else {
-            environ = childEnv;
-            execvp(programOwned.c_str(), argv.data());
-            code = errno;
+        else if (task == 0) {
+            // The task: stays in the supervisor's group. exec resets the SIGTERM handler.
+            if (!cwdOwned.empty() && chdir(cwdOwned.c_str()) != 0)
+                code = errno;
+            else if (dup2(in, 0) < 0 || dup2(out, 1) < 0 || dup2(err, 2) < 0)
+                code = errno;
+            else {
+                environ = childEnv;
+                execvp(programOwned.c_str(), argv.data());
+                code = errno;
+            }
+            (void)!write(failure[1], &code, sizeof(code));
+            _exit(127);
         }
-        (void)!write(failure[1], &code, sizeof(code));
-        _exit(127);
+        if (code != 0) {
+            (void)!write(failure[1], &code, sizeof(code));
+            _exit(127);
+        }
+        // forge reads end of file once the task has exec'd and this copy is closed.
+        close(failure[1]);
+        int status = 0;
+        while (waitpid(task, &status, 0) < 0 && errno == EINTR) {
+        }
+        if (WIFSIGNALED(status)) {
+            // Die of the same signal, so forge sees what the task did.
+            std::signal(WTERMSIG(status), SIG_DFL);
+            kill(getpid(), WTERMSIG(status));
+            _exit(128 + WTERMSIG(status));
+        }
+        _exit(WIFEXITED(status) ? WEXITSTATUS(status) : 127);
     }
     close(failure[1]);
     int code = 0;

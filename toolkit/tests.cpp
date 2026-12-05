@@ -6151,16 +6151,23 @@ void testsBinaryNeedsOnlyGlibc()
     }
 }
 #else
-// The libraries `report` names that Windows loads before the entry point runs, other than
-// kernel32.dll and ntdll.dll, which every process has mapped by then (and, in a `--san` build, the
-// ASan runtime). build.sh delay-loads every other DLL forge links (README "Build", startup).
+// The libraries `report` names that Windows loads before the entry point runs, other than those
+// that resolve to ntdll.dll, kernel32.dll or kernelbase.dll, which every process has mapped by then
+// (and, in a `--san` build, the ASan runtime). An API set such as api-ms-win-core-synch-l1-2-0.dll,
+// which the windows-2025 runner's STL imports and this laptop's does not, resolves to kernelbase:
+// `GetModuleHandle` follows the API set schema, and gives null for a set hosted by a DLL that is not
+// mapped (api-ms-win-core-com resolves to combase). build.sh delay-loads every other DLL forge links
+// (README "Build", startup).
 std::vector<std::string> eagerImportsBeyondKernel32(const BinaryReport& report)
 {
+    const std::array<HMODULE, 3> mapped = { GetModuleHandleW(L"ntdll.dll"), GetModuleHandleW(L"kernel32.dll"),
+                                            GetModuleHandleW(L"kernelbase.dll") };
     std::vector<std::string> eager;
     for (const NeededLibrary& library : report.needed) {
         std::string lower = library.name;
         std::ranges::transform(lower, lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        bool core = lower == "kernel32.dll" || lower == "ntdll.dll";
+        HMODULE host = GetModuleHandleW(utf8ToUtf16(library.name).c_str());
+        bool core = host && std::ranges::find(mapped, host) != mapped.end();
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer)
         core = core || lower.starts_with("clang_rt.asan");
@@ -6201,6 +6208,17 @@ void forgeLoadsOnlyKernel32AndNtdllAtStartup()
     CHECK(main.has_value());
     if (main)
         CHECK((eagerImportsBeyondKernel32(*main) == std::vector<std::string>{ "dep.dll", "api-ms-win-core-fixture-l1-1-0.dll" }));
+
+    // An API set hosted by kernelbase costs nothing at startup; one hosted by a DLL that is not
+    // mapped (combase) does.
+    BinaryReport apiSets;
+    for (const char* name : { "api-ms-win-core-synch-l1-2-0.dll", "api-ms-win-core-com-l1-1-0.dll" }) {
+        NeededLibrary library;
+        library.name = name;
+        library.apiSet = true;
+        apiSets.needed.push_back(library);
+    }
+    CHECK((eagerImportsBeyondKernel32(apiSets) == std::vector<std::string>{ "api-ms-win-core-com-l1-1-0.dll" }));
 }
 
 // A delay-loaded DLL that does not load, or lacks a function forge calls, is a named error and exit
@@ -19403,6 +19421,15 @@ int runCpuTests()
                 if (name.ends_with("!RtlUserThreadStart")) rootInclusive = fn.get("inclusiveHits")->intOr();
             }
         CHECK(workSelf > 0 && rootInclusive >= workSelf);
+        if (profile && profile->get("functions") && !(workSelf > 0 && rootInclusive >= workSelf)) {
+            // Where the short walks stopped: every function's self and inclusive hits.
+            std::fprintf(stderr, "cpu: work self %lld, root inclusive %lld\n", static_cast<long long>(workSelf),
+                         static_cast<long long>(rootInclusive));
+            for (const auto& fn : profile->get("functions")->arrVal)
+                std::fprintf(stderr, "cpu:   %s self %lld inclusive %lld\n", std::string(fn.get("name")->strOr()).c_str(),
+                             static_cast<long long>(fn.get("selfHits")->intOr()),
+                             static_cast<long long>(fn.get("inclusiveHits")->intOr()));
+        }
     }
 #endif
 
