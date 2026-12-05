@@ -834,7 +834,11 @@ PDB:
   only to read its registers (`GetThreadContext`) and copy its stack, then resumes it and
   unwinds the copy with `StackWalk64` (deferring PDB reads until sampling stops so ticks
   stay fast), and resolves local PDB symbols, source locations, and PE export names
-  offline via `dbghelp` (never contacting a symbol server).
+  offline via `dbghelp` (never contacting a symbol server). Sampling starts once the
+  child's module list can be read, a few milliseconds in. A stack ends at the thread's
+  bottom frame (`LdrInitializeThunk` or `RtlUserThreadStart`) and before any frame
+  outside every loaded module; a leaf outside every module (JIT code, for example) is
+  reported alone, since the walk above it cannot be trusted.
 - **Linux (x86_64):** Enumerates `/proc/<pid>/task`, filters idle threads using
   `/proc/<pid>/task/<tid>/stat`, captures frames via `ptrace(PTRACE_SEIZE/PTRACE_INTERRUPT)`
   + `process_vm_readv` frame-pointer unwinding, and resolves `/proc/<pid>/maps` ELF64

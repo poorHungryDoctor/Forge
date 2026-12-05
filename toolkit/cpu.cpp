@@ -909,6 +909,29 @@ struct WalkMemory {
     }
 };
 
+// The number of frames of a resolved walk, leaf first, that are the thread's stack: the leaf (the
+// thread's instruction pointer), then each frame before the first that lies in no module (named
+// `unknown!`), stopping after a leaf in no module or a thread's bottom frame. A walk that loses its
+// way takes a stray value from the stack as a return address and goes on from there. Measured on
+// `loader-spin` children (spinning before main): frames in no module under DLL loading at process
+// start in 8 of 40 profiles, a caller of `LdrInitializeThunk` inside ntdll in 1 of 40, and a leaf
+// in no module in 1 of 60. The kernel starts every user thread in `LdrInitializeThunk`, which goes
+// on to `RtlUserThreadStart`; nothing calls either, so nothing below them is the stack. Above code
+// in no module (just-in-time compiled code, too) the walk is cut: without unwind tables for it,
+// dbghelp takes the value at the stack pointer as the return address.
+std::size_t framesOfWalk(const std::vector<SampledFrame>& frames)
+{
+    std::size_t kept = 0;
+    for (const SampledFrame& frame : frames) {
+        const bool inNoModule = frame.name.starts_with("unknown!");
+        if (kept > 0 && inNoModule) break;
+        ++kept;
+        if (inNoModule || frame.name == "ntdll.dll!LdrInitializeThunk" || frame.name == "ntdll.dll!RtlUserThreadStart")
+            break;
+    }
+    return kept;
+}
+
 // The memory the current stack walk reads: `StackWalk64` gives its read callback no context, and
 // only one walk runs at a time because the sampler holds `forgeDbgHelpMutex()`.
 WalkMemory* activeWalkMemory = nullptr;
@@ -1167,6 +1190,18 @@ int cpuSelfTest(Sink err)
         VirtualFree(region, 0, MEM_RELEASE);
         return readAcross && across[0] == static_cast<unsigned char>((4096 - 8) * 7) &&
                across[15] == static_cast<unsigned char>((4096 + 7) * 7) && !readBlocked;
+    });
+    test("a walk ends before a frame in no module and after a thread's bottom frame", [&] {
+        const auto walk = [](std::initializer_list<const char*> names) {
+            std::vector<SampledFrame> frames;
+            for (const char* name : names) frames.push_back({ name, "", std::nullopt, std::nullopt });
+            return framesOfWalk(frames);
+        };
+        return walk({ "a.exe!leaf", "a.exe!main", "unknown!0x5", "a.exe!stray" }) == 2 &&
+               walk({ "unknown!0x9000", "a.exe!main" }) == 1 &&
+               walk({ "a.exe!leaf", "ntdll.dll!LdrInitializeThunk", "ntdll.dll+0x14b8f" }) == 2 &&
+               walk({ "a.exe!main", "ntdll.dll!RtlUserThreadStart", "a.exe!stray" }) == 2 &&
+               walk({ "a.exe!leaf", "a.exe!main" }) == 2 && walk({}) == 0;
     });
 #elif defined(__linux__)
     // Wait statuses as glibc encodes them: exit code << 8, the signal number, or 0x7f | signal << 8
@@ -2157,11 +2192,13 @@ int sampleChildWindows(const SampleChildOptions& options, Sink out, Sink err)
             }
             // Until the target's module list has been read, dbghelp holds no unwind tables for it and
             // a walk treats every frame as a leaf: it takes whatever is at the stack pointer as the
-            // return address, giving a two-frame stack that ends at a stray address. The first read
-            // fails while the target starts, so it is retried every tick. Measured on a `cpu-deep`
-            // child at 2 ms: retried every 10 ms instead, ticks 2 to 4 walked without modules in 9 of
-            // 10 runs, and 26 of 30 profiles had work-loop samples that did not reach their caller;
-            // retried every tick, 0 of 30.
+            // return address, giving a stack that ends at a stray address. The first read fails
+            // while the target starts, so it is retried every tick, and no thread is walked until it
+            // succeeds. Measured on a `cpu-deep` child at 2 ms: retried every 10 ms instead, ticks 2
+            // to 4 walked without modules in 9 of 10 runs, and 26 of 30 profiles had work-loop
+            // samples that did not reach their caller; retried every tick, 0 of 30. Walking the
+            // first tick anyway left every sample ending at a thread's root frame in 1 of 20
+            // `loader-spin` and 3 of 20 `cpu-deep` profiles; not walking it, 11 and 19 of 20.
             if (knownModules.empty()) {
                 refreshModules();
                 lastModuleRefresh = now;
@@ -2170,7 +2207,7 @@ int sampleChildWindows(const SampleChildOptions& options, Sink out, Sink err)
             bool needModuleRefresh = false;
             ++ticks;
             for (auto& [tid, tracked] : trackedThreads) {
-                if (!tracked.handle.value) continue;
+                if (!tracked.handle.value || knownModules.empty()) continue;
 
                 // Check thread cycle delta BEFORE calling SuspendThread so idle/waiting threads are
                 // never woken or perturbed and never pollute CPU-mode profiles.
@@ -2375,6 +2412,7 @@ int sampleChildWindows(const SampleChildOptions& options, Sink out, Sink err)
                 resolvedSample.frames.reserve(raw.pcs.size());
                 for (std::size_t i = 0; i < raw.pcs.size(); ++i)
                     resolvedSample.frames.push_back(resolvePc(raw.pcs[i], i == 0));
+                resolvedSample.frames.resize(framesOfWalk(resolvedSample.frames));
                 samples.push_back(std::move(resolvedSample));
             }
         }

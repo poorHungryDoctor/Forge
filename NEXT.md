@@ -674,9 +674,9 @@ diff `forge grep --replace` previews with.
   and a known-absent extension; B is the large part and should wait until a wider-ISA path
   exists to check. Do A first, and only if a second ISA path is actually written.
 
-### 48. Flaky Tests: `ps` Native Suspend, Windows `cpu` Root Frames, Linux `cpu` Child Exit
+### 48. Flaky Tests: `ps` Native Suspend, Windows `cpu` Root and Stray Frames, Linux `cpu` Child Exit
 
-**Implemented:** all three fixed; the Linux one is reasoned, not reproduced.
+**Implemented:** all fixed; the Linux one is reasoned, not reproduced.
 
 - **`ps` native suspend (Windows):** `NtSuspendProcess` suspends only the threads that exist
   when it runs. A thread-pool worker that the kernel's worker factory creates during the call
@@ -709,8 +709,23 @@ diff `forge grep --replace` previews with.
   `waitpid(childPid)` gets only `ECHILD`. Fix: `linuxTargetExit` decodes an exit from any
   `waitpid` result, and the sampler records it there too. Its self-check covers the decoding;
   the race itself has no deterministic test.
-- **Open, measured:** a walk through a DLL loaded after the last module refresh is wrong in
-  the same way until the next refresh, which waits at least 50 ms after a miss. 4 of 40
-  `cpu-deep` profiles still showed `unknown!` frames, all from loader-phase samples (for
-  example under `LdrLoadDll`). Fix to try: when a walk meets an unknown PC, refresh the
-  modules and walk the retained stack copy again.
+- **`cpu` stray frames at process start (Windows):** 12 of 40 `cpu-deep` profiles had
+  `unknown!` frames, all next to samples under `LdrInitializeThunk`. **Refuted:** walks through
+  a DLL loaded after the last module refresh are wrong. A child that loads `ucrtbase.dll` 150 ms
+  in and spins under its `qsort` gave no `ucrtbase` function a stray caller in 7 of 7 runs: dbghelp
+  unwinds a module the sampler has not registered. Found with a `loader-spin` child, which spins
+  200 ms in a TLS callback before main:
+  - The first tick walked the thread before the module list was read (it fails in the first
+    milliseconds), giving stray stacks that can land inside modules. Fix: walk nothing until the
+    list is read. Without it, 20 of 20 `cpu-deep` profiles had a sample not ending at a thread's
+    root frame; with it, 4 of 20, each from one sample; two of the four walks ended in
+    `msvcrt.dll`, which the child does not keep loaded.
+  - Strays of unknown cause under DLL loading: frames in no module (8 of 40 profiles), a caller of
+    `LdrInitializeThunk` inside ntdll (1 of 40), a leaf in no module (1 of 60). Fix,
+    `framesOfWalk`: end a walk before its first frame in no module, after a leaf in no module, and
+    after `LdrInitializeThunk` or `RtlUserThreadStart`, which nothing calls. Case against: a walk
+    through JIT code now stops there.
+  - Tests: a unit check of `framesOfWalk`, and ten `loader-spin` profiles checked for stray
+    frames. Without `framesOfWalk` a profile fails in 10 of 30, so ten pass with probability about
+    2%; with it, 0 of 60 failed. **Gap:** no test fails without the walk skip; its measured effect
+    is a stray inside a module, which only the root count shows, and that count is not exact.

@@ -85,6 +85,24 @@ FORGE_TEST_NOINLINE std::uint64_t forgeCpuTestCaller(int durationMs)
     return value;
 }
 
+#ifdef _WIN32
+// A TLS callback: the loader runs it at process start, before main, on the initial thread inside
+// `LdrInitializeThunk`, the bottom frame of the process's start. For the `loader-spin` child it
+// spins 200 ms there, so that samples of the process's start are many, not one by chance. It reads
+// the command line, not main's arguments: main has not run yet.
+void NTAPI forgeCpuTestTlsCallback(PVOID, DWORD reason, PVOID)
+{
+    if (reason == DLL_PROCESS_ATTACH && std::wcsstr(GetCommandLineW(), L"loader-spin"))
+        forgeCpuBusySink = forgeCpuTestHotspot(200);
+}
+
+#pragma comment(linker, "/INCLUDE:_tls_used")
+#pragma comment(linker, "/INCLUDE:forgeCpuTestTlsCallbackEntry")
+#pragma section(".CRT$XLF", read)
+extern "C" __declspec(allocate(".CRT$XLF")) const PIMAGE_TLS_CALLBACK forgeCpuTestTlsCallbackEntry =
+    forgeCpuTestTlsCallback;
+#endif
+
 // Fixed CPU work: rounds blocks of 4096 dependent multiply-adds. Appends to stallsUs every gap over
 // 20 us between consecutive rounds (a round takes about 1 us), that is each time the thread was
 // stopped: by a sampler holding it, or by the scheduler.
@@ -848,6 +866,7 @@ int runChildMode(const std::vector<std::string>& args)
 {
     std::string mode = args.size() > 1 ? args[1] : std::string();
 #ifdef _WIN32
+    if (mode == "loader-spin") return 0; // the work is in forgeCpuTestTlsCallback
     if (mode == "pool-churn") {
         // Keeps the thread pool's worker factory creating threads (each callback blocks 2 ms), so a
         // process suspend races thread creation; the ps suspend test uses it.
@@ -19437,6 +19456,36 @@ int runCpuTests()
                 if (name.ends_with("!RtlUserThreadStart")) root = inclusive;
             }
         CHECK(work > 0 && recurse >= work && root >= recurse);
+    }
+
+    // 8. A walk ends at the bottom frame of the process start: samples of a child spinning in a TLS
+    // callback before main, under `LdrInitializeThunk`, show no caller below it, and no frame in no
+    // module except as a whole walk. Ten profiles: without framesOfWalk, a profile failed this in 10
+    // of 30, so ten pass with probability about 0.67^10, 2%; with it, 0 of 60 failed.
+    for (int round = 0; round < 10; ++round) {
+        Result sampled = runForge({ "cpu", "--sample-child", "--", selfExe, "--child", "loader-spin" });
+        CHECK(sampled.code == 0);
+        auto profile = parseJson(sampled.out);
+        CHECK(profile.has_value());
+        std::int64_t loaderHits = 0;
+        std::string stray;
+        if (profile && profile->get("functions"))
+            for (const auto& fn : profile->get("functions")->arrVal) {
+                const std::string_view name = fn.get("name")->strOr();
+                // Code in no module may be sampled, but only as a whole walk: a leaf with nothing
+                // walked above it.
+                if (name.starts_with("unknown!") &&
+                    (!fn.get("callers")->arrVal.empty() || !fn.get("callees")->arrVal.empty()))
+                    stray += " " + std::string(name);
+                if (name != "ntdll.dll!LdrInitializeThunk") continue;
+                loaderHits = fn.get("inclusiveHits")->intOr();
+                for (const auto& caller : fn.get("callers")->arrVal)
+                    stray += " caller " + std::string(caller.get("name")->strOr());
+            }
+        if (!stray.empty())
+            std::fprintf(stderr, "cpu: process start %lld hits, stray frames:%s\n", static_cast<long long>(loaderHits),
+                         stray.c_str());
+        CHECK(loaderHits > 0 && stray.empty());
     }
 #endif
 
