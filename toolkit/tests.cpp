@@ -847,6 +847,16 @@ std::optional<std::string> getEnvVar(const char* name);
 int runChildMode(const std::vector<std::string>& args)
 {
     std::string mode = args.size() > 1 ? args[1] : std::string();
+#ifdef _WIN32
+    if (mode == "pool-churn") {
+        // Keeps the thread pool's worker factory creating threads (each callback blocks 2 ms), so a
+        // process suspend races thread creation; the ps suspend test uses it.
+        for (;;) {
+            TrySubmitThreadpoolCallback([](PTP_CALLBACK_INSTANCE, PVOID) { Sleep(2); }, nullptr, nullptr);
+            Sleep(0);
+        }
+    }
+#endif
     if (mode == "echo") {
         int exitCode = args.size() > 2 ? std::atoi(args[2].c_str()) : 0;
         for (std::size_t i = 3; i < args.size(); ++i) {
@@ -19393,8 +19403,10 @@ int runCpuTests()
     // each sampled thread held only to read its registers and copy its stack. The child times its
     // own stalls; their median is the hold per sample. Measured with this child: the old sampler,
     // walking live memory while holding the thread, held it 6.3 ms per sample; walking cached memory
-    // while holding it, 0.64 ms; copying the stack and walking after resume, 0.04 ms.
-    {
+    // while holding it, 0.64 ms; copying the stack and walking after resume, 0.04 ms. Three profiles:
+    // a sampler that walks before it has read the module list fails the walk check in 26 of 30, so
+    // it passes three with probability about 0.2%.
+    for (int round = 0; round < 3; ++round) {
         Result sampled = runForge({ "cpu", "--sample-child", "--max-depth", "256", "--child-log", childLog,
                                     "--", selfExe, "--child", "cpu-deep", "500000", "60" });
         CHECK(sampled.code == 0);
@@ -19412,24 +19424,19 @@ int runCpuTests()
         CHECK(profile.has_value());
         // Asked for one sample per 2 ms, the old sampler managed one per 12 ms on 60-frame stacks.
         if (profile) CHECK(profile->get("samplePeriodUs")->doubleOr(1e9) < 8000);
-        // Every sample whose leaf is the work loop reaches the thread's root frame, 60 frames out.
-        std::int64_t workSelf = -1, rootInclusive = -1;
+        // Every walk through the work loop reaches its only caller, and every walk through that
+        // reaches the thread's root frame, 60 frames out. Inclusive hits count a sample once
+        // however often the function recurs in it.
+        std::int64_t work = -1, recurse = -1, root = -1;
         if (profile && profile->get("functions"))
             for (const auto& fn : profile->get("functions")->arrVal) {
                 const std::string_view name = fn.get("name")->strOr();
-                if (name.find("forgeCpuTestWork") != std::string::npos) workSelf = fn.get("selfHits")->intOr();
-                if (name.ends_with("!RtlUserThreadStart")) rootInclusive = fn.get("inclusiveHits")->intOr();
+                const std::int64_t inclusive = fn.get("inclusiveHits")->intOr();
+                if (name.ends_with("!forgeCpuTestWork")) work = inclusive;
+                if (name.ends_with("!forgeCpuTestRecurse")) recurse = inclusive;
+                if (name.ends_with("!RtlUserThreadStart")) root = inclusive;
             }
-        CHECK(workSelf > 0 && rootInclusive >= workSelf);
-        if (profile && profile->get("functions") && !(workSelf > 0 && rootInclusive >= workSelf)) {
-            // Where the short walks stopped: every function's self and inclusive hits.
-            std::fprintf(stderr, "cpu: work self %lld, root inclusive %lld\n", static_cast<long long>(workSelf),
-                         static_cast<long long>(rootInclusive));
-            for (const auto& fn : profile->get("functions")->arrVal)
-                std::fprintf(stderr, "cpu:   %s self %lld inclusive %lld\n", std::string(fn.get("name")->strOr()).c_str(),
-                             static_cast<long long>(fn.get("selfHits")->intOr()),
-                             static_cast<long long>(fn.get("inclusiveHits")->intOr()));
-        }
+        CHECK(work > 0 && recurse >= work && root >= recurse);
     }
 #endif
 

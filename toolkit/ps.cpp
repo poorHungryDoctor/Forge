@@ -13,6 +13,7 @@
 #include <winternl.h>
 #include <iphlpapi.h>
 #include <RestartManager.h>
+#include <tlhelp32.h>
 #else
 #include <dirent.h>
 #include <sys/stat.h>
@@ -2371,6 +2372,57 @@ PsActionResult nativeKill(const PsProcess& target, bool graceful, bool force, st
     return PsActionResult{ target.pid, target.ppid, target.name, check.createTime, "error", "no kill mode selected" };
 }
 
+// Calls visit with a handle (`access` rights) to each thread of process pid that can be opened,
+// from one system thread snapshot. visit returns false to stop.
+template <class Visit>
+void forEachThreadOf(DWORD pid, DWORD access, Visit visit)
+{
+    Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0));
+    if (snapshot.value == INVALID_HANDLE_VALUE)
+        return;
+    THREADENTRY32 entry{};
+    entry.dwSize = sizeof(entry);
+    for (BOOL more = Thread32First(snapshot.value, &entry); more; more = Thread32Next(snapshot.value, &entry)) {
+        if (entry.th32OwnerProcessID != pid)
+            continue;
+        Handle thread(OpenThread(access, FALSE, entry.th32ThreadID));
+        if (thread.value && !visit(thread.value))
+            return;
+    }
+}
+
+// NtSuspendProcess suspends the threads that exist when it runs. A thread-pool worker the kernel's
+// worker factory creates during the call is missed and keeps running: measured on this laptop, a
+// process whose pool keeps growing was left with a running worker after 12 of 40 suspends, and a
+// starting ping.exe after 1 of 30 suspends 35-45 ms into its start (the escaped thread was created
+// 0.2 ms after the call, waiting on a work queue). This suspends each thread whose suspend count is
+// still 0, so every thread that exists on return holds exactly one suspend and NtResumeProcess
+// undoes all of them. The count comes from SuspendThread's return value (the previous count); the
+// state cannot be used, since a suspend that has not taken effect yet still shows the old state.
+// Passes repeat until one finds no such thread. Returns false when threads were still escaping
+// after `maximumPasses`.
+// Limit: with work queued and every worker suspended, the worker factory adds a worker later (the
+// churning process gained one within 200 ms in 31 of 40 runs). Thread suspension cannot prevent
+// that; `forge ps` then reports the process as running, which it is.
+bool suspendEscapedThreads(DWORD pid)
+{
+    constexpr int maximumPasses = 20;
+    for (int pass = 0; pass < maximumPasses; ++pass) {
+        bool escaped = false;
+        forEachThreadOf(pid, THREAD_SUSPEND_RESUME, [&](HANDLE thread) {
+            const DWORD previous = SuspendThread(thread);
+            if (previous == 0)
+                escaped = true;
+            else if (previous != static_cast<DWORD>(-1))
+                ResumeThread(thread);
+            return true;
+        });
+        if (!escaped)
+            return true;
+    }
+    return false;
+}
+
 PsActionResult nativeSuspendOrResume(const PsProcess& target, bool doSuspend,
                                      std::optional<std::uint64_t> expectedCreateTime)
 {
@@ -2386,6 +2438,9 @@ PsActionResult nativeSuspendOrResume(const PsProcess& target, bool doSuspend,
         return PsActionResult{ target.pid, target.ppid, target.name, check.createTime, "error",
                                std::string(doSuspend ? "NtSuspendProcess" : "NtResumeProcess") + " failed: " + hex };
     }
+    if (doSuspend && !suspendEscapedThreads(static_cast<DWORD>(target.pid)))
+        return PsActionResult{ target.pid, target.ppid, target.name, check.createTime, "error",
+                               "threads kept starting unsuspended; the process may still run" };
     return PsActionResult{ target.pid, target.ppid, target.name, check.createTime, "ok", "" };
 }
 
@@ -3680,6 +3735,64 @@ int psNativeTests(Sink err)
         } else {
             check(false, "CreateProcessW ping.exe failed");
         }
+    }
+
+    // 5b. Every thread that exists when suspend returns is suspended, on a process whose thread
+    // pool is still growing: a fresh `pool-churn` child of the tests executable, 50 ms after its
+    // start (once the pool has grown, no workers are created and there is nothing to race). It
+    // calls nativeSuspendOrResume directly, because through `forge ps suspend` the process snapshot
+    // taken first delays the suspend to where the race is rarer (scratch probe on this child: 8 of
+    // 40 at 50 ms, 2 to 3 of 40 at 100 to 150 ms). A worker the kernel creates after suspend
+    // returns is not counted; suspend cannot stop that (see suspendEscapedThreads). Without the
+    // mop-up, 3 of 30 and 10 of 60 rounds here left an existing thread running; with it, none in
+    // three runs or in 200 probe runs. 60 rounds pass the old code with probability about 0.9^60,
+    // 0.2%.
+    {
+        wchar_t self[MAX_PATH];
+        GetModuleFileNameW(nullptr, self, MAX_PATH);
+        std::wstring command = L"\"" + std::wstring(self) + L"\" --child pool-churn";
+        int rounds = 0, escapedRounds = 0;
+        for (; rounds < 60; ++rounds) {
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            PROCESS_INFORMATION pi{};
+            if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr,
+                                &si, &pi))
+                break;
+            Sleep(50);
+            PsProcess target;
+            target.pid = pi.dwProcessId;
+            const bool suspended = nativeSuspendOrResume(target, true, std::nullopt).status == "ok";
+            FILETIME returnedTime;
+            GetSystemTimePreciseAsFileTime(&returnedTime);
+            const std::uint64_t returned =
+                (static_cast<std::uint64_t>(returnedTime.dwHighDateTime) << 32) | returnedTime.dwLowDateTime;
+            int running = 0;
+            forEachThreadOf(pi.dwProcessId, THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION, [&](HANDLE thread) {
+                FILETIME created, exited, kernel, user;
+                const bool timed = GetThreadTimes(thread, &created, &exited, &kernel, &user) != 0;
+                const std::uint64_t createdAt =
+                    (static_cast<std::uint64_t>(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+                const DWORD previous = SuspendThread(thread);
+                if (previous == 0 && timed && createdAt < returned)
+                    ++running;
+                if (previous != static_cast<DWORD>(-1))
+                    ResumeThread(thread);
+                return true;
+            });
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 5000);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            if (!suspended)
+                break;
+            if (running)
+                ++escapedRounds;
+        }
+        check(rounds == 60 && escapedRounds == 0,
+              ("native suspend holds every thread of a starting pool-churn process (" + std::to_string(escapedRounds) +
+               " of " + std::to_string(rounds) + " suspends left a thread running)")
+                  .c_str());
     }
 
     // 6. Real 2-level tree kill (cmd.exe -> ping.exe)

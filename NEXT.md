@@ -673,3 +673,44 @@ diff `forge grep --replace` previews with.
 - **Tradeoff:** Option A is small and testable on any machine by requiring a known-present
   and a known-absent extension; B is the large part and should wait until a wider-ISA path
   exists to check. Do A first, and only if a second ISA path is actually written.
+
+### 48. Flaky Tests: `ps` Native Suspend, Windows `cpu` Root Frames, Linux `cpu` Child Exit
+
+**Implemented:** all three fixed; the Linux one is reasoned, not reproduced.
+
+- **`ps` native suspend (Windows):** `NtSuspendProcess` suspends only the threads that exist
+  when it runs. A thread-pool worker that the kernel's worker factory creates during the call
+  runs on. Measured with scratch probes: `ping.exe` suspended 35 to 45 ms after start left a
+  worker running in 1 of 30 runs, created 0.2 ms after the call. A process churning its pool
+  did so in 12 of 40. Fix: after the call, `suspendEscapedThreads` suspends every thread
+  again, keeps the ones it was first to suspend (previous count 0), resumes the rest, and
+  repeats until a pass finds none (at most 20, then an error). Test: 60 fresh `pool-churn`
+  children, each suspended 50 ms after start through `nativeSuspendOrResume`, with no thread
+  that existed when it returned left running. Without the fix, 10 of 60; with it, 0 in three
+  runs and 0 of 200 probe runs. Called through `forge ps suspend` the race is rarer (2 to 3 of
+  40 at 100 to 150 ms), because the process snapshot taken first delays the suspend.
+  **Limit, measured:** once every worker is suspended with work queued, the factory injects
+  new ones within 200 ms (31 of 40 runs). Suspending threads cannot stop that, so `forge ps`
+  can later show a suspended pool process as running.
+- **`cpu` root frames (Windows):** the first module-list read fails while the target starts,
+  and the sampler retried it only every 10 ms. Meanwhile the 2 ms sampler walked stacks with no
+  unwind tables loaded. dbghelp then treats every frame as a leaf, so a walk ends after two
+  frames at a stray address. Measured with a probe: walks without modules on ticks 2 to 4 in 9
+  of 10 runs. Fix: retry every tick. The test's old check (root inclusive hits at least the
+  work loop's self hits) caught this only under load, 26 of 150 runs with four busy cores,
+  because samples with other leaves made up the count. The new check takes the chain: work loop
+  inclusive ≤ its caller's ≤ the root's. The 10 ms code fails it in 26 of 30 profiles, and
+  the fix in 0 of 30. The test runs three profiles, so the old code passes with probability
+  about 0.2%.
+- **`cpu` child exit (Linux):** CI once reported a 180 ms child as running at the 5 s
+  `--duration-ms` limit (`stopReason` "duration"). Mechanism, reasoned from the code and those
+  fields: the sampler's `waitpid` on the main thread, whose tid is the process id, can return
+  the process's exit instead of the interrupt stop. That consumes the exit, and every later
+  `waitpid(childPid)` gets only `ECHILD`. Fix: `linuxTargetExit` decodes an exit from any
+  `waitpid` result, and the sampler records it there too. Its self-check covers the decoding;
+  the race itself has no deterministic test.
+- **Open, measured:** a walk through a DLL loaded after the last module refresh is wrong in
+  the same way until the next refresh, which waits at least 50 ms after a miss. 4 of 40
+  `cpu-deep` profiles still showed `unknown!` frames, all from loader-phase samples (for
+  example under `LdrLoadDll`). Fix to try: when a walk meets an unknown PC, refresh the
+  modules and walk the retained stack copy again.

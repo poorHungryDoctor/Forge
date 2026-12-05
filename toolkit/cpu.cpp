@@ -919,6 +919,21 @@ BOOL CALLBACK readWalkMemory(HANDLE, DWORD64 address, PVOID buffer, DWORD size, 
     if (read) *read = ok ? size : 0;
     return ok;
 }
+#elif defined(__linux__)
+// The target's exit code when `status`, which waitpid returned for `waited`, is the exit of the
+// target process `childPid`: its exit status, or 128 + the signal that killed it. nullopt for a
+// stop or for another thread. The sampler's own waitpid on the main thread (whose tid is the
+// process id) can return the process's exit instead of the interrupt stop; that status is then
+// consumed, and a later waitpid(childPid) gets only `ECHILD`, so the exit has to be recorded there.
+// Missing it made a 180 ms child run to the 5 s `--duration-ms` limit on CI (stopReason "duration",
+// reasoned from the report's fields; not reproduced).
+std::optional<std::uint64_t> linuxTargetExit(pid_t waited, int status, pid_t childPid)
+{
+    if (waited != childPid) return std::nullopt;
+    if (WIFEXITED(status)) return static_cast<std::uint64_t>(WEXITSTATUS(status));
+    if (WIFSIGNALED(status)) return static_cast<std::uint64_t>(128 + WTERMSIG(status));
+    return std::nullopt;
+}
 #endif
 
 int cpuSelfTest(Sink err)
@@ -1152,6 +1167,14 @@ int cpuSelfTest(Sink err)
         VirtualFree(region, 0, MEM_RELEASE);
         return readAcross && across[0] == static_cast<unsigned char>((4096 - 8) * 7) &&
                across[15] == static_cast<unsigned char>((4096 + 7) * 7) && !readBlocked;
+    });
+#elif defined(__linux__)
+    // Wait statuses as glibc encodes them: exit code << 8, the signal number, or 0x7f | signal << 8
+    // for a stop.
+    test("the target's exit seen by the sampler's own waitpid is recorded", [&] {
+        const pid_t child = 1234;
+        return linuxTargetExit(child, 3 << 8, child) == 3u && linuxTargetExit(child, SIGKILL, child) == 137u &&
+               !linuxTargetExit(child, 0x7f | (SIGTRAP << 8), child) && !linuxTargetExit(child + 1, 3 << 8, child);
     });
 #endif
     say(err, std::to_string(passed) + " CPU checks passed, " + std::to_string(failed) + " failed\n");
@@ -2132,7 +2155,14 @@ int sampleChildWindows(const SampleChildOptions& options, Sink out, Sink err)
                 refreshThreads();
                 lastThreadRefresh = now;
             }
-            if (knownModules.empty() && std::chrono::duration<double, std::milli>(now - lastModuleRefresh).count() >= 10.0) {
+            // Until the target's module list has been read, dbghelp holds no unwind tables for it and
+            // a walk treats every frame as a leaf: it takes whatever is at the stack pointer as the
+            // return address, giving a two-frame stack that ends at a stray address. The first read
+            // fails while the target starts, so it is retried every tick. Measured on a `cpu-deep`
+            // child at 2 ms: retried every 10 ms instead, ticks 2 to 4 walked without modules in 9 of
+            // 10 runs, and 26 of 30 profiles had work-loop samples that did not reach their caller;
+            // retried every tick, 0 of 30.
+            if (knownModules.empty()) {
                 refreshModules();
                 lastModuleRefresh = now;
             }
@@ -2784,18 +2814,17 @@ int sampleChildLinux(const SampleChildOptions& options, Sink out, Sink err)
             return frame;
         };
 
+        // Records the target's exit when a waitpid result is it; true if so.
+        auto recordExit = [&](pid_t waited, int status) -> bool {
+            const auto code = linuxTargetExit(waited, status, childPid);
+            if (!code) return false;
+            targetComplete = true;
+            runningAtStop = false;
+            targetExit = *code;
+            return true;
+        };
         auto checkExited = [&](int& statusOut) -> bool {
-            const pid_t res = waitpid(childPid, &statusOut, WNOHANG);
-            if (res == childPid) {
-                targetComplete = true;
-                runningAtStop = false;
-                if (WIFEXITED(statusOut))
-                    targetExit = static_cast<std::uint64_t>(WEXITSTATUS(statusOut));
-                else if (WIFSIGNALED(statusOut))
-                    targetExit = static_cast<std::uint64_t>(128 + WTERMSIG(statusOut));
-                return true;
-            }
-            return false;
+            return targetComplete || recordExit(waitpid(childPid, &statusOut, WNOHANG), statusOut);
         };
 
         int exitStatus = 0;
@@ -2849,6 +2878,7 @@ int sampleChildLinux(const SampleChildOptions& options, Sink out, Sink err)
                 }
                 int wstatus = 0;
                 const pid_t waited = waitpid(tid, &wstatus, __WALL);
+                if (recordExit(waited, wstatus)) break; // the process exited before it stopped
                 if (waited != tid || !WIFSTOPPED(wstatus)) {
                     ptrace(PTRACE_DETACH, tid, 0, 0);
                     continue;
