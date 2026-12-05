@@ -35,14 +35,20 @@ if [ "$platform" = windows ]; then
     # members below.
     size=901304424
     sha256=c54ac8146b420fe72e11e6fdd56498d6818011ad23267196b6ab37b5ac9264c3
-    unpacked=692115171
+    unpacked=693174511
     # clang.exe and its copies (clang-cl, clang++, clang-cpp) are 113 MB each, and the whole archive
     # unpacks to 4.3 GB, so only the tools those builds run are unpacked, with clang's own headers
     # and runtimes, and libclang (89 MB) with its C headers (14 files, 289 KB) for forge keys (keys
     # design, "Cost"). clang-query (37 MB), llvm-cov (5.7 MB) and llvm-profdata (6.6 MB) are for
     # the owner's other builds (AST matching, source-based coverage), so they share this one set.
+    # libomp.dll (869 KB) and its import library libomp.lib (190 KB) are the OpenMP runtime
+    # clang-cl /openmp emits calls into; Windows' own vcomp140.dll has a different ABI. Without
+    # them the link finds the MSVC sysroot's libomp.lib, which imports libomp140.x86_64.dll, a DLL
+    # only Visual Studio ships: the binary links and exits 127 at start (seen 2026-12-05). A build
+    # links this libomp.lib by its full path. omp.h is in lib/clang already.
     members=(bin/clang-cl.exe bin/clang.exe bin/clang-format.exe bin/clang-tidy.exe bin/clangd.exe bin/lld-link.exe
-        bin/ld.lld.exe bin/llvm-readobj.exe bin/libclang.dll bin/clang-query.exe bin/llvm-cov.exe bin/llvm-profdata.exe)
+        bin/ld.lld.exe bin/llvm-readobj.exe bin/libclang.dll bin/clang-query.exe bin/llvm-cov.exe bin/llvm-profdata.exe
+        bin/libomp.dll lib/libomp.lib)
     directories=("lib/clang/${version%%.*}" include/clang-c)
 
     if [ -z "${LOCALAPPDATA:-}" ]; then

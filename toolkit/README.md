@@ -1094,7 +1094,9 @@ On Windows (Git Bash) it finds clang-cl 23 or newer (the major version of the LL
 23 or newer in `${XDG_CACHE_HOME:-~/.cache}/toolchains/llvm-23.1.1/bin` or on `PATH`. Nobody sets a path.
 On a new machine, `bash toolkit/fetchLlvm.sh` puts the pinned LLVM in the first of those: it checks free
 disk space and the archive's sha256, and unpacks the tools and runtimes Forge uses, plus
-`clang-query`, `llvm-cov` and `llvm-profdata` so other C/C++ builds on the machine use the same set. The build
+`clang-query`, `llvm-cov` and `llvm-profdata` so other C/C++ builds on the machine use the same set (on Windows
+also the OpenMP runtime, `libomp.dll` and `libomp.lib`, which `clang-cl /openmp` links against). An existing
+install that lacks any of these is fetched again. The build
 compiles in parallel up to the available CPUs; use `-j N` to lower the limit. The two binaries
 share cached objects except where `FORGE_TESTS` affects compilation. Compiler settings and
 Clang's dependency lists determine which objects to rebuild. Delete `toolkit/build/obj` to
