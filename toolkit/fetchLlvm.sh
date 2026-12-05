@@ -35,13 +35,14 @@ if [ "$platform" = windows ]; then
     # members below.
     size=901304424
     sha256=c54ac8146b420fe72e11e6fdd56498d6818011ad23267196b6ab37b5ac9264c3
-    unpacked=642995939
+    unpacked=692115171
     # clang.exe and its copies (clang-cl, clang++, clang-cpp) are 113 MB each, and the whole archive
     # unpacks to 4.3 GB, so only the tools those builds run are unpacked, with clang's own headers
     # and runtimes, and libclang (89 MB) with its C headers (14 files, 289 KB) for forge keys (keys
-    # design, "Cost").
+    # design, "Cost"). clang-query (37 MB), llvm-cov (5.7 MB) and llvm-profdata (6.6 MB) are for
+    # the owner's other builds (AST matching, source-based coverage), so they share this one set.
     members=(bin/clang-cl.exe bin/clang.exe bin/clang-format.exe bin/clang-tidy.exe bin/clangd.exe bin/lld-link.exe
-        bin/ld.lld.exe bin/llvm-readobj.exe bin/libclang.dll)
+        bin/ld.lld.exe bin/llvm-readobj.exe bin/libclang.dll bin/clang-query.exe bin/llvm-cov.exe bin/llvm-profdata.exe)
     directories=("lib/clang/${version%%.*}" include/clang-c)
 
     if [ -z "${LOCALAPPDATA:-}" ]; then
@@ -56,12 +57,15 @@ else
     size=2014958380
     sha256=832aeb58d105de1cabc7b982dd2c65de0610f7377df48ae8fc2dd8e97420a15c
     # Measured: du -sb of the members below after unpacking on the ubuntu-24.04 runner
-    # (2026-10-28); the size printed after unpacking shows when the members change.
-    unpacked=1134348737
+    # (2026-10-28), plus the sizes in the archive of clang-query (77 MB), llvm-cov (8.7 MB) and
+    # llvm-profdata (11 MB), added 2026-12-04; the size printed after unpacking shows when the
+    # members change. Those three need only the libraries clang-format needs (libz, libstdc++, glibc).
+    unpacked=1231032089
     # The archive holds symlinks (seen: bin/nvptx-arch -> offload-arch); clang, clang++ and ld.lld may
     # be links too, so both a link's own name and the real file it can point to are listed, and every
     # name is checked to resolve to a file, not a dangling link, after unpacking.
-    tools=(clang clang++ clang-23 clang-format clang-tidy clangd lld ld.lld llvm-readobj llvm-readelf)
+    tools=(clang clang++ clang-23 clang-format clang-tidy clangd lld ld.lld llvm-readobj llvm-readelf clang-query llvm-cov
+        llvm-profdata)
     # libclang.so and libclang.so.23.1 are links to this file, which forge opens by its full name; it
     # is not executable (mode 644 in the archive), so it is checked with -f, not -x.
     library="lib/libclang.so.$version"

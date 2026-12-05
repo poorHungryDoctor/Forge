@@ -85,6 +85,34 @@ FORGE_TEST_NOINLINE std::uint64_t forgeCpuTestCaller(int durationMs)
     return value;
 }
 
+// Fixed CPU work: rounds blocks of 4096 dependent multiply-adds. Appends to stallsUs every gap over
+// 20 us between consecutive rounds (a round takes about 1 us), that is each time the thread was
+// stopped: by a sampler holding it, or by the scheduler.
+FORGE_TEST_NOINLINE std::uint64_t forgeCpuTestWork(std::uint64_t rounds, std::vector<double>& stallsUs)
+{
+    std::uint64_t acc = 1;
+    auto last = std::chrono::steady_clock::now();
+    for (std::uint64_t round = 0; round < rounds; ++round) {
+        for (int i = 0; i < 4096; ++i) acc = acc * 6364136223846793005ULL + 1442695040888963407ULL;
+        forgeCpuBusySink = acc;
+        const auto now = std::chrono::steady_clock::now();
+        const double gapUs = std::chrono::duration<double, std::micro>(now - last).count();
+        if (gapUs > 20) stallsUs.push_back(gapUs);
+        last = now;
+    }
+    return acc;
+}
+
+// Recurses depth frames, then runs forgeCpuTestWork(rounds, stallsUs). The volatile local is read
+// after the call, so the compiler cannot turn the recursion into a loop.
+FORGE_TEST_NOINLINE std::uint64_t forgeCpuTestRecurse(int depth, std::uint64_t rounds, std::vector<double>& stallsUs)
+{
+    if (depth == 0) return forgeCpuTestWork(rounds, stallsUs);
+    volatile int frame = depth;
+    const std::uint64_t value = forgeCpuTestRecurse(depth - 1, rounds, stallsUs);
+    return value + static_cast<std::uint64_t>(frame);
+}
+
 namespace {
 int checks = 0;
 int failures = 0;
@@ -230,24 +258,20 @@ void hardwareReportsTopologyOrUnsupportedPlatform()
     CHECK(!doc->get("thermals"));
 
     // Real-hardware invariants on the host machine
-    if (auto* storage = doc->get("storage"))
-    {
+    if (auto* storage = doc->get("storage")) {
         auto* disks = storage->get("disks");
         auto* vols = storage->get("volumes");
         CHECK(disks && disks->isArray() && !disks->arrVal.empty());
         CHECK(vols && vols->isArray() && !vols->arrVal.empty());
-        if (!disks->arrVal.empty())
-        {
+        if (!disks->arrVal.empty()) {
             const auto& d0 = disks->arrVal[0];
             CHECK(d0.get("sizeBytes") && d0.get("sizeBytes")->intOr(0) > 0);
             CHECK(d0.get("busType") && !d0.get("busType")->strOr().empty());
         }
     }
-    if (auto* pci = doc->get("pci"); pci && pci->get("devices") && !pci->get("devices")->arrVal.empty())
-    {
+    if (auto* pci = doc->get("pci"); pci && pci->get("devices") && !pci->get("devices")->arrVal.empty()) {
         bool anyClass = false, anyVendor = false;
-        for (const auto& d : pci->get("devices")->arrVal)
-        {
+        for (const auto& d : pci->get("devices")->arrVal) {
             if (d.get("class") && !d.get("class")->strOr().empty()) anyClass = true;
             if (d.get("vendorId") && d.get("vendorId")->strOr().starts_with("0x")) anyVendor = true;
         }
@@ -322,14 +346,12 @@ void hardwarePureParsersAndCli()
             b.push_back(static_cast<std::uint8_t>((v >> (i * 8)) & 0xFFu));
     };
     auto addStrs = [](std::vector<std::uint8_t>& b, std::initializer_list<std::string_view> strs) {
-        if (strs.size() == 0)
-        {
+        if (strs.size() == 0) {
             b.push_back(0);
             b.push_back(0);
             return;
         }
-        for (std::string_view s : strs)
-        {
+        for (std::string_view s : strs) {
             b.insert(b.end(), s.begin(), s.end());
             b.push_back(0);
         }
@@ -342,42 +364,64 @@ void hardwarePureParsersAndCli()
         // Type 0: BIOS (len 0x12)
         {
             std::vector<std::uint8_t> rec(0x12, 0);
-            rec[0] = 0; rec[1] = 0x12; rec[4] = 1; rec[5] = 2; rec[8] = 3;
+            rec[0] = 0;
+            rec[1] = 0x12;
+            rec[4] = 1;
+            rec[5] = 2;
+            rec[8] = 3;
             table.insert(table.end(), rec.begin(), rec.end());
             addStrs(table, { "Acme BIOS ", "1.2.3", "07/21/2025" });
         }
         // Type 1: System (len 0x1B)
         {
             std::vector<std::uint8_t> rec(0x1B, 0);
-            rec[0] = 1; rec[1] = 0x1B; rec[4] = 1; rec[5] = 2; rec[6] = 3; rec[0x19] = 4; rec[0x1A] = 5;
+            rec[0] = 1;
+            rec[1] = 0x1B;
+            rec[4] = 1;
+            rec[5] = 2;
+            rec[6] = 3;
+            rec[0x19] = 4;
+            rec[0x1A] = 5;
             table.insert(table.end(), rec.begin(), rec.end());
             addStrs(table, { "Acme Corp", "Workstation X", "RevA", "SKU-99", "Pro" });
         }
         // Type 2: Baseboard (len 0x08)
         {
             std::vector<std::uint8_t> rec(0x08, 0);
-            rec[0] = 2; rec[1] = 0x08; rec[4] = 1; rec[5] = 2; rec[6] = 3;
+            rec[0] = 2;
+            rec[1] = 0x08;
+            rec[4] = 1;
+            rec[5] = 2;
+            rec[6] = 3;
             table.insert(table.end(), rec.begin(), rec.end());
             addStrs(table, { "BoardMfg", "B550-Pro", "2.0" });
         }
         // Type 3: Chassis (len 0x09, type = 0x89 -> lock bit masked -> 9 = laptop)
         {
             std::vector<std::uint8_t> rec(0x09, 0);
-            rec[0] = 3; rec[1] = 0x09; rec[4] = 1; rec[5] = 0x89;
+            rec[0] = 3;
+            rec[1] = 0x09;
+            rec[4] = 1;
+            rec[5] = 0x89;
             table.insert(table.end(), rec.begin(), rec.end());
             addStrs(table, { "ChassisCo" });
         }
         // Type 4: Processor (len 0x1A)
         {
             std::vector<std::uint8_t> rec(0x1A, 0);
-            rec[0] = 4; rec[1] = 0x1A; rec[4] = 1;
+            rec[0] = 4;
+            rec[1] = 0x1A;
+            rec[4] = 1;
             table.insert(table.end(), rec.begin(), rec.end());
             addStrs(table, { "AM5  " });
         }
         // Type 16: System Memory Array with 64-bit extended capacity (0x80000000 -> offset 0x0F)
         {
             std::vector<std::uint8_t> rec(0x17, 0);
-            rec[0] = 16; rec[1] = 0x17; rec[5] = 3; rec[6] = 5; // single_bit_ecc
+            rec[0] = 16;
+            rec[1] = 0x17;
+            rec[5] = 3;
+            rec[6] = 5; // single_bit_ecc
             std::uint32_t extMarker = 0x80000000u;
             std::memcpy(rec.data() + 7, &extMarker, 4);
             std::uint16_t slots = 4;
@@ -387,40 +431,62 @@ void hardwarePureParsersAndCli()
             table.insert(table.end(), rec.begin(), rec.end());
             addStrs(table, {});
         }
-        // Trailing Type 16 (non-system memory use=5, e.g. Flash) must NOT overwrite system RAM array
+        // Trailing Type 16 (non-system memory use=5, e.g. Flash) must NOT overwrite system RAM
+        // array
         {
             std::vector<std::uint8_t> rec(0x0F, 0);
-            rec[0] = 16; rec[1] = 0x0F; rec[5] = 5; rec[6] = 3; rec[13] = 99;
+            rec[0] = 16;
+            rec[1] = 0x0F;
+            rec[5] = 5;
+            rec[6] = 3;
+            rec[13] = 99;
             table.insert(table.end(), rec.begin(), rec.end());
             addStrs(table, {});
         }
         // Type 17 DIMM 0: 4096 MiB LPDDR4 Row of Chips, trailing spaces in part number
         {
             std::vector<std::uint8_t> rec(0x22, 0);
-            rec[0] = 17; rec[1] = 0x22;
-            std::uint16_t sz = 4096; std::memcpy(rec.data() + 0x0C, &sz, 2);
-            rec[0x0E] = 11; rec[0x10] = 1; rec[0x11] = 2; rec[0x12] = 30;
-            std::uint16_t spd = 4267; std::memcpy(rec.data() + 0x15, &spd, 2);
-            rec[0x17] = 3; rec[0x1A] = 4;
-            std::uint16_t cspd = 3733; std::memcpy(rec.data() + 0x20, &cspd, 2);
+            rec[0] = 17;
+            rec[1] = 0x22;
+            std::uint16_t sz = 4096;
+            std::memcpy(rec.data() + 0x0C, &sz, 2);
+            rec[0x0E] = 11;
+            rec[0x10] = 1;
+            rec[0x11] = 2;
+            rec[0x12] = 30;
+            std::uint16_t spd = 4267;
+            std::memcpy(rec.data() + 0x15, &spd, 2);
+            rec[0x17] = 3;
+            rec[0x1A] = 4;
+            std::uint16_t cspd = 3733;
+            std::memcpy(rec.data() + 0x20, &cspd, 2);
             table.insert(table.end(), rec.begin(), rec.end());
             addStrs(table, { "ChannelA-DIMM0", "BANK 0", "Samsung", "K4U6E3S4AA-MGCL     " });
         }
         // Type 17 DIMM 1: 64 GiB extended size (0x7FFF -> offset 0x1C), DDR5, empty bank
         {
             std::vector<std::uint8_t> rec(0x22, 0);
-            rec[0] = 17; rec[1] = 0x22;
-            std::uint16_t sz = 0x7FFFu; std::memcpy(rec.data() + 0x0C, &sz, 2);
-            std::uint32_t extMib = 65536; std::memcpy(rec.data() + 0x1C, &extMib, 4);
-            rec[0x0E] = 9; rec[0x10] = 1; rec[0x12] = 34;
-            std::uint16_t spd = 6400; std::memcpy(rec.data() + 0x15, &spd, 2);
+            rec[0] = 17;
+            rec[1] = 0x22;
+            std::uint16_t sz = 0x7FFFu;
+            std::memcpy(rec.data() + 0x0C, &sz, 2);
+            std::uint32_t extMib = 65536;
+            std::memcpy(rec.data() + 0x1C, &extMib, 4);
+            rec[0x0E] = 9;
+            rec[0x10] = 1;
+            rec[0x12] = 34;
+            std::uint16_t spd = 6400;
+            std::memcpy(rec.data() + 0x15, &spd, 2);
             table.insert(table.end(), rec.begin(), rec.end());
             addStrs(table, { "DIMM_B1" });
         }
         // Type 17 DIMM 2: empty slot (size == 0)
         {
             std::vector<std::uint8_t> rec(0x15, 0);
-            rec[0] = 17; rec[1] = 0x15; rec[0x0E] = 13; rec[0x10] = 1;
+            rec[0] = 17;
+            rec[1] = 0x15;
+            rec[0x0E] = 13;
+            rec[0x10] = 1;
             table.insert(table.end(), rec.begin(), rec.end());
             addStrs(table, { "DIMM_B2" });
         }
@@ -466,8 +532,11 @@ void hardwarePureParsersAndCli()
     {
         std::vector<std::uint8_t> log(512, 0);
         log[0] = 0x05;
-        std::uint16_t tempK = 293; std::memcpy(log.data() + 1, &tempK, 2);
-        log[3] = 98; log[4] = 10; log[5] = 12;
+        std::uint16_t tempK = 293;
+        std::memcpy(log.data() + 1, &tempK, 2);
+        log[3] = 98;
+        log[4] = 10;
+        log[5] = 12;
         std::uint64_t rUnits = 100, wUnits = 200, cycles = 42, hours = 16496, unsafe = 7, media = 1, errs = 3;
         std::memcpy(log.data() + 32, &rUnits, 8);
         std::memcpy(log.data() + 48, &wUnits, 8);
@@ -486,9 +555,12 @@ void hardwarePureParsersAndCli()
         CHECK(parsed->powerCycles == 42 && parsed->powerOnHours == 16496 && parsed->unsafeShutdowns == 7);
         CHECK(parsed->mediaErrors == 1 && parsed->errorLogEntries == 3);
 
-        // Zero temp -> nullopt; high 64-bit non-zero -> nullopt overflow guard; short buffer -> error
-        log[1] = 0; log[2] = 0;
-        std::uint64_t hiOne = 1; std::memcpy(log.data() + 40, &hiOne, 8);
+        // Zero temp -> nullopt; high 64-bit non-zero -> nullopt overflow guard; short buffer ->
+        // error
+        log[1] = 0;
+        log[2] = 0;
+        std::uint64_t hiOne = 1;
+        std::memcpy(log.data() + 40, &hiOne, 8);
         auto edge = parseNvmeHealthLog(log);
         CHECK(edge.has_value() && !edge->temperatureCelsius.has_value() && !edge->dataReadBytes.has_value());
         std::vector<std::uint8_t> shortLog(100, 0);
@@ -550,8 +622,7 @@ void hardwarePureParsersAndCli()
             for (char ch : asciiName) put16(out, static_cast<std::uint16_t>(static_cast<unsigned char>(ch)));
             put16(out, 0);
             while (out.size() - start < instSize) out.push_back(0);
-            for (std::uint32_t v : { c0, c1, c2, c3 })
-            {
+            for (std::uint32_t v : { c0, c1, c2, c3 }) {
                 put32(out, 4);  // dwDataSize
                 put32(out, 16); // dwSize (8 + 4 + 4 padding)
                 put32(out, v);
@@ -565,7 +636,10 @@ void hardwarePureParsersAndCli()
         // PERF_MULTI_COUNTERS: size=24, count=4, ids={0,1,2,3}
         put32(block, 24);
         put32(block, 4);
-        put32(block, 0); put32(block, 1); put32(block, 2); put32(block, 3);
+        put32(block, 0);
+        put32(block, 1);
+        put32(block, 2);
+        put32(block, 3);
         // PERF_MULTI_INSTANCES header
         std::size_t miOff = block.size();
         put32(block, 0); // dwTotalSize placeholder
@@ -671,6 +745,16 @@ std::string testExecutablePath()
     ssize_t length = readlink("/proc/self/exe", buffer, sizeof(buffer));
     CHECK(length > 0);
     return length > 0 ? std::string(buffer, static_cast<std::size_t>(length)) : std::string();
+#endif
+}
+
+// This process's id, for a child that publishes it to the test.
+static unsigned long testProcessId()
+{
+#ifdef _WIN32
+    return GetCurrentProcessId();
+#else
+    return static_cast<unsigned long>(getpid());
 #endif
 }
 
@@ -861,8 +945,8 @@ int runChildMode(const std::vector<std::string>& args)
     }
     if (mode == "shake-build" && args.size() > 2) {
         // Compile args[2] with the pinned clang into the current directory (shake's worktree), run
-        // the program, and pass the compiler's stderr on, where shake looks for the driver's
-        // "### Adding argument" proof line.
+        // the program, and pass the compiler's stderr on, where shake looks for the driver's "###
+        // Adding argument" proof line.
 #ifdef _WIN32
         const std::string compiler = joinPath(toolchainDirectory(toolchainCacheRoot()), "clang-cl.exe");
         const std::vector<std::string> flags{ "--no-default-config", "/nologo", "/clang:-O2", "/MT", "/EHsc", args[2], "/Feprog.exe" };
@@ -946,28 +1030,35 @@ int runChildMode(const std::vector<std::string>& args)
     if (mode == "plan-sleep" && args.size() == 3) {
         // Publishes its pid in args[2] (written aside, then renamed, so a reader never sees half of
         // it) and sleeps far past any test's timeout.
-#ifdef _WIN32
-        const unsigned long pid = GetCurrentProcessId();
-#else
-        const unsigned long pid = static_cast<unsigned long>(getpid());
-#endif
-        std::ofstream(pathFromUtf8(args[2] + ".tmp"), std::ios::binary) << pid;
+        std::ofstream(pathFromUtf8(args[2] + ".tmp"), std::ios::binary) << testProcessId();
         std::error_code ec;
         std::filesystem::rename(pathFromUtf8(args[2] + ".tmp"), pathFromUtf8(args[2]), ec);
         std::this_thread::sleep_for(std::chrono::seconds(60));
         return 0;
     }
-    if (mode == "plan-tree" && args.size() == 3) {
+    if (mode == "plan-tree" && (args.size() == 3 || args.size() == 4)) {
         // Starts a plan-sleep grandchild, waits until it has published its pid, then sleeps: a
-        // timeout must kill both.
+        // timeout must kill both. It publishes its own pid beside the grandchild's. A fourth
+        // argument makes it exit at once, leaving the grandchild running.
+        std::ofstream(pathFromUtf8(args[2] + ".self"), std::ios::binary) << testProcessId();
         std::thread([pidFile = args[2]] {
             (void)runProcess(testExecutablePath(), std::vector<std::string>{ "--child", "plan-sleep", pidFile }, "");
         }).detach();
         std::error_code ec;
         for (int i = 0; i < 1000 && !std::filesystem::exists(pathFromUtf8(args[2]), ec); ++i)
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        std::this_thread::sleep_for(std::chrono::seconds(60));
+        if (args.size() == 3)
+            std::this_thread::sleep_for(std::chrono::seconds(60));
         return 0;
+    }
+    if (mode == "plan-run" && args.size() > 3) {
+        // Acts as forge: publishes its pid in args[2], then runs `forge plan` with args[3..], so a
+        // test can kill the forge process while its task runs.
+        std::ofstream(pathFromUtf8(args[2]), std::ios::binary) << testProcessId();
+        std::vector<std::string_view> views{ "plan" };
+        views.insert(views.end(), args.begin() + 3, args.end());
+        std::string out, err;
+        return run(views, Sink{ &out, writeString }, Sink{ &err, writeString });
     }
     if (mode == "cpu-busy") {
         int ms = args.size() > 2 ? std::atoi(args[2].c_str()) : 150;
@@ -975,6 +1066,21 @@ int runChildMode(const std::vector<std::string>& args)
         if (ms > 10000) ms = 10000;
         const std::uint64_t res = forgeCpuTestCaller(ms);
         std::fputs(res ? "done\n" : "zero\n", stdout);
+        return 0;
+    }
+    if (mode == "cpu-deep" && args.size() == 4) {
+        // Prints its run time in ms, its stall count and its median stall in us.
+        std::vector<double> stallsUs;
+        stallsUs.reserve(100000);
+        const auto start = std::chrono::steady_clock::now();
+        const std::uint64_t res = forgeCpuTestRecurse(std::atoi(args[3].c_str()), std::strtoull(args[2].c_str(), nullptr, 10), stallsUs);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        double medianUs = 0;
+        if (!stallsUs.empty()) {
+            std::nth_element(stallsUs.begin(), stallsUs.begin() + stallsUs.size() / 2, stallsUs.end());
+            medianUs = stallsUs[stallsUs.size() / 2];
+        }
+        std::printf("%.1f %zu %.1f %d\n", ms, stallsUs.size(), medianUs, static_cast<int>(res & 1));
         return 0;
     }
     std::fprintf(stderr, "unknown --child mode '%s'\n", mode.c_str());
@@ -1023,11 +1129,11 @@ void setChildMode(const char* value)
 #endif
 }
 
-// The variables that point git at a repository other than the one around the working directory,
-// as `git rev-parse --local-env-vars` lists them (git 2.29.2). The tests run git init, commit and
+// The variables that point git at a repository other than the one around the working directory, as
+// `git rev-parse --local-env-vars` lists them (git 2.29.2). The tests run git init, commit and
 // config in their own temporary folders; with GIT_DIR inherited, those commands wrote to the
-// repository it named (2026-10-27: a mutant run moved this repository's main and wrote
-// [user] name=Tester into its .git/config).
+// repository it named (2026-10-27: a mutant run moved this repository's main and wrote [user]
+// name=Tester into its .git/config).
 constexpr const char* gitRedirectingVariables[] = { "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS",
                                                     "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE",
                                                     "GIT_GRAFT_FILE", "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE",
@@ -2929,7 +3035,8 @@ void writeFixture(const std::string& path, std::string_view bytes)
 }
 #endif
 
-// Where a snapshot with one volume keeps its first entry: the 40-byte header, then one 24-byte volume.
+// Where a snapshot with one volume keeps its first entry: the 40-byte header, then one 24-byte
+// volume.
 constexpr std::size_t seekFirstEntry = 40 + 24;
 
 // A snapshot of paths on C:, each given a distinct file ID, with that volume's journal state.
@@ -2988,7 +3095,8 @@ void seekSnapshotsCarryFileIdsAndVolumeCheckpoints()
     auto refused = searchSeekIndex(old, "a", 5, 1);
     CHECK(!refused && refused.error().find("--index") != std::string::npos);
 
-    // Where the first entry's path starts, read from that entry: its fourth byte is the 'w' of "work".
+    // Where the first entry's path starts, read from that entry: its fourth byte is the 'w' of
+    // "work".
     std::uint64_t firstPath = 0;
     std::memcpy(&firstPath, snapshot->data() + 40 + 2 * 24, sizeof(firstPath));
     CHECK(firstPath + 3 < snapshot->size() && (*snapshot)[static_cast<std::size_t>(firstPath) + 3] == 'w');
@@ -2997,7 +3105,8 @@ void seekSnapshotsCarryFileIdsAndVolumeCheckpoints()
                               { 40, 'c' },                            // a drive that is not A..Z
                               { 40 + 24, 'C' },                       // the second volume repeats the first
                               { 40 + 16 + 7, '\x80' },                // a negative checkpoint
-                              // D: becomes E:, a valid table, but D:'s entry is then on no volume in it.
+                              // D: becomes E:, a valid table, but D:'s entry is then on no volume
+                              // in it.
                               { 40 + 24, 'E' },
                               // Entries are in path order, which catching up relies on to find what
                               // is below a directory by bisection. "work" becomes `zork`, after the
@@ -3010,12 +3119,13 @@ void seekSnapshotsCarryFileIdsAndVolumeCheckpoints()
     }
 
     // Two records for C: are refused even when no entry is left without a volume: which checkpoint
-    // would C: be complete up to? Above, the repeat also orphaned D:'s entry; here nothing is on D:.
+    // would C: be complete up to? Above, the repeat also orphaned D:'s entry; here nothing is on
+    // D:.
     auto onlyC = makeSeekIndex(std::vector<SeekName>{ names[1] }, volumes, 1);
     CHECK(onlyC && searchSeekIndex(*onlyC, "a", 5, 1) && !searchSeekIndex(seekDamaged(*onlyC, 40 + 24, 'C'), "a", 5, 1));
 
-    // Cut short at every length, each copy ending at an inaccessible page: a count or offset believed
-    // before it is checked against the size reads past the end and crashes the tests.
+    // Cut short at every length, each copy ending at an inaccessible page: a count or offset
+    // believed before it is checked against the size reads past the end and crashes the tests.
     for (std::size_t length = 0; length < snapshot->size(); ++length) {
         GuardedBuffer cut(std::string_view(*snapshot).substr(0, length));
         CHECK(!searchSeekIndex(cut.bytes(), "a", 5, 1));
@@ -3025,8 +3135,8 @@ void seekSnapshotsCarryFileIdsAndVolumeCheckpoints()
 
 // A filesystem on C: reduced to what forge seek indexes: names with file IDs, directories, hard
 // links, and directories whose contents the user may not list. Every operation records the IDs an
-// NTFS journal would report for it, and no others: renaming a directory touches that directory,
-// not what is inside it. listing() is what a fresh index would hold, so it is the reference that
+// NTFS journal would report for it, and no others: renaming a directory touches that directory, not
+// what is inside it. listing() is what a fresh index would hold, so it is the reference that
 // applySeekChanges on an older listing must reproduce.
 struct SeekModel {
     std::map<std::string, std::uint64_t> paths; // every name, files and directories alike
@@ -3040,7 +3150,8 @@ struct SeekModel {
         return path.size() > directory.size() && path.starts_with(directory) && path[directory.size()] == '\\';
     }
 
-    // Whether no directory above path refuses listing. The name of a denied directory is itself visible.
+    // Whether no directory above path refuses listing. The name of a denied directory is itself
+    // visible.
     bool visible(std::string_view path) const
     {
         for (const auto& [other, id] : paths)
@@ -3129,13 +3240,12 @@ struct SeekModel {
         std::vector<SeekName> before = listing();
         touched.clear();
         change(*this);
-        return applySeekChanges('C', before, touched, [&](std::uint64_t id) { return resolve(id); },
-                                [&](std::string_view directory) { return walk(directory); });
+        return applySeekChanges('C', before, touched, [&](std::uint64_t id) { return resolve(id); }, [&](std::string_view directory) { return walk(directory); });
     }
 };
 
-// C:\work with two files and a subdirectory, C:\workshop beside it (a name that only shares a prefix
-// with C:\work), and C:\other.
+// C:\work with two files and a subdirectory, C:\workshop beside it (a name that only shares a
+// prefix with C:\work), and C:\other.
 SeekModel seekModelFixture()
 {
     SeekModel model;
@@ -3153,7 +3263,8 @@ SeekModel seekModelFixture()
 
 void seekChangesBringAnOldListingUpToDate()
 {
-    // Each case changes the fixture; the old listing plus the touched IDs must give the new listing.
+    // Each case changes the fixture; the old listing plus the touched IDs must give the new
+    // listing.
     const std::vector<std::pair<const char*, std::function<void(SeekModel&)>>> cases{
         { "nothing touched", [](SeekModel&) {} },
         { "file created", [](SeekModel& m) { m.create("C:\\work\\new.txt"); } },
@@ -3264,11 +3375,11 @@ void seekChangesBringAnOldListingUpToDate()
     besideBefore.push_back({ "D:\\elsewhere", beside.paths.at("C:\\work\\sub") });
     beside.touched.clear();
     beside.rename("C:\\work\\sub", "C:\\sub");
-    auto besideAfter = applySeekChanges('C', besideBefore, beside.touched, [&](std::uint64_t id) { return beside.resolve(id); },
-                                        [&](std::string_view directory) { return beside.walk(directory); });
+    auto besideAfter = applySeekChanges('C', besideBefore, beside.touched, [&](std::uint64_t id) { return beside.resolve(id); }, [&](std::string_view directory) { return beside.walk(directory); });
     CHECK(std::any_of(besideAfter.begin(), besideAfter.end(), [](const SeekName& name) { return name.path == "C:\\sub\\deep.txt"; }));
 
-    // A new directory holding a new directory is walked once, from the top: the walk already sees inside.
+    // A new directory holding a new directory is walked once, from the top: the walk already sees
+    // inside.
     SeekModel nested = seekModelFixture();
     std::vector<SeekName> nestedBefore = nested.listing();
     nested.touched.clear();
@@ -3277,11 +3388,9 @@ void seekChangesBringAnOldListingUpToDate()
     nested.create("C:\\made\\inner\\two.txt");
     nested.create("C:\\other\\lone.txt"); // a new file is not a directory: nothing to walk
     std::vector<std::string> walks;
-    auto walkedOnce = applySeekChanges('C', nestedBefore, nested.touched, [&](std::uint64_t id) { return nested.resolve(id); },
-                                       [&](std::string_view directory) {
+    auto walkedOnce = applySeekChanges('C', nestedBefore, nested.touched, [&](std::uint64_t id) { return nested.resolve(id); }, [&](std::string_view directory) {
                                            walks.emplace_back(directory);
-                                           return nested.walk(directory);
-                                       });
+                                           return nested.walk(directory); });
     CHECK(walkedOnce == nested.listing());
     CHECK(walks == std::vector<std::string>{ "C:\\made" });
 
@@ -3313,14 +3422,14 @@ void seekChangesBringAnOldListingUpToDate()
     before.push_back({ "D:\\work\\a.txt", model.paths.at("C:\\work\\a.txt") });
     model.touched.clear();
     model.remove("C:\\work\\a.txt");
-    auto kept = applySeekChanges('C', before, model.touched, [&](std::uint64_t id) { return model.resolve(id); },
-                                 [&](std::string_view directory) { return model.walk(directory); });
+    auto kept = applySeekChanges('C', before, model.touched, [&](std::uint64_t id) { return model.resolve(id); }, [&](std::string_view directory) { return model.walk(directory); });
     std::vector<SeekName> expected = model.listing();
     expected.push_back(before.back());
     CHECK(kept == expected);
 }
 
-// One to four random operations on the model, of every kind it has. pick(n) returns a number below n.
+// One to four random operations on the model, of every kind it has. pick(n) returns a number below
+// n.
 void seekRandomOperations(SeekModel& m, const std::function<std::size_t(std::size_t)>& pick)
 {
     for (std::size_t operation = 0, count = 1 + pick(4); operation < count; ++operation) {
@@ -3407,7 +3516,8 @@ struct SeekOverlayModel {
         return next.has_value();
     }
 
-    // Whether snapshot and overlay together hold exactly the model's listing, at the reached checkpoint.
+    // Whether snapshot and overlay together hold exactly the model's listing, at the reached
+    // checkpoint.
     bool current() const
     {
         auto read = readSeekIndex(base, overlay);
@@ -3446,9 +3556,10 @@ void seekOverlaysCarryCatchUpsBetweenQueries()
     CHECK(seek.current());
     CHECK(seek.search("new.txt").empty());
 
-    // A snapshot entry an earlier catch-up replaced is out of the picture for good. Here C:\other was
-    // renamed away and a new C:\other made; when the renamed directory moves again, the file in the
-    // new C:\other must not follow it just because the snapshot once had that directory at that path.
+    // A snapshot entry an earlier catch-up replaced is out of the picture for good. Here C:\other
+    // was renamed away and a new C:\other made; when the renamed directory moves again, the file in
+    // the new C:\other must not follow it just because the snapshot once had that directory at that
+    // path.
     CHECK(seek.advance([](SeekModel& m) {
         m.rename("C:\\other", "C:\\elsewhere");
         m.create("C:\\other", true);
@@ -3490,7 +3601,8 @@ void seekOverlaysCarryCatchUpsBetweenQueries()
                                  std::vector<SeekVolumeChanges>{ { { 'D', 7, 500 }, {} } },
                                  std::vector<SeekVolumeChanges>{ { { 'C', 7, 500 }, {} }, { { 'D', 1, 1 }, {} } },
                                  std::vector<SeekVolumeChanges>{ { { 'C', 8, 500 }, {} } },    // another journal
-                                 // behind the overlay's checkpoint, though ahead of the snapshot's 100
+                                 // behind the overlay's checkpoint, though ahead of the snapshot's
+                                 // 100
                                  std::vector<SeekVolumeChanges>{ { { 'C', 7, seek.reached - 1 }, {} } } })
         CHECK(!advanceSeekOverlay(seek.base, seek.overlay, volumes, resolve, walk, 4));
     const std::vector<SeekVolumeChanges> forward{ { { 'C', 7, 500 }, {} } };
@@ -3570,8 +3682,8 @@ void seekSnapshotsRejectMalformedInputAndHaveStableParallelTopK()
     CHECK(!searchSeekIndex(*snapshot, "x", 0, 1));
     CHECK(!searchSeekIndex(*snapshot, "x", 10, 0));
     CHECK(!searchSeekIndex(*snapshot, "\xc0\x80", 10, 1));
-    // The magic, the entry count, the first entry, the last payload byte, and an entry in the middle
-    // of what a second worker validates.
+    // The magic, the entry count, the first entry, the last payload byte, and an entry in the
+    // middle of what a second worker validates.
     const std::size_t middle = seekFirstEntry + 50000 * 40;
     for (auto [at, value, workers] :
          { std::tuple<std::size_t, char, unsigned>{ 0, '?', 1 },
@@ -4208,6 +4320,63 @@ void formatPathsFormatsNamedFilesInArgumentOrderAndSecondRunPrintsNothing()
     removeAll(dir);
 }
 
+// The comment reflow width is the repository's effective ColumnLimit, read with clang-format
+// --dump-config so BasedOnStyle inheritance counts; ColumnLimit 0 (no limit) keeps 100.
+std::size_t longestLine(std::string_view text)
+{
+    std::size_t longest = 0;
+    std::size_t begin = 0;
+    while (begin < text.size()) {
+        std::size_t end = text.find('\n', begin);
+        if (end == std::string_view::npos)
+            end = text.size();
+        longest = std::max(longest, end - begin);
+        begin = end + 1;
+    }
+    return longest;
+}
+
+std::string longCommentSource()
+{
+    std::string source = "// ";
+    for (int i = 0; i < 60; ++i)
+        source += "word" + std::to_string(i % 10) + " ";
+    source += "end\nint x;\n";
+    return source;
+}
+
+// formatText of the long comment under a .clang-format holding config; returns the formatted text.
+std::string formatLongCommentUnder(std::string_view clangFormat, std::string_view config)
+{
+    std::string dir = makeTempDir(); // its own directory: commentWidth caches per .clang-format path
+    writeFixture(dir + ".clang-format", std::string(config));
+    auto result = formatText(clangFormat, "file:" + dir + ".clang-format", dir + "a.cpp", longCommentSource(), std::string());
+    CHECK(result.has_value());
+    removeAll(dir);
+    return result.value_or(std::string());
+}
+
+void commentsWrapAtTheRepositoryColumnLimit(std::string_view clangFormat)
+{
+    // Inherited: Google's limit is 80; the paragraph must fill close to it, not stop at 100.
+    std::string google = formatLongCommentUnder(clangFormat, "BasedOnStyle: Google\n");
+    CHECK(longestLine(google) <= 80 && longestLine(google) >= 70);
+
+    std::string sixty = formatLongCommentUnder(clangFormat, "BasedOnStyle: LLVM\nColumnLimit: 60\n");
+    CHECK(longestLine(sixty) <= 60 && longestLine(sixty) >= 50);
+
+    // No limit: comments keep 100.
+    std::string none = formatLongCommentUnder(clangFormat, "BasedOnStyle: LLVM\nColumnLimit: 0\n");
+    CHECK(longestLine(none) <= 100 && longestLine(none) >= 90);
+
+    // A .clang-format that clang-format rejects is an error, not a silent default.
+    std::string dir = makeTempDir();
+    writeFixture(dir + ".clang-format", "ColumnLimit: [\n");
+    auto broken = formatText(clangFormat, "file:" + dir + ".clang-format", dir + "a.cpp", longCommentSource(), std::string());
+    CHECK(!broken.has_value());
+    removeAll(dir);
+}
+
 // A repository's .clang-format is the master and forge's style the default (inspect design, "A
 // repository's .clang-format"): the file's style when the root holds one, forge's otherwise.
 void styleForRootNamesTheRepositoryFileOrTheBuiltInStyle()
@@ -4605,8 +4774,7 @@ void oneInvalidUtf8FileGivesItsErrorWhileOthersStillFormat(std::string_view clan
 
 void claimsRecognizesConnectivesAndTheirDirections()
 {
-    struct Case
-    {
+    struct Case {
         std::string_view text;
         std::string_view pattern;
         std::string_view antecedent;
@@ -4615,19 +4783,18 @@ void claimsRecognizesConnectivesAndTheirDirections()
         std::size_t directions;
     };
     const Case cases[] = {
-        {"If P, Q.", "if", "P", "Q", false, 1},
-        {"If P, then Q.", "if", "P", "Q", false, 1},
-        {"Q if P.", "if", "P", "Q", false, 1},
-        {"Q, if P.", "if", "P", "Q", false, 1},
-        {"Q only if P.", "only if", "Q", "P", false, 1},
-        {"Q if and only if P.", "if and only if", "P", "Q", false, 2},
-        {"If and only if P, Q.", "if and only if", "P", "Q", false, 2},
-        {"Q unless P.", "unless", "P", "Q", true, 1},
-        {"Unless P, Q.", "unless", "P", "Q", true, 1},
-        {"IF P, Q.", "if", "P", "Q", false, 1},
+        { "If P, Q.", "if", "P", "Q", false, 1 },
+        { "If P, then Q.", "if", "P", "Q", false, 1 },
+        { "Q if P.", "if", "P", "Q", false, 1 },
+        { "Q, if P.", "if", "P", "Q", false, 1 },
+        { "Q only if P.", "only if", "Q", "P", false, 1 },
+        { "Q if and only if P.", "if and only if", "P", "Q", false, 2 },
+        { "If and only if P, Q.", "if and only if", "P", "Q", false, 2 },
+        { "Q unless P.", "unless", "P", "Q", true, 1 },
+        { "Unless P, Q.", "unless", "P", "Q", true, 1 },
+        { "IF P, Q.", "if", "P", "Q", false, 1 },
     };
-    for (const Case& c : cases)
-    {
+    for (const Case& c : cases) {
         auto found = inspectClaims(c.text);
         CHECK(found.size() == 1);
         if (found.size() != 1)
@@ -4642,8 +4809,7 @@ void claimsRecognizesConnectivesAndTheirDirections()
         CHECK(implication.antecedent.negated == c.negated);
         CHECK(implication.consequent.text == c.consequent);
         CHECK(!implication.consequent.negated);
-        if (found[0].implications.size() == 2)
-        {
+        if (found[0].implications.size() == 2) {
             CHECK(found[0].implications[1].antecedent.text == implication.consequent.text);
             CHECK(found[0].implications[1].consequent.text == implication.antecedent.text);
         }
@@ -4652,21 +4818,19 @@ void claimsRecognizesConnectivesAndTheirDirections()
 
 void claimsHandlesExplicitNegationWithoutInventingItsScope()
 {
-    struct Case
-    {
+    struct Case {
         std::string_view sentence;
         std::string_view positive;
     };
     const Case cases[] = {
-        {"The function does not modify the buffer unless validation succeeds.", "The function does modify the buffer"},
-        {"The buffer isn't empty if validation succeeds.", "The buffer is empty"},
-        {"The buffer cannot change if validation succeeds.", "The buffer can change"},
-        {"The buffer can't change if validation succeeds.", "The buffer can change"},
-        {"The buffer won't change if validation succeeds.", "The buffer will change"},
-        {"The buffer hasn't changed if validation succeeds.", "The buffer has changed"},
+        { "The function does not modify the buffer unless validation succeeds.", "The function does modify the buffer" },
+        { "The buffer isn't empty if validation succeeds.", "The buffer is empty" },
+        { "The buffer cannot change if validation succeeds.", "The buffer can change" },
+        { "The buffer can't change if validation succeeds.", "The buffer can change" },
+        { "The buffer won't change if validation succeeds.", "The buffer will change" },
+        { "The buffer hasn't changed if validation succeeds.", "The buffer has changed" },
     };
-    for (const Case& c : cases)
-    {
+    for (const Case& c : cases) {
         auto found = inspectClaims(c.sentence);
         CHECK(found.size() == 1 && found[0].status == ClaimStatus::recognized);
         if (found.size() != 1 || found[0].implications.empty())
@@ -4676,8 +4840,7 @@ void claimsHandlesExplicitNegationWithoutInventingItsScope()
     }
     auto negativeCondition = inspectClaims("If the buffer is not empty, the operation does not fail.");
     CHECK(negativeCondition.size() == 1 && negativeCondition[0].status == ClaimStatus::recognized);
-    if (negativeCondition.size() == 1 && !negativeCondition[0].implications.empty())
-    {
+    if (negativeCondition.size() == 1 && !negativeCondition[0].implications.empty()) {
         CHECK(negativeCondition[0].implications[0].antecedent.negated);
         CHECK(negativeCondition[0].implications[0].consequent.negated);
     }
@@ -4685,27 +4848,23 @@ void claimsHandlesExplicitNegationWithoutInventingItsScope()
 
 void claimsImplicationsMatchTruthTables()
 {
-    for (std::string_view connective : {"if", "only if", "if and only if", "unless"})
-        for (bool negativeP : {false, true})
-            for (bool negativeQ : {false, true})
-            {
+    for (std::string_view connective : { "if", "only if", "if and only if", "unless" })
+        for (bool negativeP : { false, true })
+            for (bool negativeQ : { false, true }) {
                 std::string p = negativeP ? "P is not valid" : "P is valid";
                 std::string q = negativeQ ? "Q is not valid" : "Q is valid";
                 auto found = inspectClaims(q + " " + std::string(connective) + " " + p + ".");
                 CHECK(found.size() == 1 && found[0].status == ClaimStatus::recognized);
                 if (found.size() != 1 || found[0].implications.empty())
                     continue;
-                for (bool pValue : {false, true})
-                    for (bool qValue : {false, true})
-                    {
-                        auto value = [&](const ClaimProposition& proposition)
-                        {
+                for (bool pValue : { false, true })
+                    for (bool qValue : { false, true }) {
+                        auto value = [&](const ClaimProposition& proposition) {
                             bool base = proposition.text == "P is valid" ? pValue : qValue;
                             return base != proposition.negated;
                         };
                         bool actual = true;
-                        for (const auto& implication : found[0].implications)
-                        {
+                        for (const auto& implication : found[0].implications) {
                             bool a = value(implication.antecedent);
                             bool b = value(implication.consequent);
                             bool forward = !a || b;
@@ -4715,9 +4874,9 @@ void claimsImplicationsMatchTruthTables()
                         }
                         bool pClause = pValue != negativeP;
                         bool qClause = qValue != negativeQ;
-                        bool expected = connective == "if" ? !pClause || qClause :
-                                        connective == "only if" ? !qClause || pClause :
-                                        connective == "unless" ? pClause || qClause : pClause == qClause;
+                        bool expected = connective == "if" ? !pClause || qClause : connective == "only if" ? !qClause || pClause
+                                                                               : connective == "unless"    ? pClause || qClause
+                                                                                                           : pClause == qClause;
                         CHECK(actual == expected);
                     }
             }
@@ -4726,30 +4885,41 @@ void claimsImplicationsMatchTruthTables()
 void claimsReportsUnsupportedAndAmbiguousRatherThanGuessing()
 {
     for (std::string_view text : {
-             "If P Q.", "Q if P unless R.", "If P, Q if R.", "All entries are valid if P.",
-             "Q if P and R.", "Q if P or R.", "Q if the buffer that is not empty returns.",
-             "Q if P, R.", "If P, Q, R.", "Q if the buffer is not not empty.",
-             "Q if the buffer never changes.", "Q if not empty.", "Q if the buffer must not change.",
-             "Q if the buffer mustn't change.", "Q if the buffer isn't.", "Q if the buffer does not.",
-             "Q if P then R.", "Q even if P.", "Q as if P.", "Q if P but R.", "Q if P else R.",
-         })
-    {
+             "If P Q.",
+             "Q if P unless R.",
+             "If P, Q if R.",
+             "All entries are valid if P.",
+             "Q if P and R.",
+             "Q if P or R.",
+             "Q if the buffer that is not empty returns.",
+             "Q if P, R.",
+             "If P, Q, R.",
+             "Q if the buffer is not not empty.",
+             "Q if the buffer never changes.",
+             "Q if not empty.",
+             "Q if the buffer must not change.",
+             "Q if the buffer mustn't change.",
+             "Q if the buffer isn't.",
+             "Q if the buffer does not.",
+             "Q if P then R.",
+             "Q even if P.",
+             "Q as if P.",
+             "Q if P but R.",
+             "Q if P else R.",
+         }) {
         auto found = inspectClaims(text);
         CHECK(found.size() == 1);
-        if (found.size() == 1)
-        {
+        if (found.size() == 1) {
             CHECK(found[0].status == ClaimStatus::ambiguous);
             CHECK(!found[0].reason.empty() && found[0].implications.empty());
         }
     }
-    for (std::string_view text : {"A plain sentence.", "Q if.", "If , Q.", "Only if P, Q.",
-                                  "Q if (P).", "Q if P?", "Q if `P`.", "Q if \"P\".", "Q if 'the buffer is not empty'.",
-                                  "Q if x == 0.", "Q if ...", "Q if P\x1A.", "Q if \xC3\xA9."})
-    {
+    for (std::string_view text : { "A plain sentence.", "Q if.", "If , Q.", "Only if P, Q.",
+                                   "Q if (P).", "Q if P?", "Q if `P`.", "Q if \"P\".", "Q if 'the buffer is not empty'.",
+                                   "Q if x == 0.", "Q if ...", "Q if P\x1A.", "Q if \xC3\xA9." }) {
         auto found = inspectClaims(text);
         CHECK(found.size() == 1);
-        if (found.size() == 1)
-        {
+        if (found.size() == 1) {
             CHECK(found[0].status == ClaimStatus::unsupported);
             CHECK(!found[0].reason.empty() && found[0].implications.empty());
         }
@@ -4762,8 +4932,7 @@ void claimsPreservesSentenceAndCommentLocations()
 {
     auto plain = inspectClaims("  If P,\n Q.\n\nQ only if P.\nOrdinary text");
     CHECK(plain.size() == 3);
-    if (plain.size() == 3)
-    {
+    if (plain.size() == 3) {
         CHECK(plain[0].sentence == "If P, Q." && plain[0].line == 1 && plain[0].column == 3);
         CHECK(plain[1].line == 4 && plain[1].column == 1);
         CHECK(plain[2].status == ClaimStatus::unsupported && plain[2].line == 5);
@@ -4785,8 +4954,7 @@ void claimsPreservesSentenceAndCommentLocations()
     if (!comments)
         return;
     CHECK(comments->size() == 5);
-    if (comments->size() == 5)
-    {
+    if (comments->size() == 5) {
         CHECK((*comments)[0].sentence == "If P, Q." && (*comments)[0].line == 3 && (*comments)[0].column == 4);
         CHECK((*comments)[1].sentence == "Q only if P." && (*comments)[1].line == 5 && (*comments)[1].column == 15);
         CHECK((*comments)[2].sentence == "Unless P, Q." && (*comments)[2].line == 7 && (*comments)[2].column == 4);
@@ -4803,7 +4971,7 @@ void claimsPreservesSentenceAndCommentLocations()
 
 void claimsCliReportsAnalysisAndInputErrors()
 {
-    Result text = runForge({"claims", "--text", "Q only if P."});
+    Result text = runForge({ "claims", "--text", "Q only if P." });
     CHECK(text.code == 0);
     CHECK(text.out == "<text>:1:1: recognized: Q only if P.\n"
                       "  pattern: only if (conditional reading; clauses are opaque)\n"
@@ -4812,43 +4980,47 @@ void claimsCliReportsAnalysisAndInputErrors()
                       "  converse not implied by this conditional alone: [P] => [Q]\n"
                       "  inverse not implied by this conditional alone: NOT [Q] => NOT [P]\n");
     CHECK(text.err == "forge claims: 1 recognized, 0 ambiguous, 0 unsupported, 0 errors\n");
-    Result unless = runForge({"claims", "--text", "The function does not modify the buffer unless validation succeeds."});
+    Result unless = runForge({ "claims", "--text", "The function does not modify the buffer unless validation succeeds." });
     CHECK(unless.code == 0);
     CHECK(unless.out.find("implication: NOT [validation succeeds] => NOT [The function does modify the buffer]") != std::string::npos);
-    Result iff = runForge({"claims", "--text", "Q if and only if P."});
+    Result iff = runForge({ "claims", "--text", "Q if and only if P." });
     CHECK(iff.code == 0 && iff.out.find("converse not implied") == std::string::npos);
     CHECK(iff.out.find("implication: [Q] => [P]") != std::string::npos);
-    Result identical = runForge({"claims", "--text", "Q if Q."});
+    Result identical = runForge({ "claims", "--text", "Q if Q." });
     CHECK(identical.code == 0 && identical.out.find("converse not implied") == std::string::npos);
     CHECK(identical.out.find("identical propositions:") != std::string::npos);
-    Result uncertain = runForge({"claims", "--text", "If P Q.\n\nOrdinary text."});
+    Result uncertain = runForge({ "claims", "--text", "If P Q.\n\nOrdinary text." });
     CHECK(uncertain.code == 0 && uncertain.out.find("ambiguous:") != std::string::npos);
     CHECK(uncertain.out.find("unsupported:") != std::string::npos);
-    Result help = runForge({"claims", "--help"});
+    Result help = runForge({ "claims", "--help" });
     CHECK(help.code == 0 && help.err.empty() && help.out.find("--stdin") != std::string::npos);
-    Result literalHelp = runForge({"claims", "--text", "--help"});
+    Result literalHelp = runForge({ "claims", "--text", "--help" });
     CHECK(literalHelp.code == 0 && literalHelp.out.find("unsupported: --help") != std::string::npos);
     for (const auto& args : std::vector<std::vector<std::string_view>>{
-             {"claims"}, {"claims", "--text"}, {"claims", "--stdin", "x.cpp"}, {"claims", "--text", "Q if P", "x.cpp"},
-             {"claims", "notes.txt"}, {"claims", "--unknown"}, {"claims", "x.cpp", "--stdin"},
-         })
-    {
+             { "claims" },
+             { "claims", "--text" },
+             { "claims", "--stdin", "x.cpp" },
+             { "claims", "--text", "Q if P", "x.cpp" },
+             { "claims", "notes.txt" },
+             { "claims", "--unknown" },
+             { "claims", "x.cpp", "--stdin" },
+         }) {
         Result invalid = runForge(args);
         CHECK(invalid.code == 1 && invalid.out.empty() && !invalid.err.empty());
     }
-    Result badEncoding = runForge({"claims", "--text", "\xFF"});
+    Result badEncoding = runForge({ "claims", "--text", "\xFF" });
     CHECK(badEncoding.code == 1 && badEncoding.out.empty() && badEncoding.err.find("UTF-8") != std::string::npos);
     std::string dir = makeTempDir();
     std::string path = dir + "claims.cpp";
     std::string original = "\xEF\xBB\xBF// If P,\r\n// Q.\r\n";
     writeFixture(path, original);
-    Result file = runForge({"claims", path});
+    Result file = runForge({ "claims", path });
     CHECK(file.code == 0 && file.out.find(path + ":1:4: recognized: If P, Q.") != std::string::npos);
     CHECK(readFile(path) == original);
-    Result missing = runForge({"claims", dir + "missing.cpp", path});
+    Result missing = runForge({ "claims", dir + "missing.cpp", path });
     CHECK(missing.code == 1 && missing.out == file.out && missing.err.find("1 errors") != std::string::npos);
     writeFixture(path, "/* If P, Q.");
-    Result malformed = runForge({"claims", path});
+    Result malformed = runForge({ "claims", path });
     CHECK(malformed.code == 1 && malformed.err.find("unterminated") != std::string::npos);
     removeAll(dir);
 }
@@ -4862,17 +5034,15 @@ void claimsCliReadsActualStdin()
 #else
     program += "forge";
 #endif
-    const std::vector<std::string> arguments{"claims", "--stdin"};
-    for (std::string_view input : {"Q only if P.\r\n", "", "\xFF", "Q if P.\x1A\n"})
-    {
+    const std::vector<std::string> arguments{ "claims", "--stdin" };
+    for (std::string_view input : { "Q only if P.\r\n", "", "\xFF", "Q if P.\x1A\n" }) {
         auto child = runProcess(program, arguments, input);
         CHECK(child.has_value());
         if (!child)
             continue;
-        auto expected = runForge({"claims", "--text", input});
+        auto expected = runForge({ "claims", "--text", input });
         CHECK(child->exitCode == expected.code);
-        auto canonical = [](std::string text)
-        {
+        auto canonical = [](std::string text) {
             for (auto pos = text.find("<stdin>"); pos != std::string::npos; pos = text.find("<stdin>"))
                 text.replace(pos, 7, "<text>");
             return text;
@@ -4884,15 +5054,13 @@ void claimsCliReadsActualStdin()
 
 void grammarStubExposesStructureAndAgreement()
 {
-    for (std::string_view text : {"The list of entries are empty.", "The lists of entries is empty.",
-                                  "The buffer were not valid.", "These children was ready."})
-    {
+    for (std::string_view text : { "The list of entries are empty.", "The lists of entries is empty.",
+                                   "The buffer were not valid.", "These children was ready." }) {
         GrammarAnalysis analysis = inspectGrammarSentence(text);
         CHECK(analysis.status == ClaimStatus::recognized && analysis.parse.has_value());
         CHECK(analysis.reason.empty());
         CHECK(analysis.diagnostics.size() == 1);
-        if (analysis.parse && analysis.diagnostics.size() == 1)
-        {
+        if (analysis.parse && analysis.diagnostics.size() == 1) {
             CHECK(analysis.parse->subject.number != analysis.parse->verbNumber);
             CHECK(analysis.diagnostics[0].rule == "subject-verb-number");
             CHECK(analysis.diagnostics[0].message.find("Possible") != std::string::npos);
@@ -4903,21 +5071,19 @@ void grammarStubExposesStructureAndAgreement()
     CHECK(list.parse && list.parse->ofObject && list.parse->ofObject->text == "entries" &&
           list.parse->ofObject->number == GrammarNumber::plural);
     CHECK(list.parse && list.parse->finiteVerb == "are" && list.parse->predicate == "empty" && !list.parse->negated);
-    for (std::string_view text : {"The list of entries is empty.", "The lists of the entry are not empty.",
-                                  "This buffer is valid.", "That buffer was full.", "Those buffers were unchanged.",
-                                  "Children are safe.", "The indices are ready.", "THE BUFFER IS NOT EMPTY.",
-                                  " \tThe\nbuffer is empty. \n"})
-    {
+    for (std::string_view text : { "The list of entries is empty.", "The lists of the entry are not empty.",
+                                   "This buffer is valid.", "That buffer was full.", "Those buffers were unchanged.",
+                                   "Children are safe.", "The indices are ready.", "THE BUFFER IS NOT EMPTY.",
+                                   " \tThe\nbuffer is empty. \n" }) {
         GrammarAnalysis analysis = inspectGrammarSentence(text);
         CHECK(analysis.status == ClaimStatus::recognized && analysis.parse.has_value());
         CHECK(analysis.diagnostics.empty());
     }
     GrammarAnalysis negative = inspectGrammarSentence("The buffer is not empty.");
     CHECK(negative.parse && negative.parse->negated && negative.parse->predicate == "empty");
-    for (bool plural : {false, true})
-        for (std::string_view verb : {"is", "are", "was", "were"})
-            for (bool negated : {false, true})
-            {
+    for (bool plural : { false, true })
+        for (std::string_view verb : { "is", "are", "was", "were" })
+            for (bool negated : { false, true }) {
                 std::string text = plural ? "The lists of the entry " : "The list of entries ";
                 text += verb;
                 text += negated ? " not empty." : " empty.";
@@ -4931,23 +5097,21 @@ void grammarStubExposesStructureAndAgreement()
 
 void grammarStubDoesNotGuessUnsupportedGrammar()
 {
-    for (std::string_view text : {"The data is valid.", "The fish are ready.", "These buffer is empty.",
-                                  "The buffers and entries are empty.", "The buffer is empty if the list is valid.",
-                                  "The buffer that is empty is valid.", "The list of entries of items is empty.",
-                                  "The buffer is not not empty.", "Every buffer is empty.",
-                                  "The buffer of entries is valid.", "The buffer is never empty."})
-    {
+    for (std::string_view text : { "The data is valid.", "The fish are ready.", "These buffer is empty.",
+                                   "The buffers and entries are empty.", "The buffer is empty if the list is valid.",
+                                   "The buffer that is empty is valid.", "The list of entries of items is empty.",
+                                   "The buffer is not not empty.", "Every buffer is empty.",
+                                   "The buffer of entries is valid.", "The buffer is never empty." }) {
         GrammarAnalysis analysis = inspectGrammarSentence(text);
         CHECK(analysis.status == ClaimStatus::ambiguous);
         CHECK(!analysis.parse && analysis.diagnostics.empty() && !analysis.reason.empty());
     }
-    for (std::string_view text : {"", "The widget is empty.", "The glass is empty.", "Buffer is empty.",
-                                  "The buffer contains entries.", "The buffer is", "The buffer is not",
-                                  "The buffer is very empty.", "The buffer is frobnicated.", "The buffer.",
-                                  "The", "The list of", "The buffer isn't empty.", "Is the buffer empty?",
-                                  "The buffer is empty!", "The buffer is empty. The list is valid.",
-                                  "The \xC3\xA9 is empty.", "The buffer is `empty`.", "The buffer is empty\x1A."})
-    {
+    for (std::string_view text : { "", "The widget is empty.", "The glass is empty.", "Buffer is empty.",
+                                   "The buffer contains entries.", "The buffer is", "The buffer is not",
+                                   "The buffer is very empty.", "The buffer is frobnicated.", "The buffer.",
+                                   "The", "The list of", "The buffer isn't empty.", "Is the buffer empty?",
+                                   "The buffer is empty!", "The buffer is empty. The list is valid.",
+                                   "The \xC3\xA9 is empty.", "The buffer is `empty`.", "The buffer is empty\x1A." }) {
         GrammarAnalysis analysis = inspectGrammarSentence(text);
         CHECK(analysis.status == ClaimStatus::unsupported);
         CHECK(!analysis.parse && analysis.diagnostics.empty() && !analysis.reason.empty());
@@ -4956,7 +5120,7 @@ void grammarStubDoesNotGuessUnsupportedGrammar()
 
 void grammarStubCliReusesClaimInputsAndLocations()
 {
-    Result mismatch = runForge({"claims", "--grammar", "--text", "The list of entries are empty."});
+    Result mismatch = runForge({ "claims", "--grammar", "--text", "The list of entries are empty." });
     CHECK(mismatch.code == 0);
     CHECK(mismatch.out == "<text>:1:1: grammar recognized: The list of entries are empty.\n"
                           "  subject head: list (singular)\n"
@@ -4966,33 +5130,36 @@ void grammarStubCliReusesClaimInputsAndLocations()
                           "  negation: none\n"
                           "  finding [subject-verb-number]: Possible subject-verb disagreement: subject head 'list' is singular, but 'are' is plural.\n");
     CHECK(mismatch.err == "forge claims: 1 recognized, 0 ambiguous, 0 unsupported, 0 errors\n");
-    Result clean = runForge({"claims", "--grammar", "--text", "The buffer is not empty."});
+    Result clean = runForge({ "claims", "--grammar", "--text", "The buffer is not empty." });
     CHECK(clean.code == 0 && clean.out.find("negation: not (predicate scope)") != std::string::npos);
     CHECK(clean.out.find("no subject-verb number mismatch") != std::string::npos);
-    Result mixed = runForge({"claims", "--grammar", "--text",
-                             "The buffer is empty.\nThe data is valid.\nThe widget is ready."});
+    Result mixed = runForge({ "claims", "--grammar", "--text",
+                              "The buffer is empty.\nThe data is valid.\nThe widget is ready." });
     CHECK(mixed.code == 0 && mixed.err == "forge claims: 1 recognized, 1 ambiguous, 1 unsupported, 0 errors\n");
     CHECK(mixed.out.find("<text>:2:1: grammar ambiguous:") != std::string::npos);
     CHECK(mixed.out.find("<text>:3:1: grammar unsupported:") != std::string::npos);
-    Result defaultMode = runForge({"claims", "--text", "The buffer is empty."});
+    Result defaultMode = runForge({ "claims", "--text", "The buffer is empty." });
     CHECK(defaultMode.code == 0 && defaultMode.out.find("grammar recognized") == std::string::npos);
     CHECK(defaultMode.out.find("unsupported:") != std::string::npos);
-    Result help = runForge({"claims", "--grammar", "--help"});
+    Result help = runForge({ "claims", "--grammar", "--help" });
     CHECK(help.code == 0 && help.err.empty() && help.out.find("--grammar") != std::string::npos);
     for (const auto& args : std::vector<std::vector<std::string_view>>{
-             {"claims", "--grammar"}, {"claims", "--grammar", "--text"}, {"claims", "--grammar", "--stdin", "x.cpp"},
-             {"claims", "--grammar", "--grammar"}, {"claims", "--grammar", "notes.txt"},
-         })
-    {
+             { "claims", "--grammar" },
+             { "claims", "--grammar", "--text" },
+             { "claims", "--grammar", "--stdin", "x.cpp" },
+             { "claims", "--grammar", "--grammar" },
+             { "claims", "--grammar", "notes.txt" },
+         }) {
         Result invalid = runForge(args);
         CHECK(invalid.code == 1 && invalid.out.empty() && !invalid.err.empty());
     }
     std::string dir = makeTempDir();
     std::string path = dir + "grammar.cpp";
-    std::string original = "\xEF\xBB\xBF" "int value; // The list of entries\r\n"
+    std::string original = "\xEF\xBB\xBF"
+                           "int value; // The list of entries\r\n"
                            "// are empty.\r\nconst char* text = \"The buffer are empty.\";\r\n";
     writeFixture(path, original);
-    Result file = runForge({"claims", "--grammar", path});
+    Result file = runForge({ "claims", "--grammar", path });
     CHECK(file.code == 0 && file.out.find(path + ":1:15: grammar recognized: The list of entries are empty.") != std::string::npos);
     CHECK(file.err == "forge claims: 1 recognized, 0 ambiguous, 0 unsupported, 0 errors\n");
     CHECK(readFile(path) == original);
@@ -5004,11 +5171,10 @@ void grammarStubCliReusesClaimInputsAndLocations()
 #else
     program += "forge";
 #endif
-    const std::vector<std::string> arguments{"claims", "--grammar", "--stdin"};
+    const std::vector<std::string> arguments{ "claims", "--grammar", "--stdin" };
     auto child = runProcess(program, arguments, "The list of entries are empty.\r\n");
     CHECK(child.has_value());
-    if (child)
-    {
+    if (child) {
         CHECK(child->exitCode == 0 && child->err == mismatch.err);
         std::string expected = mismatch.out;
         expected.replace(0, 6, "<stdin>");
@@ -5984,6 +6150,108 @@ void testsBinaryNeedsOnlyGlibc()
         CHECK(glibc);
     }
 }
+#else
+// The libraries `report` names that Windows loads before the entry point runs, other than
+// kernel32.dll and ntdll.dll, which every process has mapped by then (and, in a `--san` build, the
+// ASan runtime). build.sh delay-loads every other DLL forge links (README "Build", startup).
+std::vector<std::string> eagerImportsBeyondKernel32(const BinaryReport& report)
+{
+    std::vector<std::string> eager;
+    for (const NeededLibrary& library : report.needed) {
+        std::string lower = library.name;
+        std::ranges::transform(lower, lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        bool core = lower == "kernel32.dll" || lower == "ntdll.dll";
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+        core = core || lower.starts_with("clang_rt.asan");
+#endif
+#endif
+        if (!library.delayLoad && !core)
+            eager.push_back(library.name);
+    }
+    return eager;
+}
+
+// forge.exe and tests.exe load only kernel32 and ntdll at startup and delay-load at least one DLL
+// (so the check read a real import table); main.dll, which loads dep.dll and an API set at startup,
+// fails the same check.
+void forgeLoadsOnlyKernel32AndNtdllAtStartup()
+{
+    const std::string executable = testExecutablePath();
+    const std::string forge = executable.substr(0, executable.find_last_of("/\\") + 1) + "forge.exe";
+    for (const std::string& path : { executable, forge }) {
+        auto bytes = readFile(path);
+        CHECK(bytes.has_value());
+        if (!bytes)
+            continue;
+        auto report = readPe(path, *bytes);
+        CHECK(report.has_value());
+        if (!report)
+            continue;
+        for (const std::string& name : eagerImportsBeyondKernel32(*report))
+            std::fprintf(stderr, "%s loads %s at startup; add it to build.sh's delayLoaded\n", path.c_str(), name.c_str());
+        CHECK(eagerImportsBeyondKernel32(*report).empty());
+        CHECK(std::ranges::count_if(report->needed, &NeededLibrary::delayLoad) >= 1);
+    }
+    auto mainBytes = readFile(fixturesDirectory() + "peX64/main.dll");
+    CHECK(mainBytes.has_value());
+    if (!mainBytes)
+        return;
+    auto main = readPe("main.dll", *mainBytes);
+    CHECK(main.has_value());
+    if (main)
+        CHECK((eagerImportsBeyondKernel32(*main) == std::vector<std::string>{ "dep.dll", "api-ms-win-core-fixture-l1-1-0.dll" }));
+}
+
+// A delay-loaded DLL that does not load, or lacks a function forge calls, is a named error and exit
+// code 1, not an unhandled exception (0xC06D007E, 0xC06D007F). Windows looks beside the executable
+// first for a DLL that is not a KnownDLL, so a copy of forge.exe with a non-DLL file named after
+// each of those it links still starts and prints its version: it loads none of them at startup.
+void delayLoadFailureIsANamedError()
+{
+    const std::string executable = testExecutablePath();
+    auto forgeBytes = readFile(executable.substr(0, executable.find_last_of("/\\") + 1) + "forge.exe");
+    auto depBytes = readFile(fixturesDirectory() + "peX64/dep.dll");
+    CHECK(forgeBytes.has_value());
+    CHECK(depBytes.has_value());
+    if (!forgeBytes || !depBytes)
+        return;
+    const std::string dir = makeTempDir();
+    const std::string forge = dir + "forge.exe";
+    writeFixture(forge, *forgeBytes);
+    for (const char* name : { "dbghelp.dll", "powrprof.dll", "cfgmgr32.dll", "iphlpapi.dll", "RstrtMgr.dll" })
+        writeFixture(dir + name, "not a DLL\n");
+    // Neither an eager import's load failure nor an unhandled exception may open a dialog that
+    // would hang the build; the children inherit this mode.
+    UINT previousMode = SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);
+
+    auto version = runProcess(forge, std::vector<std::string>{ "--version" }, "");
+    CHECK(version.has_value());
+    if (version) {
+        CHECK(version->exitCode == 0);
+        CHECK(version->out.starts_with("forge "));
+    }
+    // forge locks also calls IPHLPAPI (for ports); leave only RstrtMgr's stand-in to fail.
+    for (const char* name : { "dbghelp.dll", "powrprof.dll", "cfgmgr32.dll", "iphlpapi.dll" })
+        CHECK(DeleteFileW(utf8ToUtf16(dir + name).c_str()));
+    auto notLoaded = runProcess(forge, std::vector<std::string>{ "locks", forge }, "");
+    CHECK(notLoaded.has_value());
+    if (notLoaded) {
+        CHECK(notLoaded->exitCode == 1);
+        CHECK(notLoaded->err == "forge: cannot load RstrtMgr.DLL for RmStartSession: Windows error 193\n");
+    }
+    writeFixture(dir + "RstrtMgr.dll", *depBytes); // a real DLL, without RmStartSession
+    auto noFunction = runProcess(forge, std::vector<std::string>{ "locks", forge }, "");
+    CHECK(noFunction.has_value());
+    if (noFunction) {
+        CHECK(noFunction->exitCode == 1);
+        CHECK(noFunction->err == "forge: RstrtMgr.DLL has no RmStartSession: Windows error 127\n");
+    }
+    SetErrorMode(previousMode);
+    removeAll(dir);
+    // An import by ordinal (forge imports WS2_32's #15) has no name to print.
+    CHECK(delayLoadFailureMessage(false, "WS2_32.dll", nullptr, 15, 127) == "forge: WS2_32.dll has no #15: Windows error 127\n");
+}
 #endif
 
 // `forge inspect` on a directory skips non-PE/ELF files and counts them, gives a file with the ELF
@@ -6175,7 +6443,9 @@ void mapFileGivesTheBytesAndEmptyAndMissingFiles()
 // Every test, in order, shared by wmain (Windows) and main (POSIX) so the list of calls (and any
 // future addition to it) exists once. Returns the process exit code: 1 if any check failed.
 void retroAggregatesMultiHostCostsSkillsAndSubagents();
+void retroCountsEachModelCallAndTokenOnce();
 void retroToolsEmitsOneRecordPerCallWithCommandHeads();
+void retroEpisodesExtractsClaimsFailuresCorrectionsAndClusters();
 
 int runSeekTests()
 {
@@ -6188,7 +6458,9 @@ int runSeekTests()
     seekSnapshotsRejectMalformedInputAndHaveStableParallelTopK();
     seekCommandHelpErrorsAndSnapshotQueries();
     retroAggregatesMultiHostCostsSkillsAndSubagents();
+    retroCountsEachModelCallAndTokenOnce();
     retroToolsEmitsOneRecordPerCallWithCommandHeads();
+    retroEpisodesExtractsClaimsFailuresCorrectionsAndClusters();
     std::fprintf(stderr, "seek: %d checks, %d total failures\n", checks - before, failures);
     return failures ? 1 : 0;
 }
@@ -6342,7 +6614,7 @@ void retroAggregatesMultiHostCostsSkillsAndSubagents()
         std::string copEv;
         copEv += "{\"type\":\"session.start\",\"timestamp\":\"2026-10-15T11:00:00.000Z\",\"data\":{\"sessionId\":\"cop-12345678\",\"githubMcpToolConfig\":{},\"context\":{\"cwd\":" + qJson(repoDir) + "}}}\n";
         copEv += "{\"type\":\"skill.invoked\",\"timestamp\":\"2026-10-15T11:00:01.000Z\",\"data\":{\"name\":\"deploy-extension\",\"contentLength\":1200}}\n";
-        copEv += "{\"type\":\"assistant.message\",\"timestamp\":\"2026-10-15T11:00:02.000Z\",\"data\":{\"model\":\"gpt-6.1-sol\",\"reasoningOpaque\":\"ok\"}}\n";
+        copEv += "{\"type\":\"assistant.message\",\"timestamp\":\"2026-10-15T11:00:02.000Z\",\"data\":{\"apiCallId\":\"a6398\",\"model\":\"gpt-6.1-sol\",\"reasoningOpaque\":\"ok\"}}\n";
         copEv += "{\"type\":\"session.shutdown\",\"timestamp\":\"2026-10-15T11:01:00.000Z\",\"data\":{\"totalPremiumRequests\":2,\"totalNanoAiu\":500000000,\"tokenDetails\":{\"input\":{\"tokenCount\":100},\"cache_read\":{\"tokenCount\":4000},\"cache_write\":{\"tokenCount\":200},\"output\":{\"tokenCount\":300}}}}\n";
         writeBin(copRoot + "/session-state/cop-12345678/events.jsonl", copEv);
     }
@@ -6361,7 +6633,7 @@ void retroAggregatesMultiHostCostsSkillsAndSubagents()
                "{\"type\":\"skill.invoked\",\"timestamp\":\"2026-10-15T12:00:02.000Z\",\"data\":{\"name\":\"deploy-extension\",\"contentLength\":100}}\n"
                "{\"type\":\"session.usage_record\",\"timestamp\":\"2026-10-15T12:00:10.000Z\",\"data\":{\"usage\":{\"model\":\"m1\",\"inputTokens\":1000,"
                "\"outputTokens\":50,\"cacheReadTokens\":200,\"cacheWriteTokens\":100,\"cost\":1}}}\n"
-               "{\"type\":\"assistant.message\",\"timestamp\":\"2026-10-15T12:00:20.000Z\",\"data\":{\"model\":\"m1\"}}\n"
+               "{\"type\":\"assistant.message\",\"timestamp\":\"2026-10-15T12:00:20.000Z\",\"data\":{\"apiCallId\":\"a6417\",\"model\":\"m1\"}}\n"
                "{\"type\":\"tool.execution_complete\",\"timestamp\":\"2026-10-15T12:00:30.000Z\",\"data\":{}}\n"
                "{\"type\":\"subagent.started\",\"timestamp\":\"2026-10-15T12:00:40.000Z\",\"agentId\":\"subag01\",\"data\":{\"agentType\":\"Planner\"}}\n"
                "{\"type\":\"subagent.completed\",\"timestamp\":\"2026-10-15T12:01:00.000Z\",\"agentId\":\"subag01\",\"data\":{\"totalToolCalls\":4}}\n"
@@ -6381,17 +6653,17 @@ void retroAggregatesMultiHostCostsSkillsAndSubagents()
     copSession("cop-open0001",
                "{\"type\":\"user.message\",\"timestamp\":\"2026-10-15T12:00:01.000Z\",\"data\":{\"content\":\"go\"}}\n"
                "{\"type\":\"skill.invoked\",\"timestamp\":\"2026-10-15T12:00:02.000Z\",\"data\":{\"name\":\"create-extension\",\"contentLength\":400}}\n"
-               "{\"type\":\"assistant.message\",\"timestamp\":\"2026-10-15T12:00:05.000Z\",\"data\":{\"model\":\"m1\"}}\n"
+               "{\"type\":\"assistant.message\",\"timestamp\":\"2026-10-15T12:00:05.000Z\",\"data\":{\"apiCallId\":\"a6437\",\"model\":\"m1\"}}\n"
                "{\"type\":\"session.usage_checkpoint\",\"timestamp\":\"2026-10-15T12:00:06.000Z\",\"data\":{\"totalNanoAiu\":2000000000,\"totalPremiumRequests\":1}}\n");
     copSession("cop-open0002",
                "{\"type\":\"user.message\",\"timestamp\":\"2026-10-15T12:00:01.000Z\",\"data\":{\"content\":\"go\"}}\n"
-               "{\"type\":\"assistant.message\",\"timestamp\":\"2026-10-15T12:00:02.000Z\",\"data\":{\"model\":\"m1\"}}\n");
+               "{\"type\":\"assistant.message\",\"timestamp\":\"2026-10-15T12:00:02.000Z\",\"data\":{\"apiCallId\":\"a6441\",\"model\":\"m1\"}}\n");
     // Per-request usage_record without a shutdown is recorded usage, not a gap.
     copSession("cop-recs0001",
                "{\"type\":\"user.message\",\"timestamp\":\"2026-10-15T12:00:01.000Z\",\"data\":{\"content\":\"go\"}}\n"
                "{\"type\":\"skill.invoked\",\"timestamp\":\"2026-10-15T12:00:02.000Z\",\"data\":{\"name\":\"deploy-extension\",\"contentLength\":50}}\n"
                "{\"type\":\"session.usage_record\",\"timestamp\":\"2026-10-15T12:00:03.000Z\",\"data\":{\"usage\":{\"model\":\"m1\",\"inputTokens\":500,\"outputTokens\":20}}}\n"
-               "{\"type\":\"assistant.message\",\"timestamp\":\"2026-10-15T12:00:04.000Z\",\"data\":{\"model\":\"m1\"}}\n");
+               "{\"type\":\"assistant.message\",\"timestamp\":\"2026-10-15T12:00:04.000Z\",\"data\":{\"apiCallId\":\"a6447\",\"model\":\"m1\"}}\n");
 
     // 3. VS Code Chat fixture
     std::string vscRoot = tmp + "vscode";
@@ -6502,6 +6774,139 @@ void retroAggregatesMultiHostCostsSkillsAndSubagents()
     CHECK(liveBytes.has_value());
     if (liveBytes)
         CHECK(*liveBytes == rw.out);
+
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+}
+
+// forge retro counts each model call and token once. Fixture shapes are the measured ones (names,
+// paths and text replaced): a Copilot CLI / Agent Host session that wrote several assistant.message
+// events per model call (same apiCallId), one harness message with none, a session.shutdown, then a
+// session.resume whose usage records and checkpoints follow it in the same events.jsonl; and a VS
+// Code chat log whose kind 2 entries carry i (truncate the array to i, then append), as VS Code
+// writes when a finished request replaces its in-progress copy.
+void retroCountsEachModelCallAndTokenOnce()
+{
+    auto quote = [](std::string_view s) {
+        JsonWriter w;
+        w.string(s);
+        return w.text();
+    };
+    std::string tmp = makeTempDir();
+    std::string repoDir = tmp + "OnceProj";
+    std::filesystem::create_directories(repoDir);
+    auto git = [&](std::vector<std::string> args) {
+        args.insert(args.begin(), { "-C", repoDir });
+        return runProcess("git", args, "");
+    };
+    CHECK(git({ "init", "-q" }).has_value());
+    CHECK(git({ "config", "user.email", "t@t" }).has_value());
+    CHECK(git({ "config", "user.name", "Tester" }).has_value());
+    writeFixture(repoDir + "/a.cpp", "int a;\n");
+    CHECK(git({ "add", "-A" }).has_value());
+    CHECK(git({ "commit", "-q", "-m", "init" }).has_value());
+
+    std::string copDir = tmp + "copilot/session-state/cop-resume01";
+    std::filesystem::create_directories(copDir);
+    auto ev = [](std::string_view type, std::string_view ts, std::string_view data, std::string_view agentId = "") {
+        return "{\"type\":\"" + std::string(type) + "\",\"data\":" + std::string(data) +
+               (agentId.empty() ? std::string() : ",\"agentId\":\"" + std::string(agentId) + "\"") +
+               ",\"timestamp\":\"2026-10-15T" + std::string(ts) + "Z\"}\n";
+    };
+    auto message = [&](std::string_view ts, std::string_view api, std::string_view agentId = "") {
+        return ev("assistant.message", ts, "{\"messageId\":\"m\",\"apiCallId\":\"" + std::string(api) + "\",\"model\":\"m1\",\"content\":\"\",\"toolRequests\":[]}", agentId);
+    };
+    auto record = [&](std::string_view ts, std::string_view api, std::string_view tokens, std::string_view agentId = "") {
+        return ev("session.usage_record", ts, "{\"usage\":{\"model\":\"m1\",\"apiCallId\":\"" + std::string(api) + "\"," + std::string(tokens) + "}}", agentId);
+    };
+    std::string cop;
+    cop += ev("session.start", "12:00:00.000", "{\"sessionId\":\"cop-resume01\",\"context\":{\"cwd\":" + quote(repoDir) + "}}");
+    cop += ev("user.message", "12:00:01.000", "{\"content\":\"go\"}");
+    cop += message("12:00:02.000", "api-1") + message("12:00:02.010", "api-1");
+    cop += record("12:00:02.020", "api-1", "\"inputTokens\":1000,\"outputTokens\":100,\"cacheReadTokens\":600,\"cost\":1");
+    cop += ev("assistant.message", "12:00:03.000", "{\"messageId\":\"h\",\"content\":\"\",\"toolRequests\":[]}");
+    cop += ev("session.usage_checkpoint", "12:00:04.000", "{\"totalNanoAiu\":1000000000,\"totalPremiumRequests\":1}");
+    cop += ev("session.shutdown", "12:00:05.000",
+              "{\"totalPremiumRequests\":1,\"totalNanoAiu\":1000000000,\"agentMetrics\":{\"main\":{\"modelMetrics\":{\"m1\":"
+              "{\"requests\":{\"count\":1},\"usage\":{\"inputTokens\":1000,\"outputTokens\":100,\"cacheReadTokens\":600}}}}}}");
+    cop += ev("session.resume", "12:10:00.000", "{\"eventCount\":8}");
+    cop += ev("user.message", "12:10:01.000", "{\"content\":\"more\"}");
+    cop += message("12:10:02.000", "api-2") + message("12:10:02.010", "api-2");
+    cop += record("12:10:02.020", "api-2", "\"inputTokens\":2000,\"outputTokens\":200,\"cacheReadTokens\":1500,\"cost\":1");
+    cop += ev("subagent.started", "12:10:03.000", "{\"toolCallId\":\"t9\",\"agentName\":\"general-purpose\"}", "sub-1");
+    cop += message("12:10:04.000", "api-3", "sub-1");
+    cop += record("12:10:04.010", "api-3", "\"inputTokens\":300,\"outputTokens\":30,\"cacheReadTokens\":100,\"cost\":0", "sub-1");
+    cop += ev("subagent.completed", "12:10:05.000", "{\"toolCallId\":\"t9\",\"totalTokens\":330,\"totalToolCalls\":0}", "sub-1");
+    cop += ev("session.usage_checkpoint", "12:10:06.000", "{\"totalNanoAiu\":4000000000,\"totalPremiumRequests\":2}");
+    writeFixture(copDir + "/events.jsonl", cop);
+
+    std::string vscDir = tmp + "vscode/ws1";
+    std::filesystem::create_directories(vscDir + "/chatSessions");
+    writeFixture(vscDir + "/workspace.json", "{\"folder\":" + quote(slashes((repoDir.starts_with("/") ? "file://" : "file:///") + repoDir)) + "}\n");
+    auto part = [](std::string_view id, std::string_view tool, std::string_view extra = "") {
+        return "{\"kind\":\"toolInvocationSerialized\",\"toolCallId\":\"" + std::string(id) + "\",\"toolId\":\"" + std::string(tool) + "\"" + std::string(extra) + "}";
+    };
+    auto rounds = [](std::string_view id, std::string_view name) {
+        return "{\"metadata\":{\"toolCallRounds\":[{\"toolCalls\":[{\"id\":\"" + std::string(id) + "\",\"name\":\"" + std::string(name) + "\",\"arguments\":\"{}\"}]}]}}";
+    };
+    std::string vsc;
+    vsc += "{\"kind\":0,\"v\":{\"sessionId\":\"vsc-splice01\",\"creationDate\":1792065600000,\"requests\":[]}}\n";
+    vsc += "{\"kind\":2,\"k\":[\"requests\"],\"v\":[{\"requestId\":\"r0\",\"timestamp\":1792065600000,\"response\":[" + part("call_a", "copilot_readFile") + "]}]}\n";
+    vsc += "{\"kind\":2,\"k\":[\"requests\"],\"v\":[{\"requestId\":\"r0\",\"timestamp\":1792065600000,\"responseTimestamp\":1792065610000,"
+           "\"promptTokens\":1000,\"completionTokens\":100,\"copilotCredits\":1,\"result\":" +
+           rounds("call_a__vscode-1", "read_file") + ",\"response\":[" + part("call_a", "copilot_readFile", ",\"isComplete\":true") + "]}],\"i\":0}\n";
+    vsc += "{\"kind\":2,\"k\":[\"requests\"],\"v\":[{\"requestId\":\"r1\",\"timestamp\":1792065620000,\"response\":[]}]}\n";
+    vsc += "{\"kind\":2,\"k\":[\"requests\",1,\"response\"],\"v\":[" + part("call_b", "run_in_terminal") + "]}\n";
+    vsc += "{\"kind\":2,\"k\":[\"requests\",1,\"response\"],\"v\":[" + part("call_b", "run_in_terminal", ",\"isComplete\":true") + "," +
+           part("call_c", "copilot_findFiles", ",\"subAgentInvocationId\":\"s1\"") + "],\"i\":0}\n";
+    vsc += "{\"kind\":1,\"k\":[\"requests\",1,\"promptTokens\"],\"v\":2000}\n";
+    vsc += "{\"kind\":1,\"k\":[\"requests\",1,\"completionTokens\"],\"v\":200}\n";
+    vsc += "{\"kind\":1,\"k\":[\"requests\",1,\"copilotCredits\"],\"v\":9}\n";
+    vsc += "{\"kind\":3,\"k\":[\"requests\",1,\"copilotCredits\"]}\n";
+    vsc += "{\"kind\":1,\"k\":[\"requests\",1,\"result\"],\"v\":" + rounds("call_b__vscode-2", "run_in_terminal") + "}\n";
+    vsc += "{\"kind\":2,\"k\":[\"requests\"],\"v\":[{\"requestId\":\"r2\",\"timestamp\":1792065700000,\"responseTimestamp\":1792065710000,\"response\":[]}]}\n";
+    vsc += "{\"kind\":1,\"k\":[\"requests\",2,\"promptTokens\"],\"v\":3000}\n";
+    vsc += "{\"kind\":1,\"k\":[\"requests\",2,\"completionTokens\"],\"v\":300}\n";
+    vsc += "{\"kind\":1,\"k\":[\"requests\",2,\"copilotCredits\"],\"v\":2}\n";
+    vsc += "{\"kind\":1,\"k\":[\"requests\",2,\"result\"],\"v\":{\"metadata\":{}}}\n";
+    writeFixture(vscDir + "/chatSessions/vsc-splice01.jsonl", vsc);
+
+    Result r = runForge({ "retro", "--project", repoDir, "--since", "2026-01-01", "--until", "2026-12-31", "--json",
+                          "--claude-projects-dir", tmp + "claude", "--copilot-dir", tmp + "copilot",
+                          "--vscode-storage-dir", tmp + "vscode" });
+    CHECK(r.code == 0);
+    auto report = parseJson(r.out);
+    CHECK(report.has_value());
+    auto session = [&](std::string_view id) -> const JsonValue* {
+        if (const JsonValue* list = report ? report->get("sessions") : nullptr)
+            for (const auto& s : list->arrVal)
+                if (s.get("sessionId") && s.get("sessionId")->strOr() == id)
+                    return &s;
+        return nullptr;
+    };
+    auto field = [](const JsonValue* s, std::string_view key) { return s && s->get(key) ? s->get(key)->doubleOr(-1) : -1.0; };
+
+    // Copilot: three model calls (api-1, api-2, api-3), not six messages; tokens are the shutdown's
+    // totals plus the records after it, the subagent's from its own record (not again from
+    // subagent.completed); premium requests and nano-AIU from the checkpoint after the shutdown.
+    const JsonValue* c = session("cop-resume01");
+    CHECK(c != nullptr);
+    CHECK(field(c, "turns") == 3);
+    CHECK(field(c, "inputTokens") == 3000);
+    CHECK(field(c, "cacheReadTokens") == 2100);
+    CHECK(field(c, "outputTokens") == 330);
+    CHECK(field(c, "subagentInputTokens") == 300);
+    CHECK(field(c, "subagentOutputTokens") == 30);
+    CHECK(field(c, "premiumRequests") == 2);
+    CHECK(field(c, "nanoAiu") == 4000000000.0);
+
+    // VS Code: three requests, each counted once with its own tokens; the deleted credits are gone.
+    const JsonValue* v = session("vsc-splice01");
+    CHECK(v != nullptr);
+    CHECK(field(v, "turns") == 3);
+    CHECK(field(v, "inputTokens") == 6000);
+    CHECK(field(v, "outputTokens") == 600);
+    CHECK(field(v, "copilotCredits") == 3);
 
     std::error_code ec;
     std::filesystem::remove_all(tmp, ec);
@@ -6648,6 +7053,13 @@ void retroToolsEmitsOneRecordPerCallWithCommandHeads()
                 out.push_back(e.strVal);
         return out;
     };
+    auto targets = [](const JsonValue* r) {
+        std::vector<std::string> out;
+        if (auto* t = r ? r->get("targets") : nullptr; t && t->isArray())
+            for (const auto& e : t->arrVal)
+                out.push_back(e.strVal);
+        return out;
+    };
     using Heads = std::vector<std::string>;
 
     Result r = withArgs({});
@@ -6658,7 +7070,7 @@ void retroToolsEmitsOneRecordPerCallWithCommandHeads()
     CHECK(rs.size() == 16);
 
     // Claude: heads drop cd, assignments, sudo/env and here-document bodies; quoted pipes do not
-    // split.
+    // split; targets resolve script/subcommand runners (git status, build.sh, s.py).
     const JsonValue* t1 = find(rs, "command", "cd a && git status | head -5");
     CHECK(t1 != nullptr);
     if (t1) {
@@ -6671,27 +7083,34 @@ void retroToolsEmitsOneRecordPerCallWithCommandHeads()
         CHECK(!t1->get("isSubagent")->boolOr(true));
         CHECK(t1->get("isShell")->boolOr(false));
         CHECK(t1->get("head")->strVal == "git");
+        CHECK(t1->get("target")->strVal == "git status");
+        CHECK(t1->get("failStreak")->intOr() == 1);
         CHECK(t1->get("exitCode")->intOr() == 2);
         CHECK(t1->get("error")->boolOr(false));
     }
     CHECK(heads(t1) == Heads({ "git", "head" }));
+    CHECK(targets(t1) == Heads({ "git status", "head" }));
     const JsonValue* t2 = find(rs, "command", "FOO=1 make");
     CHECK(heads(t2) == Heads({ "make" }));
-    CHECK(t2 && t2->get("exitCode")->isNull() && !t2->get("error")->boolOr(true));
+    CHECK(t2 && t2->get("target")->strVal == "make" && t2->get("failStreak")->intOr() == 0 &&
+          t2->get("exitCode")->isNull() && !t2->get("error")->boolOr(true));
     const JsonValue* t3 = find(rs, "command", "grep \"a|b\" x.txt | wc -l");
     CHECK(heads(t3) == Heads({ "grep", "wc" }));
     CHECK(t3 && t3->get("error")->isNull());
-    CHECK(heads(find(rs, "command", "cat > s.py <<'EOF'\nrm -rf x | y\nEOF\npython -I s.py 2>&1; sudo env A=1 ls -la")) ==
-          Heads({ "cat", "python", "ls" }));
+    const JsonValue* t4 = find(rs, "command", "cat > s.py <<'EOF'\nrm -rf x | y\nEOF\npython -I s.py 2>&1; sudo env A=1 ls -la");
+    CHECK(heads(t4) == Heads({ "cat", "python", "ls" }));
+    CHECK(targets(t4) == Heads({ "cat", "s.py", "ls" }));
     CHECK(heads(find(rs, "command", "Get-Content x | Select-Object -First 5")) == Heads({ "Get-Content", "Select-Object" }));
-    CHECK(heads(find(rs, "command", "$env:X = 'a|b'; Set-Location 'C:\\w'; & \"C:\\Program Files\\Git\\bin\\bash.exe\" build.sh")) ==
-          Heads({ "bash" }));
+    const JsonValue* p2 = find(rs, "command", "$env:X = 'a|b'; Set-Location 'C:\\w'; & \"C:\\Program Files\\Git\\bin\\bash.exe\" build.sh");
+    CHECK(heads(p2) == Heads({ "bash" }));
+    CHECK(p2 && p2->get("target")->strVal == "build.sh");
     // Glued keywords, hash-table literal ; and -operators: these produced if($LASTEXITCODE, Old and
     // -not heads on this machine's transcripts before the rules covered them.
     CHECK(heads(find(rs, "command", psKeywords)) == Heads({ "Test-Path" }));
     const JsonValue* read = find(rs, "tool", "Read");
     CHECK(read && !read->get("isShell")->boolOr(true) && read->get("command")->isNull() && read->get("head")->isNull() &&
-          read->get("heads")->isNull());
+          read->get("heads")->isNull() && read->get("target")->isNull() && read->get("targets")->isNull() &&
+          read->get("failStreak")->isNull());
     CHECK(find(rs, "command", "early") == nullptr);
     const JsonValue* bad = nullptr;
     for (const auto& rec : rs)
@@ -6724,7 +7143,7 @@ void retroToolsEmitsOneRecordPerCallWithCommandHeads()
     // --all-projects adds the other project's session; --no-commands keeps heads, drops text.
     CHECK(records(withArgs({ "--all-projects" })).size() == 17);
     Result quiet = withArgs({ "--no-commands" });
-    CHECK(quiet.code == 0 && quiet.out.find("git status") == std::string::npos);
+    CHECK(quiet.code == 0 && quiet.out.find("cd a &&") == std::string::npos);
     auto quietRs = records(quiet);
     CHECK(quietRs.size() == 16);
     bool anyCommand = false;
@@ -6732,6 +7151,7 @@ void retroToolsEmitsOneRecordPerCallWithCommandHeads()
         anyCommand = anyCommand || !rec.get("command")->isNull();
     CHECK(!anyCommand);
     CHECK(find(quietRs, "head", "npm") != nullptr);
+    CHECK(find(quietRs, "target", "git status") != nullptr);
 
     // --summary: calls by host and tool, then heads over every pipeline segment.
     Result summary = withArgs({ "--summary" });
@@ -6758,8 +7178,11 @@ void retroToolsEmitsOneRecordPerCallWithCommandHeads()
     CHECK(hasRow({ "vscode", "run_in_terminal", "1" }));
     CHECK(hasRow({ "Select-Object", "3" }));
     CHECK(hasRow({ "git", "2" }));
+    CHECK(hasRow({ "build.sh", "1", "0", "0" }));
+    CHECK(hasRow({ "git", "status", "1", "1", "1" }));
 
-    // Relative --since; flags that only apply to --tools, and report flags, are named errors.
+    // Relative --since; flags that only apply to --tools/--episodes, and report flags, are named
+    // errors.
     CHECK(records(runForge({ "retro", "--tools", "--all-projects", "--since", "10000d", "--claude-projects-dir", claudeRoot,
                              "--copilot-dir", copRoot, "--vscode-storage-dir", vscRoot }))
               .size() == 18);
@@ -6767,9 +7190,13 @@ void retroToolsEmitsOneRecordPerCallWithCommandHeads()
                              "--copilot-dir", copRoot, "--vscode-storage-dir", vscRoot }))
               .empty());
     Result orphan = runForge({ "retro", "--summary" });
-    CHECK(orphan.code == 2 && orphan.err == "forge retro: --summary, --no-commands and --all-projects need --tools\n");
+    CHECK(orphan.code == 2 && orphan.err == "forge retro: --summary, --no-commands and --all-projects need --tools or --episodes\n");
     Result mixed = runForge({ "retro", "--tools", "--json" });
     CHECK(mixed.code == 2 && mixed.err == "forge retro: --tools writes JSONL to stdout; --json, --stdout, --watch, --threshold and --live-path do not apply\n");
+    Result both = runForge({ "retro", "--tools", "--episodes" });
+    CHECK(both.code == 2 && both.err == "forge retro: --tools and --episodes cannot be combined\n");
+    Result epMixed = runForge({ "retro", "--episodes", "--json" });
+    CHECK(epMixed.code == 2 && epMixed.err == "forge retro: --episodes writes JSONL to stdout; --json, --stdout, --watch, --threshold and --live-path do not apply\n");
 
     // A transcript last written before --since is not read (no event in it can be newer), even
     // though these fixtures' timestamps lie inside the window; written again, it is read.
@@ -6788,6 +7215,213 @@ void retroToolsEmitsOneRecordPerCallWithCommandHeads()
     setWritten(std::filesystem::file_time_type::clock::now());
     CHECK(records(withArgs({})).size() == windowed);
 
+    std::filesystem::remove_all(tmp, ec);
+}
+
+// forge retro --episodes: compact failures (with streak & recovery), user corrections, and claims
+// (verified/refuted/unverified) across Claude Code, Copilot CLI, and VS Code Chat, plus
+// cross-session hypothesis/friction clustering under --summary.
+void retroEpisodesExtractsClaimsFailuresCorrectionsAndClusters()
+{
+    auto quote = [](std::string_view s) {
+        JsonWriter w;
+        w.string(s);
+        return w.text();
+    };
+    std::string tmp = makeTempDir();
+    std::string repoDir = tmp + "EpProj";
+    std::filesystem::create_directories(repoDir);
+
+    // Claude Code: two failures of build.sh with an intervening Edit (streak 1 -> 2 -> recovered),
+    // a refuted causal claim before failure, a verified claim after passing build, and a user
+    // correction.
+    std::string encoded;
+    for (unsigned char c : repoDir)
+        encoded.push_back(((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) ? static_cast<char>(c) : '-');
+    std::string claudeRoot = tmp + "claude";
+    std::string claudeProj = claudeRoot + "/" + encoded;
+    std::filesystem::create_directories(claudeProj);
+    auto ccLine = [&](std::string_view role, std::string_view ts, std::string_view content) {
+        return "{\"type\":\"" + std::string(role) + "\",\"sessionId\":\"ep-cc1\",\"cwd\":" + quote(repoDir) +
+               ",\"timestamp\":\"" + std::string(ts) + "\",\"message\":{\"role\":\"" + std::string(role) +
+               "\",\"content\":" + std::string(content) + "}}\n";
+    };
+    auto ccUse = [&](std::string_view id, std::string_view name, std::string_view input) {
+        return "{\"type\":\"tool_use\",\"id\":\"" + std::string(id) + "\",\"name\":\"" + std::string(name) +
+               "\",\"input\":" + std::string(input) + "}";
+    };
+    auto ccRes = [&](std::string_view id, bool isError, std::string_view text) {
+        return "[{\"tool_use_id\":\"" + std::string(id) + "\",\"type\":\"tool_result\",\"content\":" + quote(text) +
+               ",\"is_error\":" + (isError ? "true" : "false") + "}]";
+    };
+    std::string cc;
+    cc += ccLine("user", "2026-10-15T10:00:00.000Z", "\"fix retro build\"");
+    cc += ccLine("assistant", "2026-10-15T10:00:01.000Z",
+                 "[{\"type\":\"text\",\"text\":\"The linker fails because retro.cpp lacks the Windows socket library.\"}," +
+                     ccUse("c1", "Edit", "{\"file_path\":\"toolkit/retro.cpp\"}") + "]");
+    cc += ccLine("user", "2026-10-15T10:00:02.000Z", ccRes("c1", false, "ok"));
+    cc += ccLine("assistant", "2026-10-15T10:00:03.000Z",
+                 "[" + ccUse("c2", "Bash", "{\"command\":\"bash toolkit/build.sh --seek\"}") + "]");
+    cc += ccLine("user", "2026-10-15T10:00:04.000Z", ccRes("c2", true, "Exit code 1\nundefined symbol ws2_32"));
+    cc += ccLine("assistant", "2026-10-15T10:00:05.000Z",
+                 "[{\"type\":\"text\",\"text\":\"Trying again after updating the header.\"}," +
+                     ccUse("c3", "Edit", "{\"file_path\":\"toolkit/retro.cpp\"}") + "]");
+    cc += ccLine("user", "2026-10-15T10:00:06.000Z", ccRes("c3", false, "ok"));
+    cc += ccLine("assistant", "2026-10-15T10:00:07.000Z",
+                 "[" + ccUse("c4", "Bash", "{\"command\":\"bash toolkit/build.sh --seek\"}") + "]");
+    cc += ccLine("user", "2026-10-15T10:00:08.000Z", ccRes("c4", true, "Exit code 1\nundefined symbol ws2_32"));
+    cc += ccLine("assistant", "2026-10-15T10:00:08.500Z",
+                 "[{\"type\":\"text\",\"text\":\"Inspecting files because the log looks odd.\"}," +
+                     ccUse("c4b", "Bash", "{\"command\":\"ls -la\"}") + "]");
+    cc += ccLine("user", "2026-10-15T10:00:08.600Z",
+                 "[{\"tool_use_id\":\"c4b\",\"type\":\"tool_result\",\"content\":\"ok\"}]"); // omitted is_error = success, non-check command does NOT verify claim
+    cc += ccLine("user", "2026-10-15T10:00:08.700Z", "\"I thought we actually had that already, go ahead.\""); // mid-clause "actually" is not a correction
+    cc += ccLine("assistant", "2026-10-15T10:00:09.000Z",
+                 "[{\"type\":\"text\",\"text\":\"I'll check the build because it failed earlier.\"}," +
+                     ccUse("c5", "Bash", "{\"command\":\"bash --norc -- toolkit/build.sh --seek\"}") + "]"); // "I'll ..." future intent is not a factual claim
+    cc += ccLine("user", "2026-10-15T10:00:10.000Z",
+                 "[{\"tool_use_id\":\"c5\",\"type\":\"tool_result\",\"content\":\"ok\"}]"); // omitted is_error resets failStreak and recovers build.sh
+    cc += ccLine("assistant", "2026-10-15T10:00:11.000Z",
+                 "[{\"type\":\"text\",\"text\":\"All tests pass unless ASAN is enabled.\"}," +
+                     ccUse("c6", "Bash", "{\"command\":\"(git )\"}") + "]"); // edge case: ')' after subcmd runner
+    cc += ccLine("user", "2026-10-15T10:00:11.500Z", ccRes("c6", false, "ok"));
+    cc += ccLine("user", "2026-10-15T10:00:12.000Z", "\"No, don't disable ASAN; keep sanitizers active.\"");
+    cc += ccLine("assistant", "2026-10-15T10:00:13.000Z",
+                 "[" + ccUse("c7", "Edit", "{\"file_path\":\"toolkit/retro.cpp\"}") +
+                     ",{\"type\":\"text\",\"text\":\"This works only if clang-cl links ws2_32 directly.\"}]");
+    writeFixture(claudeProj + "/ep-cc1.jsonl", cc);
+
+    // Copilot CLI: hits the same build.sh + retro.cpp + socket hypothesis in a separate session so
+    // --episodes --summary clusters them across sessions.
+    std::string copRoot = tmp + "copilot";
+    std::filesystem::create_directories(copRoot + "/session-state/ep-cop1");
+    std::string cop;
+    cop += "{\"type\":\"session.start\",\"timestamp\":\"2026-10-15T11:00:00.000Z\",\"data\":{\"sessionId\":\"ep-cop1\",\"context\":{\"cwd\":" + quote(repoDir) + "}}}\n";
+    cop += "{\"type\":\"user.message\",\"timestamp\":\"2026-10-15T11:00:01.000Z\",\"data\":{\"content\":\"\"}}\n"; // synthetic memory event, ignored
+    cop += "{\"type\":\"user.message\",\"timestamp\":\"2026-10-15T11:00:02.000Z\",\"data\":{\"content\":\"build retro\"}}\n";
+    cop += "{\"type\":\"assistant.message\",\"timestamp\":\"2026-10-15T11:00:03.000Z\",\"data\":{\"content\":\"The linker fails because retro.cpp misses the Windows socket library.\"}}\n";
+    cop += "{\"type\":\"tool.execution_start\",\"timestamp\":\"2026-10-15T11:00:04.000Z\",\"data\":{\"toolCallId\":\"e1\",\"toolName\":\"edit\",\"arguments\":{\"path\":\"toolkit/retro.cpp\"}}}\n";
+    cop += "{\"type\":\"tool.execution_complete\",\"timestamp\":\"2026-10-15T11:00:05.000Z\",\"data\":{\"toolCallId\":\"e1\",\"success\":true}}\n";
+    cop += "{\"type\":\"tool.execution_start\",\"timestamp\":\"2026-10-15T11:00:06.000Z\",\"data\":{\"toolCallId\":\"e2\",\"toolName\":\"powershell\",\"arguments\":{\"command\":\"bash toolkit/build.sh --seek\"}}}\n";
+    cop += "{\"type\":\"tool.execution_complete\",\"timestamp\":\"2026-10-15T11:00:07.000Z\",\"data\":{\"toolCallId\":\"e2\",\"success\":false,\"shellExecution\":{\"exitCode\":1},\"result\":{\"content\":\"building forge.exe\\ncustomMarker: bad flag\\nundefined symbol ws2_32\\n<shellId: 2 completed with exit code 1>\"}}}\n";
+    writeFixture(copRoot + "/session-state/ep-cop1/events.jsonl", cop);
+
+    // VS Code Chat: markdown response claim + terminal failure.
+    std::string vscRoot = tmp + "vscode";
+    std::filesystem::create_directories(vscRoot + "/ws1/chatSessions");
+    std::string uri = slashes((repoDir.starts_with("/") ? "file://" : "file:///") + repoDir);
+    writeFixture(vscRoot + "/ws1/workspace.json", "{\"folder\":" + quote(uri) + "}\n");
+    std::string vsc;
+    vsc += "{\"kind\":0,\"v\":{\"sessionId\":\"ep-vsc1\",\"creationDate\":1792065600000,\"requests\":[]}}\n";
+    vsc += "{\"kind\":2,\"k\":[\"requests\"],\"v\":[{\"requestId\":\"r0\",\"timestamp\":1792065600000,\"responseTimestamp\":1792065610000,\"message\":{\"text\":\"check build\"}}]}\n";
+    vsc += "{\"kind\":2,\"k\":[\"requests\",0,\"response\"],\"v\":[{\"value\":\"Root cause is a stale object file.\"},"
+           "{\"kind\":\"toolInvocationSerialized\",\"toolCallId\":\"v1\",\"toolId\":\"run_in_terminal\",\"toolSpecificData\":{\"kind\":\"terminal\",\"language\":\"bash\",\"commandLine\":{\"original\":\"bash toolkit/build.sh\"}}}]}\n";
+    // Incremental update repeating the pre-tool markdown alongside the finished exit code must not
+    // emit the pre-tool claim a second time after the tool call.
+    vsc += "{\"kind\":2,\"k\":[\"requests\",0,\"response\"],\"v\":[{\"value\":\"Root cause is a stale object file.\"},"
+           "{\"kind\":\"toolInvocationSerialized\",\"toolCallId\":\"v1\",\"toolId\":\"run_in_terminal\",\"toolSpecificData\":{\"kind\":\"terminal\",\"language\":\"bash\",\"commandLine\":{\"original\":\"bash toolkit/build.sh\"},\"terminalCommandState\":{\"exitCode\":2}}}]}\n";
+    vsc += "{\"kind\":1,\"k\":[\"requests\",0,\"result\"],\"v\":{\"metadata\":{\"toolCallRounds\":[{\"toolCalls\":[{\"id\":\"v1__vscode-1\",\"name\":\"run_in_terminal\",\"arguments\":\"{\\\"command\\\":\\\"bash toolkit/build.sh\\\"}\"}]}]}}}\n";
+    writeFixture(vscRoot + "/ws1/chatSessions/ep-vsc1.jsonl", vsc);
+
+    auto runEp = [&](std::initializer_list<std::string_view> extra) {
+        std::vector<std::string_view> args = { "retro", "--episodes", "--project", repoDir,
+                                               "--since", "2026-10-15T00:00:00", "--until", "2026-12-31",
+                                               "--claude-projects-dir", claudeRoot, "--copilot-dir", copRoot,
+                                               "--vscode-storage-dir", vscRoot };
+        args.insert(args.end(), extra.begin(), extra.end());
+        return runForge(args);
+    };
+
+    Result epRes = runEp({});
+    CHECK(epRes.code == 0);
+    std::vector<JsonValue> eps;
+    for (std::string_view line : splitLines(epRes.out)) {
+        CHECK(validateUtf8(line).has_value());
+        auto parsed = parseJson(line);
+        CHECK(parsed && parsed->isObject());
+        if (parsed)
+            eps.push_back(std::move(*parsed));
+    }
+
+    int ccFail1 = 0, ccFail2 = 0, ccCorrections = 0, ccVerified = 0, ccRefuted = 0, ccUnverified = 0;
+    int copFails = 0, vscFails = 0, vscClaims = 0;
+    for (const auto& e : eps) {
+        std::string host = e.get("host")->strVal;
+        std::string kind = e.get("kind")->strVal;
+        std::string status = e.get("status")->isString() ? e.get("status")->strVal : "";
+        if (host == "claude" && kind == "fail") {
+            CHECK(e.get("target")->strVal == "build.sh");
+            CHECK(status == "recovered");
+            if (e.get("streak")->intOr() == 1) {
+                ++ccFail1;
+                CHECK(e.get("hypothesis")->strVal.find("socket library") != std::string::npos);
+                CHECK(e.get("evidence")->strVal.find("ws2_32") != std::string::npos);
+            } else if (e.get("streak")->intOr() == 2) {
+                ++ccFail2;
+            }
+        } else if (host == "claude" && kind == "correction") {
+            ++ccCorrections;
+            CHECK(e.get("text")->strVal.find("don't disable ASAN") != std::string::npos);
+            CHECK(e.get("hypothesis")->strVal.find("ASAN") != std::string::npos);
+        } else if (host == "claude" && kind == "claim") {
+            if (status == "verified") ++ccVerified;
+            else if (status == "refuted") ++ccRefuted;
+            else if (status == "unverified") ++ccUnverified;
+        } else if (host == "copilot" && kind == "fail") {
+            ++copFails;
+            CHECK(e.get("target")->strVal == "build.sh");
+            CHECK(status == "unrecovered");
+            CHECK(e.get("streak")->intOr() == 1);
+            // Default evidence skips leading progress banner & trailing shellId footer to surface
+            // the error marker line.
+            CHECK(e.get("evidence")->strVal.starts_with("undefined symbol ws2_32"));
+            CHECK(e.get("evidence")->strVal.find("building forge.exe") == std::string::npos);
+            CHECK(e.get("evidence")->strVal.find("<shellId:") == std::string::npos);
+        } else if (host == "vscode" && kind == "fail") {
+            ++vscFails;
+            CHECK(e.get("target")->strVal == "build.sh");
+            CHECK(e.get("exitCode")->intOr() == 2);
+        } else if (host == "vscode" && kind == "claim") {
+            ++vscClaims;
+        }
+    }
+    CHECK(ccFail1 == 1 && ccFail2 == 1);
+    CHECK(ccCorrections == 1);
+    CHECK(ccVerified == 1 && ccRefuted == 1 && ccUnverified == 2); // ls-la claim + post-edit claim stay unverified
+    CHECK(copFails == 1);
+    CHECK(vscFails == 1 && vscClaims == 1);
+
+    // --no-commands drops raw command text while keeping target and text/hypothesis.
+    Result quiet = runEp({ "--no-commands" });
+    CHECK(quiet.code == 0 && quiet.out.find("bash toolkit/build.sh") == std::string::npos);
+    CHECK(quiet.out.find("\"target\":\"build.sh\"") != std::string::npos);
+
+    // --episodes --summary clusters the repeated build.sh + retro.cpp + socket hypothesis across
+    // Claude and Copilot sessions and reports failing targets.
+    Result sum = runEp({ "--summary" });
+    CHECK(sum.code == 0);
+    CHECK(sum.out.find("4 failures (2 recovered, 2 unrecovered), 1 user corrections, 6 claims (1 verified, 3 refuted, 2 unverified)") != std::string::npos);
+    CHECK(sum.out.find("build.sh") != std::string::npos);
+    CHECK(sum.out.find("sessions,") != std::string::npos);
+    CHECK(sum.out.find("hint: candidate for") != std::string::npos);
+
+    // --evidence-match prioritizes user patterns (case-insensitive) and --evidence-chars caps
+    // length; without --episodes they fail with exit 2.
+    Result customEv = runEp({ "--evidence-match", "custommarker", "--evidence-chars", "28" });
+    CHECK(customEv.code == 0);
+    bool sawCustom = false;
+    for (std::string_view line : splitLines(customEv.out)) {
+        auto parsed = parseJson(line);
+        if (parsed && parsed->get("host")->strVal == "copilot" && parsed->get("kind")->strVal == "fail") {
+            std::string ev = parsed->get("evidence")->strVal;
+            sawCustom = ev.starts_with("customMarker: bad flag") && ev.size() <= 28;
+        }
+    }
+    CHECK(sawCustom);
+    Result orphanEv = runForge({ "retro", "--evidence-chars", "220" });
+    CHECK(orphanEv.code == 2 && orphanEv.err == "forge retro: --evidence-match and --evidence-chars need --episodes\n");
+
+    std::error_code ec;
     std::filesystem::remove_all(tmp, ec);
 }
 
@@ -7854,7 +8488,7 @@ std::vector<JsonValue> queryMatches(const Region& region, int line)
         check(here != nullptr && here->isArray() && !here->arrVal.empty(), "a match has here occurrences", __FILE__, line);
     }
     check(run.out.find("\"tokens\":") != std::string::npos && run.out.find("\"here\":[", run.out.find("\"tokens\":")) <
-                  run.out.find("\"occurrences\":[", run.out.find("\"tokens\":")),
+                                                                  run.out.find("\"occurrences\":[", run.out.find("\"tokens\":")),
           "here comes before occurrences", __FILE__, line);
     return matches != nullptr ? matches->arrVal : std::vector<JsonValue>();
 }
@@ -7987,16 +8621,13 @@ std::string written(Build build)
 void jsonNumbersAreParsedExactlyAndWithinTheirRanges()
 {
     for (const auto& [text, expected] : std::vector<std::pair<std::string_view, std::int64_t>>{
-             { "0", 0 }, { "-0", 0 }, { "9007199254740993", 9007199254740993LL },
-             { "9223372036854775807", INT64_MAX }, { "-9223372036854775808", INT64_MIN },
-             { "1.75", 1 }, { "-1.75", -1 }, { "12e2", 1200 }, { "12E-2", 0 },
-             { "-9223372036854775808.0", INT64_MIN }, { "9223372036854774784.0", 9223372036854774784LL } }) {
+             { "0", 0 }, { "-0", 0 }, { "9007199254740993", 9007199254740993LL }, { "9223372036854775807", INT64_MAX }, { "-9223372036854775808", INT64_MIN }, { "1.75", 1 }, { "-1.75", -1 }, { "12e2", 1200 }, { "12E-2", 0 }, { "-9223372036854775808.0", INT64_MIN }, { "9223372036854774784.0", 9223372036854774784LL } }) {
         auto value = parseJson(text);
         CHECK(value && value->isNumber() && value->intVal == expected && value->intOr(7) == expected);
     }
     for (std::string_view text : { "9223372036854775808", "-9223372036854775809", "18446744073709551615",
-                                  "9223372036854775808.0", "-9223372036854777856.0", "1e20", "-1e20",
-                                  "1.7976931348623157e308" }) {
+                                   "9223372036854775808.0", "-9223372036854777856.0", "1e20", "-1e20",
+                                   "1.7976931348623157e308" }) {
         auto value = parseJson(text);
         CHECK(value && value->isNumber() && std::isfinite(value->numVal));
         CHECK(value && !value->intVal && value->intOr(7) == 7);
@@ -8017,8 +8648,8 @@ void jsonNumbersAreParsedExactlyAndWithinTheirRanges()
 void jsonNumbersRejectMalformedSyntaxAndDoubleRangeErrors()
 {
     for (std::string_view text : { "-", "+1", "01", "-01", "00", "1.", "-.1", ".1", "1e", "1E+",
-                                  "1e-", "1.e2", "0x10", "1,5", "1 2", "1junk", "1e309", "-1e309",
-                                  "1e-9999", "-1e-9999", "[01]", "[1.]", "{\"n\":1e}", "true garbage" })
+                                   "1e-", "1.e2", "0x10", "1,5", "1 2", "1junk", "1e309", "-1e309",
+                                   "1e-9999", "-1e-9999", "[01]", "[1.]", "{\"n\":1e}", "true garbage" })
         CHECK(!parseJson(text));
     CHECK(parseJson("1 \t\r\n").has_value());
 }
@@ -8214,6 +8845,43 @@ void similarNeedsACompileDatabaseAtTheRepositoryRoot()
         CHECK(noDatabase.code == 2);
         CHECK(noDatabase.err.find("compile_commands.json") != std::string::npos);
         CHECK(noDatabase.out.empty());
+
+        // Single out-of-source build/*/compile_commands.json is auto-discovered; multiple
+        // candidates fail loudly until --compile-commands disambiguates.
+        JsonWriter db;
+        db.beginArray()
+            .beginObject()
+            .key("directory")
+            .string(dir)
+            .key("file")
+            .string(dir + "a.cpp")
+            .key("arguments")
+            .beginArray()
+            .string("clang++")
+            .string("-c")
+            .string("a.cpp")
+            .endArray()
+            .endObject()
+            .endArray();
+        std::filesystem::create_directories(pathFromUtf8(dir + "build/release"));
+        writeFixture(dir + "build/release/compile_commands.json", db.text() + "\n");
+        Result singleBuild = runForge({ "traps", "--all" });
+        CHECK(singleBuild.code == 0);
+
+        std::filesystem::create_directories(pathFromUtf8(dir + "build/debug"));
+        writeFixture(dir + "build/debug/compile_commands.json", db.text() + "\n");
+        Result ambiguous = runForge({ "traps", "--all" });
+        CHECK(ambiguous.code == 2);
+        CHECK(ambiguous.err.find("multiple compile_commands.json") != std::string::npos);
+        CHECK(ambiguous.err.find("--compile-commands") != std::string::npos);
+
+        Result explicitFile = runForge({ "traps", "--all", "--compile-commands", "build/release/compile_commands.json" });
+        CHECK(explicitFile.code == 0);
+        Result explicitDir = runForge({ "odr", "--all", "--compile-commands=build/release" });
+        CHECK(explicitDir.code == 0);
+        Result missingExplicit = runForge({ "traps", "--all", "--compile-commands", "build/missing.json" });
+        CHECK(missingExplicit.code == 2);
+        CHECK(missingExplicit.err.find("missing.json") != std::string::npos);
     });
     removeAll(dir);
 }
@@ -8531,7 +9199,8 @@ define double @g(double %0) !dbg !11 {
 void irBpeCompressesFrequentIdiomsAndLeavesRareClonesIntact()
 {
     // Build a corpus with an idiom (10, 11) repeated 12 times across functions plus a rare 2-copy
-    // 6-token clone (20..25). IR-BPE (minFreq = 8) must merge (10, 11) and leave (20..25) untouched.
+    // 6-token clone (20..25). IR-BPE (minFreq = 8) must merge (10, 11) and leave (20..25)
+    // untouched.
     std::vector<int> corpus;
     int sep = 0;
     for (int f = 0; f < 12; ++f) {
@@ -8623,7 +9292,8 @@ int compute(int x) { return x * SCALE + 3; }
         removeAll(dir);
         return;
     }
-    // Run from a different working directory than command.directory: relative -Iinc must still resolve.
+    // Run from a different working directory than command.directory: relative -Iinc must still
+    // resolve.
     auto first = compileUnitTokens(*clang, command, true, dir, sub + "u.cpp");
     CHECK(first.has_value() && !first->fromCache && !first->functions.empty());
     // Binary .tok cache must exist and the huge intermediate .ll must be removed.
@@ -8743,12 +9413,9 @@ void likeModeRanksEditedAndReorderedFunctionsByIrShingles()
     // Two functions sharing most IR 4-shingles (with an inserted block in the middle) vs an
     // unrelated control function.
     std::vector<SimilarUnit> units = {
-        makeUnit("a.cpp", { IrFunction{ "orig", { { "t1", 10 }, { "t2", 11 }, { "t3", 12 }, { "t4", 13 },
-                                                  { "t5", 14 }, { "t6", 15 }, { "t7", 16 }, { "t8", 17 } } } }),
-        makeUnit("b.cpp", { IrFunction{ "edited", { { "t1", 30 }, { "t2", 31 }, { "t3", 32 }, { "t4", 33 },
-                                                    { "extra", 34 }, { "t5", 35 }, { "t6", 36 }, { "t7", 37 }, { "t8", 38 } } },
-                            IrFunction{ "other", { { "z1", 50 }, { "z2", 51 }, { "z3", 52 }, { "z4", 53 },
-                                                   { "z5", 54 }, { "z6", 55 }, { "z7", 56 }, { "z8", 57 } } } }),
+        makeUnit("a.cpp", { IrFunction{ "orig", { { "t1", 10 }, { "t2", 11 }, { "t3", 12 }, { "t4", 13 }, { "t5", 14 }, { "t6", 15 }, { "t7", 16 }, { "t8", 17 } } } }),
+        makeUnit("b.cpp", { IrFunction{ "edited", { { "t1", 30 }, { "t2", 31 }, { "t3", 32 }, { "t4", 33 }, { "extra", 34 }, { "t5", 35 }, { "t6", 36 }, { "t7", 37 }, { "t8", 38 } } },
+                            IrFunction{ "other", { { "z1", 50 }, { "z2", 51 }, { "z3", 52 }, { "z4", 53 }, { "z5", 54 }, { "z6", 55 }, { "z7", 56 }, { "z8", 57 } } } }),
     };
     auto hits = findLikeFunctions(units, "a.cpp", 10, 17, 5);
     CHECK(hits.size() == 1);
@@ -9058,6 +9725,22 @@ void keysAnnotationIsParsedOrIgnored()
     CHECK(!tooLarge && tooLarge.error() == "annotation \"forge.keys.parameterOf:1000000000\" has an index too large to name a parameter");
     auto largest = parseKeysAnnotation("forge.keys.parameterOf:999999999");
     CHECK(largest.has_value() && largest->has_value() && (*largest)->index == 999999999);
+    // A class's key set takes a reference as `forge.keys:` does; a class key takes nothing.
+    auto classSet = parseKeysAnnotation("forge.keys.class:solver.json#/properties");
+    CHECK(classSet.has_value() && classSet->has_value());
+    if (classSet && *classSet) {
+        CHECK((*classSet)->kind == KeysAnnotation::Kind::classSet);
+        CHECK((*classSet)->reference.file == "solver.json");
+        CHECK((*classSet)->reference.pointer == "/properties");
+    }
+    auto classSetNoHash = parseKeysAnnotation("forge.keys.class:solver.json");
+    CHECK(!classSetNoHash && classSetNoHash.error() == "annotation \"forge.keys.class:solver.json\" has no '#' between the file and the pointer");
+    auto classKey = parseKeysAnnotation("forge.keys.classKey");
+    CHECK(classKey.has_value() && classKey->has_value() && (*classKey)->kind == KeysAnnotation::Kind::classKey);
+    for (const char* text : { "forge.keys.classKey:solver.json#/properties", "forge.keys.classKeys" }) {
+        auto trailing = parseKeysAnnotation(text);
+        CHECK(!trailing && trailing.error() == "annotation \"" + std::string(text) + "\" has text after forge.keys.classKey");
+    }
 }
 
 void jsonPointerDecodesEscapesInTheOrderOfRfc6901()
@@ -9349,6 +10032,8 @@ void libclangArgumentsDropTheCompilerAndTheSourceAndAddForgesOwn()
     CHECK((libClangArguments(strict) == Strings{ "-Wall", "-c", "-DFORGE_KEYS", "-working-directory", "/d" }));
     CompileCommand strictCl{ "/d", "a.cpp", { "clang-cl.exe", "/WX", "/W4", "/clang:-Werror", "/c", "a.cpp" } };
     CHECK((libClangArguments(strictCl) == Strings{ "--driver-mode=cl", "/W4", "/c", "-DFORGE_KEYS", "/clang:-working-directory=/d" }));
+    CompileCommand depOut{ "/d", "a.c", { "clang", "-Iinc", "-MD", "-MF", "obj/a.o.d", "-c", "a.c", "-o", "obj/a.o" } };
+    CHECK((libClangArguments(depOut) == Strings{ "-Iinc", "-c", "-DFORGE_KEYS", "-working-directory", "/d" }));
 #ifdef _WIN32
     // Windows paths ignore case, so a database spelling the file in another case still names the
     // unit.
@@ -9395,8 +10080,8 @@ void relativePathsResolveAgainstTheDatabaseDirectoryAndClStyleIsRecognised()
 
     // /D and /I are cl flags only in cl mode, which the compiler's name decides.
     CHECK(parseUnit(*library, keysUnit("clStyle.cpp", { "/c", "/Iinclude", "/DCL_DEFINE", "/std:c++20" }, "C:\\llvm\\bin\\clang-cl.exe")).has_value());
-    // /WX does not turn the warnings libclang draws itself into errors (2026-10-27, Windows: it did,
-    // for every unit of forge's own database).
+    // /WX does not turn the warnings libclang draws itself into errors (2026-10-27, Windows: it
+    // did, for every unit of forge's own database).
     CHECK(parseUnit(*library, keysUnit("clStyle.cpp", { "/c", "/WX", "/Iinclude", "/DCL_DEFINE", "/std:c++20" }, "C:\\llvm\\bin\\clang-cl.exe")).has_value());
 }
 
@@ -9750,6 +10435,62 @@ annotated 8, calls checked 14
 )keys");
 }
 
+void aClassKeyIsCheckedAgainstTheKeySetOfTheObjectsStaticClass()
+{
+    if (pinnedLibClang() == nullptr)
+        return;
+    // The class is the object's as written (through `.`, `->`, parentheses and an operator call's
+    // argument 0), or the enclosing method's for an implicit this (in a lambda too) and a member's
+    // initialiser's class; its own set wins, else each path through its bases stops at the first
+    // annotated class, and one set reached twice is one set. An instantiation's bases are its own
+    // (Mixin<MeshTag>); a template's dependent base is not known.
+    CHECK_REPORT(keysReport("classKeys.cpp", true), R"keys(classKeys.cpp:8:50: unchecked: default key of a forge.keys.classKey parameter: no object to check it against
+classKeys.cpp:9:27: unchecked: Configurable has no forge.keys.class key set, nor has any of its bases
+classKeys.cpp:16:28: error: "method" is not in solver.json#/properties/mesh/properties
+classKeys.cpp:31:25: error: "cells" is not in solver.json#/properties/solver/properties
+classKeys.cpp:35:25: unchecked: base B of Mixin cannot be resolved, so its key set is unknown
+classKeys.cpp:41:9: error: "cells" is not in solver.json#/properties/solver/properties
+classKeys.cpp:42:15: error: "cells" is not in solver.json#/properties/solver/properties
+classKeys.cpp:43:31: error: "cells" is not in solver.json#/properties/solver/properties
+classKeys.cpp:51:16: error: "cells" is not in solver.json#/properties/solver/properties
+classKeys.cpp:53:15: error: "method" is not in solver.json#/properties/mesh/properties
+classKeys.cpp:54:15: error: "cells" is not in solver.json#/properties/solver/properties
+classKeys.cpp:56:14: error: "method" is not in sets.json#/mode
+classKeys.cpp:57:14: unchecked: Both has 2 key sets: solver.json#/properties/solver/properties from SolverTag, solver.json#/properties/mesh/properties from MeshTag
+classKeys.cpp:58:14: error: "cells" is not in solver.json#/properties/solver/properties
+classKeys.cpp:59:14: unchecked: Configurable has no forge.keys.class key set, nor has any of its bases
+classKeys.cpp:60:20: error: "cells" is not in solver.json#/properties/solver/properties
+classKeys.cpp:61:16: error: "cells" is not in solver.json#/properties/solver/properties
+classKeys.cpp:62:12: error: "cells" is not in solver.json#/properties/solver/properties
+classKeys.cpp:64:16: error: "cells" is not in solver.json#/properties/solver/properties
+classKeys.cpp:65:15: error: "method" is not in solver.json#/properties/mesh/properties
+annotated 4, calls checked 19
+)keys");
+}
+
+void aClassKeyOrKeySetThatCannotWorkIsAnErrorAtTheAnnotation()
+{
+    if (pinnedLibClang() == nullptr)
+        return;
+    // A class key needs an object: a free function, a constructor and a static method have none. A
+    // class whose set is in error, or which has two, leaves its calls unchecked. An annotation on a
+    // forward declaration reaches the definition and is reported once.
+    CHECK_REPORT(keysReport("classKeyErrors.cpp", true), R"keys(classKeyErrors.cpp:3:19: error: forge.keys.classKey on a parameter of freeFunction, which is not a non-static method, so there is no object to take a key set from
+classKeyErrors.cpp:5:12: error: forge.keys.classKey on a parameter of Errors, which is not a non-static method, so there is no object to take a key set from
+classKeyErrors.cpp:6:23: error: forge.keys.classKey on a parameter of fixed, which is not a non-static method, so there is no object to take a key set from
+classKeyErrors.cpp:7:20: error: forge.keys.class on a parameter of misplaced: it belongs on a class
+classKeyErrors.cpp:8:31: error: parameter 1 of both has two different forge.keys references, classKey and sets.json#/mode
+classKeyErrors.cpp:11:8: error: forge.keys on the class OnClass: it belongs on a parameter
+classKeyErrors.cpp:12:41: error: class Twice has two different forge.keys.class references, sets.json#/mode and sets.json#/a
+classKeyErrors.cpp:13:8: error: sets.json#/nothing: pointer "/nothing" reaches nothing at "nothing"
+classKeyErrors.cpp:15:8: error: sets.json#/nothing: pointer "/nothing" reaches nothing at "nothing"
+classKeyErrors.cpp:20:15: unchecked: Twice has 2 key sets: sets.json#/mode from Twice, sets.json#/a from Twice
+classKeyErrors.cpp:21:16: unchecked: the forge.keys.class annotation of Broken is in error
+classKeyErrors.cpp:23:18: unchecked: the forge.keys.class annotation of Declared is in error
+annotated 2, calls checked 1
+)keys");
+}
+
 // A temporary git repository for `forge keys`: the fixtures named in copied, the files in written
 // (name, text), and a compile_commands.json with absolute paths listing units in order.
 struct KeysRepo {
@@ -9757,8 +10498,8 @@ struct KeysRepo {
     std::string root;
 };
 
-// repo's compile_commands.json, one entry per unit in order: absolute paths, the flags given for the
-// unit after the compiler, then -c and the unit.
+// repo's compile_commands.json, one entry per unit in order: absolute paths, the flags given for
+// the unit after the compiler, then -c and the unit.
 void writeKeysDatabase(const KeysRepo& repo, const std::vector<std::pair<std::string, std::vector<std::string>>>& units)
 {
     JsonWriter json;
@@ -10003,8 +10744,8 @@ std::string withoutCacheCount(std::string err)
 }
 
 // Runs forge keys on repo as a user's next run goes, then once more with build/keys deleted, and
-// checks that the first took exactly cached of units from the cache and printed and counted what the
-// second did (keys design, "Tests, written first"). Leaves the cache as the second run made it.
+// checks that the first took exactly cached of units from the cache and printed and counted what
+// the second did (keys design, "Tests, written first"). Leaves the cache as the second run made it.
 void checkAgainstAFreshRun(const KeysRepo& repo, int units, int cached, int line)
 {
     Result warm = runKeys(repo, {});
@@ -10091,6 +10832,25 @@ void aChangedSchemaRechecksOnlyTheUnitsThatReachedIt()
     removeAll(repo.dir);
 }
 
+void aChangedClassKeySetRechecksTheUnitsThatDeclareTheClass()
+{
+    if (pinnedLibClang() == nullptr)
+        return;
+    auto unit = [](const std::string& schema) {
+        return "#include \"forgeKey.h\"\n\nstruct Configurable {\n    void set(FORGE_CLASS_KEY const char* key);\n};\nstruct FORGE_KEY_SET(\"" + schema +
+               "#/mode\") Solver : Configurable {};\n\nvoid f(Solver& solver)\n{\n    solver.set(\"slow\");\n}\n";
+    };
+    KeysRepo repo = makeKeysRepo(keysSupport, { { "class.json", R"({"mode": ["fast", "slow"]})" }, { "a.cpp", unit("class.json") }, { "b.cpp", unit("sets.json") } },
+                                 { "a.cpp", "b.cpp" });
+    Result first = runKeys(repo, {});
+    CHECK(first.code == 0 && first.out.empty());
+    writeFixture(repo.root + "/class.json", R"({"mode": ["fast"]})");
+    CHECK_AGAINST_FRESH(repo, 2, 1);
+    Result changed = runKeys(repo, {});
+    CHECK(changed.out == "a.cpp:10:16: error: \"slow\" is not in class.json#/mode\n");
+    removeAll(repo.dir);
+}
+
 void aSchemaFileThatWasMissingAndNowExistsRechecksItsUnit()
 {
     if (pinnedLibClang() == nullptr)
@@ -10134,8 +10894,9 @@ void aShadowingHeaderInAnEarlierIncludeDirectoryRechecksTheUnitsThatNameIt()
     KeysRepo repo = makeKeysRepo(keysSupport,
                                  { { "inc1/unrelated.h", "\n" }, { "inc2/mode.h", "#define KEY \"fast\"\n" }, { "a.c", unit }, { "a2.c", unit }, { "b.c", unit } },
                                  { "a.c", "a2.c", "b.c" });
-    // a.c names the directories joined to their option, a2.c as the next argument and through another
-    // option; b.c names only the later one, so a header placed in the earlier one cannot shadow for it.
+    // a.c names the directories joined to their option, a2.c as the next argument and through
+    // another option; b.c names only the later one, so a header placed in the earlier one cannot
+    // shadow for it.
     writeKeysDatabase(repo, { { "a.c", { "-Iinc1", "-Iinc2" } }, { "a2.c", { "-I", "inc1", "-isystem", "inc2" } }, { "b.c", { "-Iinc2" } } });
     Result first = runKeys(repo, {});
     CHECK(first.code == 0 && first.out.empty());
@@ -10181,9 +10942,7 @@ void everyIncludeDirectoryOptionTheDesignListsKeysTheDirectorysFileNames()
     std::string dir = makeTempDir();
     std::filesystem::create_directories(dir + "d");
     using Flags = std::vector<std::string>;
-    const std::vector<Flags> forms = { { "-Id" },        { "-I", "d" },        { "-isystemd" },   { "-isystem", "d" },     { "-iquoted" },        { "-iquote", "d" },
-                                       { "-idirafterd" }, { "-idirafter", "d" }, { "/Id" },         { "/I", "d" },           { "/imsvcd" },         { "/imsvc", "d" },
-                                       { "/external:Id" }, { "/external:I", "d" }, { "-external:Id" }, { "-external:I", "d" } };
+    const std::vector<Flags> forms = { { "-Id" }, { "-I", "d" }, { "-isystemd" }, { "-isystem", "d" }, { "-iquoted" }, { "-iquote", "d" }, { "-idirafterd" }, { "-idirafter", "d" }, { "/Id" }, { "/I", "d" }, { "/imsvcd" }, { "/imsvc", "d" }, { "/external:Id" }, { "/external:I", "d" }, { "-external:Id" }, { "-external:I", "d" } };
     int added = 0;
     for (const Flags& flags : forms) {
         CompileCommand command{ dir, "a.c", { "clang" } };
@@ -10195,8 +10954,8 @@ void everyIncludeDirectoryOptionTheDesignListsKeysTheDirectorysFileNames()
             std::fprintf(stderr, "the include directory option %s is not read\n", flags.front().c_str());
         CHECK(includeDirectoriesHash(command, dir) != before);
     }
-    // A flag that is not an include directory option does not name the directory, and a relative one
-    // is taken relative to the directory given.
+    // A flag that is not an include directory option does not name the directory, and a relative
+    // one is taken relative to the directory given.
     CompileCommand other{ dir, "a.c", { "clang", "-DX=d", "-c", "a.c" } };
     std::string before = includeDirectoriesHash(other, dir);
     writeFixture(dir + "d/another.h", "\n");
@@ -10243,8 +11002,8 @@ void aUnitKeyFollowsEveryInputItIsMadeOf()
     std::string listed = unitKey("clang version 23.1.1", command, inclusions, schemas);
     writeFixture(dir + "inc/shadow.h", "\n");
     CHECK(listed != unitKey("clang version 23.1.1", command, inclusions, schemas));
-    // Beside a file read, only a name that could shadow an include counts: one equal, case aside, to a
-    // component of a path read; a build output there does not.
+    // Beside a file read, only a name that could shadow an include counts: one equal, case aside,
+    // to a component of a path read; a build output there does not.
     std::filesystem::create_directories(dir + "sub");
     writeFixture(dir + "sub/use.h", "\n");
     std::vector<std::string> nested = { dir + "header.h", dir + "sub/use.h" };
@@ -10299,6 +11058,67 @@ void keysHelpIsUsageOnStdoutAndAnUnknownOptionIsNamed()
     CHECK(runForge({ "--help" }).out.find("  keys ") != std::string::npos);
     Result unknown = runForge({ "keys", "--bogus" });
     CHECK(unknown.code == 1 && unknown.out.empty() && unknown.err == "forge keys: unknown option --bogus\n");
+}
+
+// The forge keys tests, for `--keys` and the full run.
+int runKeysTests()
+{
+    int before = checks;
+    int beforeFailed = failures;
+    keysAnnotationIsParsedOrIgnored();
+    jsonPointerDecodesEscapesInTheOrderOfRfc6901();
+    jsonPointerFollowsLocalRefsAndNamesCyclesAndOtherFiles();
+    aKeySetIsAPropertiesObjectOrAnArrayOfStrings();
+    aPropertyNameWithADotIsRejectedWhereverItIsReached();
+    aKeyIsAPathThroughNestedProperties();
+    aWalkReachingAConstructItCannotEvaluateIsUncheckedAndNamesIt();
+    anEnumValueIsMatchedWholeAndNeverSplit();
+    keySetsLoadFromFilesBesideTheDeclaration();
+    libclangIsFoundInThePinnedLlvmAndItsVersionChecked();
+    libclangLoadsFromTheCacheAndNamesWhatIsWrong();
+    libclangArgumentsDropTheCompilerAndTheSourceAndAddForgesOwn();
+    aCleanUnitParsesAndFailuresAreNamedWithTheirLocation();
+    relativePathsResolveAgainstTheDatabaseDirectoryAndClStyleIsRecognised();
+    aCallTableRowIsCheckedAgainstItsSetInCAndInCpp();
+    aKeyIsFoldedThroughConstantsConditionalsAndStringObjects();
+    aCallBeforeItsDeclarationAndEveryAnnotationOnAParameterAreSeen();
+    conflictingReferencesAndParametersThatAreNotStringsAreErrors();
+    aReferenceThatIsNotCalledLosesItsRule();
+    aSchemaPathIsRelativeToTheDeclarationAndNotToTheMacro();
+    anOperatorCallsObjectIsNotAnArgument();
+    anOverrideAndItsBaseShareTheirRule();
+    aDefaultArgumentIsCheckedOnceAtItsDeclaration();
+    callsInTemplatesAreCheckedOrReportedUnresolved();
+    aUnitWithoutAnnotatedParametersHasNoFindings();
+    anObjectKeyNamesAnObjectAndAHandleTakesTheParametersOfItsObject();
+    anAnnotationOnObjectsAndHandlesThatCannotWorkIsAnErrorAtTheAnnotation();
+    anObjectRuleAndAHandleRuleFollowOverridesOperatorsAndMethods();
+    aClassKeyIsCheckedAgainstTheKeySetOfTheObjectsStaticClass();
+    aClassKeyOrKeySetThatCannotWorkIsAnErrorAtTheAnnotation();
+    aTypoIsPrintedWithItsLocationAndFailsTheRun();
+    aCleanUnitPrintsNothingAndPasses();
+    anUncheckedPlaceIsPrintedAndDoesNotFailTheRun();
+    aKeyWrittenInAMacroBodyGetsANoteAtItsSpelling();
+    aCallInAHeaderIsReportedOncePerRun();
+    anUnparsableUnitIsAnErrorAndTheRestAreStillChecked();
+    aSchemaErrorAtAnAnnotationGoesToStderr();
+    aRunWithoutAnyAnnotatedParameterIsAnError();
+    pathsNameTheUnitsToCheckAndAnUnknownPathIsAnError();
+    aSecondRunWithNothingChangedTakesEveryUnitFromTheCache();
+    aChangedHeaderRechecksOnlyTheUnitsThatIncludeIt();
+    aChangedSchemaRechecksOnlyTheUnitsThatReachedIt();
+    aChangedClassKeySetRechecksTheUnitsThatDeclareTheClass();
+    aSchemaFileThatWasMissingAndNowExistsRechecksItsUnit();
+    aChangedCompileCommandRechecksOnlyItsUnit();
+    aShadowingHeaderInAnEarlierIncludeDirectoryRechecksTheUnitsThatNameIt();
+    aHeaderBesideTheIncludingFileThatShadowsAQuotedIncludeRechecksTheUnit();
+    everyIncludeDirectoryOptionTheDesignListsKeysTheDirectorysFileNames();
+    aUnitKeyFollowsEveryInputItIsMadeOf();
+    aSlotThatDoesNotParseOrLacksAFieldIsRecomputedAndNotTrusted();
+    aMissingLibclangIsTheRunsError();
+    keysHelpIsUsageOnStdoutAndAnUnknownOptionIsNamed();
+    std::fprintf(stderr, "keys: %d checks, %d failures\n", checks - before, failures - beforeFailed);
+    return failures == beforeFailed ? 0 : 1;
 }
 
 std::string boundsFunction(std::string_view body, std::string_view type = "double",
@@ -10431,7 +11251,8 @@ void boundsFmaCastsAndHigherOrderTerms(const std::string& clang)
     CHECK(separate && separate->roundingOperations == 2 && separate->result.absoluteError >= 3 * u &&
           separate->result.absoluteError < 3 * u * (1 + 1e-12));
     CHECK(fma && separate && fma->result.absoluteError < 0.68 * separate->result.absoluteError);
-    auto floatFma = boundIr(clang, "declare float @llvm.fma.f32(float, float, float)\n" + boundsFunction("%v = call float @llvm.fma.f32(float %a, float %b, float %c) #0\nret float %v", "float", "float %a, float %b, float %c") + "attributes #0 = { nounwind }\n", "test", std::vector<double>(3, 1));
+    // Clang -O2 emits this form for C++ `std::fma(float, float, float)`.
+    auto floatFma = boundIr(clang, "declare float @llvm.fma.f32(float, float, float)\n" + boundsFunction("%v = tail call noundef float @llvm.fma.f32(float %a, float %b, float %c) #0\nret float %v", "float", "float %a, float %b, float %c") + "attributes #0 = { nounwind }\n", "test", std::vector<double>(3, 1));
     CHECK(floatFma && floatFma->result.absoluteError >= 2 * 0x1p-24 &&
           floatFma->result.absoluteError < 2 * 0x1p-24 * (1 + 1e-12));
     auto extended = boundIr(clang, boundsFunction("%v = fpext float %a to double\nret double %v", "double", "float %a"), "test", std::vector<double>{ 1 });
@@ -10455,6 +11276,92 @@ void boundsFmaCastsAndHigherOrderTerms(const std::string& clang)
     CHECK(powers && powers->result.absoluteError >= full &&
           powers->result.absoluteError < full * (1 + 1e-9));
     CHECK(powers && powers->result.absoluteError > 255 * 0x1p-24);
+}
+
+// The backend may evaluate `llvm.fmuladd` fused or unfused, so its bound must cover both.
+void boundsFmuladdCoversFusedAndUnfusedEvaluation(const std::string& clang)
+{
+    constexpr double u = 0x1p-53;
+    std::string parameters = "double %a, double %b, double %c";
+    std::vector<double> magnitudes{ 2, 3, 5 };
+    auto muladd = boundIr(clang, "declare double @llvm.fmuladd.f64(double, double, double)\n" + boundsFunction("%v = call double @llvm.fmuladd.f64(double %a, double %b, double %c)\nret double %v", "double", parameters), "test", magnitudes);
+    auto fused = boundIr(clang, "declare double @llvm.fma.f64(double, double, double)\n" + boundsFunction("%v = call double @llvm.fma.f64(double %a, double %b, double %c)\nret double %v", "double", parameters), "test", magnitudes);
+    auto unfused = boundIr(clang, boundsFunction("%p = fmul double %a, %b\n%v = fadd double %p, %c\nret double %v", "double", parameters), "test", magnitudes);
+    CHECK(muladd && fused && unfused);
+    if (!muladd || !fused || !unfused)
+        return;
+    // Hand derivation, |a| <= 2, |b| <= 3, |c| <= 5: unfused rounds the product (6u) and then the
+    // sum (u*(6 + 6u + 5)), 17u to first order; fused rounds once, u*(6 + 5) = 11u.
+    CHECK(muladd->roundingOperations == 2 && muladd->steps.size() == 1 && muladd->steps[0].opcode == "fmuladd");
+    CHECK(muladd->result.magnitude >= 11 && muladd->result.magnitude < 11 * (1 + 1e-12));
+    CHECK(muladd->result.absoluteError >= 17 * u && muladd->result.absoluteError < 17 * u * (1 + 1e-12));
+    CHECK(muladd->result.absoluteError > fused->result.absoluteError);
+    CHECK(muladd->result.absoluteError == unfused->result.absoluteError &&
+          muladd->result.magnitude == unfused->result.magnitude);
+
+    // fmuladd.c with Clang's default flags; fmuladd.ll is its committed x86_64-pc-windows-msvc
+    // output, the live compile is the host target's.
+    auto fixture = readFile(fixturesDirectory() + "bounds/fmuladd.ll");
+    auto source = readFile(fixturesDirectory() + "bounds/fmuladd.c");
+    CHECK(fixture && source);
+    if (!fixture || !source)
+        return;
+    auto compiled = runProcess(clang, std::vector<std::string>{ "-x", "c", "-O2", "-S", "-emit-llvm", "-o", "-", "-" }, *source);
+    CHECK(compiled && compiled->exitCode == 0);
+    if (!compiled || compiled->exitCode != 0)
+        return;
+    for (const std::string& ir : { *fixture, compiled->out }) {
+        CHECK(ir.find("tail call double @llvm.fmuladd.f64") != std::string::npos);
+        CHECK(ir.find("tail call float @llvm.fmuladd.f32") != std::string::npos);
+        // a1*b1 rounded once, then two multiply-adds of sums bounded by 2 and 3: 1 + (1+2) + (1+3)
+        // = 8u. A single rounding per multiply-add would give 1 + 2 + 3 = 6u.
+        auto dot = boundIr(clang, ir, "dot3", std::vector<double>(6, 1));
+        CHECK(dot && dot->roundingOperations == 5 && dot->result.absoluteError >= 8 * u &&
+              dot->result.absoluteError < 8 * u * (1 + 1e-12));
+        // Binary32 second-order terms are relative O(u), u = 2^-24: bracket 1e-6, not 1e-12.
+        auto dotf = boundIr(clang, ir, "dot3f", std::vector<double>(6, 1));
+        CHECK(dotf && dotf->result.absoluteError >= 8 * 0x1p-24 &&
+              dotf->result.absoluteError < 8 * 0x1p-24 * (1 + 1e-6));
+        // |x| <= 1. Inner to outer: (1/8 + 3/8)u, then 1/2u inherited + (3/8 + 7/8)u, then
+        // 7/4u inherited + (7/8 + 15/8)u: 36/8 = 4.5u, with magnitude 15/8.
+        auto horner = boundIr(clang, ir, "horner", std::vector<double>{ 1 });
+        CHECK(horner && horner->roundingOperations == 6 && horner->result.magnitude >= 1.875 &&
+              horner->result.magnitude < 1.875 * (1 + 1e-12) && horner->result.absoluteError >= 4.5 * u &&
+              horner->result.absoluteError < 4.5 * u * (1 + 1e-12));
+    }
+
+    // Both evaluations of dot3f's two multiply-adds against an exact binary64 reference.
+    auto bound = boundIr(clang, *fixture, "dot3f", std::vector<double>(6, 2));
+    CHECK(bound.has_value());
+    if (!bound)
+        return;
+    // Products and sums of these k/2^14 values, and every float rounding of them, are multiples of
+    // 2^-28 below 2^4, so binary64 holds them exactly and one cast to float is the fused result.
+    auto fusedAdd = [](float a, float b, float c) { return static_cast<float>(static_cast<double>(a) * b + c); };
+    auto unfusedAdd = [](float a, float b, float c) {
+        volatile float product = a * b;
+        return product + c;
+    };
+    std::mt19937 generator(5821);
+    std::uniform_int_distribution<int> integers(-32768, 32768);
+    bool observedError = false, observedDifference = false;
+    for (unsigned sample = 0; sample < 1000; ++sample) {
+        std::array<float, 6> x;
+        for (float& value : x)
+            value = static_cast<float>(integers(generator)) / 16384.0f;
+        double exact = static_cast<double>(x[0]) * x[3] + static_cast<double>(x[1]) * x[4] +
+                       static_cast<double>(x[2]) * x[5];
+        volatile float right = x[1] * x[4];
+        for (unsigned mask = 0; mask < 4; ++mask) {
+            float sum = mask & 1 ? fusedAdd(x[0], x[3], right) : unfusedAdd(x[0], x[3], right);
+            float actual = mask & 2 ? fusedAdd(x[2], x[5], sum) : unfusedAdd(x[2], x[5], sum);
+            double error = std::abs(static_cast<double>(actual) - exact);
+            observedError |= error != 0;
+            CHECK(error <= bound->result.absoluteError);
+        }
+        observedDifference |= fusedAdd(x[0], x[3], right) != unfusedAdd(x[0], x[3], right);
+    }
+    CHECK(observedError && observedDifference);
 }
 
 void boundsUnderflowAndMeasuredFloatErrors(const std::string& clang)
@@ -10536,10 +11443,11 @@ void boundsRejectUnsupportedOrInvalidSemantics(const std::string& clang)
         { boundsFunction("%v = fadd double %a, %b, !fpmath !0\nret double %v") + "!0 = !{float 2.0}\n",
           { 1, 1 },
           "metadata" },
+        // Clang -fno-signed-zeros (and -ffinite-math-only, -fassociative-math) flags the call.
         { "declare double @llvm.fmuladd.f64(double, double, double)\n" +
-              boundsFunction("%v = call double @llvm.fmuladd.f64(double %a, double %b, double %a)\nret double %v"),
+              boundsFunction("%v = tail call nsz double @llvm.fmuladd.f64(double %a, double %b, double %a)\nret double %v"),
           { 1, 1 },
-          "llvm.fma" },
+          "unflagged" },
         { "declare double @llvm.fma.f64(double, double, double)\n" +
               boundsFunction("%v = call double @llvm.fma.f64(double %a, double %b, double %a) #0\nret double %v") +
               "attributes #0 = { \"denormal-fp-math\"=\"positive-zero\" }\n",
@@ -10618,6 +11526,7 @@ int runBoundsTests()
         boundsArithmeticMatchesHandDerivedBudgets(*clang);
         boundsDotCrossAndMatvecMatchKnownAnswers(*clang);
         boundsFmaCastsAndHigherOrderTerms(*clang);
+        boundsFmuladdCoversFusedAndUnfusedEvaluation(*clang);
         boundsUnderflowAndMeasuredFloatErrors(*clang);
         boundsRejectUnsupportedOrInvalidSemantics(*clang);
         boundsCliAndScientificJson(*clang);
@@ -11031,7 +11940,8 @@ void psTreeBuilderAndCycleGuard()
     if (d) {
         const auto& arr = d->get("processes")->arrVal;
         CHECK(arr.size() == 8);
-        // Verify PID 500 (orphan) is a root (depth 0), not under 400, while 401 is under 400 (depth 4)
+        // Verify PID 500 (orphan) is a root (depth 0), not under 400, while 401 is under 400 (depth
+        // 4)
         std::map<std::int64_t, std::int64_t> depthByPid;
         for (const auto& item : arr) depthByPid[item.get("pid")->intOr()] = item.get("treeDepth")->intOr();
         CHECK(depthByPid[4] == 0);
@@ -11122,7 +12032,8 @@ void psActionsSafetyAndOrdering()
     CHECK(runPs({ "kill", "400", "--graceful", "--force", "--timeout", "500" }, b).code == 0);
     CHECK(log == std::vector<std::string>{ "kill:400:g=1:f=1:t=500" });
 
-    // kill --tree --force: suspends parent-first then kills leaves-to-root (401 then 400; NOT orphan 500!)
+    // kill --tree --force: suspends parent-first then kills leaves-to-root (401 then 400; NOT
+    // orphan 500!)
     log.clear();
     CHECK(runPs({ "kill", "400", "--tree", "--force" }, b).code == 0);
     CHECK((log == std::vector<std::string>{ "suspend:400", "suspend:401", "kill:401:g=0:f=1:t=3000",
@@ -11468,7 +12379,8 @@ void duCliValidation()
     CHECK(missing.code == 1 && missing.out.empty());
     CHECK(missing.err == "forge du: nosuch: no such directory\n");
 
-    // Without a scanner (non-Windows) valid arguments name the platform; invalid ones are still rejected first.
+    // Without a scanner (non-Windows) valid arguments name the platform; invalid ones are still
+    // rejected first.
     CHECK(runDu({ "r" }, DuSource{}).code == 1);
     CHECK(runDu({ "r" }, DuSource{}).err == "forge du: Windows only\n");
     CHECK(runDu({ "--bogus" }, DuSource{}).code == 2);
@@ -11540,7 +12452,8 @@ void duTreeDepthTopAndSort()
         CHECK(duInt(top->get("totals"), "logicalBytes") == 1160);
     }
 
-    // Equal-sized directories list by name, whatever order they were read in and wherever --top cuts.
+    // Equal-sized directories list by name, whatever order they were read in and wherever --top
+    // cuts.
     DuFakeDirs ties;
     std::vector<DuEntry> tieDirs;
     for (int i = 11; i >= 0; --i) {
@@ -11604,9 +12517,9 @@ void duFiltersByExtensionAndAge()
     // Now is 3,000,000 s; 2d ago is 2,827,200.
     DuFakeDirs dirs{
         { "r", duListing({ duFile("a.cpp", 10, 10, 1000000), duFile("B.CPP", 20, 20, 2900000), duFile("c.h", 30, 30, 1000000),
-                            duFile("d.txt", 40, 40, 1000000), duFile("noext", 50, 50, 1000000), duFile(".cpp", 60, 60, 1000000),
-                            duFile("e.tar.gz", 70, 70, 1000000), duFile("edge", 1, 1, 86399), duFile("edge2", 2, 2, 86400),
-                            duFile("trail.", 4, 4, 1000000), duDir("sub") }) },
+                           duFile("d.txt", 40, 40, 1000000), duFile("noext", 50, 50, 1000000), duFile(".cpp", 60, 60, 1000000),
+                           duFile("e.tar.gz", 70, 70, 1000000), duFile("edge", 1, 1, 86399), duFile("edge2", 2, 2, 86400),
+                           duFile("trail.", 4, 4, 1000000), duDir("sub") }) },
         { "r/sub", duListing({ duFile("s.Cpp", 8, 8, 1000000) }) },
     };
     DuSource source = duFakeSource(dirs);
@@ -11626,6 +12539,64 @@ void duFiltersByExtensionAndAge()
     auto none = duJson(runDu({ "r", "--ext", "zzz" }, source));
     CHECK(none && duInt(none->get("totals"), "files") == 0 && duInt(none->get("totals"), "dirs") == 1);
     CHECK(bytes({ "--ext", "cpp", "--ext", "h" }) == 10 + 20 + 30 + 8);
+}
+
+// The newestModified of the node named path in a parsed report, "<missing>" when there is none.
+std::string duNewest(const JsonValue& root, std::string_view path)
+{
+    std::vector<const JsonValue*> stack{ &root };
+    while (!stack.empty()) {
+        const JsonValue* node = stack.back();
+        stack.pop_back();
+        if (node->get("path") != nullptr && node->get("path")->strOr() == path) {
+            const JsonValue* member = node->get("newestModified");
+            return member == nullptr ? "<missing>" : member->isNull() ? "null"
+                                                                      : std::string(member->strOr());
+        }
+        if (const JsonValue* children = node->get("children"))
+            for (const JsonValue& child : children->arrVal)
+                stack.push_back(&child);
+    }
+    return "<missing>";
+}
+
+void duReportsNewestFileTimePerFolder()
+{
+    // 1,000,000,000 s is 2001-09-09T01:46:40Z. A directory's own time (the 9e9 on "a") is not a
+    // file's.
+    DuEntry dirA = duDir("a");
+    dirA.mtime = 9000000000;
+    DuFakeDirs dirs{
+        { "r", duListing({ dirA, duDir("b"), duDir("e"), duFile("r1", 10, 10, 1000000000) }) },
+        { "r/a", duListing({ duFile("a1", 1, 1, 1000000500), duFile("a2", 1, 1, 1000000300) }) },
+        { "r/b", duListing({ duDir("c") }) },
+        { "r/b/c", duListing({ duFile("c1", 1, 1, 1000000900), duFile("c2", 1, 1, 86399) }) },
+        { "r/e", duListing({}) },
+    };
+    DuSource source = duFakeSource(dirs);
+    auto doc = duJson(runDu({ "r", "--depth", "3", "--top", "100" }, source));
+    if (doc) {
+        const JsonValue& roots = doc->get("roots")->arrVal[0];
+        CHECK(duNewest(roots, "r") == "2001-09-09T02:01:40Z");     // c1, two levels down
+        CHECK(duNewest(roots, "r/a") == "2001-09-09T01:55:00Z");
+        CHECK(duNewest(roots, "r/b") == "2001-09-09T02:01:40Z");   // nested propagation
+        CHECK(duNewest(roots, "r/b/c") == "2001-09-09T02:01:40Z");
+        CHECK(duNewest(roots, "r/e") == "null");                   // no file: no time
+    }
+    // The root's own file is the newest of a folder whose subdirectories are older.
+    DuFakeDirs top{ { "t", duListing({ duDir("o"), duFile("n", 1, 1, 1000000000) }) }, { "t/o", duListing({ duFile("f", 1, 1, 951868799) }) } };
+    auto topDoc = duJson(runDu({ "t", "--depth", "2" }, duFakeSource(top)));
+    CHECK(topDoc && duNewest(topDoc->get("roots")->arrVal[0], "t") == "2001-09-09T01:46:40Z");
+    CHECK(topDoc && duNewest(topDoc->get("roots")->arrVal[0], "t/o") == "2000-02-29T23:59:59Z");
+    // A file a filter drops is not a file the folder holds: only c2 (86399 s) survives here.
+    auto old = duJson(runDu({ "r", "--depth", "3", "--top", "100", "--older-than", "1970-01-02" }, source));
+    CHECK(old && duNewest(old->get("roots")->arrVal[0], "r") == "1970-01-01T23:59:59Z");
+    CHECK(old && duNewest(old->get("roots")->arrVal[0], "r/a") == "null");
+    // Text output: a date column, a dash for a folder with no file.
+    Result text = runDu({ "r", "--depth", "3", "--top", "100", "--text" }, source);
+    CHECK(text.out.starts_with("  ALLOCATED     LOGICAL     FILES  NEWEST      PATH\n"));
+    CHECK(text.out.find("  2001-09-09  r\n") != std::string::npos);
+    CHECK(text.out.find("  -" + std::string(13, ' ') + "r/e\n") != std::string::npos);
 }
 
 void duLargestFilesAndByExtension()
@@ -11705,7 +12676,8 @@ void duPartialScansAreNeverSilent()
         CHECK(doc->get("errors")->arrVal[0].get("path")->strOr() == "r/broken");
         CHECK(duInt(doc->get("reparsePoints"), "count") == 25 && doc->get("reparsePoints")->get("sample")->arrVal.size() == 20);
         CHECK(doc->get("complete")->boolOr(true) == false && doc->get("truncated")->boolOr(false) == true);
-        // What a failed listing did read is counted; denied directories add nothing but are still directories.
+        // What a failed listing did read is counted; denied directories add nothing but are still
+        // directories.
         CHECK(duInt(doc->get("totals"), "files") == 2 && duInt(doc->get("totals"), "dirs") == 26);
     }
     Result text = runDu({ "r", "--text" }, source);
@@ -11715,7 +12687,8 @@ void duPartialScansAreNeverSilent()
     // When only issue samples are capped (--top keeps every child), --text says so accurately.
     Result sampleOnlyText = runDu({ "r", "--top", "100", "--text" }, source);
     CHECK(sampleOnlyText.out.find("truncated: issue samples were capped") != std::string::npos);
-    // Resolved-path overlap check catches aliases that differ lexically (e.g. "." vs absolute path).
+    // Resolved-path overlap check catches aliases that differ lexically (e.g. "." vs absolute
+    // path).
     DuSource aliasSrc = source;
     aliasSrc.openRoot = [&](const std::string& p) -> std::expected<DuRoot, std::string> {
         if (p == "alias")
@@ -11765,7 +12738,9 @@ void duOutputIsIndependentOfThreadCount()
             std::vector<DuEntry> leaf;
             for (int f = 0; f < 8; ++f) {
                 std::uint64_t id = (next() >> 16) % 40 + 1;
-                leaf.push_back(duFile("f" + std::to_string(f) + (f % 3 == 0 ? ".cpp" : f % 3 == 1 ? ".h" : ""), id * 37 % 1000 + 1, id * 37 % 1000 + 512, 0, id));
+                leaf.push_back(duFile("f" + std::to_string(f) + (f % 3 == 0 ? ".cpp" : f % 3 == 1 ? ".h"
+                                                                                                  : ""),
+                                      id * 37 % 1000 + 1, id * 37 % 1000 + 512, 0, id));
             }
             dirs["r/" + aName + "/" + bName] = duListing(leaf);
         }
@@ -11792,7 +12767,7 @@ void duTextAndPrettyRenderings()
     DuFakeDirs dirs = duSampleTree();
     DuSource source = duFakeSource(dirs);
     Result text = runDu({ "r", "--text", "--largest-files", "1", "--by-ext", "--top", "1" }, source);
-    CHECK(text.code == 0 && text.out.starts_with("  ALLOCATED     LOGICAL     FILES  PATH\n"));
+    CHECK(text.code == 0 && text.out.starts_with("  ALLOCATED     LOGICAL     FILES  NEWEST      PATH\n"));
     CHECK(text.out.find("16.0 KiB") != std::string::npos && text.out.find("1.1 KiB") != std::string::npos);
     CHECK(text.out.find("  r/a\n") != std::string::npos);
     CHECK(text.out.find("... 1 more directories") != std::string::npos);
@@ -11857,7 +12832,8 @@ void duLiveWindowsTree()
     DWORD written = 0;
     WriteFile(longFile, "abc", 3, &written, nullptr);
     CloseHandle(longFile);
-    // Everyone is denied listing the directory (SID S-1-1-0 spelled with * so no account name is needed).
+    // Everyone is denied listing the directory (SID S-1-1-0 spelled with * so no account name is
+    // needed).
     const std::string icacls = "C:\\Windows\\System32\\icacls.exe";
     auto deny = runProcess(icacls, std::vector<std::string>{ base + "denied", "/deny", "*S-1-1-0:(RD)" }, "");
     CHECK(deny.has_value() && deny->exitCode == 0);
@@ -11895,7 +12871,8 @@ void duLiveWindowsTree()
     }
     Result again = runRealDu({ root, "--depth", "1", "--largest-files", "3", "--threads", "1" });
     CHECK(again.out == r.out);
-    // The files were written just now: a far-future cutoff keeps all five, "1d ago" none (the FILETIME-to-Unix conversion).
+    // The files were written just now: a far-future cutoff keeps all five, "1d ago" none (the
+    // FILETIME-to-Unix conversion).
     auto future = parseJson(runRealDu({ root, "--older-than", "2100-01-01" }).out);
     CHECK(future && duInt(future->get("totals"), "files") == 5);
     auto recent = parseJson(runRealDu({ root, "--older-than", "1d" }).out);
@@ -11915,6 +12892,45 @@ void duLiveWindowsTree()
     std::filesystem::remove_all(std::filesystem::path(L"\\\\?\\" + utf8ToUtf16(root) + L"\\" + std::wstring(60, L'L')), ignored);
     removeAll(base);
 }
+
+// Sets path's last-write time to unixSeconds.
+void duSetWriteTime(const std::string& path, std::int64_t unixSeconds)
+{
+    HANDLE file = CreateFileW(utf8ToUtf16(path).c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(file != INVALID_HANDLE_VALUE);
+    ULARGE_INTEGER ticks;
+    ticks.QuadPart = static_cast<ULONGLONG>(unixSeconds + 11644473600LL) * 10000000ULL;
+    FILETIME time{ ticks.LowPart, ticks.HighPart };
+    CHECK(SetFileTime(file, nullptr, nullptr, &time) != 0);
+    CloseHandle(file);
+}
+
+// The FILETIME-to-ISO path on real files: times set with SetFileTime come back per folder.
+void duLiveNewestFileTime()
+{
+    std::string base = makeTempDir();
+    std::string root = base.substr(0, base.size() - 1);
+    makeDirectory(base + "a");
+    makeDirectory(base + "a\\sub");
+    makeDirectory(base + "e");
+    writeFixture(base + "a\\old.txt", "o");
+    writeFixture(base + "a\\sub\\new.txt", "n");
+    writeFixture(base + "top.txt", "t");
+    duSetWriteTime(base + "a\\old.txt", 1000000000);    // 2001-09-09T01:46:40Z
+    duSetWriteTime(base + "a\\sub\\new.txt", 1500000000); // 2017-07-14T02:40:00Z
+    duSetWriteTime(base + "top.txt", 1200000000);      // 2008-01-10T21:20:00Z
+    auto doc = parseJson(runRealDu({ root, "--depth", "3" }).out);
+    CHECK(doc.has_value());
+    if (doc) {
+        const JsonValue& tree = doc->get("roots")->arrVal[0];
+        std::string slashed = slashes(root);
+        CHECK(duNewest(tree, slashed) == "2017-07-14T02:40:00Z");
+        CHECK(duNewest(tree, slashed + "/a") == "2017-07-14T02:40:00Z");
+        CHECK(duNewest(tree, slashed + "/a/sub") == "2017-07-14T02:40:00Z");
+        CHECK(duNewest(tree, slashed + "/e") == "null");
+    }
+    removeAll(base);
+}
 #endif
 } // namespace
 
@@ -11926,12 +12942,14 @@ int runDuTests()
     duTreeDepthTopAndSort();
     duHardlinksCountOnce();
     duFiltersByExtensionAndAge();
+    duReportsNewestFileTimePerFolder();
     duLargestFilesAndByExtension();
     duPartialScansAreNeverSilent();
     duOutputIsIndependentOfThreadCount();
     duTextAndPrettyRenderings();
 #ifdef _WIN32
     duLiveWindowsTree();
+    duLiveNewestFileTime();
 #endif
     std::fprintf(stderr, "du: %d checks, %d failures\n", checks - before, failures - failedBefore);
     return failures == failedBefore ? 0 : 1;
@@ -12157,8 +13175,7 @@ void sortRealStdinIsBinaryAndNulIsEmptyInput()
 }
 #endif
 
-struct GrepRunCapture
-{
+struct GrepRunCapture {
     int code = 0;
     std::string out;
     std::string err;
@@ -12188,9 +13205,10 @@ bool grepMatches(std::string_view pattern, std::string_view line, GrepPatternOpt
     return matcher && matcher->matchLine(line);
 }
 
-// The 1-based numbers of the selected lines of text, and optionally the stored text of every stored line.
+// The 1-based numbers of the selected lines of text, and optionally the stored text of every stored
+// line.
 std::vector<std::uint64_t> grepSelectedLines(std::string_view pattern, std::string_view text, const GrepSearchOptions& options = {},
-    GrepPatternOptions patternOptions = {})
+                                             GrepPatternOptions patternOptions = {})
 {
     auto matcher = compileGrepPattern(pattern, patternOptions);
     CHECK(matcher.has_value());
@@ -12290,7 +13308,7 @@ void grepRegexSyntaxAndSemantics()
 
     // Unsupported syntax is rejected by name, never approximated
     for (std::string_view bad : { "(a)\\1", "(?=a)", "(?<n>a)", "(?i)a", "a**", "a++", "a{1001}", "a{3,2}", "a{,3}", "(", ")", "[a", "[z-a]", "\\q", "\\p{L}", "*a",
-             "^*", "[[:foo:]]" }) {
+                                  "^*", "[[:foo:]]" }) {
         auto r = compileGrepPattern(bad, {});
         CHECK(!r && r.error().starts_with("invalid pattern: "));
     }
@@ -12471,7 +13489,8 @@ void grepCommandOnATree()
     auto four = runGrep({ "--json", "--threads", "4", "needle", dir });
     CHECK(one.out == four.out && one.out == json.out);
 
-    // A wider tree (many directories, nested rules): the walk's output order and counters do not depend on the thread count.
+    // A wider tree (many directories, nested rules): the walk's output order and counters do not
+    // depend on the thread count.
     grepWriteFile(dir, "wide/.gitignore", "skip*\n");
     for (int d = 0; d < 12; ++d)
         for (int e = 0; e < 3; ++e) {
@@ -12531,7 +13550,8 @@ void grepCommandOnATree()
     // Searching a subdirectory with a trailing slash loads ancestor and local .gitignore once each.
     auto subTrailing = parseJson(runGrep({ "--json", "needle", dir + "sub/" }).out);
     CHECK(subTrailing && subTrailing->get("total")->intOr() == 3 && subTrailing->get("ignoreFilesUsed")->intOr() == 2);
-    // Multi-file --limit with -A preserves after-context on the boundary file even when the next line also matches.
+    // Multi-file --limit with -A preserves after-context on the boundary file even when the next
+    // line also matches.
     auto multiAfter = runGrep({ "-A1", "--limit", "4", "needle", dir + "a.txt", dir + "keep.log", dir + "sub/c.txt" });
     CHECK(multiAfter.out.find("sub/c.txt:1:needle one\n" + shown + "sub/c.txt-2-needle two\n") != std::string::npos);
 
@@ -12583,9 +13603,7 @@ void grepStdinAndArguments()
     CHECK(runGrep({ "-h" }).code == 0);
 
     // Every bad argument is a named error on stderr, exit 2, nothing on stdout
-    for (std::initializer_list<std::string_view> bad : { std::initializer_list<std::string_view>{}, { "--bogus", "x" }, { "-z", "x" },
-             { "--limit", "x", "p" }, { "--limit" }, { "--threads", "0", "p" }, { "-m", "0", "p" }, { "--files", "--count", "p" },
-             { "--type", "nope", "p" }, { "(a)\\1" }, { "p", "no-such-path-for-forge-grep" }, { "--json=1", "p" } }) {
+    for (std::initializer_list<std::string_view> bad : { std::initializer_list<std::string_view>{}, { "--bogus", "x" }, { "-z", "x" }, { "--limit", "x", "p" }, { "--limit" }, { "--threads", "0", "p" }, { "-m", "0", "p" }, { "--files", "--count", "p" }, { "--type", "nope", "p" }, { "(a)\\1" }, { "p", "no-such-path-for-forge-grep" }, { "--json=1", "p" } }) {
         auto r = runGrep(bad, "x\n");
         CHECK(r.code == 2 && r.out.empty() && r.err.find("forge grep:") == 0);
     }
@@ -12634,8 +13652,8 @@ void grepCaptureSpans()
     captures.captures = true;
     CHECK(compileGrepPattern("(a)(?:b)(c)", captures)->groupCount() == 2 && compileGrepPattern("(a)(c)", {})->groupCount() == 0);
 
-    // find's start agrees with the leftmost column matchLine reports on every line of a deterministic
-    // sweep
+    // find's start agrees with the leftmost column matchLine reports on every line of a
+    // deterministic sweep
     std::uint32_t state = 777;
     auto next = [&] {
         state = state * 1664525u + 1013904223u;
@@ -13059,8 +14077,8 @@ void jsonParserDetailedDiagnosticsAndNumRaw()
         if (!badCtrl) CHECK(badCtrl.error().line == 1 && badCtrl.error().column == 3);
     }
     // Strings are scanned 16 bytes at a time: the closing quote, an escape, a control byte and a
-    // byte >= 0x80 (which must not read as a control byte when compared unsigned) are each found
-    // at every offset across two 16-byte blocks and the scalar tail.
+    // byte >= 0x80 (which must not read as a control byte when compared unsigned) are each found at
+    // every offset across two 16-byte blocks and the scalar tail.
     for (std::size_t k = 0; k < 40; ++k) {
         const std::string run(k, 'a');
         auto plain = parseJson("\"" + run + "\"");
@@ -13351,7 +14369,8 @@ void jsonDiffSemanticAndLimit()
         CHECK(d.equal && d.totalChanges == 0 && !d.truncated && d.changes.empty());
     }
 
-    // Precision boundary: distinct 64-bit integers (both signed and unsigned) that round to the same double MUST differ!
+    // Precision boundary: distinct 64-bit integers (both signed and unsigned) that round to the
+    // same double MUST differ!
     auto bigA = parseJsonDetailed("{\"id\": 9007199254740992, \"u\": 18446744073709551614}");
     auto bigB = parseJsonDetailed("{\"id\": 9007199254740993, \"u\": 18446744073709551615}");
     CHECK(bigA && bigB);
@@ -13500,7 +14519,8 @@ void jsonCliAndEndToEndTests()
         CHECK(r.code == 2 && r.out.empty() && r.err.starts_with("forge json:"));
     }
 
-    // Real temp directory: check (valid + invalid), pretty/compact --in-place, diff, set --in-place, del --in-place
+    // Real temp directory: check (valid + invalid), pretty/compact --in-place, diff, set
+    // --in-place, del --in-place
     std::string dir = makeTempDir();
     std::string goodPath = dir + "good.json";
     std::string badPath = dir + "bad.json";
@@ -13560,7 +14580,8 @@ void jsonCliAndEndToEndTests()
         CHECK(compacted && *compacted == "{\"a\":1.5,\"b\":18446744073709551615}\n");
     }
 
-    // Real subprocess end-to-end test: actual `forge` binary reading piped stdin (including Ctrl-Z 0x1A test on Windows)
+    // Real subprocess end-to-end test: actual `forge` binary reading piped stdin (including Ctrl-Z
+    // 0x1A test on Windows)
     {
         std::string program = testExecutablePath();
         program.erase(program.find_last_of("/\\") + 1);
@@ -14919,7 +15940,8 @@ void planSchedulePinTests()
                 {"id": "p_succ", "after": ["z_pred"], "duration": 2}
             ]
         })";
-        // Exact BnB and sgs-best (--exact-limit 0) both must schedule z_pred at [0, 2) before p_succ at [2, 4).
+        // Exact BnB and sgs-best (--exact-limit 0) both must schedule z_pred at [0, 2) before
+        // p_succ at [2, 4).
         for (const char* lim : { "24", "0" }) {
             auto r = runPlan({ "schedule", "--pin", "p_succ:2", "--exact-limit", lim }, plan);
             auto j = parseJson(r.out);
@@ -14944,7 +15966,8 @@ void planSchedulePinTests()
         CHECK(r1.code == 1 && j1 && j1->get("status")->strOr() == "infeasible" &&
               j1->get("infeasibleReason") && !j1->get("infeasibleReason")->strOr().empty());
 
-        // Transitive precedence violation between two pinned tasks: a(2) -> m(3) -> b(2), pin a:0, b:4 (needs >=5)
+        // Transitive precedence violation between two pinned tasks: a(2) -> m(3) -> b(2), pin a:0,
+        // b:4 (needs >=5)
         const std::string chain3 = R"({
             "tasks": [
                 {"id": "a", "duration": 2},
@@ -14965,7 +15988,8 @@ void planSchedulePinTests()
               j3->get("infeasibleReason")->strOr().find("workers") != std::string::npos);
 
         // Pre-validation passes (pinned tasks don't overlap, precedence ok), but exact-bnb proves
-        // unpinned predecessors A and B cannot both finish before their pinned successors on 1 worker.
+        // unpinned predecessors A and B cannot both finish before their pinned successors on 1
+        // worker.
         const std::string squeezed = R"({
             "workers": 1,
             "tasks": [
@@ -15047,7 +16071,8 @@ void planDiffTests()
         CHECK(j->get("removedTasks")->arrVal.size() == 1 && j->get("removedTasks")->arrVal[0].strOr() == "old_only");
         CHECK(j->get("modifiedTasks")->arrVal.size() == 3);
         CHECK(j->get("addedEdges")->arrVal.size() == 1 && j->get("removedEdges")->arrVal.size() == 1);
-        // Old CPM: a(3)->b(4) makespan 7, cost 38. New CPM: a(2)->c(5)->new_only(2) makespan 9, cost 47.
+        // Old CPM: a(3)->b(4) makespan 7, cost 38. New CPM: a(2)->c(5)->new_only(2) makespan 9,
+        // cost 47.
         CHECK(j->get("oldMakespan")->intOr(-1) == 7 && j->get("newMakespan")->intOr(-1) == 9 &&
               j->get("makespanDelta")->intOr(0) == 2 && j->get("oldTotalCost")->intOr(-1) == 38 &&
               j->get("newTotalCost")->intOr(-1) == 47 && j->get("costDelta")->intOr(0) == 9);
@@ -15059,7 +16084,8 @@ void planDiffTests()
             noLongerCrit.emplace(v.strOr());
         CHECK(newlyCrit == std::set<std::string>({ "c", "new_only" }) &&
               noLongerCrit == std::set<std::string>({ "b" }));
-        // b and c both shifted es from 3 -> 2 (delta -1); churn = 1 added + 1 removed + 2 shifted = 4
+        // b and c both shifted es from 3 -> 2 (delta -1); churn = 1 added + 1 removed + 2 shifted =
+        // 4
         CHECK(j->get("startShifts")->arrVal.size() == 2 && j->get("churnCount")->intOr(-1) == 4 &&
               !j->get("slackChanges")->arrVal.empty());
     }
@@ -15307,7 +16333,8 @@ void planMcfCrashTests()
                 }
             }
 
-            // Check --pareto breakpoints reproduce exact min cost at EVERY integer makespan in [minMs, maxMs]
+            // Check --pareto breakpoints reproduce exact min cost at EVERY integer makespan in
+            // [minMs, maxMs]
             auto rp = runPlan({ "optimize", "--pareto" }, json);
             auto jp = parseJson(rp.out);
             if (rp.code != 0 || !jp || !jp->get("points") || jp->get("points")->arrVal.empty()) {
@@ -15352,7 +16379,8 @@ void planMcfCrashTests()
         })";
         auto rd = runPlan({ "optimize", "--deadline", "1850000000" }, huge);
         auto jd = parseJson(rd.out);
-        // Crash a by 100,000,000 (cost 300,000,000) + b by 50,000,000 (cost 350,000,000) = 650,000,000
+        // Crash a by 100,000,000 (cost 300,000,000) + b by 50,000,000 (cost 350,000,000) =
+        // 650,000,000
         CHECK(rd.code == 0 && jd && jd->get("makespan")->intOr(-1) == 1850000000 &&
               jd->get("totalCost")->intOr(-1) == 650000000);
 
@@ -15456,7 +16484,8 @@ void planParetoTests()
         CHECK(ri.code == 1 && ji && ji->get("status")->strOr() == "infeasible" && ji->get("complete")->boolOr() &&
               ji->get("points")->arrVal.empty());
 
-        // Same infeasible filter test on SP-poset (biclique): makespan <= 5 AND cost <= 10 -> infeasible
+        // Same infeasible filter test on SP-poset (biclique): makespan <= 5 AND cost <= 10 ->
+        // infeasible
         auto risp = runPlan({ "optimize", "--pareto", "--deadline", "5", "--budget", "10" }, biclique);
         auto jisp = parseJson(risp.out);
         CHECK(risp.code == 1 && jisp && jisp->get("status")->strOr() == "infeasible" &&
@@ -15769,6 +16798,19 @@ std::string planRunField(const std::optional<JsonValue>& summary, std::string_vi
     return {};
 }
 
+// Kills pid at once, as Task Manager or kill -9 would: no signal handler or cleanup runs.
+void planKillHard(unsigned long pid)
+{
+#ifdef _WIN32
+    if (HANDLE process = OpenProcess(PROCESS_TERMINATE, FALSE, pid)) {
+        TerminateProcess(process, 1);
+        CloseHandle(process);
+    }
+#else
+    kill(static_cast<pid_t>(pid), SIGKILL);
+#endif
+}
+
 bool planProcessGone(unsigned long pid)
 {
 #ifdef _WIN32
@@ -15912,6 +16954,61 @@ void planRunTests()
         CHECK(pidText.has_value());
         if (pidText)
             CHECK(planProcessGone(std::stoul(*pidText)));
+        removeAll(dir);
+    }
+
+    // 5b. Killing forge itself (no cleanup runs) takes its running task and the task's grandchild with
+    //     it, within a bounded time. No timeoutMs: the kill-with-parent guard is independent of it.
+    {
+        const std::string dir = makeTempDir();
+        const std::string planPath = dir + "plan.json";
+        const std::string pidFile = dir + "grandchild.pid";
+        const std::string forgePidFile = dir + "forge.pid";
+        writeFixture(planPath, "{\"tasks\":[{\"id\":\"t\",\"run\":[" + planQuote(testExecutablePath()) +
+                                   ",\"--child\",\"plan-tree\"," + planQuote(pidFile) + "]}]}");
+        std::thread forge([&] {
+            (void)runProcess(testExecutablePath(),
+                             std::vector<std::string>{ "--child", "plan-run", forgePidFile, "run", planPath }, "");
+        });
+        auto waitFile = [](const std::string& path) {
+            for (int i = 0; i < 1000 && readFile(path).value_or("").empty(); ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            return readFile(path);
+        };
+        auto forgePid = waitFile(forgePidFile);
+        auto grandchildPid = waitFile(pidFile);
+        auto taskPid = waitFile(pidFile + ".self");
+        CHECK(forgePid && grandchildPid && taskPid);
+        if (forgePid && grandchildPid && taskPid) {
+            planKillHard(std::stoul(*forgePid));
+            CHECK(planProcessGone(std::stoul(*taskPid)));
+            CHECK(planProcessGone(std::stoul(*grandchildPid)));
+            planKillHard(std::stoul(*taskPid));
+            planKillHard(std::stoul(*grandchildPid));
+        } else if (forgePid) {
+            planKillHard(std::stoul(*forgePid));
+        }
+        forge.join();
+        removeAll(dir);
+    }
+
+    // 5c. A task that exits on its own leaves its descendants alone: the kill-with-parent guard only
+    //     acts when forge dies first.
+    {
+        const std::string dir = makeTempDir();
+        const std::string planPath = dir + "plan.json";
+        const std::string pidFile = dir + "grandchild.pid";
+        writeFixture(planPath, "{\"tasks\":[{\"id\":\"t\",\"run\":[" + planQuote(testExecutablePath()) +
+                                   ",\"--child\",\"plan-tree\"," + planQuote(pidFile) + ",\"leave\"]}]}");
+        auto r = runPlanArgs({ "run", "--json", planPath });
+        CHECK(r.code == 0 && planRunField(parseJson(r.out), "t", "status") == "ok");
+        auto pidText = readFile(pidFile);
+        CHECK(pidText.has_value());
+        if (pidText) {
+            const unsigned long pid = std::stoul(*pidText);
+            CHECK(!planProcessGone(pid));
+            planKillHard(pid);
+        }
         removeAll(dir);
     }
 
@@ -16147,19 +17244,35 @@ void depsCppParserAndCompileCommands()
     JsonWriter cc;
     cc.beginArray()
         .beginObject()
-        .key("directory").string(slashes(root))
-        .key("file").string("src/main.cpp")
-        .key("arguments").beginArray()
-        .string("clang++").string("-Iinclude").string("-iquote").string("quote_inc")
-        .string("-isystem").string("sys_inc").string("-c").string("src/main.cpp")
+        .key("directory")
+        .string(slashes(root))
+        .key("file")
+        .string("src/main.cpp")
+        .key("arguments")
+        .beginArray()
+        .string("clang++")
+        .string("-Iinclude")
+        .string("-iquote")
+        .string("quote_inc")
+        .string("-isystem")
+        .string("sys_inc")
+        .string("-c")
+        .string("src/main.cpp")
         .endArray()
         .endObject()
         .beginObject()
-        .key("directory").string(slashes(root))
-        .key("file").string("src/cl_unit.cpp")
-        .key("arguments").beginArray()
-        .string("clang-cl.exe").string("/Iinclude").string("/imsvc").string("sys_inc")
-        .string("/c").string("src/cl_unit.cpp")
+        .key("directory")
+        .string(slashes(root))
+        .key("file")
+        .string("src/cl_unit.cpp")
+        .key("arguments")
+        .beginArray()
+        .string("clang-cl.exe")
+        .string("/Iinclude")
+        .string("/imsvc")
+        .string("sys_inc")
+        .string("/c")
+        .string("src/cl_unit.cpp")
         .endArray()
         .endObject()
         .endArray();
@@ -16224,9 +17337,12 @@ void depsCppParserAndCompileCommands()
     JsonWriter ccStr;
     ccStr.beginArray()
         .beginObject()
-        .key("directory").string(slashes(root))
-        .key("file").string("src/main.cpp")
-        .key("command").string("clang++ -Iinclude -iquote quote_inc -isystem sys_inc -c src/main.cpp")
+        .key("directory")
+        .string(slashes(root))
+        .key("file")
+        .string("src/main.cpp")
+        .key("command")
+        .string("clang++ -Iinclude -iquote quote_inc -isystem sys_inc -c src/main.cpp")
         .endObject()
         .endArray();
     depsWriteFile(dir, "cc_cmd.json", ccStr.text() + "\n");
@@ -16394,8 +17510,8 @@ void depsCyclesIgnoreFocusAndDeterminism()
     if (!root.empty() && (root.back() == '/' || root.back() == '\\'))
         root.pop_back();
 
-    // 3-node SCC {a.h, b.h, c.h} with shortcut a->b->a (shortest cycle has length 2, not 3)
-    // plus self-loop self.h -> self.h, plus linear leaf.cpp -> a.h, plus ignored file
+    // 3-node SCC {a.h, b.h, c.h} with shortcut a->b->a (shortest cycle has length 2, not 3) plus
+    // self-loop self.h -> self.h, plus linear leaf.cpp -> a.h, plus ignored file
     depsWriteFile(dir, ".gitignore", "ignored_dir/\n*.gen.h\n");
     depsWriteFile(dir, "ignored_dir/skip.cpp", "#include \"../a.h\"\n");
     depsWriteFile(dir, "auto.gen.h", "#pragma once\n");
@@ -16482,10 +17598,30 @@ void impactBlastRadiusGitAndEmitPlan()
 
     JsonWriter cc;
     cc.beginArray()
-        .beginObject().key("directory").string(slashes(root)).key("file").string("src/app.cpp")
-        .key("arguments").beginArray().string("clang++").string("-c").string("src/app.cpp").endArray().endObject()
-        .beginObject().key("directory").string(slashes(root)).key("file").string("src/unrelated.cpp")
-        .key("arguments").beginArray().string("clang++").string("-c").string("src/unrelated.cpp").endArray().endObject()
+        .beginObject()
+        .key("directory")
+        .string(slashes(root))
+        .key("file")
+        .string("src/app.cpp")
+        .key("arguments")
+        .beginArray()
+        .string("clang++")
+        .string("-c")
+        .string("src/app.cpp")
+        .endArray()
+        .endObject()
+        .beginObject()
+        .key("directory")
+        .string(slashes(root))
+        .key("file")
+        .string("src/unrelated.cpp")
+        .key("arguments")
+        .beginArray()
+        .string("clang++")
+        .string("-c")
+        .string("src/unrelated.cpp")
+        .endArray()
+        .endObject()
         .endArray();
     depsWriteFile(dir, "compile_commands.json", cc.text() + "\n");
 
@@ -16558,8 +17694,7 @@ void impactBlastRadiusGitAndEmitPlan()
 
     // 4. Real git repo: --diff (unstaged + staged + untracked) and --base HEAD~1
     {
-        makeRepository(root, { "src/core.h", "src/mid.h", "src/mid.cpp", "src/app.cpp", "src/helper.cpp",
-                               "tests/app_test.cpp", "src/unrelated.cpp", "README.md", "compile_commands.json" },
+        makeRepository(root, { "src/core.h", "src/mid.h", "src/mid.cpp", "src/app.cpp", "src/helper.cpp", "tests/app_test.cpp", "src/unrelated.cpp", "README.md", "compile_commands.json" },
                        "init", __LINE__);
         // Commit 2 modifies src/unrelated.cpp
         depsWriteFile(dir, "src/unrelated.cpp", "int ok() { return 2; }\n");
@@ -16572,7 +17707,8 @@ void impactBlastRadiusGitAndEmitPlan()
               depsArrayHas(baseDoc->get("changed"), "src/unrelated.cpp") &&
               !depsArrayHas(baseDoc->get("changed"), "src/core.h"));
 
-        // Working tree edits: modify src/core.h (unstaged), stage README.md, add untracked src/new_mod.cpp
+        // Working tree edits: modify src/core.h (unstaged), stage README.md, add untracked
+        // src/new_mod.cpp
         depsWriteFile(dir, "src/core.h", "#pragma once\nint coreVal(); // edited\n");
         depsWriteFile(dir, "README.md", "# Updated Docs\n");
         runGit(root, { "-c", "core.autocrlf=false", "add", "README.md" }, __LINE__);
@@ -16611,7 +17747,8 @@ void impactBlastRadiusGitAndEmitPlan()
         auto schDoc = parseJson(sch.out);
         CHECK(sch.code == 0 && schDoc && schDoc->get("status")->strOr() == "optimal");
 
-        // Also test forge deps --emit-plan with a cycle (SCC collapsed) + --strict-acyclic + --group-by dir
+        // Also test forge deps --emit-plan with a cycle (SCC collapsed) + --strict-acyclic +
+        // --group-by dir
         depsWriteFile(dir, "cyc/x.h", "#include \"y.h\"\n");
         depsWriteFile(dir, "cyc/y.h", "#include \"x.h\"\n");
         depsWriteFile(dir, "cyc/user.cpp", "#include \"x.h\"\n");
@@ -16715,10 +17852,7 @@ int runLlvmCommandTests(std::string_view command)
     commitFiles(dir, { "src" }, "new body", __LINE__);
 
     JsonWriter db;
-    db.beginArray().beginObject()
-        .key("directory").string(slashes(dir + "objects"))
-        .key("file").string("../src/unit with spaces.cpp")
-        .key("arguments").beginArray();
+    db.beginArray().beginObject().key("directory").string(slashes(dir + "objects")).key("file").string("../src/unit with spaces.cpp").key("arguments").beginArray();
 #ifdef _WIN32
     if (command == "tidy")
         db.string("clang-cl").string("/WX").string("/c");
@@ -17547,7 +18681,8 @@ void benchRejectsInvalidInputsAndStopsOnChildFailure()
         }
     };
     checkPartial(runForge({ "bench", "--warmup", "0", "--", worker, "--child", "echo", "0",
-                            "--vs", missing }), 1, 0);
+                            "--vs", missing }),
+                 1, 0);
 
     const std::string copy = dir + "benchmark copy.exe";
     std::filesystem::copy_file(pathFromUtf8(worker), pathFromUtf8(copy));
@@ -17557,13 +18692,13 @@ void benchRejectsInvalidInputsAndStopsOnChildFailure()
         const std::string& copy;
     } fixture{ late.err, copy };
     Sink removeBeforeSecondPair{ &fixture, [](void* ctx, std::string_view text) {
-        auto& f = *static_cast<FailureFixture*>(ctx);
-        f.err += text;
-        if (text == "forge bench: pair 2/2 (B A)\n")
-            CHECK(std::filesystem::remove(pathFromUtf8(f.copy)));
-    } };
+                                    auto& f = *static_cast<FailureFixture*>(ctx);
+                                    f.err += text;
+                                    if (text == "forge bench: pair 2/2 (B A)\n")
+                                        CHECK(std::filesystem::remove(pathFromUtf8(f.copy)));
+                                } };
     const std::string_view args[] = { "--runs", "2", "--warmup", "0", "--max-regression", "0",
-                                     "--", worker, "--child", "echo", "0", "--vs", copy, "--child", "echo", "0" };
+                                      "--", worker, "--child", "echo", "0", "--vs", copy, "--child", "echo", "0" };
     late.code = benchCommand(args, Sink{ &late.out, writeString }, removeBeforeSecondPair);
     checkPartial(late, 1, 1);
     removeAll(dir);
@@ -18094,6 +19229,10 @@ int runInspectTests()
     }
 
     removeAll(dir);
+#ifdef _WIN32
+    forgeLoadsOnlyKernel32AndNtdllAtStartup();
+    delayLoadFailureIsANamedError();
+#endif
     return failures == before ? 0 : 1;
 }
 
@@ -18230,6 +19369,42 @@ int runCpuTests()
             CHECK(j->get("stackHits")->intOr() > 0);
         }
     }
+
+#ifdef _WIN32
+    // 7. A 60-frame stack sampled at the default interval: whole stacks, the sampling rate kept, and
+    // each sampled thread held only to read its registers and copy its stack. The child times its
+    // own stalls; their median is the hold per sample. Measured with this child: the old sampler,
+    // walking live memory while holding the thread, held it 6.3 ms per sample; walking cached memory
+    // while holding it, 0.64 ms; copying the stack and walking after resume, 0.04 ms.
+    {
+        Result sampled = runForge({ "cpu", "--sample-child", "--max-depth", "256", "--child-log", childLog,
+                                    "--", selfExe, "--child", "cpu-deep", "500000", "60" });
+        CHECK(sampled.code == 0);
+        std::size_t stalls = 0;
+        double ms = 0, medianStallUs = 0;
+        if (auto logged = readFile(childLog)) {
+            char* end = nullptr;
+            ms = std::strtod(logged->c_str(), &end);
+            stalls = std::strtoull(end, &end, 10);
+            medianStallUs = std::strtod(end, &end);
+        }
+        std::fprintf(stderr, "cpu: 60-frame child %.1f ms sampled, %zu stalls, median %.1f us\n", ms, stalls, medianStallUs);
+        CHECK(stalls >= 20 && medianStallUs < 300);
+        auto profile = parseJson(sampled.out);
+        CHECK(profile.has_value());
+        // Asked for one sample per 2 ms, the old sampler managed one per 12 ms on 60-frame stacks.
+        if (profile) CHECK(profile->get("samplePeriodUs")->doubleOr(1e9) < 8000);
+        // Every sample whose leaf is the work loop reaches the thread's root frame, 60 frames out.
+        std::int64_t workSelf = -1, rootInclusive = -1;
+        if (profile && profile->get("functions"))
+            for (const auto& fn : profile->get("functions")->arrVal) {
+                const std::string_view name = fn.get("name")->strOr();
+                if (name.find("forgeCpuTestWork") != std::string::npos) workSelf = fn.get("selfHits")->intOr();
+                if (name.ends_with("!RtlUserThreadStart")) rootInclusive = fn.get("inclusiveHits")->intOr();
+            }
+        CHECK(workSelf > 0 && rootInclusive >= workSelf);
+    }
+#endif
 
     removeAll(dir);
     std::fprintf(stderr, "cpu: %d checks, %d failures\n", checks - beforeChecks, failures - beforeFailures);
@@ -18488,6 +19663,7 @@ int runAllTests()
         formatTextOnADeletionOnlyEditReturnsCurrentUnchanged(sharedClangFormat);
         formatTextRecomputesRangesAfterClangFormatShiftsLines(sharedClangFormat);
         formatTextLeavesAnUnchangedParagraphAloneWhenClangFormatRemovesLinesBeforeIt(sharedClangFormat);
+        commentsWrapAtTheRepositoryColumnLimit(sharedClangFormat);
 #ifdef _WIN32
         formatTextWithMoreRangesThanFitOnACommandLineGivesANamedErrorWithNoCrash(sharedClangFormat);
 #endif
@@ -18556,55 +19732,7 @@ int runAllTests()
     proactiveIntentSearchExtractsPolyglotFunctionsAndRanksByBm25();
     likeModeRanksEditedAndReorderedFunctionsByIrShingles();
     persistentManifestAndShingleIndexHitRecoverAndInvalidate();
-    keysAnnotationIsParsedOrIgnored();
-    jsonPointerDecodesEscapesInTheOrderOfRfc6901();
-    jsonPointerFollowsLocalRefsAndNamesCyclesAndOtherFiles();
-    aKeySetIsAPropertiesObjectOrAnArrayOfStrings();
-    aPropertyNameWithADotIsRejectedWhereverItIsReached();
-    aKeyIsAPathThroughNestedProperties();
-    aWalkReachingAConstructItCannotEvaluateIsUncheckedAndNamesIt();
-    anEnumValueIsMatchedWholeAndNeverSplit();
-    keySetsLoadFromFilesBesideTheDeclaration();
-    libclangIsFoundInThePinnedLlvmAndItsVersionChecked();
-    libclangLoadsFromTheCacheAndNamesWhatIsWrong();
-    libclangArgumentsDropTheCompilerAndTheSourceAndAddForgesOwn();
-    aCleanUnitParsesAndFailuresAreNamedWithTheirLocation();
-    relativePathsResolveAgainstTheDatabaseDirectoryAndClStyleIsRecognised();
-    aCallTableRowIsCheckedAgainstItsSetInCAndInCpp();
-    aKeyIsFoldedThroughConstantsConditionalsAndStringObjects();
-    aCallBeforeItsDeclarationAndEveryAnnotationOnAParameterAreSeen();
-    conflictingReferencesAndParametersThatAreNotStringsAreErrors();
-    aReferenceThatIsNotCalledLosesItsRule();
-    aSchemaPathIsRelativeToTheDeclarationAndNotToTheMacro();
-    anOperatorCallsObjectIsNotAnArgument();
-    anOverrideAndItsBaseShareTheirRule();
-    aDefaultArgumentIsCheckedOnceAtItsDeclaration();
-    callsInTemplatesAreCheckedOrReportedUnresolved();
-    aUnitWithoutAnnotatedParametersHasNoFindings();
-    anObjectKeyNamesAnObjectAndAHandleTakesTheParametersOfItsObject();
-    anAnnotationOnObjectsAndHandlesThatCannotWorkIsAnErrorAtTheAnnotation();
-    anObjectRuleAndAHandleRuleFollowOverridesOperatorsAndMethods();
-    aTypoIsPrintedWithItsLocationAndFailsTheRun();
-    aCleanUnitPrintsNothingAndPasses();
-    anUncheckedPlaceIsPrintedAndDoesNotFailTheRun();
-    aKeyWrittenInAMacroBodyGetsANoteAtItsSpelling();
-    aCallInAHeaderIsReportedOncePerRun();
-    anUnparsableUnitIsAnErrorAndTheRestAreStillChecked();
-    aSchemaErrorAtAnAnnotationGoesToStderr();
-    aRunWithoutAnyAnnotatedParameterIsAnError();
-    pathsNameTheUnitsToCheckAndAnUnknownPathIsAnError();
-    aSecondRunWithNothingChangedTakesEveryUnitFromTheCache();
-    aChangedHeaderRechecksOnlyTheUnitsThatIncludeIt();
-    aChangedSchemaRechecksOnlyTheUnitsThatReachedIt();
-    aSchemaFileThatWasMissingAndNowExistsRechecksItsUnit();
-    aChangedCompileCommandRechecksOnlyItsUnit();
-    aShadowingHeaderInAnEarlierIncludeDirectoryRechecksTheUnitsThatNameIt();
-    aHeaderBesideTheIncludingFileThatShadowsAQuotedIncludeRechecksTheUnit();
-    everyIncludeDirectoryOptionTheDesignListsKeysTheDirectorysFileNames();
-    aUnitKeyFollowsEveryInputItIsMadeOf();
-    aSlotThatDoesNotParseOrLacksAFieldIsRecomputedAndNotTrusted();
-    aMissingLibclangIsTheRunsError();
-    keysHelpIsUsageOnStdoutAndAnUnknownOptionIsNamed();
+    runKeysTests();
     if (failures != 0) {
         std::fprintf(stderr, "%d of %d checks failed\n", failures, checks);
         return 1;
@@ -18651,6 +19779,7 @@ int wmain(int argc, wchar_t** argv)
     if (args == std::vector<std::string>{ "--bench" }) return runBenchTests();
     if (args == std::vector<std::string>{ "--grep" }) return runGrepTests();
     if (args == std::vector<std::string>{ "--similar" }) return runSimilarTests();
+    if (args == std::vector<std::string>{ "--keys" }) return runKeysTests();
     if (args == std::vector<std::string>{ "--tidy" }) return runLlvmCommandTests("tidy");
     if (args == std::vector<std::string>{ "--opt" }) return runLlvmCommandTests("opt");
     if (args == std::vector<std::string>{ "--layout" }) return runLayoutCommandTests();
@@ -18699,6 +19828,7 @@ int main(int argc, char** argv)
     if (args == std::vector<std::string>{ "--bench" }) return runBenchTests();
     if (args == std::vector<std::string>{ "--grep" }) return runGrepTests();
     if (args == std::vector<std::string>{ "--similar" }) return runSimilarTests();
+    if (args == std::vector<std::string>{ "--keys" }) return runKeysTests();
     if (args == std::vector<std::string>{ "--tidy" }) return runLlvmCommandTests("tidy");
     if (args == std::vector<std::string>{ "--opt" }) return runLlvmCommandTests("opt");
     if (args == std::vector<std::string>{ "--layout" }) return runLayoutCommandTests();

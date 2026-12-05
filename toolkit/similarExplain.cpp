@@ -437,11 +437,21 @@ int similarExplainCommand(std::span<const std::string_view> ranges, Sink out, Si
         say(err, "forge similar --explain: " + std::string(message) + "\n");
         return 2;
     };
-    if (ranges.size() != 2)
+    std::string compileCommands;
+    std::vector<std::string_view> posArgs;
+    for (std::size_t i = 0; i < ranges.size(); ++i) {
+        auto cc = parseCompileCommandsFlag(ranges, i, compileCommands);
+        if (!cc)
+            return fail(cc.error());
+        if (*cc)
+            continue;
+        posArgs.push_back(ranges[i]);
+    }
+    if (posArgs.size() != 2)
         return fail("expected two <file>:<first>-<last> ranges");
     std::array<SimilarQuery, 2> queries;
     for (std::size_t i = 0; i < queries.size(); ++i) {
-        auto parsed = parseQuery(ranges[i]);
+        auto parsed = parseQuery(posArgs[i]);
         if (!parsed)
             return fail(parsed.error());
         if (static_cast<std::size_t>(parsed->last - parsed->first) >= lineLimit)
@@ -452,7 +462,7 @@ int similarExplainCommand(std::span<const std::string_view> ranges, Sink out, Si
     auto position = repositoryPosition();
     if (!position)
         return fail(position.error());
-    auto database = readDatabaseUnits(position->root);
+    auto database = readDatabaseUnits(position->root, compileCommands);
     if (!database)
         return fail(database.error());
 

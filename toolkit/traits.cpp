@@ -52,6 +52,7 @@ std::string traitsHelp()
            "  --include-all    Include records in all non-system headers (default: only files under the\n"
            "                   repository root).\n"
            "  --jobs <N>       Parse worker count (default: available hardware threads).\n"
+           "  --compile-commands <p> Explicit compile_commands.json path or build directory.\n"
            "  --text           Show a human-readable report instead of compact JSON.\n"
            "  -h, --help       Show this help.\n"
            "\n"
@@ -113,6 +114,10 @@ std::expected<TraitsOptions, std::string> parseTraitsArgs(std::span<const std::s
         } else if (arg.starts_with("--jobs=")) {
             if (!parseJobs(arg.substr(7)))
                 return std::unexpected("--jobs requires a positive integer");
+        } else if (auto cc = parseCompileCommandsFlag(args, i, opts.targets.compileCommands); !cc) {
+            return std::unexpected(cc.error());
+        } else if (*cc) {
+            continue;
         } else if (arg.starts_with('-')) {
             return std::unexpected("unknown option " + std::string(arg));
         } else {

@@ -24,8 +24,8 @@
 
 namespace {
 
-// Why following a `$ref` or resolving a pointer failed. foreign: the reference leaves the file, which
-// a pointer in an annotation rejects and a key walk reports as unchecked.
+// Why following a `$ref` or resolving a pointer failed. foreign: the reference leaves the file,
+// which a pointer in an annotation rejects and a key walk reports as unchecked.
 struct RefFailure {
     enum class Kind {
         foreign,
@@ -86,7 +86,8 @@ std::expected<const JsonValue*, RefFailure> resolveIn(const JsonValue& document,
             next = current->get(token);
         else if (current->isArray() && !token.empty() && std::all_of(token.begin(), token.end(), [](char c) { return c >= '0' && c <= '9'; }) &&
                  (token.size() == 1 || token.front() != '0')) {
-            // RFC 6901: an index is decimal digits without a leading zero. Past the end reaches nothing.
+            // RFC 6901: an index is decimal digits without a leading zero. Past the end reaches
+            // nothing.
             std::size_t index = token.size() > 9 ? current->arrVal.size() : static_cast<std::size_t>(std::stoul(token));
             if (index < current->arrVal.size())
                 next = &current->arrVal[index];
@@ -126,11 +127,11 @@ const char* kindName(const JsonValue& value)
 {
     switch (value.kind) {
     case JsonValue::Kind::nullValue: return "null";
-    case JsonValue::Kind::boolean: return "a boolean";
-    case JsonValue::Kind::number: return "a number";
-    case JsonValue::Kind::string: return "a string";
-    case JsonValue::Kind::array: return "an array";
-    case JsonValue::Kind::object: return "an object";
+    case JsonValue::Kind::boolean:   return "a boolean";
+    case JsonValue::Kind::number:    return "a number";
+    case JsonValue::Kind::string:    return "a string";
+    case JsonValue::Kind::array:     return "an array";
+    case JsonValue::Kind::object:    return "an object";
     }
     return "a value";
 }
@@ -138,7 +139,8 @@ const char* kindName(const JsonValue& value)
 // Fails on a property name containing '.' in properties or in any `properties` object under it,
 // through nested `properties` and local `$ref`s: a path cannot reach such a name. path: where
 // properties is, for the message. visited: the `$ref`s already followed, since a recursive schema
-// reaches itself again. A `$ref` to another file is not followed: a key walk reports it as unchecked.
+// reaches itself again. A `$ref` to another file is not followed: a key walk reports it as
+// unchecked.
 std::expected<void, std::string> rejectDottedNames(const JsonValue& document, const JsonValue& properties, const std::string& path,
                                                    std::vector<std::string>& visited)
 {
@@ -186,8 +188,15 @@ std::expected<std::optional<KeysAnnotation>, std::string> parseKeysAnnotation(st
             return std::unexpected(quoted + "too large to name a parameter");
         return std::optional<KeysAnnotation>(KeysAnnotation{ Kind::parameterOf, {}, static_cast<std::size_t>(std::stoul(std::string(digits))) });
     }
+    constexpr std::string_view classKeyText = "forge.keys.classKey";
+    if (text.starts_with(classKeyText)) {
+        if (text.size() != classKeyText.size())
+            return std::unexpected("annotation \"" + std::string(text) + "\" has text after forge.keys.classKey");
+        return std::optional<KeysAnnotation>(KeysAnnotation{ Kind::classKey, {} });
+    }
     constexpr std::string_view keysPrefix = "forge.keys:";
     constexpr std::string_view objectPrefix = "forge.keys.object:";
+    constexpr std::string_view classPrefix = "forge.keys.class:";
     Kind kind = Kind::keys;
     std::string_view reference;
     if (text.starts_with(keysPrefix))
@@ -195,6 +204,9 @@ std::expected<std::optional<KeysAnnotation>, std::string> parseKeysAnnotation(st
     else if (text.starts_with(objectPrefix)) {
         reference = text.substr(objectPrefix.size());
         kind = Kind::object;
+    } else if (text.starts_with(classPrefix)) {
+        reference = text.substr(classPrefix.size());
+        kind = Kind::classSet;
     } else
         return std::optional<KeysAnnotation>();
     std::size_t hash = reference.find('#');
@@ -235,7 +247,8 @@ std::expected<KeySet, std::string> keySetFromDocument(std::shared_ptr<const Json
     }
     if (!value.isObject())
         return std::unexpected(where + ": reaches " + kindName(value) + ", neither a properties object nor an array of strings");
-    // A properties object maps names to schemas; a schema holds keywords such as "type" with other values.
+    // A properties object maps names to schemas; a schema holds keywords such as "type" with other
+    // values.
     for (std::size_t i = 0; i < value.objKeys.size(); ++i)
         if (!value.objVals[i].isObject() && !value.objVals[i].isBool())
             return std::unexpected(where + ": reaches an object that is not a properties object (member \"" + value.objKeys[i] +
@@ -318,7 +331,7 @@ KeyVerdict checkKey(const KeySet& set, std::string_view key)
     using Kind = KeyVerdict::Kind;
     if (!set.paths)
         return std::find(set.values.begin(), set.values.end(), key) != set.values.end() ? KeyVerdict{ Kind::valid, "" }
-                                                                                       : KeyVerdict{ Kind::notValid, std::string(key) };
+                                                                                        : KeyVerdict{ Kind::notValid, std::string(key) };
     std::vector<std::string> segments;
     for (std::size_t start = 0; start <= key.size();) {
         std::size_t end = key.find('.', start);
@@ -404,7 +417,10 @@ KeyVerdict checkKey(const KeySet& set, std::string_view key)
     X(clang_getTokenSpelling)               \
     X(clang_disposeTokens)                  \
     X(clang_getRangeStart)                  \
-    X(clang_getInclusions)
+    X(clang_getInclusions)                  \
+    X(clang_getCursorDefinition)            \
+    X(clang_getTemplateCursorKind)          \
+    X(clang_visitCXXBaseClasses)
 
 struct LibClangModule {
     void* handle = nullptr;
@@ -493,7 +509,7 @@ std::expected<LibClangModuleHandle, std::string> openLibClangModule(std::string_
             return std::unexpected(name + " lacks the function " + fn + ", so it is not libclang");
         return {};
     };
-    const std::array<LibClangSymbolSlot, 12> coreSlots = {{
+    const std::array<LibClangSymbolSlot, 12> coreSlots = { {
         { "clang_getClangVersion", reinterpret_cast<void**>(&module->clang_getClangVersion) },
         { "clang_getCString", reinterpret_cast<void**>(&module->clang_getCString) },
         { "clang_disposeString", reinterpret_cast<void**>(&module->clang_disposeString) },
@@ -506,7 +522,7 @@ std::expected<LibClangModuleHandle, std::string> openLibClangModule(std::string_
         { "clang_getDiagnosticSpelling", reinterpret_cast<void**>(&module->clang_getDiagnosticSpelling) },
         { "clang_getSpellingLocation", reinterpret_cast<void**>(&module->clang_getSpellingLocation) },
         { "clang_getFileName", reinterpret_cast<void**>(&module->clang_getFileName) },
-    }};
+    } };
     for (const LibClangSymbolSlot& slot : coreSlots) {
         if (auto ok = resolveInto(slot.name, slot.target); !ok)
             return std::unexpected(ok.error());
@@ -682,8 +698,8 @@ bool namesUnit(const CompileCommand& command, std::string_view argument)
 
 // Whether argument makes warnings errors. forge keys reads only what is an error anyway: libclang
 // adds -fno-spell-checking and -fallow-editor-placeholders itself, clang-cl warns that it ignores
-// them, and /WX made each of those an error that ended the unit (2026-10-27, Windows: all 14 units of
-// forge's own database).
+// them, and /WX made each of those an error that ended the unit (2026-10-27, Windows: all 14 units
+// of forge's own database).
 bool promotesWarnings(std::string_view argument)
 {
     return argument == "/WX" || argument.starts_with("-Werror") || argument.starts_with("/clang:-Werror");
@@ -696,9 +712,22 @@ std::vector<std::string> libClangArguments(const CompileCommand& command)
     std::vector<std::string> result;
     if (isClStyle(command))
         result.push_back("--driver-mode=cl");
-    for (std::size_t i = 1; i < command.arguments.size(); ++i)
-        if (!namesUnit(command, command.arguments[i]) && !promotesWarnings(command.arguments[i]))
-            result.push_back(command.arguments[i]);
+    for (std::size_t i = 1; i < command.arguments.size(); ++i) {
+        std::string_view arg = command.arguments[i];
+        // Drop depfile and object-output flags so read-only libclang parses never try to write
+        // `.d`/`.o` files relative to a different build directory when run from repo root.
+        if (arg == "-MF" || arg == "-MT" || arg == "-MQ" || arg == "-o") {
+            ++i;
+            continue;
+        }
+        if (arg == "-M" || arg == "-MM" || arg == "-MD" || arg == "-MMD" || arg == "-MP" || arg == "-MG" ||
+            arg == "-MV" || arg.starts_with("-MF") || arg.starts_with("-MT") || arg.starts_with("-MQ") ||
+            arg.starts_with("-o") || arg.starts_with("/Fo") || arg.starts_with("/Fd") ||
+            arg.starts_with("/Fp") || arg == "/FS")
+            continue;
+        if (!namesUnit(command, arg) && !promotesWarnings(arg))
+            result.push_back(std::string(arg));
+    }
     result.push_back("-DFORGE_KEYS");
     // clang-cl's driver ignores a bare -working-directory (measured 2026-10-22: a relative /I then
     // resolved against forge's directory); /clang: passes it through.
@@ -771,6 +800,25 @@ bool isFunctionLike(CXCursorKind kind)
            kind == CXCursor_ConversionFunction || kind == CXCursor_FunctionTemplate;
 }
 
+// The declarations that can carry a class key set and be the class of an object.
+bool isClass(CXCursorKind kind)
+{
+    return kind == CXCursor_StructDecl || kind == CXCursor_ClassDecl || kind == CXCursor_ClassTemplate;
+}
+
+// The annotation prefix a kind is written with, for messages.
+const char* annotationName(KeysAnnotation::Kind kind)
+{
+    switch (kind) {
+    case KeysAnnotation::Kind::keys:        return "forge.keys";
+    case KeysAnnotation::Kind::object:      return "forge.keys.object";
+    case KeysAnnotation::Kind::parameterOf: return "forge.keys.parameterOf";
+    case KeysAnnotation::Kind::classSet:    return "forge.keys.class";
+    case KeysAnnotation::Kind::classKey:    return "forge.keys.classKey";
+    }
+    return "forge.keys";
+}
+
 // The string a string literal's spelling holds, as libclang prints it: an optional prefix, then the
 // characters in quotes with C escapes (octal for what is not printable). The value ends at its
 // first NUL, as the C runtime reads it (keys design, "Survived"). Nothing for a spelling it cannot
@@ -832,10 +880,8 @@ public:
             return CXChildVisit_Recurse;
         });
         combineRules();
-        visitChildren(library, root, [&](CXCursor cursor) {
-            checkNode(cursor);
-            return CXChildVisit_Recurse;
-        });
+        scope = root;
+        checkTree(root);
         std::stable_sort(result.findings.begin(), result.findings.end(), [](const KeysFinding& a, const KeysFinding& b) {
             return std::tie(a.location.file, a.location.line, a.location.column) < std::tie(b.location.file, b.location.line, b.location.column);
         });
@@ -843,21 +889,24 @@ public:
     }
 
 private:
-    // One annotation on a parameter. identity: what makes two annotations the same, the kind with
-    // the schema's absolute path and the pointer, or the index. set: null for parameterOf, which
-    // reads no schema, and when the schema failed to load or an object rule's does not reach a
-    // properties object.
+    // One annotation on a parameter or a class. identity: what makes two annotations the same, the
+    // kind with the schema's absolute path and the pointer, or the index. set: null for parameterOf
+    // and classKey, which read no schema, and when the schema failed to load or an object rule's
+    // does not reach a properties object; error then says why.
     struct Annotation {
         KeysAnnotation parsed;
         std::string identity;
         const KeySet* set;
         KeysLocation where;
+        std::string error;
 
         // How a message about two different annotations on one parameter names this one.
         std::string describe() const
         {
             if (parsed.kind == KeysAnnotation::Kind::parameterOf)
                 return "parameterOf " + std::to_string(parsed.index);
+            if (parsed.kind == KeysAnnotation::Kind::classKey)
+                return "classKey";
             return (parsed.kind == KeysAnnotation::Kind::object ? "object " : "") + parsed.reference.file + "#" + parsed.reference.pointer;
         }
     };
@@ -867,7 +916,25 @@ private:
         Annotation annotation;
         bool conflicted = false;
 
-        bool usable() const { return !conflicted && (annotation.parsed.kind == KeysAnnotation::Kind::parameterOf || annotation.set != nullptr); }
+        bool usable() const
+        {
+            KeysAnnotation::Kind kind = annotation.parsed.kind;
+            return !conflicted && (kind == KeysAnnotation::Kind::parameterOf || kind == KeysAnnotation::Kind::classKey || annotation.set != nullptr);
+        }
+    };
+
+    // A forge annotation among a declaration's children: what it says, or why it cannot be read,
+    // and where it is written.
+    struct Written {
+        std::expected<KeysAnnotation, std::string> parsed;
+        KeysLocation where;
+    };
+
+    // The key sets a class takes (keys design, "Class key sets"): each with the class it is written
+    // on, and why the class's set cannot be known.
+    struct ClassSets {
+        std::vector<std::pair<Annotation, std::string>> sets;
+        std::vector<std::string> reasons;
     };
 
     // The rules of one function, or of every method linked by overriding, by parameter index.
@@ -907,6 +974,12 @@ private:
     // Why a local variable cannot be traced as a handle because its function writes it, by where it
     // is declared; nothing when it is not written. Each variable's function is scanned once.
     std::map<std::pair<void*, unsigned>, std::optional<std::string>> writes;
+    // In pass 2, the innermost function or class around the cursor being checked: the class of an
+    // implicit this.
+    CXCursor scope{};
+    // Where the class annotations already reported in pass 1 are, so a class's redeclarations do
+    // not repeat them.
+    std::set<std::string> classAnnotationsSeen;
 
     std::string text(CXString string) const { return takeString(library, string); }
     CXCursorKind kindOf(CXCursor cursor) const { return library.clang_getCursorKind(cursor); }
@@ -1000,15 +1073,18 @@ private:
     }
 
     // The schema reference an annotation names, read relative to the directory of the file holding
-    // the declaration (keys design, "The contract"); a failure is reported at the annotation.
+    // the declaration (keys design, "The contract"); a failure is in the result's error, for the
+    // caller to report at the annotation.
     Annotation loadAnnotation(const KeysAnnotation& parsed, const KeysLocation& where)
     {
         if (parsed.kind == KeysAnnotation::Kind::parameterOf)
-            return Annotation{ parsed, "parameterOf:" + std::to_string(parsed.index), nullptr, where };
+            return Annotation{ parsed, "parameterOf:" + std::to_string(parsed.index), nullptr, where, {} };
+        if (parsed.kind == KeysAnnotation::Kind::classKey)
+            return Annotation{ parsed, "classKey", nullptr, where, {} };
         const KeysReference& reference = parsed.reference;
         std::string path = slashes(joinPath(directoryOf(where.file), reference.file));
         std::string setIdentity = path + "#" + reference.pointer;
-        Annotation annotation{ parsed, (parsed.kind == KeysAnnotation::Kind::object ? "object:" : "") + setIdentity, nullptr, where };
+        Annotation annotation{ parsed, (parsed.kind == KeysAnnotation::Kind::object ? "object:" : "") + setIdentity, nullptr, where, {} };
         // Kept whether the file loads or not: a missing one that later appears changes the unit's
         // cache key (keys design, "The cache").
         result.schemaFiles.insert(path);
@@ -1033,19 +1109,94 @@ private:
             set = cache.sets.emplace(setIdentity, std::move(keys)).first;
         }
         if (!set->second)
-            report(KeysFinding::Kind::error, where, set->second.error());
+            annotation.error = set->second.error();
         else if (parsed.kind == KeysAnnotation::Kind::object && !set->second->paths)
-            report(KeysFinding::Kind::error, where,
-                   reference.file + "#" + reference.pointer + ": reaches an array of strings, not a properties object, which forge.keys.object needs");
+            annotation.error = reference.file + "#" + reference.pointer + ": reaches an array of strings, not a properties object, which forge.keys.object needs";
         else
             annotation.set = &*set->second;
         return annotation;
+    }
+
+    // The forge annotations on declaration (a parameter or a class) in the order written; other
+    // tools' are left out. The one reader of annotations for parameters and classes alike.
+    std::vector<Written> annotationsOn(CXCursor declaration)
+    {
+        std::vector<Written> found;
+        for (CXCursor child : childrenOf(library, declaration)) {
+            if (kindOf(child) != CXCursor_AnnotateAttr)
+                continue;
+            auto parsed = parseKeysAnnotation(spellingOf(child));
+            KeysLocation where = expansionOf(library.clang_getCursorLocation(child));
+            if (!parsed)
+                found.push_back(Written{ std::unexpected(parsed.error()), where });
+            else if (*parsed)
+                found.push_back(Written{ **parsed, where });
+        }
+        return found;
+    }
+
+    // The key set an annotation on the class named name gives, or why it gives none.
+    std::expected<Annotation, std::string> classSetOf(const Written& written, const std::string& name)
+    {
+        if (!written.parsed)
+            return std::unexpected(written.parsed.error());
+        if (written.parsed->kind != KeysAnnotation::Kind::classSet)
+            return std::unexpected(std::string(annotationName(written.parsed->kind)) + " on the class " + name + ": it belongs on a parameter");
+        Annotation annotation = loadAnnotation(*written.parsed, written.where);
+        if (!annotation.error.empty())
+            return std::unexpected(annotation.error);
+        return annotation;
+    }
+
+    // How messages name the class record: its type as written (`Mixin<MeshTag>`), or the name of a
+    // class template, which has no type.
+    std::string classNameOf(CXCursor record) const
+    {
+        CXType type = library.clang_getCursorType(record);
+        return type.kind != CXType_Invalid ? text(library.clang_getTypeSpelling(type)) : spellingOf(record);
+    }
+
+    // The definition of a class, or the declaration itself when the unit has none.
+    CXCursor definitionOf(CXCursor record) const
+    {
+        CXCursor definition = library.clang_getCursorDefinition(record);
+        return library.clang_Cursor_isNull(definition) ? record : definition;
+    }
+
+    // Pass 1 for a class: reports each forge annotation on it that cannot give a key set, and two
+    // different sets, once however many declarations of the class carry them.
+    void collectClass(CXCursor record)
+    {
+        std::string name = classNameOf(record);
+        std::optional<Annotation> first;
+        for (const Written& written : annotationsOn(record)) {
+            bool fresh = classAnnotationsSeen.insert(written.where.file + ":" + std::to_string(written.where.line) + ":" + std::to_string(written.where.column)).second;
+            auto set = classSetOf(written, name);
+            if (!set) {
+                if (fresh)
+                    report(KeysFinding::Kind::error, written.where, set.error());
+            } else if (!first) {
+                first = *set;
+            } else if (first->identity != set->identity && fresh) {
+                report(KeysFinding::Kind::error, written.where,
+                       "class " + name + " has two different forge.keys.class references, " + first->describe() + " and " + set->describe());
+            }
+        }
+    }
+
+    // Whether function is a method with an object: not static, not a constructor, not free.
+    bool hasObject(CXCursor function) const
+    {
+        CXCursorKind kind = kindOf(function) == CXCursor_FunctionTemplate ? library.clang_getTemplateCursorKind(function) : kindOf(function);
+        return kind == CXCursor_CXXMethod && !library.clang_CXXMethod_isStatic(function);
     }
 
     // Pass 1 for one cursor: the annotations a function declaration's parameters carry, and the
     // links to the methods a method overrides.
     void collectDeclaration(CXCursor cursor)
     {
+        if (isClass(kindOf(cursor)))
+            return collectClass(cursor);
         if (!isFunctionLike(kindOf(cursor)))
             return;
         std::vector<CXCursor> parameters;
@@ -1057,35 +1208,43 @@ private:
         declaration.defaults.resize(parameters.size());
         bool annotated = false;
         for (std::size_t i = 0; i < parameters.size(); ++i) {
-            for (CXCursor child : childrenOf(library, parameters[i])) {
-                if (kindOf(child) == CXCursor_AnnotateAttr) {
-                    auto parsed = parseKeysAnnotation(spellingOf(child));
-                    KeysLocation where = expansionOf(library.clang_getCursorLocation(child));
-                    if (!parsed) {
-                        report(KeysFinding::Kind::error, where, parsed.error());
-                    } else if (*parsed) {
-                        const KeysAnnotation& annotation = **parsed;
-                        CXType type = library.clang_getCursorType(parameters[i]);
-                        std::string spelled = "forge.keys.parameterOf:" + std::to_string(annotation.index);
-                        if (!narrowString(type))
-                            report(KeysFinding::Kind::error, where,
-                                   "forge.keys on a parameter of type \"" + text(library.clang_getTypeSpelling(type)) +
-                                       "\", which is not a narrow string (const char*, char*, std::string or std::string_view)");
-                        else if (annotation.kind == KeysAnnotation::Kind::parameterOf && annotation.index >= parameters.size())
-                            report(KeysFinding::Kind::error, where,
-                                   spelled + " is past the " + std::to_string(parameters.size()) + " parameters of " + spellingOf(cursor));
-                        else if (annotation.kind == KeysAnnotation::Kind::parameterOf && annotation.index == i)
-                            report(KeysFinding::Kind::error, where, spelled + " names the parameter it annotates");
-                        else if (annotation.kind == KeysAnnotation::Kind::object && library.clang_getCursorResultType(cursor).kind == CXType_Void)
-                            report(KeysFinding::Kind::error, where,
-                                   "forge.keys.object on " + spellingOf(cursor) + ", which returns void, so there is no handle");
-                        else
-                            declaration.annotations[i].push_back(loadAnnotation(annotation, where));
-                        annotated = true;
-                    }
-                } else if (library.clang_isExpression(kindOf(child)) && !declaration.defaults[i]) {
+            for (CXCursor child : childrenOf(library, parameters[i]))
+                if (library.clang_isExpression(kindOf(child)) && !declaration.defaults[i])
                     declaration.defaults[i] = child;
+            for (const Written& written : annotationsOn(parameters[i])) {
+                const KeysLocation& where = written.where;
+                if (!written.parsed) {
+                    report(KeysFinding::Kind::error, where, written.parsed.error());
+                    continue;
                 }
+                const KeysAnnotation& annotation = *written.parsed;
+                CXType type = library.clang_getCursorType(parameters[i]);
+                std::string spelled = "forge.keys.parameterOf:" + std::to_string(annotation.index);
+                if (annotation.kind == KeysAnnotation::Kind::classSet)
+                    report(KeysFinding::Kind::error, where, "forge.keys.class on a parameter of " + spellingOf(cursor) + ": it belongs on a class");
+                else if (!narrowString(type))
+                    report(KeysFinding::Kind::error, where,
+                           "forge.keys on a parameter of type \"" + text(library.clang_getTypeSpelling(type)) +
+                               "\", which is not a narrow string (const char*, char*, std::string or std::string_view)");
+                else if (annotation.kind == KeysAnnotation::Kind::parameterOf && annotation.index >= parameters.size())
+                    report(KeysFinding::Kind::error, where,
+                           spelled + " is past the " + std::to_string(parameters.size()) + " parameters of " + spellingOf(cursor));
+                else if (annotation.kind == KeysAnnotation::Kind::parameterOf && annotation.index == i)
+                    report(KeysFinding::Kind::error, where, spelled + " names the parameter it annotates");
+                else if (annotation.kind == KeysAnnotation::Kind::object && library.clang_getCursorResultType(cursor).kind == CXType_Void)
+                    report(KeysFinding::Kind::error, where,
+                           "forge.keys.object on " + spellingOf(cursor) + ", which returns void, so there is no handle");
+                else if (annotation.kind == KeysAnnotation::Kind::classKey && !hasObject(cursor))
+                    report(KeysFinding::Kind::error, where,
+                           "forge.keys.classKey on a parameter of " + spellingOf(cursor) +
+                               ", which is not a non-static method, so there is no object to take a key set from");
+                else {
+                    Annotation loaded = loadAnnotation(annotation, where);
+                    if (!loaded.error.empty())
+                        report(KeysFinding::Kind::error, where, loaded.error);
+                    declaration.annotations[i].push_back(std::move(loaded));
+                }
+                annotated = true;
             }
         }
         CXCursor* overridden = nullptr;
@@ -1137,7 +1296,8 @@ private:
                     }
                     if (annotation.parsed.kind != KeysAnnotation::Kind::object)
                         continue;
-                    // The return value cannot be a handle to two objects (keys design, "Objects and handles").
+                    // The return value cannot be a handle to two objects (keys design, "Objects and
+                    // handles").
                     auto first = objectParameter.emplace(groupName, i).first;
                     if (first->second != i && twoObjects.insert(groupName).second)
                         report(KeysFinding::Kind::error, annotation.where,
@@ -1149,9 +1309,9 @@ private:
             for (std::optional<Slot>& slot : groups[groupName])
                 if (slot && slot->annotation.parsed.kind == KeysAnnotation::Kind::object)
                     slot->conflicted = true;
-        // A parameter is named by the smallest USR among the declarations of its group that annotate
-        // it, which is the same in every unit that reads them (the group's own representative depends
-        // on the order of the links a unit saw).
+        // A parameter is named by the smallest USR among the declarations of its group that
+        // annotate it, which is the same in every unit that reads them (the group's own
+        // representative depends on the order of the links a unit saw).
         std::map<std::pair<std::string, std::size_t>, std::string> named;
         for (const Declaration& declaration : declarations)
             for (std::size_t i = 0; i < declaration.annotations.size(); ++i)
@@ -1167,9 +1327,12 @@ private:
             for (std::size_t i = 0; i < declaration.defaults.size(); ++i) {
                 if (!declaration.defaults[i] || !group[i] || !group[i]->usable())
                     continue;
-                // A default key of a parameterOf parameter has no handle at the declaration to be checked against.
+                // A default key of a parameterOf parameter has no handle at the declaration to be
+                // checked against.
                 if (group[i]->annotation.parsed.kind == KeysAnnotation::Kind::parameterOf)
                     report(KeysFinding::Kind::unchecked, startOf(*declaration.defaults[i]), "default key of a forge.keys.parameterOf parameter: no handle to check it against");
+                else if (group[i]->annotation.parsed.kind == KeysAnnotation::Kind::classKey)
+                    report(KeysFinding::Kind::unchecked, startOf(*declaration.defaults[i]), "default key of a forge.keys.classKey parameter: no object to check it against");
                 else
                     checkArgument(*declaration.defaults[i], *group[i]);
             }
@@ -1190,6 +1353,21 @@ private:
                 return &group->second;
         }
         return nullptr;
+    }
+
+    // Pass 2 below parent, keeping scope the innermost function or class around each cursor.
+    void checkTree(CXCursor parent)
+    {
+        visitChildren(library, parent, [&](CXCursor cursor) {
+            checkNode(cursor);
+            if (!isFunctionLike(kindOf(cursor)) && !isClass(kindOf(cursor)))
+                return CXChildVisit_Recurse;
+            CXCursor outer = scope;
+            scope = cursor;
+            checkTree(cursor);
+            scope = outer;
+            return CXChildVisit_Continue;
+        });
     }
 
     // Pass 2 for one cursor.
@@ -1249,10 +1427,10 @@ private:
         return name;
     }
 
-    // How many arguments a call to callee has before the first parameter: an operator call's argument
-    // 0 is the object, so parameter i is argument i + 1 (keys design, "The check"). arguments and
-    // parameters: how many the call and the callee have; the name test keeps a variadic method
-    // called with one extra argument from being shifted.
+    // How many arguments a call to callee has before the first parameter: an operator call's
+    // argument 0 is the object, so parameter i is argument i + 1 (keys design, "The check").
+    // arguments and parameters: how many the call and the callee have; the name test keeps a
+    // variadic method called with one extra argument from being shifted.
     std::size_t argumentOffset(CXCursor callee, std::size_t arguments, std::size_t parameters) const
     {
         bool isOperator = kindOf(callee) == CXCursor_CXXMethod && !library.clang_CXXMethod_isStatic(callee) && spellingOf(callee).starts_with("operator");
@@ -1293,9 +1471,13 @@ private:
             CXCursor argument = library.clang_Cursor_getArgument(call, static_cast<unsigned>(i + offset));
             if (isDefaultArgument(argument))
                 continue;
-            bool compared = slot.annotation.parsed.kind == KeysAnnotation::Kind::parameterOf
-                                ? checkParameterOf(call, static_cast<std::size_t>(count), offset, argument, slot)
-                                : checkArgument(argument, slot);
+            bool compared = false;
+            if (slot.annotation.parsed.kind == KeysAnnotation::Kind::parameterOf)
+                compared = checkParameterOf(call, static_cast<std::size_t>(count), offset, argument, slot);
+            else if (slot.annotation.parsed.kind == KeysAnnotation::Kind::classKey)
+                compared = checkClassKey(call, offset, argument);
+            else
+                compared = checkArgument(argument, slot);
             checked = checked || compared;
         }
         if (checked) {
@@ -1321,6 +1503,130 @@ private:
     // Whether argument is the default a call took for an omitted argument, which is checked once at
     // the declaration instead.
     bool isDefaultArgument(CXCursor argument) const { return library.clang_Range_isNull(library.clang_getCursorExtent(argument)) != 0; }
+
+    // --- Class key sets (keys design, "Class key sets") ---
+
+    // The class of the object a call of a method is made on: argument 0 of an operator call (offset
+    // 1), the object before `.` or `->` as written, or for an implicit this the class of the
+    // innermost enclosing method or class. Or why it cannot be found.
+    std::expected<CXCursor, std::string> objectClass(CXCursor call, std::size_t offset) const
+    {
+        std::optional<CXCursor> object;
+        if (offset == 1) {
+            object = library.clang_Cursor_getArgument(call, 0);
+        } else {
+            std::vector<CXCursor> children = childrenOf(library, call);
+            if (children.empty() || kindOf(children.front()) != CXCursor_MemberRefExpr)
+                return std::unexpected("the object the method is called on cannot be found");
+            std::vector<CXCursor> base = childrenOf(library, children.front());
+            if (!base.empty())
+                object = base.front();
+        }
+        if (!object) {
+            CXCursor owner = isFunctionLike(kindOf(scope)) ? library.clang_getCursorSemanticParent(scope) : scope;
+            if (!isClass(kindOf(owner)))
+                return std::unexpected("the class of this cannot be found here");
+            return definitionOf(owner);
+        }
+        // The type before the implicit conversion to the method's class: through parentheses and
+        // implicit casts, which libclang leaves unexposed.
+        CXCursor expression = *object;
+        for (std::vector<CXCursor> inner = childrenOf(library, expression);
+             (kindOf(expression) == CXCursor_ParenExpr || kindOf(expression) == CXCursor_UnexposedExpr) && inner.size() == 1;
+             inner = childrenOf(library, expression))
+            expression = inner.front();
+        CXType type = library.clang_getCanonicalType(library.clang_getCursorType(expression));
+        if (type.kind == CXType_Pointer)
+            type = library.clang_getCanonicalType(library.clang_getPointeeType(type));
+        CXCursor record = library.clang_getTypeDeclaration(type);
+        if (!isClass(kindOf(record)))
+            return std::unexpected("the class of the object cannot be found");
+        return definitionOf(record);
+    }
+
+    // The types record derives from directly. A class template has no type, so its written base
+    // specifiers are read; any other class is asked through its type, which for an instantiation
+    // gives its own bases where libclang shows none among its children.
+    std::vector<CXType> basesOf(CXCursor record) const
+    {
+        std::vector<CXType> bases;
+        CXType type = library.clang_getCursorType(record);
+        if (type.kind == CXType_Invalid) {
+            for (CXCursor child : childrenOf(library, record))
+                if (kindOf(child) == CXCursor_CXXBaseSpecifier)
+                    bases.push_back(library.clang_getCursorType(child));
+            return bases;
+        }
+        struct Collect {
+            const LibClang* library;
+            std::vector<CXType>* bases;
+        } collect{ &library, &bases };
+        library.clang_visitCXXBaseClasses(
+            type,
+            [](CXCursor base, CXClientData data) {
+                Collect& into = *static_cast<Collect*>(data);
+                into.bases->push_back(into.library->clang_getCursorType(base));
+                return CXVisit_Continue;
+            },
+            &collect);
+        return bases;
+    }
+
+    // Adds to found the key sets record takes: its own, else those that each path through its bases
+    // meets first. One set reached twice is kept once. name: how messages name record.
+    void classSets(CXCursor record, const std::string& name, ClassSets& found)
+    {
+        std::vector<Written> own = annotationsOn(record);
+        for (const Written& written : own) {
+            auto set = classSetOf(written, name);
+            if (!set)
+                addReason(found.reasons, "the forge.keys.class annotation of " + name + " is in error");
+            else if (std::none_of(found.sets.begin(), found.sets.end(), [&](const auto& known) { return known.first.identity == set->identity; }))
+                found.sets.emplace_back(std::move(*set), name);
+        }
+        if (!own.empty())
+            return;
+        for (CXType base : basesOf(record)) {
+            CXCursor declaration = library.clang_getTypeDeclaration(library.clang_getCanonicalType(base));
+            if (!isClass(kindOf(declaration))) {
+                addReason(found.reasons, "base " + text(library.clang_getTypeSpelling(base)) + " of " + name + " cannot be resolved, so its key set is unknown");
+                continue;
+            }
+            CXCursor definition = definitionOf(declaration);
+            classSets(definition, classNameOf(definition), found);
+        }
+    }
+
+    // A class key at a call: argument against the key set of the static class of the object the
+    // method is called on. Returns whether a key was compared.
+    bool checkClassKey(CXCursor call, std::size_t offset, CXCursor argument)
+    {
+        KeysLocation where = startOf(argument);
+        auto record = objectClass(call, offset);
+        if (!record) {
+            report(KeysFinding::Kind::unchecked, where, record.error());
+            return false;
+        }
+        std::string name = classNameOf(*record);
+        ClassSets found;
+        classSets(*record, name, found);
+        for (const std::string& reason : found.reasons)
+            report(KeysFinding::Kind::unchecked, where, reason);
+        if (!found.reasons.empty())
+            return false;
+        if (found.sets.empty()) {
+            report(KeysFinding::Kind::unchecked, where, name + " has no forge.keys.class key set, nor has any of its bases");
+            return false;
+        }
+        if (found.sets.size() > 1) {
+            std::string message = name + " has " + std::to_string(found.sets.size()) + " key sets: ";
+            for (std::size_t i = 0; i < found.sets.size(); ++i)
+                message += (i == 0 ? "" : ", ") + found.sets[i].first.describe() + " from " + found.sets[i].second;
+            report(KeysFinding::Kind::unchecked, where, message);
+            return false;
+        }
+        return checkArgument(argument, Slot{ found.sets.front().first });
+    }
 
     // --- Tracing a handle (keys design, "Objects and handles", "Tracing a handle") ---
 
@@ -1354,8 +1660,8 @@ private:
 
     static std::string sourceOf(const KeysReference& reference) { return reference.file + "#" + reference.pointer; }
 
-    // key against the set of a `forge.keys` or `forge.keys.object` slot: any key that resolves for the
-    // first, a path ending at an object for the second (keys design, "Objects and handles").
+    // key against the set of a `forge.keys` or `forge.keys.object` slot: any key that resolves for
+    // the first, a path ending at an object for the second (keys design, "Objects and handles").
     Judgement judgeKey(const Slot& slot, const std::string& key) const
     {
         using Kind = Judgement::Kind;
@@ -1376,8 +1682,8 @@ private:
         return { Kind::pass, "", verdict.member };
     }
 
-    // key against the parameters one level below an object a handle is to (keys design, "Objects and
-    // handles"): a member of that object's `properties` whose schema is not an object.
+    // key against the parameters one level below an object a handle is to (keys design, "Objects
+    // and handles"): a member of that object's `properties` whose schema is not an object.
     Judgement judgeParameter(const Handle& handle, const std::string& key) const
     {
         using Kind = Judgement::Kind;
@@ -1758,9 +2064,9 @@ private:
             addReason(folded, "not a constant (not a narrow string literal)");
             return;
         }
-        // clang_Cursor_Evaluate gave nothing for the literal's own cursor and a string only for
-        // the pointer conversion around it (measured on the pinned libclang, Windows, 2026-10-27),
-        // and an array initialiser has no such conversion, so the literal's spelling is decoded.
+        // clang_Cursor_Evaluate gave nothing for the literal's own cursor and a string only for the
+        // pointer conversion around it (measured on the pinned libclang, Windows, 2026-10-27), and
+        // an array initialiser has no such conversion, so the literal's spelling is decoded.
         std::optional<std::string> key = decodeLiteral(spellingOf(literal));
         if (!key) {
             addReason(folded, "not a constant (unreadable string literal)");
@@ -1805,11 +2111,11 @@ std::vector<std::string> unitInclusions(const ParsedUnit& unit)
 
 // --- The cache (keys design, "Command": "The cache") ---
 
-// The key of a unit (keys design, "The cache"): the libclang version, the unit's arguments as passed to
-// libclang, the path and contents of each file the parse read and each schema file the annotations
-// reached (a missing one hashed as missing), and the entries of each include directory and of the
-// directory of each file the parse read. The counts keep the end of one list from running into the
-// start of the next.
+// The key of a unit (keys design, "The cache"): the libclang version, the unit's arguments as
+// passed to libclang, the path and contents of each file the parse read and each schema file the
+// annotations reached (a missing one hashed as missing), and the entries of each include directory
+// and of the directory of each file the parse read. The counts keep the end of one list from
+// running into the start of the next.
 std::string unitKey(std::string_view version, const CompileCommand& command, const std::vector<std::string>& inclusions,
                     const std::set<std::string>& schemaFiles)
 {
@@ -1832,8 +2138,9 @@ std::string unitKey(std::string_view version, const CompileCommand& command, con
 
 namespace {
 
-// What one unit's slot in build/keys/ holds: the key the result was stored under, the files the parse
-// read, and the result. Everything the summary and the output need from the unit is in result.
+// What one unit's slot in build/keys/ holds: the key the result was stored under, the files the
+// parse read, and the result. Everything the summary and the output need from the unit is in
+// result.
 struct KeysSlot {
     std::string key;
     std::vector<std::string> inclusions;
@@ -1978,8 +2285,8 @@ std::optional<KeysUnitResult> cachedResult(const LibClang& library, const Compil
     return std::move(slot->result);
 }
 
-// Stores result under the key of the files the parse of unit read and the annotations reached. Returns
-// a named error when the slot cannot be written.
+// Stores result under the key of the files the parse of unit read and the annotations reached.
+// Returns a named error when the slot cannot be written.
 std::expected<void, std::string> storeResult(const LibClang& library, const CompileCommand& command, const ParsedUnit& unit, const KeysUnitResult& result,
                                              const std::string& path)
 {
@@ -2028,10 +2335,13 @@ std::string keysHelp()
            "or the strings of an `enum` array. Each unit of compile_commands.json is parsed with libclang " +
            version +
            "\n"
-           "with FORGE_KEYS defined, and every call of an annotated function is checked.\n"
+           "with FORGE_KEYS defined, and every call of an annotated function is checked. A class may carry its\n"
+           "own key set (forge.keys.class), and a method parameter marked forge.keys.classKey is checked against\n"
+           "the set of the static class of the object each call is made on.\n"
            "\n"
            "(no path)  every unit of the database\n"
            "<path>     the units the database has for these paths, relative to the working directory\n"
+           "--compile-commands <p> explicit compile_commands.json path or build directory\n"
            "\n"
            "It needs git, a compile_commands.json at the repository root (git's top level of the working\n"
            "directory) with \"arguments\" arrays, and libclang " +
@@ -2068,7 +2378,16 @@ int keysCommand(std::span<const std::string_view> args, Sink out, Sink err)
         }
     }
     std::vector<std::string> paths;
-    for (std::string_view argument : args) {
+    std::string compileCommands;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        std::string_view argument = args[i];
+        auto cc = parseCompileCommandsFlag(args, i, compileCommands);
+        if (!cc) {
+            say(err, name + cc.error() + "\n");
+            return 1;
+        }
+        if (*cc)
+            continue;
         if (argument.starts_with("-")) {
             say(err, name + "unknown option " + std::string(argument) + "\n");
             return 1;
@@ -2082,7 +2401,7 @@ int keysCommand(std::span<const std::string_view> args, Sink out, Sink err)
         return 1;
     }
     const std::string& root = position->root;
-    auto database = readDatabaseUnits(root);
+    auto database = readDatabaseUnits(root, compileCommands);
     if (!database) {
         say(err, name + database.error() + "\n");
         return 1;

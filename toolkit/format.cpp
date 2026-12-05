@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
+#include <mutex>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -413,6 +415,52 @@ std::string unifiedDiff(std::string_view oldLabel, std::string_view newLabel, st
     return out;
 }
 
+std::expected<int, std::string> commentWidth(std::string_view clangFormat, std::string_view style,
+                                             std::string_view fileName)
+{
+    if (style == formatStyle)
+        return defaultCommentWidth;
+
+    // One dump per (style, extension): the language picks the section of a multi-language
+    // .clang-format. A mutex over the whole lookup keeps racing workers from dumping twice.
+    static std::mutex lock;
+    static std::unordered_map<std::string, int> cache;
+    std::size_t dot = fileName.rfind('.');
+    std::string key = std::string(style) + '|' + std::string(dot == std::string_view::npos ? "" : fileName.substr(dot));
+    std::lock_guard guard(lock);
+    if (auto hit = cache.find(key); hit != cache.end())
+        return hit->second;
+
+    std::vector<std::string> arguments = { "--dump-config", "--style=" + std::string(style),
+                                           "--assume-filename=" + std::string(fileName) };
+    auto result = runProcess(clangFormat, arguments, std::string_view());
+    if (!result)
+        return std::unexpected(std::string(fileName) + ": " + result.error());
+    if (result->exitCode != 0)
+        return std::unexpected("clang-format could not read the style for " + std::string(fileName) + ": exit " +
+                               std::to_string(result->exitCode) + ": " + std::string(trim(result->err)));
+
+    std::size_t at = 0;
+    while (at < result->out.size()) {
+        std::size_t end = result->out.find('\n', at);
+        if (end == std::string::npos)
+            end = result->out.size();
+        std::string_view line = std::string_view(result->out).substr(at, end - at);
+        at = end + 1;
+        if (!line.starts_with("ColumnLimit:"))
+            continue;
+        int limit = -1;
+        std::string_view value = trim(line.substr(std::string_view("ColumnLimit:").size()));
+        auto parsed = std::from_chars(value.data(), value.data() + value.size(), limit);
+        if (parsed.ec != std::errc() || limit < 0)
+            break;
+        int width = limit == 0 ? defaultCommentWidth : limit;
+        cache.emplace(key, width);
+        return width;
+    }
+    return std::unexpected("clang-format --dump-config gave no ColumnLimit for " + std::string(fileName));
+}
+
 namespace
 {
 // One pass: the lines that differ from base get clang-format, then the comment reflow runs on the
@@ -438,7 +486,10 @@ std::expected<std::string, std::string> runPass(std::string_view clangFormat, st
         return std::unexpected("clang-format failed on " + std::string(fileName) + ": exit " +
                                std::to_string(result->exitCode) + ": " + std::string(trim(result->err)));
     }
-    auto reflowed = reflowComments(result->out, changedLines(base, result->out));
+    auto width = commentWidth(clangFormat, style, fileName);
+    if (!width)
+        return std::unexpected(width.error());
+    auto reflowed = reflowComments(result->out, changedLines(base, result->out), *width);
     if (!reflowed)
         return std::unexpected(std::string(fileName) + ": " + reflowed.error());
     return std::move(*reflowed);

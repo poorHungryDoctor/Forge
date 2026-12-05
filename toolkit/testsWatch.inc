@@ -3,6 +3,7 @@
 double watchLinearSlopeMbPerMin(std::span<const std::pair<double, double>> samples);
 std::vector<std::string> watchReadLogChunk(std::string_view logPath, std::uint64_t& readOffset, std::string& partialLine,
                                            bool flushPartial, std::uint64_t& bytesAdded);
+void watchUpdatePeak(std::optional<std::pair<double, double>>& peak, double value, double atSec);
 
 namespace {
 
@@ -265,6 +266,85 @@ void testWatchChildCommandWrapping()
     }
 }
 
+void testWatchUpdatePeak()
+{
+    std::optional<std::pair<double, double>> peak;
+    watchUpdatePeak(peak, 10.0, 1.0);
+    CHECK(peak && peak->first == 10.0 && peak->second == 1.0);
+    watchUpdatePeak(peak, 50.0, 2.0);
+    watchUpdatePeak(peak, 20.0, 3.0); // a later, lower value keeps the peak and its time
+    CHECK(peak && peak->first == 50.0 && peak->second == 2.0);
+    watchUpdatePeak(peak, 50.0, 4.0); // a tie keeps the first time it was seen
+    CHECK(peak && peak->first == 50.0 && peak->second == 2.0);
+    watchUpdatePeak(peak, 60.0, 5.0);
+    CHECK(peak && peak->first == 60.0 && peak->second == 5.0);
+}
+
+void testWatchSummaryReportsPeaks()
+{
+#ifdef _WIN32
+    std::string pid = std::to_string(GetCurrentProcessId());
+#else
+    std::string pid = std::to_string(getpid());
+#endif
+    Result r = runForge({ "watch", "--pid", pid, "--once", "--json" });
+    auto summary = parseJsonDetailed(trim(r.out));
+    CHECK(r.code == 0 && summary);
+    if (summary) {
+        const JsonValue* samples = summary->get("samples");
+        CHECK(samples && samples->intOr() == 1);
+        const JsonValue* peak = summary->get("peak");
+        CHECK(peak && peak->isObject());
+        if (peak) {
+            const JsonValue* rss = peak->get("rssMb");
+            CHECK(rss && rss->get("value") && rss->get("value")->doubleOr() > 0.0);
+            // The OS keeps an exact peak, which can only be at least the current value.
+            CHECK(rss && rss->get("source") && rss->get("source")->strOr() == "os");
+            CHECK(rss && summary->get("rssMb") && rss->get("value")->doubleOr() >= summary->get("rssMb")->doubleOr());
+            CHECK(rss && rss->get("atSec") && rss->get("atSec")->doubleOr(-1.0) >= 0.0);
+            const JsonValue* count = peak->get("processCount");
+            CHECK(count && count->get("value") && count->get("value")->doubleOr() == 1.0);
+            CHECK(count && count->get("source") && count->get("source")->strOr() == "sampled");
+        }
+    }
+
+    // CPU percent needs two samples, so watch a child that outlives a few of them.
+#ifdef _WIN32
+    Result slow = runForge({ "watch", "--json", "--interval", "100", "--", "ping", "-n", "3", "127.0.0.1" });
+#else
+    Result slow = runForge({ "watch", "--json", "--interval", "100", "--", "/bin/sh", "-c", "sleep 1" });
+#endif
+    auto slowLines = splitLines(trim(slow.out));
+    CHECK(!slowLines.empty());
+    if (!slowLines.empty()) {
+        auto slowSummary = parseJsonDetailed(slowLines.back());
+        CHECK(slowSummary.has_value());
+        if (slowSummary) {
+            CHECK(slowSummary->get("samples") && slowSummary->get("samples")->intOr() >= 2);
+            const JsonValue* slowPeak = slowSummary->get("peak");
+            const JsonValue* cpu = slowPeak ? slowPeak->get("cpuPct") : nullptr;
+            CHECK(cpu && cpu->get("value") && cpu->get("value")->doubleOr(-1.0) >= 0.0);
+        }
+    }
+
+    Result text = runForge({ "watch", "--pid", pid, "--once" });
+    CHECK(text.code == 0);
+    CHECK(text.out.find("peak rss=") != std::string::npos);
+
+    // A process that is gone before the first sample still gives a summary, saying so.
+    Result gone = runForge({ "watch", "--pid", "2147483000", "--once", "--json" });
+    auto goneSummary = parseJsonDetailed(trim(gone.out));
+    CHECK(goneSummary.has_value());
+    if (goneSummary) {
+        CHECK(goneSummary->get("samples") && goneSummary->get("samples")->intOr(-1) == 0);
+        CHECK(!goneSummary->get("peak"));
+        const JsonValue* note = goneSummary->get("note");
+        CHECK(note && note->strOr().find("before the first sample") != std::string::npos);
+    }
+    Result goneText = runForge({ "watch", "--pid", "2147483000", "--once" });
+    CHECK(goneText.out.find("before the first sample") != std::string::npos);
+}
+
 } // namespace
 
 void runWatchTestSuite()
@@ -278,4 +358,6 @@ void runWatchTestSuite()
     testWatchMemoryLeakRegressionSlope();
     testWatchReportsCurrentProcessAlive();
     testWatchChildCommandWrapping();
+    testWatchUpdatePeak();
+    testWatchSummaryReportsPeaks();
 }

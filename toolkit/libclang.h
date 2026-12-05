@@ -9,11 +9,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <expected>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -89,6 +91,7 @@
     X(clang_Cursor_getStorageClass)              \
     X(clang_getCursorTLSKind)                    \
     X(clang_getCursorBinaryOperatorKind)         \
+    X(clang_getCursorUnaryOperatorKind)          \
     X(clang_getEnumConstantDeclValue)            \
     X(clang_getTypedefDeclUnderlyingType)        \
     X(clang_getArrayElementType)                 \
@@ -205,7 +208,7 @@ inline std::expected<LibClangCommandSetup, std::string> prepareLibClangCommand(
     auto position = compileTargetPosition(targets);
     if (!position)
         return std::unexpected(position.error());
-    auto database = readDatabaseUnits(position->root);
+    auto database = readDatabaseUnits(position->root, targets.compileCommands);
     if (!database)
         return std::unexpected(database.error());
     auto units = selectCompileUnits(*database, *position, targets, command, err);
@@ -247,8 +250,8 @@ inline std::expected<LibClangCommandSetup, std::string> prepareLibClangCommand(
     return setup;
 }
 
-// A place in a source file. file: relative to the repository root when under it, else absolute,
-// '/' separators.
+// A place in a source file. file: relative to the repository root when under it, else absolute, '/'
+// separators.
 struct CursorLocation {
     std::string file;
     unsigned line = 0;
@@ -373,15 +376,6 @@ inline std::string unitSourcePath(const CompileCommand& command)
     return isAbsolutePath(command.file) ? command.file : joinPath(command.directory, command.file);
 }
 
-// Parses a positive worker count for --jobs / --jobs=<N>, or nullopt when invalid.
-inline std::optional<std::size_t> parsePositiveJobs(std::string_view raw)
-{
-    auto parsed = parseUnsignedInt64(raw);
-    if (!parsed || *parsed == 0 || *parsed > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
-        return std::nullopt;
-    return static_cast<std::size_t>(*parsed);
-}
-
 // Runs perUnit(lib, index, unitIndex) across setup.jobs workers and serializes onDone(doneCount,
 // unitIndex) under a mutex for progress reporting.
 template <class PerUnit, class OnDone>
@@ -410,3 +404,107 @@ void runLibClangUnits(const LibClangCommandSetup& setup, PerUnit&& perUnit, OnDo
     for (std::thread& t : threads)
         t.join();
 }
+
+// A unit libclang could not parse: its file as selected, and the parse error text.
+struct FailedUnit {
+    std::string file;
+    std::string error;
+};
+
+// Names every failed unit with its error on err, each line prefixed "<command>: ", and says plainly
+// when no unit of `total` parsed. Commands exit 2 whenever failed is non-empty: a run that skipped
+// a unit is never reported as clean.
+inline void reportFailedUnits(std::string_view command, std::span<const FailedUnit> failed, std::size_t total, Sink err)
+{
+    std::string text;
+    for (const FailedUnit& unit : failed) {
+        text += std::string(command) + ": " + unit.file + ": ";
+        for (std::size_t i = 0; i < unit.error.size(); ++i) {
+            text += unit.error[i];
+            if (unit.error[i] == '\n' && i + 1 < unit.error.size())
+                text += std::string(command) + ": ";
+        }
+        text += '\n';
+    }
+    if (!failed.empty() && failed.size() == total)
+        text += std::string(command) + ": every unit failed to parse; nothing was analyzed\n";
+    else if (!failed.empty())
+        text += std::string(command) + ": " + std::to_string(failed.size()) + " of " + std::to_string(total) +
+                " units failed to parse; results cover the rest\n";
+    if (!text.empty())
+        say(err, text);
+}
+
+// Adds the "failed" array of {file, error} to the JSON object being written.
+inline void writeFailedUnitsJson(JsonWriter& json, std::span<const FailedUnit> failed)
+{
+    json.key("failed").beginArray();
+    for (const FailedUnit& unit : failed)
+        json.beginObject().key("file").string(unit.file).key("error").string(unit.error).endObject();
+    json.endArray();
+}
+
+#ifdef FORGE_TESTS
+#include <filesystem>
+#include <fstream>
+
+// Test fixture: a temporary directory holding the given {file, text} sources and a compile database
+// naming each as a C++23 unit, made the working directory for the fixture's lifetime.
+struct LibClangFixture {
+    std::filesystem::path dir;
+    std::filesystem::path previous;
+
+    explicit LibClangFixture(const std::vector<std::pair<std::string, std::string>>& sources)
+    {
+        std::error_code ec;
+        dir = std::filesystem::temp_directory_path(ec) /
+              ("forge-libclang-fixture-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::filesystem::create_directories(dir, ec);
+        JsonWriter db;
+        db.beginArray();
+        for (const auto& [file, text] : sources) {
+            std::ofstream(dir / file, std::ios::binary | std::ios::trunc) << text;
+            db.beginObject()
+                .key("directory")
+                .string(slashes(pathToUtf8(dir)))
+                .key("file")
+                .string(file)
+                .key("arguments")
+                .beginArray()
+                .string("clang++")
+                .string("-std=c++23")
+                .string("-c")
+                .string(file)
+                .endArray()
+                .endObject();
+        }
+        db.endArray();
+        std::ofstream(dir / "compile_commands.json", std::ios::binary | std::ios::trunc) << db.text() << "\n";
+        previous = std::filesystem::current_path(ec);
+        std::filesystem::current_path(dir, ec);
+    }
+    LibClangFixture(const LibClangFixture&) = delete;
+    LibClangFixture& operator=(const LibClangFixture&) = delete;
+    ~LibClangFixture()
+    {
+        std::error_code ec;
+        std::filesystem::current_path(previous, ec);
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+// True when the report's "failed" array names `file` with a non-empty error.
+inline bool libClangReportNamesFailure(const JsonValue& doc, std::string_view file)
+{
+    const JsonValue* failed = doc.get("failed");
+    if (failed == nullptr || !failed->isArray())
+        return false;
+    for (const JsonValue& entry : failed->arrVal) {
+        const JsonValue* name = entry.get("file");
+        const JsonValue* error = entry.get("error");
+        if (name != nullptr && name->strVal == file && error != nullptr && !error->strVal.empty())
+            return true;
+    }
+    return false;
+}
+#endif

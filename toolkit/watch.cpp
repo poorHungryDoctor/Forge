@@ -74,6 +74,8 @@ std::string watchUsage()
            "  --strict                    exit 3 if any critical alert was raised\n"
            "  --on-alert <cmd>            run shell command when an alert fires (FORGE_ALERT_KIND, FORGE_ALERT_MSG)\n"
            "\n"
+           "The final summary keeps each metric's peak and when it occurred (OS peak for memory, else sampled).\n"
+           "\n"
            "Exit codes: 0 success, 1 runtime/IO error, 2 invalid arguments, 3 critical alert (--strict).\n";
 }
 
@@ -354,6 +356,10 @@ struct ProcessTelemetry {
     double cpuSeconds = 0.0;
     double rssMb = 0.0;
     double privateMb = 0.0;
+    // The OS's own peak for the single watched process, which also catches spikes between samples.
+    // 0 when the OS gives none (a `--tree` sum, or `private` on Linux).
+    double osPeakRssMb = 0.0;
+    double osPeakPrivateMb = 0.0;
 };
 
 #ifdef _WIN32
@@ -397,7 +403,8 @@ std::vector<std::uint64_t> collectProcessTreeWin32(std::uint64_t rootPid)
     return result;
 }
 
-bool querySingleProcessWin32(std::uint64_t pid, bool& alive, double& cpuSec, double& rssMb, double& privateMb)
+bool querySingleProcessWin32(std::uint64_t pid, bool& alive, double& cpuSec, double& rssMb, double& privateMb,
+                              double& peakRssMb, double& peakPrivateMb)
 {
     Handle proc(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, static_cast<DWORD>(pid)));
     if (!proc) {
@@ -416,6 +423,8 @@ bool querySingleProcessWin32(std::uint64_t pid, bool& alive, double& cpuSec, dou
         constexpr double mib = 1024.0 * 1024.0;
         rssMb = static_cast<double>(pmc.WorkingSetSize) / mib;
         privateMb = static_cast<double>(pmc.PrivateUsage) / mib;
+        peakRssMb = static_cast<double>(pmc.PeakWorkingSetSize) / mib;
+        peakPrivateMb = static_cast<double>(pmc.PeakPagefileUsage) / mib;
     }
     return true;
 }
@@ -470,13 +479,14 @@ std::optional<LinuxProcStat> readLinuxProcStat(std::uint64_t pid)
     return st;
 }
 
-void readLinuxProcMem(std::uint64_t pid, double& rssMb, double& privateMb)
+void readLinuxProcMem(std::uint64_t pid, double& rssMb, double& privateMb, double& peakRssMb)
 {
     std::string path = "/proc/" + std::to_string(pid) + "/status";
     auto content = readFile(path);
     if (!content)
         return;
     std::uint64_t rssKb = 0;
+    std::uint64_t hwmKb = 0;
     std::uint64_t anonKb = 0;
     std::uint64_t dataKb = 0;
     bool hasAnon = false;
@@ -495,11 +505,13 @@ void readLinuxProcMem(std::uint64_t pid, double& rssMb, double& privateMb)
             return false;
         };
         parseKb("VmRSS:", rssKb);
+        parseKb("VmHWM:", hwmKb);
         if (parseKb("RssAnon:", anonKb))
             hasAnon = true;
         parseKb("VmData:", dataKb);
     }
     rssMb = static_cast<double>(rssKb) / 1024.0;
+    peakRssMb = static_cast<double>(hwmKb) / 1024.0;
     privateMb = static_cast<double>(hasAnon ? anonKb : dataKb) / 1024.0;
 }
 
@@ -544,8 +556,8 @@ ProcessTelemetry queryProcessTelemetry(std::uint64_t rootPid, bool tree)
     out.pid = rootPid;
 #ifdef _WIN32
     bool rootAlive = false;
-    double rootCpu = 0.0, rootRss = 0.0, rootPriv = 0.0;
-    querySingleProcessWin32(rootPid, rootAlive, rootCpu, rootRss, rootPriv);
+    double rootCpu = 0.0, rootRss = 0.0, rootPriv = 0.0, rootPeakRss = 0.0, rootPeakPriv = 0.0;
+    querySingleProcessWin32(rootPid, rootAlive, rootCpu, rootRss, rootPriv, rootPeakRss, rootPeakPriv);
     out.alive = rootAlive;
     if (!rootAlive)
         return out;
@@ -554,13 +566,15 @@ ProcessTelemetry queryProcessTelemetry(std::uint64_t rootPid, bool tree)
         out.cpuSeconds = rootCpu;
         out.rssMb = rootRss;
         out.privateMb = rootPriv;
+        out.osPeakRssMb = rootPeakRss;
+        out.osPeakPrivateMb = rootPeakPriv;
         return out;
     }
     auto pids = collectProcessTreeWin32(rootPid);
     for (std::uint64_t p : pids) {
         bool a = false;
-        double c = 0.0, r = 0.0, pr = 0.0;
-        if (querySingleProcessWin32(p, a, c, r, pr) && a) {
+        double c = 0.0, r = 0.0, pr = 0.0, peakR = 0.0, peakPr = 0.0;
+        if (querySingleProcessWin32(p, a, c, r, pr, peakR, peakPr) && a) {
             ++out.processCount;
             out.cpuSeconds += c;
             out.rssMb += r;
@@ -577,7 +591,7 @@ ProcessTelemetry queryProcessTelemetry(std::uint64_t rootPid, bool tree)
     if (!tree) {
         out.processCount = 1;
         out.cpuSeconds = rootStat->cpuSec;
-        readLinuxProcMem(rootPid, out.rssMb, out.privateMb);
+        readLinuxProcMem(rootPid, out.rssMb, out.privateMb, out.osPeakRssMb);
         return out;
     }
     auto pids = collectProcessTreeLinux(rootPid);
@@ -586,8 +600,8 @@ ProcessTelemetry queryProcessTelemetry(std::uint64_t rootPid, bool tree)
             if (st->state != 'Z') {
                 ++out.processCount;
                 out.cpuSeconds += st->cpuSec;
-                double r = 0.0, pr = 0.0;
-                readLinuxProcMem(p, r, pr);
+                double r = 0.0, pr = 0.0, peakR = 0.0;
+                readLinuxProcMem(p, r, pr, peakR);
                 out.rssMb += r;
                 out.privateMb += pr;
             }
@@ -1259,7 +1273,19 @@ std::string serializeMetricJson(const ParsedMetric& m)
     return w.text();
 }
 
+// Peak of one metric as (value, seconds since the watch started); empty until a sample is seen.
+using WatchPeak = std::optional<std::pair<double, double>>;
+
+struct WatchPeaks {
+    WatchPeak rssMb, privateMb, processCount, cpuPct, gpuUtilizationPct, gpuMemoryUsedMb, gpuTemperatureC;
+    bool rssFromOs = false;
+    bool privateFromOs = false;
+};
+
 struct WatchState {
+    WatchPeaks peaks;
+    std::uint64_t samples = 0; // process samples taken while the watched process was alive
+    std::optional<std::pair<double, double>> prevCpu; // (cpuSeconds, wall seconds) of the previous sample
     std::uint64_t logReadOffset = 0;
     std::uint64_t logLinesParsed = 0;
     std::string partialLine;
@@ -1284,6 +1310,42 @@ struct WatchState {
     std::optional<int> childExitCode;
 };
 
+void writeWatchPeak(JsonWriter& w, std::string_view name, const WatchPeak& peak, int decimals, std::string_view source)
+{
+    if (!peak)
+        return;
+    w.key(name).beginObject();
+    w.key("value").number(peak->first, decimals);
+    w.key("atSec").number(peak->second, 2);
+    w.key("source").string(source);
+    w.endObject();
+}
+
+// One-line text form of the peaks for the non-JSON summary.
+std::string formatWatchPeaks(const WatchState& state, bool processWatched)
+{
+    if (processWatched && state.samples == 0)
+        return "process exited before the first sample; no peaks recorded";
+    std::string text;
+    auto add = [&](const char* name, const WatchPeak& peak, const char* unit, const char* source) {
+        if (!peak)
+            return;
+        char buf[128];
+        std::snprintf(buf, sizeof buf, "%s%s=%.*f%s@%.1fs%s", text.empty() ? "" : " ", name, *unit ? 1 : 0,
+                      peak->first, unit, peak->second, source);
+        text += buf;
+    };
+    const WatchPeaks& p = state.peaks;
+    add("peak rss", p.rssMb, "MB", p.rssFromOs ? "(os)" : "");
+    add("private", p.privateMb, "MB", p.privateFromOs ? "(os)" : "");
+    add("procs", p.processCount, "", "");
+    add("cpu", p.cpuPct, "%", "");
+    add("gpu-util", p.gpuUtilizationPct, "%", "");
+    add("gpu-mem", p.gpuMemoryUsedMb, "MB", "");
+    add("gpu-temp", p.gpuTemperatureC, "C", "");
+    return text;
+}
+
 std::string serializeSummaryJson(const WatchState& state, const ProcessTelemetry& proc, const GpuSnapshot& gpu,
                                  const SlurmSnapshot& slurm, std::optional<double> stepsPerSec,
                                  std::optional<double> etaSeconds)
@@ -1303,8 +1365,27 @@ std::string serializeSummaryJson(const WatchState& state, const ProcessTelemetry
         w.key("rssMb").number(proc.rssMb, 3);
         w.key("privateMb").number(proc.privateMb, 3);
     }
+    if (proc.queried) {
+        w.key("samples").integer(state.samples);
+        if (state.samples == 0)
+            w.key("note").string("process exited before the first sample; no peaks recorded");
+    }
+    const WatchPeaks& p = state.peaks;
+    if (p.rssMb || p.privateMb || p.processCount || p.cpuPct || p.gpuUtilizationPct || p.gpuMemoryUsedMb ||
+        p.gpuTemperatureC) {
+        w.key("peak").beginObject();
+        writeWatchPeak(w, "rssMb", p.rssMb, 3, p.rssFromOs ? "os" : "sampled");
+        writeWatchPeak(w, "privateMb", p.privateMb, 3, p.privateFromOs ? "os" : "sampled");
+        writeWatchPeak(w, "processCount", p.processCount, 0, "sampled");
+        writeWatchPeak(w, "cpuPct", p.cpuPct, 1, "sampled");
+        writeWatchPeak(w, "gpuUtilizationPct", p.gpuUtilizationPct, 1, "sampled");
+        writeWatchPeak(w, "gpuMemoryUsedMb", p.gpuMemoryUsedMb, 1, "sampled");
+        writeWatchPeak(w, "gpuTemperatureC", p.gpuTemperatureC, 1, "sampled");
+        w.endObject();
+    }
     w.key("metrics").beginObject();
     for (const auto& [k, v] : state.latestMetrics) {
+
         w.key(k);
         writeJsonDoubleOrString(w, v);
     }
@@ -1355,6 +1436,13 @@ std::string serializeSummaryJson(const WatchState& state, const ProcessTelemetry
 }
 
 } // namespace
+
+// Records `value` seen at `atSec` if it exceeds the stored peak; a tie keeps the earlier time.
+void watchUpdatePeak(std::optional<std::pair<double, double>>& peak, double value, double atSec)
+{
+    if (!peak || value > peak->first)
+        peak = std::make_pair(value, atSec);
+}
 
 // Computes ordinary least-squares slope in MB/min over (timeMinutes, rssMb) samples. Returns 0.0
 // when fewer than 2 samples or zero time variance.
@@ -1665,8 +1753,22 @@ int watchCommand(std::span<const std::string_view> args, Sink out, Sink err)
         if (watchPid != 0) {
             lastProc = queryProcessTelemetry(watchPid, opts.tree);
             if (lastProc.alive) {
-                double mins = std::chrono::duration<double>(std::chrono::steady_clock::now() - state.startWall).count() /
-                              60.0;
+                double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - state.startWall).count();
+                double mins = sec / 60.0;
+                ++state.samples;
+                // The OS peak catches spikes between samples; its time is the first sample that saw it.
+                state.peaks.rssFromOs = lastProc.osPeakRssMb > 0.0;
+                state.peaks.privateFromOs = lastProc.osPeakPrivateMb > 0.0;
+                watchUpdatePeak(state.peaks.rssMb, std::max(lastProc.rssMb, lastProc.osPeakRssMb), sec);
+                watchUpdatePeak(state.peaks.privateMb, std::max(lastProc.privateMb, lastProc.osPeakPrivateMb), sec);
+                watchUpdatePeak(state.peaks.processCount, static_cast<double>(lastProc.processCount), sec);
+                // CPU percent over the interval since the previous sample (100 = one core); with `--tree` a
+                // process leaving can lower the summed CPU time, so a negative step is skipped.
+                if (state.prevCpu && sec > state.prevCpu->second && lastProc.cpuSeconds >= state.prevCpu->first)
+                    watchUpdatePeak(state.peaks.cpuPct,
+                                    100.0 * (lastProc.cpuSeconds - state.prevCpu->first) / (sec - state.prevCpu->second),
+                                    sec);
+                state.prevCpu = std::make_pair(lastProc.cpuSeconds, sec);
                 state.rssSamples.emplace_back(mins, lastProc.rssMb);
                 if (opts.memWarnMb > 0.0 && lastProc.rssMb > opts.memWarnMb && !state.memThresholdAlerted) {
                     state.memThresholdAlerted = true;
@@ -1701,6 +1803,14 @@ int watchCommand(std::span<const std::string_view> args, Sink out, Sink err)
 
         if (opts.gpu)
             lastGpu = probeNvidiaSmi();
+        if (opts.gpu && lastGpu.available) {
+            double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - state.startWall).count();
+            for (const auto& g : lastGpu.gpus) {
+                watchUpdatePeak(state.peaks.gpuUtilizationPct, g.utilizationPct, sec);
+                watchUpdatePeak(state.peaks.gpuMemoryUsedMb, g.memoryUsedMb, sec);
+                watchUpdatePeak(state.peaks.gpuTemperatureC, g.temperatureC, sec);
+            }
+        }
         if (opts.slurmJobId)
             lastSlurm = probeSlurmJob(*opts.slurmJobId);
 
@@ -1745,6 +1855,11 @@ int watchCommand(std::span<const std::string_view> args, Sink out, Sink err)
         say(out, "forge watch: lines=" + std::to_string(state.logLinesParsed) +
                      " bytes=" + std::to_string(state.logReadOffset) +
                      " alerts=" + std::to_string(state.alerts.size()) + "\n");
+    }
+    if (!opts.json) {
+        std::string peaks = formatWatchPeaks(state, lastProc.queried);
+        if (!peaks.empty())
+            say(child ? err : out, "forge watch: " + peaks + "\n");
     }
 
     if (opts.strict && state.hasCriticalAlert)

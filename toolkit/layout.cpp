@@ -61,6 +61,7 @@ std::string layoutHelp()
            "  --all-structs         Report every analyzed struct, including 0 bytes saved.\n"
            "  --cross-access        Allow suggested order to cross public/protected/private sections.\n"
            "  --cache-line <bytes>  Cache-line size in bytes (default: 64; power of two, 16-512).\n"
+           "  --compile-commands <p> Explicit compile_commands.json path or build directory.\n"
            "  --text                Show human-readable layout tables instead of compact JSON.\n"
            "  -h, --help            Show this help.\n"
            "\n"
@@ -73,7 +74,8 @@ std::string layoutHelp()
            "and constructor member-initializer order dependencies).\n"
            "Header hazard coverage is marked partial when not all database units are analyzed.\n"
            "Example: forge layout --all --min-save 8 --text\n"
-           "Exit 0 when analysis completes, 2 for invalid input or an incomplete check.\n";
+           "A unit that fails to parse is named on stderr and in JSON `failed`; the rest still run.\n"
+           "Exit 0 when analysis completes, 2 for invalid input or when any unit failed to parse.\n";
 }
 
 bool isPowerOfTwo(std::uint64_t v)
@@ -146,6 +148,10 @@ std::expected<LayoutOptions, std::string> parseLayoutArgs(std::span<const std::s
             if (!isPowerOfTwo(*val) || *val < 16 || *val > 512)
                 return std::unexpected("--cache-line must be a power of two between 16 and 512");
             opts.cacheLineBytes = *val;
+        } else if (auto cc = parseCompileCommandsFlag(args, i, opts.targets.compileCommands); !cc) {
+            return std::unexpected(cc.error());
+        } else if (*cc) {
+            continue;
         } else if (arg.starts_with('-')) {
             return std::unexpected("unknown option " + std::string(arg));
         } else {
@@ -1390,7 +1396,7 @@ void writeFieldTableText(std::string& out, std::span<const PlacedItem> items, st
 
 void emitLayoutReport(const LayoutOptions& opts, std::size_t unitCount, std::size_t analyzedCount,
                       std::size_t shrinkableCount, std::span<const LayoutRecord> reported,
-                      bool partialCoverage, Sink out, Sink err)
+                      bool partialCoverage, std::span<const FailedUnit> failed, Sink out, Sink err)
 {
     std::uint64_t totalSaved = 0;
     std::uint64_t totalLinesSaved = 0;
@@ -1513,7 +1519,9 @@ void emitLayoutReport(const LayoutOptions& opts, std::size_t unitCount, std::siz
             }
             json.endArray().endObject();
         }
-        json.endArray().endObject();
+        json.endArray();
+        writeFailedUnitsJson(json, failed);
+        json.endObject();
         say(out, json.text() + "\n");
     }
 
@@ -1562,20 +1570,23 @@ int layoutCommand(std::span<const std::string_view> args, Sink out, Sink err)
         return fail(setup.error());
     const std::string& root = setup->position.root;
     if (setup->units.empty()) {
-        emitLayoutReport(opts, 0, 0, 0, {}, false, out, err);
+        emitLayoutReport(opts, 0, 0, 0, {}, false, {}, out, err);
         return 0;
     }
 
     std::map<std::string, LayoutRecord> mergedRecords;
     std::map<std::string, std::vector<LayoutHazard>> mergedHazards;
     const std::size_t totalUnits = setup->units.size();
+    std::vector<FailedUnit> failed;
 
     for (std::size_t i = 0; i < totalUnits; ++i) {
         const DatabaseUnit& unit = *setup->units[i];
         say(err, "forge layout: [" + std::to_string(i + 1) + "/" + std::to_string(totalUnits) + "] " + unit.file + "\n");
         auto unitData = analyzeTranslationUnit(*setup->lib, unit.command, root, opts.includeAll);
-        if (!unitData)
-            return fail(unitData.error());
+        if (!unitData) {
+            failed.push_back({ unit.file, unitData.error() });
+            continue;
+        }
         for (auto& [usr, rec] : unitData->records) {
             auto it = mergedRecords.find(usr);
             if (it == mergedRecords.end()) {
@@ -1623,9 +1634,10 @@ int layoutCommand(std::span<const std::string_view> args, Sink out, Sink err)
         return std::tie(a.file, a.line, a.column, a.name) < std::tie(b.file, b.line, b.column, b.name);
     });
 
-    emitLayoutReport(opts, totalUnits, all.size(), shrinkableCount, reported,
-                     layoutCoverageIsPartial(setup->database, totalUnits, opts.targets.all), out, err);
-    return 0;
+    emitLayoutReport(opts, totalUnits - failed.size(), all.size(), shrinkableCount, reported,
+                     layoutCoverageIsPartial(setup->database, totalUnits, opts.targets.all), failed, out, err);
+    reportFailedUnits("forge layout", failed, totalUnits, err);
+    return failed.empty() ? 0 : 2;
 }
 
 #ifdef FORGE_TESTS
@@ -1704,7 +1716,7 @@ void testPartialHazardCoverage()
     std::string output, progress;
     auto append = [](void* to, std::string_view text) { static_cast<std::string*>(to)->append(text); };
     Sink out{ &output, append }, err{ &progress, append };
-    emitLayoutReport({}, 1, records.size(), 0, records, true, out, err);
+    emitLayoutReport({}, 1, records.size(), 0, records, true, {}, out, err);
     auto doc = parseJson(output);
     const auto* structs = doc ? doc->get("structs") : nullptr;
     CHECK(structs && structs->arrVal.size() == 2);
@@ -1717,13 +1729,13 @@ void testPartialHazardCoverage()
     output.clear();
     LayoutOptions opts;
     opts.text = true;
-    emitLayoutReport(opts, 1, records.size(), 0, records, true, out, err);
+    emitLayoutReport(opts, 1, records.size(), 0, records, true, {}, out, err);
     auto note = output.find("partial hazard coverage");
     CHECK(note != std::string::npos && note < output.find("main.cpp"));
     CHECK(output.rfind("partial hazard coverage") == note);
 
     output.clear();
-    emitLayoutReport(opts, 2, records.size(), 0, records, false, out, err);
+    emitLayoutReport(opts, 2, records.size(), 0, records, false, {}, out, err);
     CHECK(output.find("partial hazard coverage") == std::string::npos);
 }
 
@@ -1862,6 +1874,44 @@ void testPureLayoutOptimization()
     }
 }
 
+// One parsable unit with a shrinkable struct, one that cannot parse: the good unit is still
+// reported, the bad one is named in JSON and on stderr, and the run exits 2.
+void testFailedUnitKeepsGoing()
+{
+    LibClangFixture fixture({ { "good.cpp", "struct Padded { char a; int b; char c; };\nPadded value;\n" },
+                              { "bad.cpp", "int broken( {\n" } });
+    std::string output, progress;
+    auto append = [](void* to, std::string_view text) { static_cast<std::string*>(to)->append(text); };
+    Sink out{ &output, append }, err{ &progress, append };
+    const std::array<std::string_view, 1> all{ "--all" };
+    CHECK(layoutCommand(all, out, err) == 2);
+    auto doc = parseJson(output);
+    CHECK(doc.has_value());
+    if (doc) {
+        const auto* structs = doc->get("structs");
+        CHECK(structs && structs->arrVal.size() == 1);
+        CHECK(libClangReportNamesFailure(*doc, "bad.cpp"));
+        // Counts cover parsed units only, as in headers and traps.
+        const auto* units = doc->get("units");
+        CHECK(units && units->numVal == 1);
+    }
+    CHECK(progress.find("forge layout: bad.cpp: ") != std::string::npos);
+    CHECK(progress.find("1 of 2 units failed to parse") != std::string::npos);
+
+    output.clear();
+    progress.clear();
+    const std::array<std::string_view, 2> text{ "--all", "--text" };
+    CHECK(layoutCommand(text, out, err) == 2);
+    CHECK(output.find("Padded") != std::string::npos);
+    CHECK(progress.find("forge layout: bad.cpp: ") != std::string::npos);
+
+    output.clear();
+    progress.clear();
+    const std::array<std::string_view, 1> onlyBad{ "bad.cpp" };
+    CHECK(layoutCommand(onlyBad, out, err) == 2);
+    CHECK(progress.find("every unit failed to parse") != std::string::npos);
+}
+
 #undef CHECK
 
 } // namespace
@@ -1872,6 +1922,7 @@ int runLayoutTests()
     testParseLayoutOptions();
     testPartialHazardCoverage();
     testPureLayoutOptimization();
+    testFailedUnitKeepsGoing();
     return layoutTestFailures;
 }
 #endif

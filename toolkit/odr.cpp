@@ -49,6 +49,7 @@ std::string odrHelp()
            "  <path>...       Analyze specific source files relative to the working directory.\n"
            "  --include-all   Include definitions from all non-system headers.\n"
            "  --jobs <N>      Parse worker count (default: available hardware threads).\n"
+           "  --compile-commands <p> Explicit compile_commands.json path or build directory.\n"
            "  --text          Show a human-readable mismatch report instead of compact JSON.\n"
            "  -h, --help      Show this help.\n"
            "\n"
@@ -95,6 +96,10 @@ std::expected<OdrOptions, std::string> parseOdrArgs(std::span<const std::string_
             if (!value || *value == 0 || *value > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
                 return std::unexpected("--jobs requires a positive integer");
             opts.jobs = static_cast<std::size_t>(*value);
+        } else if (auto cc = parseCompileCommandsFlag(args, i, opts.targets.compileCommands); !cc) {
+            return std::unexpected(cc.error());
+        } else if (*cc) {
+            continue;
         } else if (arg.starts_with('-')) {
             return std::unexpected("unknown option " + std::string(arg));
         } else {

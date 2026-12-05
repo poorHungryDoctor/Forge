@@ -37,6 +37,25 @@ forge retro --project "<ABSOLUTE path to the target repo>" [scope flags]
 For a live background monitor that stays continuously updated as transcripts are
 written, run `forge retro --watch --project "<ABSOLUTE path>"`.
 
+For tool-call counts, script targets (`build.sh`, `git status`), and failure
+streaks without a full git report, run `forge retro --tools --summary`. For
+claims (`verified`/`refuted`/`unverified`), user corrections, failing targets,
+and cross-session repeated hypotheses with improvement hints, run
+`forge retro --episodes --summary`.
+
+**Recommended workflow for semantic cross-session review (prompts, comments, hooks):**
+instead of reading raw transcripts, export compact secret-redacted episodes and
+combine exact `forge` counts with a fast/cheap model pass over that JSONL:
+
+```
+forge retro --tools --summary --since 30d
+forge retro --episodes --no-commands --since 30d --evidence-chars 300 > episodes.jsonl
+```
+
+Use `--tools --summary` / `forge table` for exact frequencies and streaks, then
+have a fast model cluster `episodes.jsonl` semantically across sessions and
+propose concrete instruction, code-comment, or hook fixes.
+
 Always pass `--project` as an **absolute** path to the repo the user means
 (default: the current working directory's repo). The tool keys session
 discovery off the absolute path, so a relative path silently finds no sessions.

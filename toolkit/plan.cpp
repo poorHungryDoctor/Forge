@@ -8121,7 +8121,10 @@ constexpr std::string_view kRunUsage =
     "  --state-dir <dir>  skip state and logs (default: <plan file>.run; required for stdin)\n"
     "  --reach <id>       run only <id> and its predecessors (repeatable)\n"
     "\n"
-    "Task fields only run reads: \"run\": [argv...]; \"timeoutMs\": N kills the task's whole process\n"
+    "Task processes die with forge: killing forge kills the running tasks and their descendants\n"
+    "(Windows Job Object; Linux process group and PDEATHSIG, see the README).\n"
+    "\n"
+    "Task fields only run reads:\"run\": [argv...]; \"timeoutMs\": N kills the task's whole process\n"
     "tree after N ms; \"inputs\" and \"outputs\": [path or glob...], both or neither, relative to the\n"
     "plan's directory (* ? [set] within a segment, ** across segments, a directory means every file\n"
     "below it). Such a task is skipped when a hash of its argv, its input and output patterns, and\n"
@@ -8361,6 +8364,7 @@ RunOutcome executeRunTask(const PlanTask& t, const std::string& base, const std:
         program = joinPath(base, program);
     ProcessControl control;
     control.outputPath = logPath;
+    control.killWithParent = true;
     if (t.timeoutMs)
         control.timeoutMs = static_cast<std::uint64_t>(*t.timeoutMs);
     auto start = std::chrono::steady_clock::now();

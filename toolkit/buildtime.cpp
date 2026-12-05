@@ -117,7 +117,8 @@ std::string buildtimeHelp()
            "                       [--trace <path>...] [--top <N>] [--jobs <N>]\n"
            "                       [--save <file>] [--diff <baseline.json>] [--text]\n"
            "\n"
-           "Compile with pinned Clang " + std::string(clangFormatVersion) +
+           "Compile with pinned Clang " +
+           std::string(clangFormatVersion) +
            " -ftime-trace and aggregate build costs.\n"
            "\n"
            "  --changed        Select units changed from HEAD plus untracked units (default).\n"
@@ -129,6 +130,7 @@ std::string buildtimeHelp()
            "  --jobs <N>       Parallel compilation workers (default: available CPUs).\n"
            "  --save <file>    Also save the compact JSON report.\n"
            "  --diff <file>    Compare with a saved forge buildtime report.\n"
+           "  --compile-commands <p> Explicit compile_commands.json path or build directory.\n"
            "  --text           Render aligned text tables instead of JSON.\n"
            "  -h, --help       Show this help.\n"
            "\n"
@@ -192,6 +194,10 @@ std::expected<BuildtimeOptions, std::string> parseBuildtimeArgs(std::span<const 
             }
         } else if (arg == "--text") {
             opts.text = true;
+        } else if (auto cc = parseCompileCommandsFlag(args, i, opts.targets.compileCommands); !cc) {
+            return std::unexpected(cc.error());
+        } else if (*cc) {
+            continue;
         } else if (arg.starts_with('-')) {
             return std::unexpected("unknown option " + std::string(arg));
         } else {
@@ -1322,7 +1328,7 @@ int buildtimeCommand(std::span<const std::string_view> args, Sink out, Sink err)
         auto position = compileTargetPosition(opts->targets);
         if (!position)
             return fail(position.error());
-        auto database = readDatabaseUnits(position->root);
+        auto database = readDatabaseUnits(position->root, opts->targets.compileCommands);
         if (!database)
             return fail(database.error());
         auto selected = selectCompileUnits(*database, *position, opts->targets, "forge buildtime", err);

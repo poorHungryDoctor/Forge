@@ -365,6 +365,12 @@ std::string formatGuidLower(const _GUID& guid);
 // Converts UTF-8 text to UTF-16, for the Win32 calls that need it. text: the UTF-8.
 std::wstring utf8ToUtf16(std::string_view text);
 
+// The stderr line forge's delay-load failure hook prints before exiting 1. loadFailed: the DLL did
+// not load (else it lacks the function); dll: its name; function: the import's name, or null for an
+// import by ordinal; ordinal: that import's ordinal; error: the Windows error code.
+std::string delayLoadFailureMessage(bool loadFailed, const char* dll, const char* function, unsigned long ordinal,
+                                    unsigned long error);
+
 // Closes a Windows HANDLE (CloseHandle), so this header needs no windows.h. handle: an open handle.
 void closeNativeHandle(void* handle) noexcept;
 
@@ -419,10 +425,17 @@ struct ProcessResult
 // capturing, a descendant that outlives the child and holds its output open still delays the
 // return. outputPath: send the child's stdout and stderr, interleaved in write order, to this file
 // (UTF-8, created or truncated, relative to forge's working directory) instead of capturing them;
-// ProcessResult::out and err then stay empty.
+// ProcessResult::out and err then stay empty. killWithParent: the child and its descendants die when
+// forge does, never orphaned. Windows: a Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, held
+// only by forge, so the kernel kills the tree however forge ends (TerminateProcess included); the
+// limit is lifted once the child exits normally, so a descendant that outlives it is left alone.
+// POSIX: the child gets a process group of its own and PR_SET_PDEATHSIG SIGKILL; forge's SIGTERM,
+// SIGHUP and SIGINT handlers kill each group. SIGKILL of forge then kills only the direct child,
+// not its descendants (unverified on Linux: no Linux machine to run it on).
 struct ProcessControl {
     std::optional<std::uint64_t> timeoutMs;
     std::string_view outputPath;
+    bool killWithParent = false;
 };
 
 // Runs program with arguments, writes input to its stdin and closes it, and captures stdout and
@@ -460,6 +473,15 @@ std::string sanitizeUtf8(std::string_view bytes);
 
 // Parses an unsigned base-10 integer (ASCII digits only, no sign or whitespace).
 std::optional<std::uint64_t> parseUnsignedInt64(std::string_view text);
+
+// Parses a positive worker count for --jobs / --jobs=<N>, or nullopt when invalid.
+inline std::optional<std::size_t> parsePositiveJobs(std::string_view raw)
+{
+    auto parsed = parseUnsignedInt64(raw);
+    if (!parsed || *parsed == 0 || *parsed > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
+        return std::nullopt;
+    return static_cast<std::size_t>(*parsed);
+}
 
 // SplitMix64 mixing step, also used to distribute the FNV-1a hash across buckets.
 inline std::uint64_t splitmix64(std::uint64_t x)
@@ -1476,12 +1498,26 @@ struct CommentUnit
 // source: UTF-8 C or C++ text with LF line endings. Returns the units in order, or findComments' error.
 std::expected<std::vector<CommentUnit>, std::string> findCommentUnits(std::string_view source);
 
+// Comment reflow width when the style sets no limit (ColumnLimit 0, forge's own style): comments
+// need some width, and 100 is the owner's choice.
+inline constexpr int defaultCommentWidth = 100;
+
 // Reflows every comment paragraph whose protection is none and at least one of whose lines (a
-// 1-based line number in source) lies in one of ranges, to lines of at most 100 columns (design
+// 1-based line number in source) lies in one of ranges, to lines of at most width columns (design
 // rule 6, "Changed-lines mode"). source: UTF-8 C or C++ text with LF line endings. ranges:
 // ascending and non-overlapping; whole-file callers pass a range covering every line. Returns the
 // new text, which differs from source only inside those paragraphs, or findCommentUnits' error.
-std::expected<std::string, std::string> reflowComments(std::string_view source, std::span<const LineRange> ranges);
+// width: the column limit of a comment line.
+std::expected<std::string, std::string> reflowComments(std::string_view source, std::span<const LineRange> ranges,
+                                                       int width = defaultCommentWidth);
+
+// The width comments reflow to under style for fileName: clang-format's effective ColumnLimit
+// (`--dump-config`, so BasedOnStyle, nesting and per-language sections count), or
+// defaultCommentWidth when that is 0. forge's own formatStyle answers without a process. Cached per
+// (style, file extension), so a repository costs one clang-format run per extension. Returns the
+// width, or a named error if clang-format rejects the style.
+std::expected<int, std::string> commentWidth(std::string_view clangFormat, std::string_view style,
+                                             std::string_view fileName);
 
 // Formats text: on each pass, the lines that differ from base get clang-format with one
 // "--lines=<first>:<last>" per range (no line differing means clang-format is not run: without
@@ -2009,9 +2045,13 @@ struct DatabaseUnit {
     std::string file;
 };
 
-// The entries of root's compile_commands.json, or a named error for a file that cannot be read or
-// parsed.
-std::expected<std::vector<DatabaseUnit>, std::string> readDatabaseUnits(std::string_view root);
+// The entries of root's compile_commands.json (auto-discovering cwd or build/ when explicitDb is
+// empty, or reading explicitDb when given), or a named error.
+std::expected<std::vector<DatabaseUnit>, std::string> readDatabaseUnits(std::string_view root, std::string_view explicitDb = {});
+
+// Consumes `--compile-commands <path>` or `--compile-commands=<path>` at args[index].
+std::expected<bool, std::string> parseCompileCommandsFlag(
+    std::span<const std::string_view> args, std::size_t& index, std::string& compileCommands);
 
 // The unit whose root-relative path is file (compared as paths are on this platform), or nullptr.
 const DatabaseUnit* findUnit(std::span<const DatabaseUnit> units, const std::string& file);
@@ -2027,6 +2067,7 @@ struct CompileTargets {
     bool all = false;
     std::optional<std::string> base;
     std::vector<std::string> paths;
+    std::string compileCommands;
 
     bool conflicting() const { return changed + all + base.has_value() + !paths.empty() > 1; }
 };
@@ -2249,23 +2290,26 @@ struct KeysReference {
     std::string pointer;
 };
 
-// One annotation forge reads (keys design, "The contract" and "Objects and handles"): `forge.keys:` and
-// `forge.keys.object:` carry a reference, `forge.keys.parameterOf:` the number of an argument.
+// One annotation forge reads (keys design, "The contract", "Objects and handles" and "Class key
+// sets"): `forge.keys:`, `forge.keys.object:` and `forge.keys.class:` (on a class) carry a reference,
+// `forge.keys.parameterOf:` the number of an argument, and `forge.keys.classKey` nothing.
 struct KeysAnnotation {
     enum class Kind {
         keys,
         object,
-        parameterOf
+        parameterOf,
+        classSet,
+        classKey
     };
     Kind kind;
-    KeysReference reference; // keys and object
+    KeysReference reference; // keys, object and classSet
     std::size_t index = 0;   // parameterOf
 };
 
 // The annotation in an annotation attribute's text. text: the attribute as libclang gives it. Returns
-// nothing when text starts with none of the three prefixes (another tool's annotation, ignored), or a
-// named error for a reference with no '#', an empty file or an empty pointer, and for an index that is
-// empty, not decimal digits or longer than nine of them.
+// nothing when text starts with none of the five prefixes (another tool's annotation, ignored), or a
+// named error for a reference with no '#', an empty file or an empty pointer, for an index that is
+// empty, not decimal digits or longer than nine of them, and for text after `forge.keys.classKey`.
 std::expected<std::optional<KeysAnnotation>, std::string> parseKeysAnnotation(std::string_view text);
 
 // What a JSON Pointer (RFC 6901 string form) reaches in document, with an object holding a local

@@ -2272,6 +2272,8 @@ std::string similarHelp()
            "--limit N              cap results for --find or --like (default 10).\n"
            "--lang cpp|js|py       restrict --find to one language family.\n"
            "--exclude PAT          skip files/directories matching a gitignore glob in --find; repeatable.\n"
+           "--compile-commands P   explicit compile_commands.json path or directory (otherwise checks\n"
+           "                       repo root, cwd, and build/).\n"
            "\n"
            "Triage options (exact clone modes only):\n"
            "--top N                show at most N rows across the whole run (0 for counts only).\n"
@@ -3339,12 +3341,98 @@ std::optional<std::string> compilePathUnderRoot(const std::string& path, std::st
     return underRoot(pathToUtf8(physicalPath), pathToUtf8(physicalRoot));
 }
 
-std::expected<std::vector<DatabaseUnit>, std::string> readDatabaseUnits(std::string_view root)
+std::expected<bool, std::string> parseCompileCommandsFlag(
+    std::span<const std::string_view> args, std::size_t& index, std::string& compileCommands)
 {
-    std::string databasePath = std::string(root) + "/compile_commands.json";
+    std::string_view arg = args[index];
+    if (arg == "--compile-commands") {
+        if (!compileCommands.empty())
+            return std::unexpected("--compile-commands may be given only once");
+        if (index + 1 >= args.size() || args[index + 1].empty() || args[index + 1].starts_with('-'))
+            return std::unexpected("--compile-commands requires a path");
+        compileCommands = std::string(args[++index]);
+        return true;
+    }
+    if (arg.starts_with("--compile-commands=")) {
+        if (!compileCommands.empty())
+            return std::unexpected("--compile-commands may be given only once");
+        std::string_view val = arg.substr(19);
+        if (val.empty())
+            return std::unexpected("--compile-commands= requires a path");
+        compileCommands = std::string(val);
+        return true;
+    }
+    return false;
+}
+
+std::expected<std::vector<DatabaseUnit>, std::string> readDatabaseUnits(std::string_view root, std::string_view explicitDb)
+{
+    std::error_code ec;
+    auto cwdPath = std::filesystem::current_path(ec);
+    std::string cwd = ec ? std::string(root) : pathToUtf8(cwdPath);
+
+    std::string databasePath;
+    if (!explicitDb.empty()) {
+        std::string cand = isAbsolutePath(explicitDb) ? std::string(explicitDb) : joinPath(cwd, explicitDb);
+        cand = lexicallyNormal(cand);
+        if (std::filesystem::is_directory(pathFromUtf8(cand), ec))
+            cand = joinPath(cand, "compile_commands.json");
+        databasePath = std::move(cand);
+    } else {
+        std::string rootDb = joinPath(root, "compile_commands.json");
+        if (std::filesystem::is_regular_file(pathFromUtf8(rootDb), ec)) {
+            databasePath = std::move(rootDb);
+        } else {
+            std::string cwdDb = joinPath(cwd, "compile_commands.json");
+            std::string buildDb = joinPath(root, "build/compile_commands.json");
+            if (normalizedPath(cwd) != normalizedPath(std::string(root)) &&
+                std::filesystem::is_regular_file(pathFromUtf8(cwdDb), ec)) {
+                databasePath = std::move(cwdDb);
+            } else if (std::filesystem::is_regular_file(pathFromUtf8(buildDb), ec)) {
+                databasePath = std::move(buildDb);
+            } else {
+                std::vector<std::string> found;
+                for (std::string_view sub : { "build", "out/build" }) {
+                    std::filesystem::path dir = pathFromUtf8(joinPath(root, sub));
+                    if (!std::filesystem::is_directory(dir, ec))
+                        continue;
+                    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+                        if (!entry.is_directory(ec))
+                            continue;
+                        std::filesystem::path cand = entry.path() / "compile_commands.json";
+                        if (std::filesystem::is_regular_file(cand, ec))
+                            found.push_back(lexicallyNormal(pathToUtf8(cand)));
+                    }
+                }
+                std::sort(found.begin(), found.end());
+                if (found.size() == 1) {
+                    databasePath = found.front();
+                } else if (found.size() > 1) {
+                    std::string list;
+                    for (std::size_t i = 0; i < found.size() && i < 4; ++i) {
+                        if (i > 0)
+                            list += ", ";
+                        list += found[i];
+                    }
+                    if (found.size() > 4)
+                        list += ", ...";
+                    return std::unexpected("multiple compile_commands.json databases found (" + list +
+                                           "); pass --compile-commands <path>");
+                } else {
+                    databasePath = std::move(rootDb);
+                }
+            }
+        }
+    }
+
     auto database = readFile(databasePath);
-    if (!database)
-        return std::unexpected("cannot read " + databasePath + " (a compile database at the repository root is needed): " + database.error());
+    if (!database) {
+        if (!explicitDb.empty())
+            return std::unexpected("cannot read " + databasePath + ": " + database.error());
+        return std::unexpected("cannot read " + databasePath +
+                               " (checked repository root, cwd, and build/; pass --compile-commands <path>): " +
+                               database.error());
+    }
     auto commands = parseCompileCommands(*database);
     if (!commands)
         return std::unexpected(commands.error());
@@ -4541,6 +4629,7 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
     std::optional<std::string> baseRev;
     std::optional<std::string> findQuery;
     std::string langFilter;
+    std::string compileCommands;
     std::vector<GrepIgnoreRule> exclusions;
     std::size_t limit = 10;
     std::vector<SimilarQuery> queries;
@@ -4637,6 +4726,11 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
                 return 2;
             }
             exclusions.push_back(std::move(*rule));
+        } else if (auto cc = parseCompileCommandsFlag(args, i, compileCommands); !cc) {
+            say(err, name + cc.error() + "\n");
+            return 2;
+        } else if (*cc) {
+            continue;
         } else if (argument.starts_with("-")) {
             say(err, name + "unknown option " + std::string(argument) + "\n");
             return 2;
@@ -4749,7 +4843,7 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
         return 2;
     }
     const std::string& root = position->root;
-    auto database = readDatabaseUnits(root);
+    auto database = readDatabaseUnits(root, compileCommands);
     if (!database) {
         say(err, name + database.error() + "\n");
         return 2;

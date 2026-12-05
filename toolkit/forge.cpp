@@ -9,11 +9,13 @@
 #include <windows.h>
 
 #include <cwctype>
+#include <delayimp.h>
 #include <fcntl.h>
 #include <io.h>
 #else
 #include <spawn.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -855,7 +857,7 @@ std::string usage()
            "\n"
            "format: clang-format " +
            version + " with the .clang-format at the top of the file's repository, or\n"
-                     "forge's built-in style without one, then comment paragraphs reflowed to 100 columns, until a pass\n"
+                     "forge's built-in style without one, then comment paragraphs reflowed to the style's column limit, until a pass\n"
                      "changes nothing (at most 3), on .c .h .cc .cpp .hpp .cu files.\n" +
            needs +
            "stdout: each file whose bytes changed. stderr: progress, errors and a summary.\n"
@@ -1260,6 +1262,31 @@ int run(std::span<const std::string_view> args, Sink out, Sink err)
 }
 
 #ifdef _WIN32
+std::string delayLoadFailureMessage(bool loadFailed, const char* dll, const char* function, unsigned long ordinal,
+                                    unsigned long error)
+{
+    std::string name = function ? std::string(function) : "#" + std::to_string(ordinal);
+    if (loadFailed)
+        return "forge: cannot load " + std::string(dll) + " for " + name + ": Windows error " + std::to_string(error) + "\n";
+    return "forge: " + std::string(dll) + " has no " + name + ": Windows error " + std::to_string(error) + "\n";
+}
+
+// build.sh delay-loads every DLL but kernel32 and ntdll, so each loads at its first call rather than
+// at startup (README "Build"). A DLL that then fails to load, or lacks the function called, would
+// otherwise end the process with an unhandled exception (0xC06D007E or 0xC06D007F) and no message.
+// This prints delayLoadFailureMessage and exits 1. notification: dliFailLoadLib or dliFailGetProc;
+// info: the DLL, the import and the error.
+static FARPROC WINAPI delayLoadFailed(unsigned notification, PDelayLoadInfo info)
+{
+    std::string message = delayLoadFailureMessage(notification == dliFailLoadLib, info->szDll,
+                                                  info->dlp.fImportByName ? info->dlp.szProcName : nullptr,
+                                                  info->dlp.dwOrdinal, info->dwLastError);
+    DWORD written = 0;
+    WriteFile(GetStdHandle(STD_ERROR_HANDLE), message.data(), static_cast<DWORD>(message.size()), &written, nullptr);
+    ExitProcess(1);
+}
+extern "C" const PfnDliHook __pfnDliFailureHook2 = delayLoadFailed;
+
 static std::optional<std::string> convertUtf16(std::wstring_view text, DWORD flags)
 {
     if (text.empty())
@@ -1424,6 +1451,44 @@ std::string startError(std::string_view program, int code)
     return "cannot start " + std::string(program) + ": " + std::strerror(code);
 }
 
+// forge's environment with NAME=VALUE overrides layered on, as the NULL-terminated block exec
+// takes. Without overrides block() is environ itself.
+class ChildEnvironment
+{
+public:
+    explicit ChildEnvironment(std::span<const std::pair<std::string, std::string>> envOverrides)
+    {
+        if (envOverrides.empty())
+            return;
+        if (environ) {
+            for (char** p = environ; *p != nullptr; ++p)
+                owned.emplace_back(*p);
+        }
+        for (const auto& [key, val] : envOverrides) {
+            std::string entry = key + "=" + val;
+            bool replaced = false;
+            for (std::string& existing : owned) {
+                if (existing.size() > key.size() && existing.starts_with(key) && existing[key.size()] == '=') {
+                    existing = entry;
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced)
+                owned.push_back(std::move(entry));
+        }
+        pointers.reserve(owned.size() + 1);
+        for (std::string& s : owned)
+            pointers.push_back(s.data());
+        pointers.push_back(nullptr);
+    }
+    char** block() { return pointers.empty() ? environ : pointers.data(); }
+
+private:
+    std::vector<std::string> owned;
+    std::vector<char*> pointers;
+};
+
 // posix_spawnp takes mutable argv pointers but does not write to the argument strings.
 std::expected<pid_t, int> spawnProgram(std::string_view program, std::span<const std::string> arguments,
                                        const posix_spawn_file_actions_t& actions,
@@ -1438,38 +1503,117 @@ std::expected<pid_t, int> spawnProgram(std::string_view program, std::span<const
         argv.push_back(const_cast<char*>(argument.c_str()));
     argv.push_back(nullptr);
 
-    std::vector<std::string> envOwned;
-    std::vector<char*> envPtrs;
-    char** childEnv = environ;
-    if (!envOverrides.empty()) {
-        if (environ) {
-            for (char** p = environ; *p != nullptr; ++p)
-                envOwned.emplace_back(*p);
-        }
-        for (const auto& [key, val] : envOverrides) {
-            std::string entry = key + "=" + val;
-            bool replaced = false;
-            for (std::string& existing : envOwned) {
-                if (existing.size() > key.size() && existing.starts_with(key) && existing[key.size()] == '=') {
-                    existing = entry;
-                    replaced = true;
-                    break;
-                }
-            }
-            if (!replaced)
-                envOwned.push_back(std::move(entry));
-        }
-        envPtrs.reserve(envOwned.size() + 1);
-        for (std::string& s : envOwned)
-            envPtrs.push_back(s.data());
-        envPtrs.push_back(nullptr);
-        childEnv = envPtrs.data();
-    }
+    ChildEnvironment environment(envOverrides);
 
     pid_t pid = 0;
-    if (int error = posix_spawnp(&pid, programOwned.c_str(), &actions, attributes, argv.data(), childEnv))
+    if (int error = posix_spawnp(&pid, programOwned.c_str(), &actions, attributes, argv.data(), environment.block()))
         return std::unexpected(error);
     return pid;
+}
+
+// Starts program like spawnProgram, but by fork and exec so the child can ask the kernel for
+// PR_SET_PDEATHSIG SIGKILL (posix_spawn cannot), and in a process group of its own so a kill of the
+// group reaches its descendants. The caveat of PDEATHSIG: it fires when the thread that forked
+// exits, not the process; callers keep that thread alive until the child is reaped.
+// workingDirectory: empty keeps forge's. in, out, err: descriptors that become the child's 0, 1 and
+// 2. An exec failure comes back as its errno through a close-on-exec pipe, as posix_spawnp reports
+// it.
+std::expected<pid_t, int> forkProgram(std::string_view program, std::span<const std::string> arguments,
+                                      std::string_view workingDirectory, int in, int out, int err,
+                                      std::span<const std::pair<std::string, std::string>> envOverrides)
+{
+    const std::string programOwned(program);
+    const std::string cwdOwned(workingDirectory);
+    std::vector<char*> argv;
+    argv.reserve(arguments.size() + 2);
+    argv.push_back(const_cast<char*>(programOwned.c_str()));
+    for (const auto& argument : arguments)
+        argv.push_back(const_cast<char*>(argument.c_str()));
+    argv.push_back(nullptr);
+    ChildEnvironment environment(envOverrides);
+    char** const childEnv = environment.block();
+
+    int failure[2];
+    if (pipe2(failure, O_CLOEXEC) != 0)
+        return std::unexpected(errno);
+    const pid_t parent = getpid();
+    const pid_t pid = fork();
+    if (pid < 0) {
+        const int code = errno;
+        close(failure[0]);
+        close(failure[1]);
+        return std::unexpected(code);
+    }
+    if (pid == 0) {
+        // Only async-signal-safe calls (and execvp, which glibc implements without allocating)
+        // until exec.
+        int code = 0;
+        setpgid(0, 0);
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0)
+            code = errno;
+        else if (getppid() != parent)
+            code = ESRCH; // forge died before the prctl took effect
+        else if (!cwdOwned.empty() && chdir(cwdOwned.c_str()) != 0)
+            code = errno;
+        else if (dup2(in, 0) < 0 || dup2(out, 1) < 0 || dup2(err, 2) < 0)
+            code = errno;
+        else {
+            environ = childEnv;
+            execvp(programOwned.c_str(), argv.data());
+            code = errno;
+        }
+        (void)!write(failure[1], &code, sizeof(code));
+        _exit(127);
+    }
+    close(failure[1]);
+    int code = 0;
+    ssize_t got;
+    while ((got = read(failure[0], &code, sizeof(code))) < 0 && errno == EINTR) {
+    }
+    close(failure[0]);
+    if (got == static_cast<ssize_t>(sizeof(code))) {
+        int status = 0;
+        waitpid(pid, &status, 0);
+        return std::unexpected(code);
+    }
+    return pid;
+}
+
+// Process groups of children started with killWithParent, for killGroupsOnSignal. 0: free slot;
+// -1: reserved while the child starts; otherwise a group id.
+constexpr std::size_t killGroupSlots = 64;
+std::atomic<pid_t> killGroups[killGroupSlots];
+
+// SIGTERM, SIGHUP and SIGINT handler: SIGKILL every registered group, then die of the signal as
+// forge would have without a handler. Async-signal-safe: atomics, kill, signal and raise only.
+void killGroupsOnSignal(int signalNumber)
+{
+    for (std::atomic<pid_t>& slot : killGroups) {
+        const pid_t group = slot.load();
+        if (group > 1)
+            kill(-group, SIGKILL);
+    }
+    std::signal(signalNumber, SIG_DFL);
+    raise(signalNumber);
+}
+
+// Reserves a killGroups slot (installing the handlers on first use); -1 when all are taken.
+int reserveKillGroup()
+{
+    static std::once_flag installed;
+    std::call_once(installed, [] {
+        struct sigaction action{};
+        action.sa_handler = killGroupsOnSignal;
+        sigemptyset(&action.sa_mask);
+        for (int signalNumber : { SIGTERM, SIGHUP, SIGINT })
+            sigaction(signalNumber, &action, nullptr);
+    });
+    for (std::size_t i = 0; i < killGroupSlots; ++i) {
+        pid_t free = 0;
+        if (killGroups[i].compare_exchange_strong(free, -1))
+            return static_cast<int>(i);
+    }
+    return -1;
 }
 
 // Reads fd to end of file, appending every byte read to out. Runs on its own thread for stdout and
@@ -1717,11 +1861,24 @@ runProcess(std::string_view program, std::span<const std::string> arguments, std
         attributesInitialized && UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited,
                                                            inheritedCount * sizeof(HANDLE), nullptr, nullptr) != 0;
 
-    // A timeout puts the child in a Job Object before it runs (created suspended, resumed once
-    // assigned), so its descendants join the job and TerminateJobObject kills the whole tree.
+    // A timeout or killWithParent puts the child in a Job Object before it runs (created suspended,
+    // resumed once assigned), so its descendants join the job and TerminateJobObject kills the
+    // whole tree. killWithParent also sets KILL_ON_JOB_CLOSE: forge holds the only handle, so the
+    // kernel kills the tree when forge exits or is terminated. A forge already inside a job (CI, a
+    // terminal) nests it: supported from Windows 8, and no breakaway is needed for a child job.
     Handle job;
-    if (control.timeoutMs) {
+    const bool needsJob = control.timeoutMs || control.killWithParent;
+    DWORD jobError = 0;
+    if (needsJob) {
         job.reset(CreateJobObjectW(nullptr, nullptr));
+        if (job && control.killWithParent) {
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if (!SetInformationJobObject(job.value, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+                jobError = GetLastError();
+                job.reset();
+            }
+        }
         creationFlags |= CREATE_SUSPENDED;
     }
 
@@ -1736,8 +1893,8 @@ runProcess(std::string_view program, std::span<const std::string> arguments, std
 
     BOOL started = FALSE;
     DWORD startCode = 0;
-    if (!attributesReady || (control.timeoutMs && !job)) {
-        startCode = GetLastError();
+    if (!attributesReady || (needsJob && !job)) {
+        startCode = jobError ? jobError : GetLastError();
     } else {
         started = CreateProcessW(nullptr, commandLine.data(), nullptr, nullptr, TRUE,
                                  creationFlags | EXTENDED_STARTUPINFO_PRESENT, envBlock.empty() ? nullptr : envBlock.data(),
@@ -1800,6 +1957,12 @@ runProcess(std::string_view program, std::span<const std::string> arguments, std
         TerminateJobObject(job.value, 1);
         WaitForSingleObject(processInfo.hProcess, INFINITE);
     }
+    if (job && control.killWithParent && !result.timedOut) {
+        // The child exited on its own: drop the kill-on-close limit so a descendant it left running
+        // is not killed when this call returns.
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION none{};
+        SetInformationJobObject(job.value, JobObjectExtendedLimitInformation, &none, sizeof(none));
+    }
     inThread.join();
     if (capture) {
         outThread.join();
@@ -1861,8 +2024,25 @@ runProcess(std::string_view program, std::span<const std::string> arguments, std
     posix_spawn_file_actions_adddup2(&actions, capture ? stdoutFds[1] : outputFd, 1);
     posix_spawn_file_actions_adddup2(&actions, capture ? stderrFds[1] : outputFd, 2);
 
-    // A timeout gives the child a process group of its own, so one kill(-pid) reaches it and every
-    // descendant that has not left the group.
+    // A timeout or killWithParent gives the child a process group of its own, so one kill(-pid)
+    // reaches it and every descendant that has not left the group. killWithParent starts it by
+    // forkProgram and registers the group for killGroupsOnSignal.
+    int killSlot = -1;
+    if (control.killWithParent && (killSlot = reserveKillGroup()) < 0) {
+        close(stdinFds[0]);
+        close(stdinFds[1]);
+        if (capture) {
+            close(stdoutFds[0]);
+            close(stdoutFds[1]);
+            close(stderrFds[0]);
+            close(stderrFds[1]);
+        } else {
+            close(outputFd);
+        }
+        posix_spawn_file_actions_destroy(&actions);
+        return std::unexpected("cannot start " + std::string(program) + ": more than " +
+                               std::to_string(killGroupSlots) + " kill-with-parent children at once");
+    }
     posix_spawnattr_t attributes;
     posix_spawnattr_init(&attributes);
     if (control.timeoutMs) {
@@ -1870,7 +2050,10 @@ runProcess(std::string_view program, std::span<const std::string> arguments, std
         posix_spawnattr_setpgroup(&attributes, 0);
     }
 
-    auto started = spawnProgram(program, arguments, actions, envOverrides, &attributes);
+    auto started = control.killWithParent
+                       ? forkProgram(program, arguments, workingDirectory, stdinFds[0], capture ? stdoutFds[1] : outputFd,
+                                     capture ? stderrFds[1] : outputFd, envOverrides)
+                       : spawnProgram(program, arguments, actions, envOverrides, &attributes);
     posix_spawn_file_actions_destroy(&actions);
     posix_spawnattr_destroy(&attributes);
 
@@ -1885,6 +2068,8 @@ runProcess(std::string_view program, std::span<const std::string> arguments, std
     }
 
     if (!started) {
+        if (killSlot >= 0)
+            killGroups[killSlot].store(0);
         close(stdinFds[1]);
         if (capture) {
             close(stdoutFds[0]);
@@ -1893,6 +2078,8 @@ runProcess(std::string_view program, std::span<const std::string> arguments, std
         return std::unexpected(startError(program, started.error()));
     }
     const pid_t pid = *started;
+    if (killSlot >= 0)
+        killGroups[killSlot].store(pid);
 
     ProcessResult result{};
     std::thread outThread;
@@ -1938,6 +2125,8 @@ runProcess(std::string_view program, std::span<const std::string> arguments, std
         close(stderrFds[0]);
     }
 
+    if (killSlot >= 0)
+        killGroups[killSlot].store(0);
     int status = 0;
     waitpid(pid, &status, 0);
     // The shell's convention for a signalled child (design "Processes"), since ProcessResult has no

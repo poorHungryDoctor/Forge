@@ -10,7 +10,7 @@ usage: bash toolkit/build.sh [-j N] [--san] [test selector]
 
 Build Forge and run all native tests, or choose one suite:
   --seek --claims --bounds --ps --locks --inspect --hardware --cpu --json --plan --deps
-  --du --sort --clean --pack --eval --shrink --shake --watch --bench --grep --similar --tidy --opt --layout --bloat --buildtime --odr --traits --headers --traps --table --run --file --lines
+  --du --sort --clean --pack --eval --shrink --shake --watch --bench --grep --similar --keys --tidy --opt --layout --bloat --buildtime --odr --traits --headers --traps --table --run --file --lines
 
   --san       Enable AddressSanitizer and UndefinedBehaviorSanitizer (Windows/Linux).
               Write to toolkit/build/san without replacing the normal build or compile database.
@@ -39,7 +39,7 @@ while [ "$#" -gt 0 ]; do
         jobs="$2"
         shift
         ;;
-    --seek | --claims | --bounds | --ps | --locks | --inspect | --hardware | --cpu | --json | --plan | --deps | --du | --sort | --clean | --pack | --eval | --shrink | --shake | --watch | --bench | --grep | --similar | --tidy | --opt | --layout | --bloat | --buildtime | --odr | --traits | --headers | --traps | --table | --run | --file | --lines)
+    --seek | --claims | --bounds | --ps | --locks | --inspect | --hardware | --cpu | --json | --plan | --deps | --du | --sort | --clean | --pack | --eval | --shrink | --shake | --watch | --bench | --grep | --similar | --keys | --tidy | --opt | --layout | --bloat | --buildtime | --odr | --traits | --headers | --traps | --table | --run | --file | --lines)
         if [ "${#testArgs[@]}" -ge 1 ]; then usage >&2; exit 2; fi
         testArgs+=("$1")
         ;;
@@ -352,7 +352,13 @@ if [ "$platform" = windows ]; then
     if [ "$san" -eq 0 ]; then writeCompileCommands "$cc" "${flags[@]}" /c; fi
 
     buildObjects
-    libs=(advapi32.lib dbghelp.lib user32.lib shell32.lib ntdll.lib iphlpapi.lib ws2_32.lib cfgmgr32.lib powrprof.lib rstrtmgr.lib)
+    # Every DLL but kernel32 and ntdll (which every process maps before its entry point) is delay-loaded:
+    # loaded at its first call, so a command loads only what it uses. Loaded at startup they cost forge
+    # --version 24 more DLLs and about 10 ms on the development laptop (README "Build"). tests.cpp's
+    # forgeLoadsOnlyKernel32AndNtdllAtStartup fails if one becomes an eager import again.
+    delayLoaded=(advapi32 dbghelp user32 shell32 iphlpapi ws2_32 cfgmgr32 powrprof rstrtmgr)
+    libs=(ntdll.lib delayimp.lib)
+    for dll in "${delayLoaded[@]}"; do libs+=("$dll.lib" "/DELAYLOAD:$dll.dll"); done
     echo "linking forge.exe with $cc" >&2
     "$cc" "${linkFlags[@]}" "/Fe$output/forge.exe" "${forgeObjects[@]}" /link "${libs[@]}" /DEBUG "/PDB:$output/forge.pdb"
 

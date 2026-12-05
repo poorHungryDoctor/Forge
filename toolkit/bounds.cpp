@@ -96,6 +96,45 @@ double computedMagnitude(const BoundsValue& value)
     return addUp(value.magnitude, value.absoluteError);
 }
 
+// One operation before its rounding: `magnitude` bounds the exact real result, `absoluteError` the
+// error inherited from the operands, and `work` the operation on the computed operands.
+struct Unrounded {
+    double magnitude = 0, absoluteError = 0, work = 0;
+};
+
+// `value` itself as an operand.
+Unrounded unrounded(const BoundsValue& value)
+{
+    return { value.magnitude, value.absoluteError, computedMagnitude(value) };
+}
+
+// `a` times `b`: |ab - a'b'| <= Ma*Eb + Mb*Ea + Ea*Eb for |a' - a| <= Ea, |b' - b| <= Eb.
+Unrounded product(const Unrounded& a, const Unrounded& b)
+{
+    return { mulUp(a.magnitude, b.magnitude),
+             addUp(addUp(mulUp(a.magnitude, b.absoluteError), mulUp(b.magnitude, a.absoluteError)),
+                   mulUp(a.absoluteError, b.absoluteError)),
+             mulUp(a.work, b.work) };
+}
+
+// `a` plus or minus `b`.
+Unrounded sum(const Unrounded& a, const Unrounded& b)
+{
+    return { addUp(a.magnitude, b.magnitude), addUp(a.absoluteError, b.absoluteError), addUp(a.work, b.work) };
+}
+
+// Sets `result` to `exact` rounded once to `result.precision`, which adds u*work + eta/2 to the
+// error. Rejects a possible overflow.
+std::expected<void, std::string> roundOnce(BoundsValue& result, const Unrounded& exact)
+{
+    double q = rounding(exact.work, result.precision);
+    if (addUp(exact.work, q) > maximum(result.precision))
+        return std::unexpected("possible floating-point overflow");
+    result.magnitude = exact.magnitude;
+    result.absoluteError = addUp(exact.absoluteError, q);
+    return {};
+}
+
 std::expected<double, std::string> constant(std::string_view text, std::string_view type)
 {
     if (text == "+inf" || text == "-inf" || text == "nan" || text == "+nan" || text == "-nan")
@@ -217,7 +256,7 @@ struct Analyzer {
             return std::unexpected("unsupported instruction " + t[0]);
         std::string opcode = t[2];
         BoundsValue result{ t[0], "", 0, 0 };
-        bool rounded = false;
+        unsigned roundings = 0;
         if (opcode == "fadd" || opcode == "fsub" || opcode == "fmul") {
             if (t.size() != 7 || !scalar(t[3]) || t[5] != ",")
                 return std::unexpected("unsupported arithmetic type or flags (including fast-math)");
@@ -225,23 +264,15 @@ struct Analyzer {
             auto a = operand(t[4], t[3]), b = operand(t[6], t[3]);
             if (!a || !b)
                 return std::unexpected(!a ? a.error() : b.error());
-            double work = 0;
-            if (opcode == "fmul") {
-                result.magnitude = mulUp(a->magnitude, b->magnitude);
-                result.absoluteError = addUp(addUp(mulUp(a->magnitude, b->absoluteError),
-                                                   mulUp(b->magnitude, a->absoluteError)),
-                                             mulUp(a->absoluteError, b->absoluteError));
-                work = mulUp(computedMagnitude(*a), computedMagnitude(*b));
-            } else if (opcode != "fsub" || t[4] != t[6]) {
-                result.magnitude = addUp(a->magnitude, b->magnitude);
-                result.absoluteError = addUp(a->absoluteError, b->absoluteError);
-                work = addUp(computedMagnitude(*a), computedMagnitude(*b));
-            }
-            double q = rounding(work, result.precision);
-            if (addUp(work, q) > maximum(result.precision))
-                return std::unexpected("possible floating-point overflow");
-            result.absoluteError = addUp(result.absoluteError, q);
-            rounded = true;
+            // A value minus itself is exactly zero.
+            Unrounded exact;
+            if (opcode == "fmul")
+                exact = product(unrounded(*a), unrounded(*b));
+            else if (opcode != "fsub" || t[4] != t[6])
+                exact = sum(unrounded(*a), unrounded(*b));
+            if (auto rounded = roundOnce(result, exact); !rounded)
+                return rounded;
+            roundings = 1;
         } else if (opcode == "fneg") {
             if (t.size() != 5 || !scalar(t[3]))
                 return std::unexpected("unsupported fneg type or flags");
@@ -263,39 +294,48 @@ struct Analyzer {
             result.magnitude = a->magnitude;
             result.absoluteError = a->absoluteError;
             if (!widening) {
-                double work = computedMagnitude(*a);
-                double q = rounding(work, result.precision);
-                if (addUp(work, q) > maximum(result.precision))
-                    return std::unexpected("possible floating-point overflow in fptrunc");
-                result.absoluteError = addUp(result.absoluteError, q);
-                rounded = true;
+                if (auto rounded = roundOnce(result, unrounded(*a)); !rounded)
+                    return rounded;
+                roundings = 1;
             }
-        } else if (opcode == "call") {
+        } else if (opcode == "call" || (opcode == "tail" && t[3] == "call")) {
+            // Clang -O2 emits both: `tail` only permits a tail call, and a `noundef` return only
+            // asserts a defined value. Neither changes the arithmetic.
+            if (opcode == "tail")
+                t.erase(t.begin() + 2);
+            if (t.size() > 3 && t[3] == "noundef")
+                t.erase(t.begin() + 3);
             if (t.size() == 16 && t.back().starts_with('#')) {
                 attributeGroups.insert(t.back());
                 t.pop_back();
             }
-            if (t.size() != 15 || !scalar(t[3]) || t[4] != "@llvm.fma." + std::string(t[3] == "float" ? "f32" : "f64") ||
+            std::string suffix = t.size() > 3 && t[3] == "float" ? ".f32" : ".f64";
+            if (t.size() != 15 || !scalar(t[3]) || (t[4] != "@llvm.fma" + suffix && t[4] != "@llvm.fmuladd" + suffix) ||
                 t[5] != "(" || t[6] != t[3] || t[8] != "," || t[9] != t[3] || t[11] != "," ||
                 t[12] != t[3] || t[14] != ")")
-                return std::unexpected("only an unflagged llvm.fma intrinsic call is supported");
+                return std::unexpected("only unflagged llvm.fma and llvm.fmuladd intrinsic calls are supported");
             result.precision = t[3];
             auto a = operand(t[7], t[3]), b = operand(t[10], t[3]), c = operand(t[13], t[3]);
             if (!a || !b || !c)
                 return std::unexpected(!a ? a.error() : !b ? b.error()
                                                            : c.error());
-            result.magnitude = addUp(mulUp(a->magnitude, b->magnitude), c->magnitude);
-            result.absoluteError = addUp(addUp(addUp(mulUp(a->magnitude, b->absoluteError),
-                                                     mulUp(b->magnitude, a->absoluteError)),
-                                               mulUp(a->absoluteError, b->absoluteError)),
-                                         c->absoluteError);
-            double work = addUp(mulUp(computedMagnitude(*a), computedMagnitude(*b)), computedMagnitude(*c));
-            double q = rounding(work, result.precision);
-            if (addUp(work, q) > maximum(result.precision))
-                return std::unexpected("possible floating-point overflow in fma");
-            result.absoluteError = addUp(result.absoluteError, q);
-            opcode = "fma";
-            rounded = true;
+            Unrounded exactProduct = product(unrounded(*a), unrounded(*b));
+            if (t[4] == "@llvm.fma" + suffix) {
+                if (auto rounded = roundOnce(result, sum(exactProduct, unrounded(*c))); !rounded)
+                    return rounded;
+                opcode = "fma";
+                roundings = 1;
+            } else {
+                // The backend may fuse it or not. The unfused bound, product rounded and then the
+                // sum, is never below the fused one (README derivation), so it covers both.
+                BoundsValue roundedProduct{ result.name, result.precision, 0, 0 };
+                if (auto rounded = roundOnce(roundedProduct, exactProduct); !rounded)
+                    return rounded;
+                if (auto rounded = roundOnce(result, sum(unrounded(roundedProduct), unrounded(*c))); !rounded)
+                    return rounded;
+                opcode = "fmuladd";
+                roundings = 2;
+            }
         } else
             return std::unexpected("unsupported opcode " + opcode);
         if (!std::isfinite(result.magnitude) || !std::isfinite(result.absoluteError) ||
@@ -303,7 +343,7 @@ struct Analyzer {
             return std::unexpected("analysis bound exceeds binary64 range");
         if (!values.emplace(result.name, result).second)
             return std::unexpected("duplicate SSA value " + result.name);
-        report.roundingOperations += rounded ? 1 : 0;
+        report.roundingOperations += roundings;
         report.steps.push_back(BoundsStep{ result, opcode, line });
         return {};
     }
@@ -418,7 +458,8 @@ int boundsCommand(std::span<const std::string_view> args, Sink out, Sink err)
         "Bound roundoff relative to the supplied LLVM IR graph over the reals.\n"
         "Magnitudes are finite nonnegative upper bounds on exact scalar arguments, in argument order.\n"
         "Use --magnitudes \"\" for a function with no arguments.\n"
-        "Supports one basic block, float/double, fadd/fsub/fmul/fneg, fpext/fptrunc and llvm.fma.\n"
+        "Supports one basic block, float/double, fadd/fsub/fmul/fneg, fpext/fptrunc, llvm.fma and\n"
+        "llvm.fmuladd (Clang's `a*b + c`, bounded for both its fused and unfused evaluation).\n"
         "Requires round-to-nearest, gradual underflow, and the pinned clang LLVM reader.\n"
         "Unsupported instructions/flags/attributes and possible overflow are named errors.\n"
         "stdout: one JSON report with conservative magnitude and absolute-error bounds.\n"

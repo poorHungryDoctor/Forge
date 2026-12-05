@@ -293,6 +293,17 @@ report-only filter on full-graph results.
   per-task logs (stdout+stderr) live in `<plan>.run/` (`--state-dir`). `--trace` writes observed ms
   durations as JSONL that `whatif --trace` reads; `--json` prints status, exitCode, durationMs,
   log and reason per task. Exit 3 when any task failed, timed out, was blocked or was not run.
+  Killing forge (Task Manager, `forge ps kill`, Ctrl+C, closing the terminal) kills the running
+  tasks and their descendants. Windows (verified): each task runs in a Job Object with
+  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` that only forge holds, so the kernel kills the tree when
+  forge's handle closes however forge ends, `TerminateProcess` included; it nests inside a job
+  forge already runs in (CI, VS Code terminals). Once a task exits on its own the limit is lifted,
+  so a daemon it started survives, as before. Linux (written, compiled only by CI, unverified): the
+  task gets its own process group and `prctl(PR_SET_PDEATHSIG, SIGKILL)`, and forge's SIGTERM,
+  SIGHUP and SIGINT handlers SIGKILL every task group, so those signals kill the whole tree.
+  SIGKILL of forge kills only the direct child (the kernel signals it), not its descendants, which
+  are orphaned; `PDEATHSIG` fires when the forking thread exits, and forge keeps that thread alive
+  until the task is reaped.
   Tasks without `run` are no-ops; every other subcommand ignores these fields.
 
 Benchmark (Windows 11, 5 cold-spawn rounds, minima, 2026-11-28): 10,000-task sparse DAG `check`
@@ -487,6 +498,19 @@ for `NaN`/`Inf` (`nan_inf`), rolling-median metric spikes (`--spike-factor`), lo
 events to `--out` and/or stdout (`--json`), supports `--once` and `--on-alert <cmd>`, and exits
 3 under `--strict` if any critical alert fired (0 ok, 1 runtime/IO error, 2 bad arguments). Test
 selector: `bash toolkit/build.sh --watch`.
+
+The final summary keeps the peak of each sampled metric with `atSec`, the seconds since the
+watch started (JSON `peak` object, plus `samples`; non-JSON runs print one `forge watch: peak ...`
+line, to stderr when a child command owns stdout). Peaks: working set `rssMb`, commit `privateMb`,
+`processCount`, `cpuPct` (CPU time over the wall interval between samples, 100 = one core; needs two
+samples), and with `--gpu` `gpuUtilizationPct`, `gpuMemoryUsedMb`, `gpuTemperatureC` (max over GPUs).
+Each entry has `source`. `os` is the exact peak the OS keeps for the watched process, so it also
+catches spikes between samples: Windows `PeakWorkingSetSize` (`rssMb`) and `PeakPagefileUsage`
+(`privateMb`), Linux `VmHWM` (`rssMb`; no `privateMb` peak, it is sampled). `sampled` is the maximum
+over samples, so it can miss a spike shorter than `--interval`; `--tree` sums are always sampled.
+For `os` peaks `atSec` is the first sample that saw the value, an upper bound on when it happened.
+A process that exits before the first sample gives `samples` 0 and a `note` instead of peaks;
+`rssMb`, `privateMb`, `cpuSeconds` in the summary remain the last sample (0 once exited).
 
 ## forge bench
 
@@ -731,10 +755,16 @@ forge du [path...] [--depth N] [--top N] [--largest-files N] [--by-ext] [--ext a
          [--older-than 30d|12h|2024-01-31] [--sort logical|allocated] [--threads N] [--text|--pretty]
 ```
 
-- stdout is one compact JSON document: per-root tree (logical and allocated bytes, files,
+- stdout is one compact JSON document: per-root tree (logical and allocated bytes, files, `newestModified`,
   directories; `--depth` default 1, `--top` default 20 children per directory with the cut part counted
   in `omittedChildren`), `totals`, `hardlinks`, `reparsePoints`, `accessDenied`, `errors`, `complete`,
   `truncated`. Totals stay exact when a list is cut.
+- `newestModified` (every directory node; `--text` shows its date in a NEWEST column) is the last-write time of
+  the newest counted file anywhere beneath the directory, ISO-8601 UTC to the second, so stale folders stand
+  out. Files only: a created or renamed subfolder does not count. It is `null` (`-` in text) when the
+  directory holds no counted file, and `--ext`/`--older-than` apply as they do to sizes. It comes from the
+  last-write time the directory listing already returns: no extra system call per file. No `--sort newest`
+  (not added: sorting by size is the question `du` answers; `newestModified` is read from the JSON).
 - Hardlinks are counted once (by volume and file ID; the link in the first directory by name order is
   kept, so output does not depend on thread timing). Symlinks and junctions are reported, never followed.
 - A directory that cannot be read is named and makes `complete` false, with a summary on stderr; the
@@ -798,8 +828,9 @@ PDB:
 
 - **Windows (x64):** Enumerates the child's threads via `ntdll!NtGetNextThread`
   (falling back to `CreateToolhelp32Snapshot`), filters idle/waiting threads via
-  `QueryThreadCycleTime` before suspending, unwinds stacks with `SuspendThread` +
-  `GetThreadContext` + `StackWalk64` (deferring PDB reads until sampling stops so ticks
+  `QueryThreadCycleTime` before suspending, holds each sampled thread with `SuspendThread`
+  only to read its registers (`GetThreadContext`) and copy its stack, then resumes it and
+  unwinds the copy with `StackWalk64` (deferring PDB reads until sampling stops so ticks
   stay fast), and resolves local PDB symbols, source locations, and PE export names
   offline via `dbghelp` (never contacting a symbol server).
 - **Linux (x86_64):** Enumerates `/proc/<pid>/task`, filters idle threads using
@@ -819,6 +850,50 @@ schemaVersion 3 JSON, compatible with Forge Process Metrics, even alongside `--t
 User-mode sampling cannot observe kernel stacks, other processes, or hardware PMU
 counters, and `SuspendThread` / `ptrace` sampling perturbs tight multi-threaded timing
 more than ETW.
+
+#### Target slowdown (Windows)
+
+Each sample holds the thread for `SuspendThread`, `GetThreadContext` and one copy of
+its in-use stack, then walks the copy after resuming it; unwind tables and code are
+read from the target once per page per walk. The hold is 60 to 110 us mean on
+1-thread targets with 1 to 7 KB stacks (a probe making the same calls), and the
+60-frame test child sees a median stall of 40 us. Until 2026-12-04 the walk ran
+while the thread was held, and `StackWalk64` reading target memory directly made 30
+to 60 `ReadProcessMemory` calls per frame, 100 to 200 us per frame: a 6-frame stack
+held the thread 0.6 ms per 2 ms sample and a 60-frame stack 12.6 ms. The sampler also
+fell behind (12 to 20 ms between samples instead of 2).
+
+Target run time alone, under the old sampler, and under the current one, default
+options (`--interval-ms 2`, `--max-depth 64`). Verified: i5-1035G4 laptop, 8 logical
+CPUs, Windows 11, other agents' builds running; minimum of 5 rounds, each round runs
+alone, old, new in turn. Times are the target's own (`forge spell`: resume to exit).
+
+| Target | Alone ms | Old | New |
+|---|---:|---:|---:|
+| 1 thread, 60-frame recursion | 505 | 2108 (4.17x) | 514 (1.02x) |
+| 4 threads, 60 frames, shared mutex | 283 | 342 (1.21x, 30 samples) | 298 (1.05x, 226 samples) |
+| 1 thread, 6 frames | 656 | 945 (1.44x) | 716 (1.09x) |
+| 8 threads, 6 frames | 494 | 665 (1.35x) | 548 (1.11x) |
+| `forge spell` on 3 files (forge.exe, 86 MB PDB) | 278 | 629 (2.26x) | 297 (1.07x) |
+
+A second set, with the committed binary, shows the run-to-run spread: 60-frame
+recursion 5.54x old, 0.93x new; `forge spell` 1.98x old, 1.09x new.
+
+What remains is what sampling must cost: about 0.1 ms held per thread per sample at
+an achieved 2.5 to 5.5 ms between samples, the sampler's own CPU time (0.4 to 0.6 ms
+per 60-frame walk) competing with a target that uses every CPU, and disturbed caches.
+The profile is the same: walking the copy after resume and walking the held thread
+returned identical frame lists on all 473 samples of four targets (verified, both
+walks on each sample), and top functions agree within sampling noise.
+
+Rejected, with the measurement: raising the sampler's thread priority (highest or
+time-critical) did not shorten holds on an 8-thread target (mean hold 142 to 231 us
+at normal priority, 123 to 345 us at time-critical, 3 runs each), because
+`GetThreadContext` waits for a preempted target thread to be scheduled and stop.
+Looking up unwind tables from a cached `.pdata` instead of `SymFunctionTableAccess64`
+cut the walk from 0.46 to 0.26 ms per 60-frame sample, but that is sampler time,
+not target time. Linux sampling (stopped thread, frame-pointer walk) is unchanged and
+unmeasured.
 
 ### WPR/xperf system ETW capture (`--capture`, Windows)
 
@@ -1012,7 +1087,8 @@ On Windows (Git Bash) it finds clang-cl 23 or newer (the major version of the LL
 `C:\Program Files\LLVM`, or in the newest Visual Studio or Build Tools install; on Linux it finds clang++
 23 or newer in `${XDG_CACHE_HOME:-~/.cache}/toolchains/llvm-23.1.1/bin` or on `PATH`. Nobody sets a path.
 On a new machine, `bash toolkit/fetchLlvm.sh` puts the pinned LLVM in the first of those: it checks free
-disk space and the archive's sha256, and unpacks the tools and runtimes Forge uses. The build
+disk space and the archive's sha256, and unpacks the tools and runtimes Forge uses, plus
+`clang-query`, `llvm-cov` and `llvm-profdata` so other C/C++ builds on the machine use the same set. The build
 compiles in parallel up to the available CPUs; use `-j N` to lower the limit. The two binaries
 share cached objects except where `FORGE_TESTS` affects compilation. Compiler settings and
 Clang's dependency lists determine which objects to rebuild. Delete `toolkit/build/obj` to
@@ -1024,6 +1100,17 @@ tests; a compile error, a warning or a failed test fails the build. The Windows 
 beyond Windows' own; the Linux `forge` needs only glibc, one that has every symbol version it references (`forge inspect
 build/forge` lists them; GLIBC_2.38 at most for CI's Ubuntu 24.04 build, so glibc 2.38
 or newer): forge keys loads libclang, which cannot be loaded into a fully static binary.
+On Windows `forge.exe` loads only `kernel32.dll` and `ntdll.dll` (which every process has) at
+startup and delay-loads the rest: ADVAPI32, dbghelp, USER32, SHELL32, IPHLPAPI, WS2_32, CFGMGR32,
+POWRPROF and RstrtMgr each load at a command's first call into them (`build.sh`'s `delayLoaded`).
+Measured 2026-12-04 (i5-1035G4 laptop, other agents' builds running, `forge bench --runs 40`, old and
+new binary interleaved, min/median ms): `--version` 38.6/55.7 before, 28.9/43.2 after; `format --help`
+53.4/60.9 → 37.3/43.1; `json shape` on a 27-byte file 55.5/63.5 → 37.2/43.2; `ps`, which still loads
+the DLLs it calls, 55.1/77.3 → 47.3/65.7. `forge --version` now loads 5 DLLs, as a static-CRT hello
+world does, instead of 29, and runs within 2 ms of one. If a delay-loaded DLL fails to load or lacks
+the function called, forge prints `forge: cannot load <dll> for <function>: Windows error <n>` (or
+`<dll> has no <function>`) and exits 1. The `--inspect` tests fail if any other DLL becomes a startup
+import again.
 `bash toolkit/build.sh --help` lists the test selectors. Pass one, such as `--tidy` or `--opt`, to
 build the same binaries but run just that suite and skip the Windows memory self-tests. Without a
 selector, the full suite runs.
@@ -1061,7 +1148,7 @@ forge format --changed <path>...  only lines differing from HEAD within the name
 
 It formats `.c .h .cc .cpp .hpp .cu` files: clang-format with the `.clang-format` at the top of the
 file's git repository, or with forge's built-in style when there is none or the file is in no
-repository, then comment paragraphs reflowed to 100 columns, repeated until a pass changes nothing (at
+repository, then comment paragraphs reflowed to the style's `ColumnLimit`, repeated until a pass changes nothing (at
 most 3 passes). The bare form and `--all` run inside a git repository; on a clean tree the bare form
 changes nothing and says so. Each file keeps its line endings and any UTF-8 byte-order mark, and is written only if its bytes
 change, through a temporary file, so an interrupted run never leaves a truncated file.
@@ -1072,6 +1159,11 @@ change, through a temporary file, so an interrupted run never leaves a truncated
   untouched.
 - Add `--check` to any form to list the files that would change without writing them. Exit 1
   if any file would change or an error occurs, 0 otherwise.
+
+The comment width is the effective `ColumnLimit` that `clang-format --dump-config` reports for the file
+(so `BasedOnStyle`, nested files and per-language sections count; one run per style and file extension,
+cached). `ColumnLimit: 0` (no limit, forge's built-in style) reflows comments to 100, since comments need
+some width; the built-in style runs no extra process.
 
 It needs `git` on `PATH`, and clang-format 23.1.1: on Windows in `%LOCALAPPDATA%\toolchains\llvm-23.1.1\bin`,
 on `PATH`, in `C:\Program Files\LLVM\bin`, or under Visual Studio; on Linux in
@@ -1351,7 +1443,7 @@ not as one function (design, "Open problems").
 ## forge tidy
 
 ```bash
-forge tidy [--changed|--base <rev>|--all|<path>...] [--checks <list>] [--only-targets] [--system-headers] [--fix] [--text]
+forge tidy [--changed|--base <rev>|--all|<path>...] [--checks <list>] [--only-targets] [--system-headers] [--fix] [--jobs <N>] [--text]
 forge tidy --changed --only-targets --text
 forge tidy src/main.cpp --checks 'modernize-use-nullptr' --fix
 ```
@@ -1366,6 +1458,9 @@ applicable Git diff. Compilation errors still surface even when outside that sco
 System header findings are hidden unless you pass `--system-headers` and are still subject
 to `--only-targets` if both are set. With `--only-targets --fix`, a unit's fixes are skipped if
 any proposed replacement would write outside the selected scope.
+It runs one `clang-tidy` per available hardware thread (never more than the selected units);
+`--jobs <N>` sets the number instead. `--fix` runs one unit at a time, since fixes from two units
+can edit the same header, so `--fix` with `--jobs` above 1 is an error.
 
 Stdout is compact JSON (`checked`: units attempted, `diagnostics`: unique findings, `counts`:
 warning/error totals) or diagnostic lines and per-check counts with `--text`. Progress and failure
@@ -1426,13 +1521,19 @@ a hazard; run `--all` before relying on an absence of warnings for shared header
 Stdout is compact JSON (`units`, `analyzed`, `shrinkable`, `totalBytesSaved`, `totalCacheLinesSaved`,
 and ranked `structs`) or human-readable layout tables with `--text`. By default only structs saving
 at least `--min-save` bytes (default 1) are listed; pass `--all-structs` to inspect every analyzed
-struct. Read-only. Progress and summary go to stderr. Exit 0 when analysis completes, 2 for invalid
-input or a tool/parse error.
+struct. Read-only. Progress and summary go to stderr. A unit that fails to parse does not stop the
+run: the others are analysed, each failure is named with its error on stderr and listed in a JSON
+`failed` array of `{file, error}`. Exit 0 when every unit parsed, 2 for invalid input or when any
+unit failed to parse (even if structs are reported).
 
-### Target selection for tidy, opt, layout, buildtime, odr, and traits
+### Target selection for tidy, opt, layout, buildtime, odr, traits, headers, and traps
 
-All six use `compile_commands.json` at the Git repository root. For a CMake project using Ninja
-or Makefiles, configure with `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON` and copy the generated file there.
+All eight auto-discover `compile_commands.json` at the Git repository root, the current working
+directory, `build/compile_commands.json`, or a single `build/*/compile_commands.json` /
+`out/build/*/compile_commands.json` subdirectory (passing `--compile-commands <path>` selects an
+explicit file or build directory when multiple exist). For a CMake project using Ninja
+or Makefiles, configure with `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON` and point `--compile-commands`
+at your build directory if you keep multiple configurations (`build/debug`, `build/release`).
 Outside Git, run `--all` or pass source
 paths from the directory containing the database. Inside Git, explicit paths are relative to your
 current directory. `--changed` (the default for `tidy`, `opt`, `layout`, `buildtime`, and `traits`) selects
@@ -1585,8 +1686,10 @@ and `clang_getInclusions`:
 - **Heaviest translation units:** ranks TUs by transitive header files and bytes.
 
 Stdout is compact JSON (`unusedIncludes`, `heavyHeaders`, `heaviestUnits`) or a human-readable
-table with `--text`. Read-only and advisory (never edits source files). Exit 0 on complete
-analysis, 2 on invalid arguments or parse errors.
+table with `--text`. Read-only and advisory (never edits source files). A unit that fails to parse
+does not stop the run: the others are analysed (`unitsAnalyzed` counts only those), each failure is
+named with its error on stderr and listed in a JSON `failed` array of `{file, error}`. Exit 0 when
+every unit parsed, 2 on invalid arguments or when any unit failed to parse.
 
 ## forge traps
 
@@ -1597,7 +1700,7 @@ forge traps src/parser.cpp --check dangling-view --check boundary-narrowing
 ```
 
 Parses selected `compile_commands.json` C++ translation units in parallel with runtime-loaded
-pinned `libclang` 23.1.1 (skipping C units) to audit four high-bug-rate footguns:
+pinned `libclang` 23.1.1 (skipping C units) to audit eight high-bug-rate footguns:
 - `noexcept-throw` — `noexcept` / `throw()` functions (including `noexcept(expr)` when evaluated
   non-throwing) calling potentially-throwing C++ functions or executing `throw` outside a
   `try { ... } catch (...)` block (`extern "C"` functions are excluded)
@@ -1611,10 +1714,41 @@ pinned `libclang` 23.1.1 (skipping C units) to audit four high-bug-rate footguns
   `pointer`→`bool`, out-of-range or negative-to-unsigned constants) at function call arguments,
   return statements, struct aggregate/designated initializers, and constructor member initializers,
   while ignoring explicit casts and in-range compile-time constants (and runtime widening `int`→`size_t`)
+- `nondeterminism` — results that vary run to run or between standard libraries:
+  `std::sort` / `stable_sort` / `partial_sort` / `nth_element` (and their `std::ranges` forms) ordering
+  pointers by address (default or `std::less`-family comparator, or a lambda comparing pointers);
+  range-for or `begin()` over `std::unordered_*` containers, and over `std::map` / `std::set` (and
+  `multi*`) keyed by pointer with a `std::less`-family comparator; `fetch_add` / `fetch_sub` / `+=` /
+  `-=` on `std::atomic` or `std::atomic_ref` of a floating-point type; `#pragma omp atomic`
+  floating-point updates (when the unit compiles with `-fopenmp`); `std::reduce` /
+  `std::transform_reduce` returning a floating-point value
+- `vector-bool` — `std::vector<bool>` variables, fields, parameters and return types: elements are bits
+  of shared words, so concurrent writes to different elements race, and `v[i]` is a proxy
+- `heap-in-loop` — inside a loop body (for, range-for, while, do; not a for-init or the range
+  expression): `new` (not placement new), `malloc` / `calloc` / `realloc` / `aligned_alloc` /
+  `_aligned_malloc` / `strdup`, `std::make_unique` / `make_shared` / `allocate_shared` (and the
+  `_for_overwrite` forms), and `std::vector` / `std::string` locals constructed by default, count,
+  copy or list (not move, and not from a function's result, which a hoisted object would only
+  move-assign); the detail gives the loop depth. Allocation inside called functions is not followed.
+- `needless-heap` — a non-static local that owns a heap object of at most 4096 B (one page: a frame
+  that grows by less needs no stack probe) and never leaves the function: a pointer from `new T`, a
+  `std::unique_ptr` / `std::shared_ptr` from `make_unique` / `make_shared` / `new T`, or a
+  `std::vector` constructed with a compile-time count or an initializer list. Every use must work
+  the same on a stack object: `->`, `*`, `delete`, and for the vector `[]`, `at`, `size`, `empty`,
+  `data`, `front`, `back`, the `begin` / `end` family and range-for. Any other use (passing it,
+  returning it, `std::move`, `push_back`, use inside a lambda) counts as escaping.
+
+The nondeterminism checks recognise names, not data flow: iterating an unordered container to
+compute an order-independent result is still reported. Lambda bodies are not walked (libclang 23.1.1
+gives a `LambdaExpr` no method child), so traps inside a lambda are not reported, except that a
+sort comparator lambda is read to see whether it compares pointers. Template definitions are
+skipped, as for every check.
 
 Stdout is compact JSON (`units`, `skipped`, `findings`, `summary`) or a human-readable list with
-`--text`. Read-only. Exit 0 when clean, 1 when findings exist, and 2 for invalid arguments or parse
-errors.
+`--text`. Read-only. A unit that fails to parse does not stop the run: the others are analysed
+(`units` counts only those), each failure is named with its error on stderr and listed in a JSON
+`failed` array of `{file, error}`. Exit 0 when clean, 1 when findings exist, and 2 for invalid
+arguments or when any unit failed to parse, even if findings exist.
 
 ## forge run
 
@@ -1698,7 +1832,8 @@ to those values is **not** included.
 
 - One basic block, a scalar `float` or `double` return, and scalar floating-point arguments.
 - `fadd`, `fsub`, `fmul`, exact `fneg`, `float` to `double` `fpext`, `double` to `float`
-  `fptrunc`, and explicit `llvm.fma.f32` / `llvm.fma.f64`.
+  `fptrunc`, `llvm.fma.f32` / `llvm.fma.f64`, and `llvm.fmuladd.f32` / `llvm.fmuladd.f64`
+  (below). Calls may carry `tail` and a `noundef` return, as Clang -O2 emits them.
 - IEEE binary32/binary64, round-to-nearest ties-to-even, gradual underflow, and finite inputs.
   No flush-to-zero or denormals-are-zero. The analyzer checks its own binary64 rounding and
   subnormal behavior before computing bounds.
@@ -1706,7 +1841,7 @@ to those values is **not** included.
   contraction of separate operations is outside this certificate.
 
 Loops, branches, phi/select, memory operations, vectors, division, arbitrary calls, constrained
-floating-point operations, `llvm.fmuladd`, fast-math flags, accuracy-relaxing metadata, and
+floating-point operations, fast-math flags (also on calls), accuracy-relaxing metadata, and
 nondefault floating-point function attributes are rejected with named errors. Debug locations
 and ordinary compiler attributes are accepted; `no-trapping-math` does not change the
 finite-value arithmetic model. Even explicit denormal attributes are currently rejected rather
@@ -1741,6 +1876,57 @@ a first-order sensitivity estimate. Reused SSA values are retained; subtracting 
 itself has zero error. Other dependencies and cancellation are not generally exploited, so
 bounds may be loose.
 
+### Multiply-add: `llvm.fmuladd`
+
+Clang's default `-ffp-contract=on` turns a source `a*b + c` into `llvm.fmuladd`, whose LLVM
+semantics let the backend evaluate it either **fused**, fl(a*b + c), or **unfused**,
+fl(fl(a*b) + c). The IR does not say which. Verified with the pinned Clang 23.1.1 on
+`fixtures/bounds/fmuladd.c` (`-O2 -S`): the same IR becomes `mulsd` + `addsd` for the
+baseline x86-64 target and `vfmadd213sd` with `-march=haswell`, on both
+`x86_64-pc-windows-msvc` and `x86_64-unknown-linux-gnu`.
+
+What Clang 23.1.1 emits (`-S -emit-llvm`, verified on both targets above, Linux with Ubuntu 20.04
+headers; `-fno-math-errno` changes none of these lines):
+
+| Source | -O0 | -O2 |
+|---|---|---|
+| C/C++ `a*b + c` | `call double @llvm.fmuladd.f64(...)` (`.f32` for float) | `tail call double @llvm.fmuladd.f64(...)` |
+| C `fma`, `fmaf`; C++ `std::fma(double)` | `call double @llvm.fma.f64(...)` (`.f32` for `fmaf`) | `tail call double @llvm.fma.f64(...)` |
+| C++ `std::fma(float)` | call to the inline `std::fma` overload, whose body calls `@llvm.fma.f32` | `tail call noundef float @llvm.fma.f32(...)` |
+| `a*b + c`, `-ffp-contract=fast` | (not checked) | `fmul contract` + `fadd contract`: rejected |
+| `a*b + c`, `-fno-signed-zeros` | (not checked) | `tail call nsz double @llvm.fmuladd.f64(...)`: rejected |
+
+No case produced a plain libm `call double @fma`, so none is supported. -O0 IR goes through
+memory (`alloca`/`load`/`store`) and is rejected anyway; analyze -O1 or -O2 output.
+
+The bound must hold for either evaluation. With operand bounds (Ma, Ea), (Mb, Eb), (Mc, Ec), the
+rounding contribution r(w) = u*w + eta/2, and
+
+```text
+I  = Ma*Eb + Mb*Ea + Ea*Eb          inherited product error
+Wp = (Ma+Ea)*(Mb+Eb)                bound on the product of the computed operands
+Wc = Mc + Ec                        bound on the computed addend
+
+fused:    E_f = I + Ec + r(Wp + Wc)
+unfused:  E_u = I + r(Wp) + Ec + r(Wp + r(Wp) + Wc)
+E_u - E_f = r(Wp) + [r(Wp + r(Wp) + Wc) - r(Wp + Wc)] >= r(Wp) >= 0
+```
+
+since r is nonnegative and nondecreasing. So E_u bounds both, and forge reports it: exactly the
+bound of a separate `fmul` then `fadd` (the tests check bit equality), counted as two
+`roundingOperations`. The unfused intermediate magnitudes (Wp + r(Wp), then the sum) are also at
+least the fused ones, so its overflow checks cover the fused evaluation. The cover costs r(Wp),
+about u*Wp, over a fused-only bound. Worked example, the plain C `a0*b0 + a1*b1 + a2*b2` at -O2
+(`fmul` a1*b1, then two `fmuladd`), all magnitudes 1, first order in u:
+
+| Step | Unfused (reported) | Fused only |
+|---|---|---|
+| p = a1*b1 | u | u |
+| s = fmuladd(a0, b0, p) | u + u + 2u = 4u | u + 2u = 3u |
+| fmuladd(a2, b2, s) | 4u + u + 3u = 8u | 3u + 3u = 6u |
+
+Reporting 6u would understate the baseline x86-64 code, which rounds five times.
+
 ### Report and tests
 
 stdout is one compact JSON document with `status: "bounded"`, reference semantics, assumptions,
@@ -1761,13 +1947,24 @@ To produce real scalar IR from the example source on Windows, from the repositor
 .\toolkit\build\forge.exe bounds .\toolkit\build\bounds-operations.ll --function matvec_row1 --magnitudes 4,5,6
 ```
 
-On Linux, use the pinned `clang` with the same compiler flags.
+On Linux, use the pinned `clang` with the same compiler flags. Plain C with Clang's default
+flags works too; its multiply-adds become `llvm.fmuladd`:
+
+```powershell
+& "$env:LOCALAPPDATA\toolchains\llvm-23.1.1\bin\clang.exe" -O2 -S -emit-llvm .\toolkit\fixtures\bounds\fmuladd.c -o .\toolkit\build\bounds-fmuladd.ll
+.\toolkit\build\forge.exe bounds .\toolkit\build\bounds-fmuladd.ll --function horner --magnitudes 1
+```
 `bash toolkit/build.sh --bounds` runs the focused tests. They check hand-derived arithmetic
 budgets, sequential versus pairwise sums, the 8u leading-order unit-magnitude three-term dot bound, all three cross-product
 components, componentwise matrix-vector bounds, fused versus unfused operations, mixed precision,
 higher-order error terms, gradual underflow, known catastrophic cancellation, and 1,000
 deterministic binary32 dot products against exact binary64 references. The dot/cross/matvec
 source fixture is compiled with the real pinned Clang and its resulting IR is analyzed.
+`fixtures/bounds/fmuladd.c` (dot products in double and float, a Horner polynomial) is compiled
+with Clang's default flags at -O2, both live and as the committed `fmuladd.ll`; the tests check
+its `llvm.fmuladd` bounds against the hand derivations above (8u dot, 4.5u Horner), bit equality
+with a separate `fmul` + `fadd`, and every fused/unfused evaluation of 1,000 binary32 dot
+products against an exact binary64 reference.
 Rejection tests cover malformed IR, unsupported semantics, bad arguments and possible overflow.
 
 ## forge keys
@@ -1835,6 +2032,54 @@ annotation: an index past the function's parameters, naming the annotated parame
 number, an object rule on a function returning `void`, two object rules on one function, or a reference
 that does not reach a `properties` object.
 
+A method shared through a base class whose keys depend on the object it is called on takes a key set
+per class, chosen at each call by the static class of the object:
+
+```cpp
+#if defined(__clang__) && defined(FORGE_KEYS)
+#define FORGE_KEY_SET(source) __attribute__((annotate("forge.keys.class:" source)))
+#define FORGE_CLASS_KEY __attribute__((annotate("forge.keys.classKey")))
+#else
+#define FORGE_KEY_SET(source)
+#define FORGE_CLASS_KEY
+#endif
+
+struct Configurable {
+    void set(FORGE_CLASS_KEY const char* key, double value);
+};
+struct FORGE_KEY_SET("solver.json#/properties") Solver : Configurable {};
+struct FORGE_KEY_SET("precond.json#/properties") Precond : Configurable {};
+
+solver.set("restart", 30);  // checked against solver.json#/properties
+precond.set("restart", 30); // error: "restart" is not in precond.json#/properties
+```
+
+The class macro is not named `FORGE_KEYS`: forge defines that name for every parse, so a macro of that
+name is a redefinition there, and in other builds its empty `#else` definition makes `defined(FORGE_KEYS)`
+true for every header read after it. The rules:
+
+- The object is the expression before `.` or `->` as written (its type before the conversion to the
+  method's class; a pointer's pointee), an operator call's left operand, or, for a call through the
+  implicit `this`, the innermost enclosing method's class (a lambda's too) or, in a member's
+  initialiser, that class.
+- The class's own `FORGE_KEY_SET` decides; else each path through its bases stops at the first annotated
+  class it meets, and the sets found must be one (the same file and pointer reached twice is one set).
+  Two or more are reported as unchecked, naming each and the class it came from: annotating the class
+  itself chooses. A class with no set in its chain (a call through `Configurable&`), a base that cannot
+  be resolved (a class template's dependent base) and a set whose annotation is in error are each
+  reported as unchecked with that reason, never passed.
+- The static class decides, not the dynamic one: a call through a base reference is unchecked even when
+  the method is virtual. An override shares its base's rule, as for `FORGE_KEY`. An instantiation of a
+  class template has its template's annotation and its own bases; inside the template, its written
+  bases.
+- A parameter carries one rule: `FORGE_CLASS_KEY` and `FORGE_KEY` on one parameter (or across its
+  declarations and overrides) is the two-references error. A default key of a class-key parameter is
+  unchecked at the declaration: there is no object there.
+- Errors at the annotation: `FORGE_CLASS_KEY` on a parameter of a free function, a constructor or a
+  static method (there is no object), `FORGE_KEY_SET` on a parameter, another forge annotation on a
+  class, two different sets on one class, and the reference errors of `FORGE_KEY`. Each class
+  annotation a parse reads puts its schema file in the unit's cache key, whether or not a call uses it.
+
 - stdout: `<path>:<line>:<column>: error: "<key>" is not in <file>#<pointer>` for each key outside its
   set (`"<key>" is not an object in <file>#<pointer>` and `"<key>" is not a parameter of <object> in
   <file>#<pointer>` for the two object rules), `<path>:<line>:<column>: unchecked: <reason>` for each
@@ -1876,6 +2121,7 @@ forge retro [--project <path>] [--since <date>] [--until <date>] [--branch <name
 forge retro --source all|claude|copilot|vscode [--stdout] [--json]
 forge retro --watch [--watch-once] [--live-path <path>]
 forge retro --tools [--summary] [--no-commands] [--all-projects] [--top <n>]
+forge retro --episodes [--summary] [--no-commands] [--all-projects] [--top <n>] [--evidence-match <substr>]... [--evidence-chars <n>]
 ```
 
 Correlates a repository's git history with AI session transcripts across **Claude Code**
@@ -1903,6 +2149,17 @@ Correlates a repository's git history with AI session transcripts across **Claud
   `cost-state` `totalCostUSD` (the lines are cumulative and sometimes repeated); it is never
   computed from tokens. Sessions with unrecorded tokens are left out of the effort-vs-output
   ratio, and the signal says how many.
+- A Copilot turn is one model call: a distinct `apiCallId` among `assistant.message` events,
+  main agent and subagents. One call can write several messages (137 for one call that ran server
+  tools; VS Code Agent Host sessions on this machine wrote 8806 messages for 5740 calls), and
+  messages with no `apiCallId` come from the harness, not a model. A resumed Copilot session keeps
+  writing to the same `events.jsonl` after its `session.shutdown`: tokens are that shutdown's
+  cumulative totals plus every `session.usage_record` after it (main agent, or the subagent its
+  `agentId` names), and premium requests and nano-AIU come from whichever of the shutdown and the
+  last `session.usage_checkpoint` is later (both are cumulative).
+- VS Code Chat logs are replayed as VS Code reads them: kind 0 is the whole document, 1 sets the
+  value at path `k`, 2 truncates the array at `k` to length `i` (when present) and appends `v`, 3
+  deletes; only the final state is read. A log with an entry VS Code could not apply is skipped.
 - `--json` prints one compact JSON document, one trailing newline. It carries `activeMs`, `usageGap`,
   and `costUsd` (null when absent) per session, `usageGap` per skill span, and `nanoAiu` per subagent.
 - Without `--stdout` or `--json`, writes the Markdown report to
@@ -1925,6 +2182,7 @@ null when they do not apply, so the records feed `forge table` directly:
 ```
 forge retro --tools --all-projects --since 30d | forge table --group-by tool --count
 forge retro --tools --all-projects --since 30d | forge table --group-by host,head --count
+forge retro --tools --all-projects --since 30d | forge table --group-by target --count
 forge retro --tools --summary --all-projects --since 30d --top 20
 ```
 
@@ -1937,12 +2195,15 @@ forge retro --tools --summary --all-projects --since 30d --top 20
 | `isSubagent` | Claude `subagents/agent-*.jsonl`, Copilot events with an `agentId`, VS Code parts with a `subAgentInvocationId` |
 | `isShell`, `command` | shell tools: Claude `Bash` and `PowerShell`, Copilot `powershell` (and `bash`), VS Code `run_in_terminal` (the part's `commandLine.original`) |
 | `head`, `heads` | the program each pipeline segment starts, and the first of them |
+| `target`, `targets` | resolved script/subcommand target per segment (e.g. `bash toolkit/build.sh` -> `build.sh`, `python -m pytest` -> `pytest`, `git status` -> `git status`), and the first of them |
+| `failStreak` | consecutive failing calls (`error` or non-zero `exitCode`) for the primary `target` within the session (`0` on pass/unknown, `null` when non-shell) |
 | `exitCode` | Claude: the `Exit code N` an error result starts with (success states none); Copilot `shellExecution.exitCode`; VS Code `terminalCommandState.exitCode` |
 | `error` | the host's own failure flag: Claude `is_error`, Copilot `!success` (true only when the tool itself failed: a command exiting non-zero keeps `success`), VS Code none |
 
 **Records contain the command text by default, which can include secrets.** `--no-commands` writes
-it as null and keeps the heads. Nothing is uploaded or sent anywhere. Invalid UTF-8 in a
-transcript (raw bytes, unpaired `\ud800` escapes) is written as U+FFFD, so every line is valid JSON.
+it as null and keeps the heads and targets. Nothing is uploaded or sent anywhere. Invalid UTF-8 in
+a transcript (raw bytes, unpaired `\ud800` escapes) is written as U+FFFD, so every line is valid
+JSON.
 
 Heads are a heuristic word split, not a shell parse, so counts are directional: a segment ends at
 an unquoted `|`, `||`, `&&`, `;`, newline, or a `&` that is neither a redirection (`2>&1`, `&>`) nor
@@ -1961,6 +2222,70 @@ changes directory (`cd`, `pushd`, `popd`, `chdir`, `Set-Location`, `sl`), opens 
 27,141 calls listed `if($LASTEXITCODE`, `@{`, `Old`/`New` (hashtable keys) and `-not` among the
 top heads, which is why the glued-keyword, literal and operator rules exist.
 
-`--summary` prints the calls by host and tool, then the `--top` (default 15) command heads counted
-over every pipeline segment (`forge table --group-by head` counts only each command's first head).
+`--summary` prints the calls by host and tool, then the `--top` (default 15) command heads and
+resolved targets (with failure counts and max failure streak) counted over every pipeline segment
+(`forge table --group-by head` counts only each command's first head).
 VS Code `chatSessions/*.json` (the older whole-document form) is not read; this machine has none.
+
+### Episode records (`--episodes`)
+
+`--episodes` extracts compact structured records from selected sessions without dumping raw
+transcript prose, pairing assistant conclusions/claims with adjacent tool results and user
+corrections:
+
+```
+forge retro --episodes --since 30d
+forge retro --episodes --summary --all-projects --since 30d --top 10
+forge retro --episodes --evidence-match "CHECK failed" --evidence-chars 400 --since 30d
+```
+
+Each JSONL line carries `host`, `sessionId`, `timestamp`, `project`, `projectPath`, `kind`
+(`fail`, `correction`, or `claim`), `status` (`recovered`/`unrecovered` for `fail`,
+`verified`/`refuted`/`unverified` for `claim`, `null` for `correction`), `target`, `command`
+(cleared to `null` by `--no-commands`), `exitCode`, `streak`, `isSubagent`, `files` (recent files
+in context), `hypothesis` (preceding assistant sentence), `text` (claim or user correction
+snippet), and `evidence` (error snippet).
+
+For `evidence`, `--episodes` searches each failed tool output top-to-bottom for the first line
+containing any repeatable `--evidence-match` substring (case-insensitive), then built-in failure
+markers (`error:`, `CHECK failed:`, `undefined symbol`, `traceback`, etc.), and otherwise falls
+back to the tail of the output (skipping trailing `<shellId: ...>` footers), truncated to
+`--evidence-chars` (default `220`).
+
+Notes on customizing `--evidence-match` and `--evidence-chars`:
+
+- **Anchoring vs. filtering:** `--evidence-match` controls *where the snippet starts* inside a
+  failed tool's output; it does not drop episodes whose output doesn't match. Combine with
+  `forge table --where "target=..."` or `--where "kind=fail"` to filter rows.
+- **What to match:** use specific substrings your build, test, or lint tools emit rather than
+  generic words like `error` or `fail` when earlier lines contain progress banners:
+  - C++/Forge: `"CHECK failed"`, `"lld-link:"`, `"undefined symbol"`, `"AddressSanitizer"`,
+    `"noexcept-throw"`, `"would change"` (`forge format`), `"unknown"` (`forge spell`).
+  - JS/Python/Rust: `"AssertionError"`, `"FAIL "`, `"TS23"`, `"panicked at"`, `"ENOENT"`.
+  - Windows/agent friction: `"exit code 9009"`, `"-1073741515"`, `"requestedSchema"`,
+    `"Multiple matches found"`.
+- **Reading multi-line compiler notes:** pair with `--evidence-chars 400` and keep JSONL output
+  (omit `forge table --text`, which narrows long columns for 80-column display):
+
+```
+forge retro --episodes --no-commands --since 30d --evidence-match "error:" --evidence-chars 400 | forge table --where "kind=fail" --where "target=build.sh" --select timestamp,evidence
+```
+
+`--episodes --summary` prints counts by kind and claim verification status, top failing targets,
+and cross-session clusters of repeated hypotheses or friction (`>= 2` sessions), routing each
+cluster to a deterministic fix hint (instructions/`SKILL.md`, hook/pre-flight check, or code
+comment/invariant).
+
+**Recommended workflow for deep cross-session review:** pair deterministic extraction with a
+fast, inexpensive model rather than feeding raw multi-MB transcripts to an LLM:
+
+```
+forge retro --tools --summary --since 30d
+forge retro --episodes --no-commands --since 30d --evidence-chars 300 > episodes.jsonl
+```
+
+1. Use `forge retro --tools --summary` (or `forge table`) for exact call counts and failure
+   streaks (`--episodes --summary` for a fast zero-LLM friction pointer).
+2. Hand `episodes.jsonl` (typically a few hundred KB instead of tens of MB of raw transcripts,
+   with shell commands stripped by `--no-commands`) to a fast model to group semantically
+   related root causes across sessions and propose prompt, code-comment, or hook improvements.

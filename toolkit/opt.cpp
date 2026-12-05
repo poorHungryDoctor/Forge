@@ -52,6 +52,7 @@ std::string optHelp()
                                              "  --missed-only    List missed optimizations only (default).\n"
                                              "  --all-remarks    Also list successful optimizations and analysis remarks.\n"
                                              "  --pass <name>    Filter by exact pass name, ignoring case (e.g. inline, loop-vectorize).\n"
+                                             "  --compile-commands <p> Explicit compile_commands.json path or build directory.\n"
                                              "  --text           Show remarks and summary as text instead of JSON.\n"
                                              "  -h, --help       Show this help.\n"
                                              "\n"
@@ -91,6 +92,10 @@ std::expected<OptOptions, std::string> parseOptArgs(std::span<const std::string_
             opts.passFilter = std::string(args[++i]);
         } else if (arg == "--text") {
             opts.text = true;
+        } else if (auto cc = parseCompileCommandsFlag(args, i, opts.targets.compileCommands); !cc) {
+            return std::unexpected(cc.error());
+        } else if (*cc) {
+            continue;
         } else if (arg.starts_with('-')) {
             return std::unexpected("unknown option " + std::string(arg));
         } else {
@@ -604,7 +609,7 @@ int optCommand(std::span<const std::string_view> args, Sink out, Sink err)
     if (!position)
         return fail(position.error());
     const auto& root = position->root;
-    auto database = readDatabaseUnits(root);
+    auto database = readDatabaseUnits(root, opts->targets.compileCommands);
     if (!database)
         return fail(database.error());
     auto selected = selectCompileUnits(*database, *position, opts->targets, "forge opt", err);

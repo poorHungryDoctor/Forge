@@ -16,7 +16,7 @@ constexpr std::string_view defaultTidyChecks =
 std::string tidyHelp()
 {
     return "usage: forge tidy [--changed | --base <rev> | --all | <path>...]\n"
-           "                  [--checks <list>] [--only-targets] [--system-headers] [--fix] [--text]\n"
+           "                  [--checks <list>] [--only-targets] [--system-headers] [--fix] [--jobs <N>] [--text]\n"
            "\n"
            "Run clang-tidy " +
            std::string(clangFormatVersion) + " on C/C++ translation units.\n"
@@ -28,7 +28,9 @@ std::string tidyHelp()
                                              "  --checks <list>  Replace the enabled checks with these comma-separated globs.\n"
                                              "  --only-targets   Limit findings to selected units and Git-changed headers they include.\n"
                                              "  --system-headers Include system header findings (excluded by default).\n"
-                                             "  --fix            Apply available fixes (read-only by default).\n"
+                                             "  --fix            Apply available fixes (read-only by default); runs one unit at a time.\n"
+                                             "  --jobs <N>       clang-tidy processes at once (default: available hardware threads).\n"
+                                             "  --compile-commands <p> Explicit compile_commands.json path or build directory.\n"
                                              "  --text           Show diagnostics and per-check counts instead of JSON.\n"
                                              "  -h, --help       Show this help.\n"
                                              "\n"
@@ -46,7 +48,18 @@ struct TidyOptions {
     bool systemHeaders = false;
     bool fix = false;
     bool text = false;
+    std::size_t jobs = 0; // 0: one per hardware thread
 };
+
+// The number of clang-tidy processes to run at once: --jobs, else one per hardware thread, never
+// more than total units; one with --fix, whose edits to shared headers would otherwise race.
+std::size_t tidyWorkerCount(const TidyOptions& opts, std::size_t total)
+{
+    if (opts.fix)
+        return 1;
+    const std::size_t wanted = opts.jobs != 0 ? opts.jobs : std::max(1u, std::thread::hardware_concurrency());
+    return std::min(wanted, total);
+}
 
 std::expected<TidyOptions, std::string> parseTidyArgs(std::span<const std::string_view> args)
 {
@@ -85,6 +98,16 @@ std::expected<TidyOptions, std::string> parseTidyArgs(std::span<const std::strin
             if (val.empty())
                 return std::unexpected("--checks= requires a non-empty check list");
             opts.checks = std::string(val);
+        } else if (arg == "--jobs" || arg.starts_with("--jobs=")) {
+            std::string_view raw = arg == "--jobs" ? (i + 1 < args.size() ? args[++i] : "") : arg.substr(7);
+            auto jobs = parsePositiveJobs(raw);
+            if (!jobs)
+                return std::unexpected("--jobs requires a positive integer");
+            opts.jobs = *jobs;
+        } else if (auto cc = parseCompileCommandsFlag(args, i, opts.targets.compileCommands); !cc) {
+            return std::unexpected(cc.error());
+        } else if (*cc) {
+            continue;
         } else if (arg.starts_with("-")) {
             return std::unexpected("unknown option " + std::string(arg));
         } else {
@@ -94,6 +117,8 @@ std::expected<TidyOptions, std::string> parseTidyArgs(std::span<const std::strin
 
     if (opts.targets.conflicting())
         return std::unexpected("give --changed, --base, --all, or file paths, not a mix");
+    if (opts.fix && opts.jobs > 1)
+        return std::unexpected("--fix runs one clang-tidy at a time (fixes can edit shared headers); drop --jobs");
 
     return opts;
 }
@@ -450,7 +475,7 @@ int tidyCommand(std::span<const std::string_view> args, Sink out, Sink err)
         return fail(position.error());
     const std::string& root = position->root;
 
-    auto database = readDatabaseUnits(root);
+    auto database = readDatabaseUnits(root, opts.targets.compileCommands);
     if (!database)
         return fail(database.error());
     auto selected = selectCompileUnits(*database, *position, opts.targets, "forge tidy", err);
@@ -482,7 +507,7 @@ int tidyCommand(std::span<const std::string_view> args, Sink out, Sink err)
         return fail(clangTidy.error());
 
     const std::size_t total = selected->size();
-    const std::size_t workers = opts.fix ? 1 : std::min<std::size_t>(std::max(1u, std::thread::hardware_concurrency()), total);
+    const std::size_t workers = tidyWorkerCount(opts, total);
     std::atomic<std::size_t> nextIndex{ 0 };
     std::mutex progress;
     struct UnitResult {
@@ -709,6 +734,33 @@ void testParseTidyOptions()
     CHECK(!parseTidyArgs(std::array<std::string_view, 2>{ "--checks", "--text" }));
 }
 
+void testTidyJobs()
+{
+    auto jobsOf = [](std::vector<std::string_view> args) -> std::optional<std::size_t> {
+        auto opts = parseTidyArgs(args);
+        return opts ? std::optional<std::size_t>(opts->jobs) : std::nullopt;
+    };
+    CHECK(jobsOf({}) == 0u);
+    CHECK(jobsOf({ "--jobs", "3" }) == 3u);
+    CHECK(jobsOf({ "--jobs=12" }) == 12u);
+    CHECK(jobsOf({ "--fix", "--jobs", "1" }) == 1u);
+    CHECK(!jobsOf({ "--jobs", "0" }));
+    CHECK(!jobsOf({ "--jobs" }));
+    CHECK(!jobsOf({ "--jobs=x" }));
+    CHECK(!jobsOf({ "--fix", "--jobs", "2" }));
+
+    // Workers: --jobs, else the hardware threads, never more than the units; one with --fix.
+    TidyOptions opts;
+    const std::size_t hardware = std::max(1u, std::thread::hardware_concurrency());
+    CHECK(tidyWorkerCount(opts, 1000) == std::min<std::size_t>(hardware, 1000));
+    opts.jobs = hardware + 5;
+    CHECK(tidyWorkerCount(opts, 1000) == hardware + 5);
+    CHECK(tidyWorkerCount(opts, 2) == 2);
+    opts.jobs = 0;
+    opts.fix = true;
+    CHECK(tidyWorkerCount(opts, 1000) == 1);
+}
+
 void testTidyReplacementScope()
 {
     const std::string directory = pathToUtf8(std::filesystem::current_path());
@@ -732,6 +784,7 @@ int runTidyTests()
     tidyTestFailures = 0;
     testParseClangTidyDiagnostics();
     testParseTidyOptions();
+    testTidyJobs();
     testTidyReplacementScope();
     return tidyTestFailures;
 }

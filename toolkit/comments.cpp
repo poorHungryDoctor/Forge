@@ -667,9 +667,6 @@ std::expected<std::vector<CommentUnit>, std::string> findCommentUnits(std::strin
 
 namespace
 {
-// Comment reflow's line width (design rule 6): the owner's choice, not a parameter.
-constexpr int reflowWidth = 100;
-
 // The bytes of line's prefix (design rule 6): from its line start to where its text begins.
 std::string_view linePrefix(std::string_view source, const UnitLine& line)
 {
@@ -742,11 +739,12 @@ std::string renderLine(const FillLine& line)
 
 // Fills paragraph into output lines (design rules 5 and 6). A segment boundary follows every line
 // with breakAfter set, and each segment starts a fresh output line; within a segment, words are
-// added to the current line while it stays at most reflowWidth columns, else a new line starts.
+// added to the current line while it stays at most width columns, else a new line starts.
 // A word that alone does not fit a fresh line is still placed there; words are never split.
 // firstPrefix is used only for the paragraph's first output line, contPrefix for every other
 // (design rule 6).
-std::vector<FillLine> fillParagraph(const Paragraph& paragraph, std::string_view firstPrefix, std::string_view contPrefix)
+std::vector<FillLine> fillParagraph(const Paragraph& paragraph, std::string_view firstPrefix, std::string_view contPrefix,
+                                    int width)
 {
     std::vector<FillLine> filled;
     bool paragraphStarted = false;
@@ -767,7 +765,7 @@ std::vector<FillLine> fillParagraph(const Paragraph& paragraph, std::string_view
         {
             FillLine candidate = current;
             candidate.words.push_back(words[w]);
-            if (columnWidth(renderLine(candidate)) <= reflowWidth)
+            if (columnWidth(renderLine(candidate)) <= width)
                 current = candidate;
             else
             {
@@ -798,7 +796,7 @@ bool overlapsAnyRange(int first, int last, std::span<const LineRange> ranges)
 }
 } // namespace
 
-std::expected<std::string, std::string> reflowComments(std::string_view source, std::span<const LineRange> ranges)
+std::expected<std::string, std::string> reflowComments(std::string_view source, std::span<const LineRange> ranges, int width)
 {
     auto units = findCommentUnits(source);
     if (!units)
@@ -844,7 +842,7 @@ std::expected<std::string, std::string> reflowComments(std::string_view source, 
                 else if (firstPrefix.find(unit.opener) != std::string_view::npos)
                     contPrefix = blockPrefix;
             }
-            std::vector<FillLine> filled = fillParagraph(paragraph, firstPrefix, contPrefix);
+            std::vector<FillLine> filled = fillParagraph(paragraph, firstPrefix, contPrefix, width);
 
             // Design rule 5: a block's closing */ sharing the paragraph's last source line counts
             // toward that output line's width; if the last word plus it does not fit, the word
@@ -859,7 +857,7 @@ std::expected<std::string, std::string> reflowComments(std::string_view source, 
             if (!tail.empty())
             {
                 FillLine& last = filled.back();
-                bool fits = columnWidth(renderLine(last) + std::string(tail)) <= reflowWidth;
+                bool fits = columnWidth(renderLine(last) + std::string(tail)) <= width;
                 if (!fits && last.words.size() > 1)
                 {
                     std::string_view moved = last.words.back();

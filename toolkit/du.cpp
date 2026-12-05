@@ -63,6 +63,8 @@ std::string duUsage()
            "  --pretty             indented JSON\n"
            "  --                   end of options\n"
            "\n"
+           "newestModified (per directory, ISO-8601 UTC; --text shows the date) is the last write of the newest counted\n"
+           "file at or below it: files only, not folders; null when it holds none. Filters apply.\n"
            "stdout: one JSON document (roots, totals, hardlinks, reparsePoints, accessDeniedCount, errorCount,\n"
            "complete, truncated). complete is false when any directory could not be read: totals then miss it.\n"
            "truncated is true when --top, --largest-files, or issue samples cut a list.\n"
@@ -98,6 +100,9 @@ struct DirNode {
     std::uint64_t ownLogical = 0;
     std::uint64_t ownAllocated = 0;
     std::uint64_t ownFiles = 0;
+    // Last write of the newest kept file at or below this directory; empty when there is none. Only
+    // files count, not folders. aggregate() folds the children in.
+    std::optional<std::int64_t> newest;
 };
 
 enum class SortKey { Allocated, Logical };
@@ -159,6 +164,31 @@ std::int64_t daysFromCivil(std::int64_t year, unsigned month, unsigned day)
     std::int64_t dayOfYear = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1;
     std::int64_t dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear;
     return era * 146097 + dayOfEra - 719468;
+}
+
+// Formats Unix seconds as an ISO-8601 UTC time (YYYY-MM-DDTHH:MM:SSZ); Hinnant's civil-from-days.
+std::string formatDuTime(std::int64_t unixSeconds)
+{
+    std::int64_t days = unixSeconds / 86400;
+    std::int64_t rest = unixSeconds % 86400;
+    if (rest < 0) {
+        rest += 86400;
+        --days;
+    }
+    days += 719468;
+    std::int64_t era = (days >= 0 ? days : days - 146096) / 146097;
+    std::int64_t dayOfEra = days - era * 146097;
+    std::int64_t yearOfEra = (dayOfEra - dayOfEra / 1460 + dayOfEra / 36524 - dayOfEra / 146096) / 365;
+    std::int64_t dayOfYear = dayOfEra - (365 * yearOfEra + yearOfEra / 4 - yearOfEra / 100);
+    std::int64_t monthIndex = (5 * dayOfYear + 2) / 153;
+    std::int64_t day = dayOfYear - (153 * monthIndex + 2) / 5 + 1;
+    std::int64_t month = monthIndex < 10 ? monthIndex + 3 : monthIndex - 9;
+    std::int64_t year = yearOfEra + era * 400 + (month <= 2 ? 1 : 0);
+    char text[48];
+    std::snprintf(text, sizeof(text), "%04lld-%02lld-%02lldT%02lld:%02lld:%02lldZ", static_cast<long long>(year), static_cast<long long>(month),
+                  static_cast<long long>(day), static_cast<long long>(rest / 3600), static_cast<long long>(rest / 60 % 60),
+                  static_cast<long long>(rest % 60));
+    return text;
 }
 
 // Joins a parent path and a child name with '/', without doubling a separator the parent ends in.
@@ -384,6 +414,7 @@ struct Scan {
                     node->names += entry.name;
                 }
                 node->files.push_back(rec);
+                node->newest = std::max(node->newest.value_or(entry.mtime), entry.mtime);
             }
         }
         filesSeen += files;
@@ -486,6 +517,8 @@ void aggregate(Scanned& scanned)
             parent->logical += node->logical;
             parent->allocated += node->allocated;
             parent->fileCount += node->fileCount;
+            if (node->newest)
+                parent->newest = std::max(parent->newest.value_or(*node->newest), *node->newest);
             parent->dirCount += node->dirCount + 1;
         }
     }
@@ -516,6 +549,7 @@ struct OutNode {
     std::string path;
     std::uint64_t logical = 0, allocated = 0, files = 0, dirs = 0;
     std::uint64_t ownLogical = 0, ownAllocated = 0, ownFiles = 0;
+    std::optional<std::int64_t> newest;
     bool collapsed = false;
     std::vector<OutNode> children;
     std::uint64_t omitted = 0, omittedLogical = 0, omittedAllocated = 0;
@@ -571,6 +605,7 @@ OutNode buildNode(const DirNode* node, const std::string& path, std::uint64_t le
     out.ownLogical = node->ownLogical;
     out.ownAllocated = node->ownAllocated;
     out.ownFiles = node->ownFiles;
+    out.newest = node->newest;
     if (node->children.empty())
         return out;
     if (level >= options.depth) {
@@ -711,6 +746,11 @@ void writeNode(JsonWriter& w, const OutNode& node)
     w.key("ownFiles").integer(node.ownFiles);
     w.key("ownLogicalBytes").integer(node.ownLogical);
     w.key("ownAllocatedBytes").integer(node.ownAllocated);
+    w.key("newestModified");
+    if (node.newest)
+        w.string(formatDuTime(*node.newest));
+    else
+        w.null();
     if (node.collapsed)
         w.key("collapsed").boolean(true);
     if (!node.children.empty()) {
@@ -788,9 +828,9 @@ std::string renderJson(const Report& report)
 
 void writeTextNode(std::string& out, const OutNode& node, std::size_t level)
 {
-    char line[96];
-    std::snprintf(line, sizeof(line), "%11s %11s %9llu  ", formatDuSize(node.allocated).c_str(), formatDuSize(node.logical).c_str(),
-                  static_cast<unsigned long long>(node.files));
+    char line[112];
+    std::snprintf(line, sizeof(line), "%11s %11s %9llu  %-10s  ", formatDuSize(node.allocated).c_str(), formatDuSize(node.logical).c_str(),
+                  static_cast<unsigned long long>(node.files), node.newest ? formatDuTime(*node.newest).substr(0, 10).c_str() : "-");
     out += line;
     out.append(level * 2, ' ');
     out += node.path;
@@ -798,8 +838,8 @@ void writeTextNode(std::string& out, const OutNode& node, std::size_t level)
     for (const OutNode& child : node.children)
         writeTextNode(out, child, level + 1);
     if (node.omitted > 0) {
-        std::snprintf(line, sizeof(line), "%11s %11s %9s  ", formatDuSize(node.omittedAllocated).c_str(),
-                      formatDuSize(node.omittedLogical).c_str(), "");
+        std::snprintf(line, sizeof(line), "%11s %11s %9s  %10s  ", formatDuSize(node.omittedAllocated).c_str(),
+                      formatDuSize(node.omittedLogical).c_str(), "", "");
         out += line;
         out.append((level + 1) * 2, ' ');
         out += "... " + std::to_string(node.omitted) + " more directories\n";
@@ -808,7 +848,7 @@ void writeTextNode(std::string& out, const OutNode& node, std::size_t level)
 
 std::string renderText(const Report& report)
 {
-    std::string out = "  ALLOCATED     LOGICAL     FILES  PATH\n";
+    std::string out = "  ALLOCATED     LOGICAL     FILES  NEWEST      PATH\n";
     for (const OutNode& root : report.roots)
         writeTextNode(out, root, 0);
     if (report.wantLargest) {

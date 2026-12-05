@@ -851,6 +851,76 @@ const char* cpuUsage()
            "  Exit 0 requires zero transport loss, valid target stacks and local executable attribution; it does not certify target completion.\n";
 }
 
+#ifdef _WIN32
+// Target memory as one stack walk reads it. The walk runs after the sampled thread is resumed, so
+// that thread's stack is read from `stack`, copied while the thread was held. Every other read
+// (unwind tables and code of loaded images) is served from whole pages read live once per walk:
+// `StackWalk64` makes 30 to 60 small reads per frame, each live one a cross-process system call
+// (measured: a 60-frame walk took 12.6 ms reading live, about 0.5 ms through this cache).
+struct WalkMemory {
+    static constexpr DWORD64 pageSize = 4096; // x64 Windows page: the unit in which memory is readable
+    HANDLE process = nullptr;                 // the sampled process
+    DWORD64 stackLow = 0;                     // target address of stack[0]
+    std::vector<unsigned char> stack;
+    std::unordered_map<DWORD64, std::vector<unsigned char>> pages; // page address -> bytes, empty if unreadable
+
+    // Starts a walk: copies the target's memory from low (the held thread's stack pointer) to the
+    // end of the committed region holding it, which for a thread stack is the stack's base. False
+    // if unreadable.
+    bool copyStack(DWORD64 low)
+    {
+        pages.clear();
+        stack.clear();
+        stackLow = low;
+        MEMORY_BASIC_INFORMATION region{};
+        if (!VirtualQueryEx(process, reinterpret_cast<LPCVOID>(low), &region, sizeof(region))) return false;
+        stack.resize(static_cast<std::size_t>(reinterpret_cast<DWORD64>(region.BaseAddress) + region.RegionSize - low));
+        // `ReadProcessMemory` fails unless every byte was read.
+        if (ReadProcessMemory(process, reinterpret_cast<LPCVOID>(low), stack.data(), stack.size(), nullptr)) return true;
+        stack.clear();
+        return false;
+    }
+
+    // Reads size bytes at target address into buffer. False if any of them is unreadable.
+    bool read(DWORD64 address, void* buffer, std::size_t size)
+    {
+        auto* out = static_cast<unsigned char*>(buffer);
+        if (address >= stackLow && address - stackLow <= stack.size() && size <= stack.size() - (address - stackLow)) {
+            std::memcpy(out, stack.data() + (address - stackLow), size);
+            return true;
+        }
+        while (size > 0) {
+            const DWORD64 page = address & ~(pageSize - 1);
+            auto it = pages.find(page);
+            if (it == pages.end()) {
+                std::vector<unsigned char> bytes(pageSize);
+                if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(page), bytes.data(), pageSize, nullptr)) bytes.clear();
+                it = pages.emplace(page, std::move(bytes)).first;
+            }
+            if (it->second.empty()) return false;
+            const std::size_t offset = static_cast<std::size_t>(address - page);
+            const std::size_t chunk = std::min<std::size_t>(size, pageSize - offset);
+            std::memcpy(out, it->second.data() + offset, chunk);
+            out += chunk;
+            address += chunk;
+            size -= chunk;
+        }
+        return true;
+    }
+};
+
+// The memory the current stack walk reads: `StackWalk64` gives its read callback no context, and
+// only one walk runs at a time because the sampler holds `forgeDbgHelpMutex()`.
+WalkMemory* activeWalkMemory = nullptr;
+
+BOOL CALLBACK readWalkMemory(HANDLE, DWORD64 address, PVOID buffer, DWORD size, LPDWORD read)
+{
+    const bool ok = activeWalkMemory->read(address, buffer, size);
+    if (read) *read = ok ? size : 0;
+    return ok;
+}
+#endif
+
 int cpuSelfTest(Sink err)
 {
     int passed = 0, failed = 0;
@@ -1050,6 +1120,40 @@ int cpuSelfTest(Sink err)
                text.find("TID 10") != std::string::npos &&
                text.find("callers:") != std::string::npos;
     });
+#ifdef _WIN32
+    // Three committed pages stand in for a stack: the copy starts 100 bytes into the first page and
+    // runs to the end of the region, so later writes to it must not show through.
+    test("stack walk reads the stack as copied, not as later written", [&] {
+        auto* region = static_cast<unsigned char*>(VirtualAlloc(nullptr, 3 * 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        if (!region) return false;
+        std::memset(region, 0x11, 3 * 4096);
+        WalkMemory memory;
+        memory.process = GetCurrentProcess();
+        const auto low = reinterpret_cast<DWORD64>(region) + 100;
+        const bool copied = memory.copyStack(low);
+        std::memset(region, 0x22, 3 * 4096);
+        unsigned char bytes[8]{};
+        const bool read = memory.read(low + 3 * 4096 - 108, bytes, sizeof(bytes));
+        VirtualFree(region, 0, MEM_RELEASE);
+        return copied && memory.stack.size() == 3 * 4096 - 100 && read && bytes[0] == 0x11 && bytes[7] == 0x11;
+    });
+    test("stack walk reads other memory live, across pages, and fails on unreadable pages", [&] {
+        auto* region = static_cast<unsigned char*>(VirtualAlloc(nullptr, 3 * 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        if (!region) return false;
+        for (int i = 0; i < 3 * 4096; ++i) region[i] = static_cast<unsigned char>(i * 7);
+        DWORD old = 0;
+        VirtualProtect(region + 2 * 4096, 4096, PAGE_NOACCESS, &old);
+        WalkMemory memory;
+        memory.process = GetCurrentProcess();
+        const auto base = reinterpret_cast<DWORD64>(region);
+        unsigned char across[16]{}, blocked[16]{};
+        const bool readAcross = memory.read(base + 4096 - 8, across, sizeof(across));
+        const bool readBlocked = memory.read(base + 2 * 4096 - 8, blocked, sizeof(blocked));
+        VirtualFree(region, 0, MEM_RELEASE);
+        return readAcross && across[0] == static_cast<unsigned char>((4096 - 8) * 7) &&
+               across[15] == static_cast<unsigned char>((4096 + 7) * 7) && !readBlocked;
+    });
+#endif
     say(err, std::to_string(passed) + " CPU checks passed, " + std::to_string(failed) + " failed\n");
     return failed == 0 ? 0 : 1;
 }
@@ -1999,6 +2103,8 @@ int sampleChildWindows(const SampleChildOptions& options, Sink out, Sink err)
         rawSamples.reserve(4096);
         std::vector<DWORD64> rawPcs;
         rawPcs.reserve(options.maxDepth);
+        WalkMemory walkMemory;
+        walkMemory.process = child->process.value;
         std::uint64_t ticks = 0;
         auto lastThreadRefresh = startedAt;
         auto lastModuleRefresh = startedAt - std::chrono::seconds(1);
@@ -2051,6 +2157,13 @@ int sampleChildWindows(const SampleChildOptions& options, Sink out, Sink err)
                 }
 
                 rawPcs.clear();
+#if defined(_M_X64) || defined(__x86_64__)
+                // Hold the thread only to read its registers and copy its stack, and walk the copy
+                // after resuming it. Walking while it was held kept it stopped for the whole walk
+                // (12.6 ms for 60 frames), which ran deep-stack targets 4 to 6 times slower.
+                CONTEXT ctx{};
+                ctx.ContextFlags = CONTEXT_FULL;
+                bool copied = false;
                 {
                     struct SuspendGuard {
                         HANDLE h;
@@ -2064,39 +2177,35 @@ int sampleChildWindows(const SampleChildOptions& options, Sink out, Sink err)
                             if (suspended) ResumeThread(h);
                         }
                     } suspend(tracked.handle.value);
-
-                    if (suspend.suspended) {
-                        CONTEXT ctx{};
-                        ctx.ContextFlags = CONTEXT_FULL;
-                        if (GetThreadContext(tracked.handle.value, &ctx)) {
-#if defined(_M_X64) || defined(__x86_64__)
-                            STACKFRAME64 frame{};
-                            frame.AddrPC.Offset = ctx.Rip;
-                            frame.AddrPC.Mode = AddrModeFlat;
-                            frame.AddrFrame.Offset = ctx.Rbp;
-                            frame.AddrFrame.Mode = AddrModeFlat;
-                            frame.AddrStack.Offset = ctx.Rsp;
-                            frame.AddrStack.Mode = AddrModeFlat;
-                            DWORD64 prevPc = 0, prevSp = 0;
-                            for (std::size_t depth = 0; depth < options.maxDepth; ++depth) {
-                                if (!StackWalk64(IMAGE_FILE_MACHINE_AMD64, child->process.value,
-                                                 tracked.handle.value, &frame, &ctx, nullptr,
-                                                 SymFunctionTableAccess64, SymGetModuleBase64, nullptr))
-                                    break;
-                                if (frame.AddrPC.Offset == 0) break;
-                                if (depth > 0 && frame.AddrPC.Offset == prevPc && frame.AddrStack.Offset == prevSp)
-                                    break;
-                                rawPcs.push_back(frame.AddrPC.Offset);
-                                prevPc = frame.AddrPC.Offset;
-                                prevSp = frame.AddrStack.Offset;
-                                if (frame.AddrReturn.Offset == 0) break;
-                            }
-#else
-                            throw std::runtime_error("--sample-child on Windows currently supports x64 only");
-#endif
-                        }
-                    }
+                    copied = suspend.suspended && GetThreadContext(tracked.handle.value, &ctx) &&
+                             walkMemory.copyStack(ctx.Rsp);
                 }
+                if (copied) {
+                    activeWalkMemory = &walkMemory;
+                    STACKFRAME64 frame{};
+                    frame.AddrPC.Offset = ctx.Rip;
+                    frame.AddrPC.Mode = AddrModeFlat;
+                    frame.AddrFrame.Offset = ctx.Rbp;
+                    frame.AddrFrame.Mode = AddrModeFlat;
+                    frame.AddrStack.Offset = ctx.Rsp;
+                    frame.AddrStack.Mode = AddrModeFlat;
+                    DWORD64 prevPc = 0, prevSp = 0;
+                    for (std::size_t depth = 0; depth < options.maxDepth; ++depth) {
+                        if (!StackWalk64(IMAGE_FILE_MACHINE_AMD64, child->process.value, tracked.handle.value, &frame,
+                                         &ctx, readWalkMemory, SymFunctionTableAccess64, SymGetModuleBase64, nullptr))
+                            break;
+                        if (frame.AddrPC.Offset == 0) break;
+                        if (depth > 0 && frame.AddrPC.Offset == prevPc && frame.AddrStack.Offset == prevSp) break;
+                        rawPcs.push_back(frame.AddrPC.Offset);
+                        prevPc = frame.AddrPC.Offset;
+                        prevSp = frame.AddrStack.Offset;
+                        if (frame.AddrReturn.Offset == 0) break;
+                    }
+                    activeWalkMemory = nullptr;
+                }
+#else
+                throw std::runtime_error("--sample-child on Windows currently supports x64 only");
+#endif
 
                 if (!rawPcs.empty()) {
                     for (DWORD64 pc : rawPcs) {

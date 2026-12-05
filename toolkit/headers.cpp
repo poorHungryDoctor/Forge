@@ -57,6 +57,7 @@ std::string headersHelp()
            "  --top <N>        Max rows per section in --text output (1..1000, default 20).\n"
            "  --jobs <N>       Parse worker count (default: available hardware threads).\n"
            "  --heavy <name>   Add a header name to the heavy blast-radius watchlist (repeatable).\n"
+           "  --compile-commands <p> Explicit compile_commands.json path or build directory.\n"
            "  --text           Show a human-readable summary instead of compact JSON.\n"
            "  -h, --help       Show this help.\n"
            "\n"
@@ -66,7 +67,8 @@ std::string headersHelp()
            "and libclang " +
            std::string(clangFormatVersion) +
            " in the toolchain cache (bash toolkit/fetchLlvm.sh).\n"
-           "Exit 0 on complete analysis, 2 on bad arguments or parse errors.\n";
+           "A unit that fails to parse is named on stderr and in JSON `failed`; the rest still run.\n"
+           "Exit 0 on complete analysis, 2 on bad arguments or when any unit failed to parse.\n";
 }
 
 std::expected<HeadersOptions, std::string> parseHeadersArgs(std::span<const std::string_view> args)
@@ -133,6 +135,10 @@ std::expected<HeadersOptions, std::string> parseHeadersArgs(std::span<const std:
             if (val.empty())
                 return std::unexpected("--heavy requires a header name");
             opts.extraHeavy.emplace_back(val);
+        } else if (auto cc = parseCompileCommandsFlag(args, i, opts.targets.compileCommands); !cc) {
+            return std::unexpected(cc.error());
+        } else if (*cc) {
+            continue;
         } else if (arg.starts_with('-')) {
             return std::unexpected("unknown option " + std::string(arg));
         } else {
@@ -958,7 +964,7 @@ std::string formatBytesShort(std::uint64_t bytes)
     return s.str();
 }
 
-void writeHeadersJson(Sink out, const HeadersAnalysis& analysis)
+void writeHeadersJson(Sink out, const HeadersAnalysis& analysis, std::span<const FailedUnit> failed)
 {
     JsonWriter json;
     json.beginObject()
@@ -1042,16 +1048,21 @@ void writeHeadersJson(Sink out, const HeadersAnalysis& analysis)
             .integer(u.unusedDirectIncludes)
             .endObject();
     }
-    json.endArray().endObject();
+    json.endArray();
+    writeFailedUnitsJson(json, failed);
+    json.endObject();
     say(out, json.text() + "\n");
 }
 
-void writeHeadersText(Sink out, const HeadersAnalysis& analysis, std::size_t top)
+void writeHeadersText(Sink out, const HeadersAnalysis& analysis, std::size_t top, std::size_t failedUnits)
 {
     std::ostringstream text;
     text << "forge headers: " << analysis.unitsAnalyzed << " unit" << (analysis.unitsAnalyzed == 1 ? "" : "s") << ", "
          << analysis.directIncludesChecked << " direct #includes, " << analysis.unusedIncludes.size()
-         << " possibly unused, " << analysis.heavyHeaders.size() << " heavy headers tracked (advisory)\n";
+         << " possibly unused, " << analysis.heavyHeaders.size() << " heavy headers tracked (advisory)";
+    if (failedUnits > 0)
+        text << ", " << failedUnits << " failed to parse";
+    text << "\n";
 
     if (!analysis.unusedIncludes.empty()) {
         text << "\nPossibly unused direct #includes (" << analysis.unusedIncludes.size() << "):\n";
@@ -1141,7 +1152,7 @@ int headersCommand(std::span<const std::string_view> args, Sink out, Sink err)
         return headersFailure(err, setup.error());
     if (setup->units.empty()) {
         HeadersAnalysis empty;
-        opts.text ? writeHeadersText(out, empty, opts.top) : writeHeadersJson(out, empty);
+        opts.text ? writeHeadersText(out, empty, opts.top, 0) : writeHeadersJson(out, empty, {});
         return 0;
     }
 
@@ -1167,14 +1178,19 @@ int headersCommand(std::span<const std::string_view> args, Sink out, Sink err)
     for (std::thread& thread : threads)
         thread.join();
 
-    for (const UnitHeaderReport& rep : reports) {
-        if (!rep.error.empty())
-            return headersFailure(err, rep.error);
+    std::vector<FailedUnit> failed;
+    std::vector<UnitHeaderReport> parsedReports;
+    for (UnitHeaderReport& rep : reports) {
+        if (rep.error.empty())
+            parsedReports.push_back(std::move(rep));
+        else
+            failed.push_back({ rep.unitFile, std::move(rep.error) });
     }
 
-    const HeadersAnalysis analysis = aggregateHeaderReports(reports);
-    opts.text ? writeHeadersText(out, analysis, opts.top) : writeHeadersJson(out, analysis);
-    return 0;
+    const HeadersAnalysis analysis = aggregateHeaderReports(parsedReports);
+    opts.text ? writeHeadersText(out, analysis, opts.top, failed.size()) : writeHeadersJson(out, analysis, failed);
+    reportFailedUnits("forge headers", failed, reports.size(), err);
+    return failed.empty() ? 0 : 2;
 }
 
 #ifdef FORGE_TESTS
@@ -1358,6 +1374,32 @@ int runHeadersTests()
             fs::current_path(prevCwd, ec);
             fs::remove_all(tmpDir, ec);
         }
+    }
+
+    // 5. One unit that cannot parse: the other is analysed, the failure is named in JSON and on
+    //    stderr, and the run exits 2 even in --text mode.
+    if (!libClangPath(toolchainCacheRoot()).empty()) {
+        LibClangFixture fixture({ { "good.cpp", "#include <vector>\nint f() { return 1; }\n" },
+                                  { "bad.cpp", "int broken( {\n" } });
+        HeadersSinkBuffer out, err;
+        CHECK_HEADERS(headersCommand(std::array<std::string_view, 2>{ "--all", "--jobs=1" }, out.sink(), err.sink()) == 2);
+        auto doc = parseJson(out.text);
+        CHECK_HEADERS(doc.has_value());
+        if (doc) {
+            CHECK_HEADERS(doc->get("unitsAnalyzed") && doc->get("unitsAnalyzed")->intOr(-1) == 1);
+            CHECK_HEADERS(libClangReportNamesFailure(*doc, "bad.cpp"));
+        }
+        CHECK_HEADERS(err.text.find("forge headers: bad.cpp: ") != std::string::npos);
+        CHECK_HEADERS(err.text.find("1 of 2 units failed to parse") != std::string::npos);
+
+        HeadersSinkBuffer textOut, textErr;
+        CHECK_HEADERS(headersCommand(std::array<std::string_view, 2>{ "--all", "--text" }, textOut.sink(), textErr.sink()) == 2);
+        CHECK_HEADERS(textOut.text.find("1 unit,") != std::string::npos);
+        CHECK_HEADERS(textErr.text.find("forge headers: bad.cpp: ") != std::string::npos);
+
+        HeadersSinkBuffer badOut, badErr;
+        CHECK_HEADERS(headersCommand(std::array<std::string_view, 1>{ "bad.cpp" }, badOut.sink(), badErr.sink()) == 2);
+        CHECK_HEADERS(badErr.text.find("every unit failed to parse") != std::string::npos);
     }
 
 #undef CHECK_HEADERS

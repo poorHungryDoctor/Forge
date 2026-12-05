@@ -30,6 +30,7 @@
 #include <sstream>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -40,6 +41,7 @@ std::string retroUsage()
 {
     return "usage: forge retro [options]\n"
            "       forge retro --tools [--summary] [--no-commands] [--all-projects] [selection options]\n"
+           "       forge retro --episodes [--summary] [--no-commands] [--all-projects] [selection options]\n"
            "       forge retro --help | -h\n"
            "\n"
            "options:\n"
@@ -61,26 +63,35 @@ std::string retroUsage()
            "  --watch-once                run one watch scan/snapshot update and exit\n"
            "  --live-path <p>             override live snapshot output path\n"
            "\n"
-           "tool-call records:\n"
+           "tool-call and episode records:\n"
            "  --tools                     print one JSON line per tool call in the selected sessions\n"
            "                              (no git, no report); --project/--since/--until/--branch/\n"
            "                              --session/--source and the directory overrides select\n"
-           "  --summary                   with --tools: calls by host and tool, then the top command\n"
-           "                              heads over every pipeline segment (--top, default 15)\n"
-           "  --no-commands               with --tools: write command text as null, keep the heads\n"
-           "  --all-projects              with --tools: every project's sessions, not only --project's\n"
+           "  --episodes                  print one JSON line per extracted claim, failure, or user\n"
+           "                              correction in the selected sessions (no git, no report)\n"
+           "  --summary                   with --tools: calls by host/tool, command heads, and targets;\n"
+           "                              with --episodes: counts, top failing targets, and cross-session\n"
+           "                              repeated-hypothesis clusters (--top, default 15 / 10)\n"
+           "  --no-commands               with --tools or --episodes: write command text as null\n"
+           "  --all-projects              with --tools or --episodes: every project's sessions\n"
+           "  --evidence-match <substr>   with --episodes: prefer lines matching <substr> (case-insensitive,\n"
+           "                              repeatable) when extracting tool failure evidence\n"
+           "  --evidence-chars <n>        with --episodes: max evidence snippet length in bytes (default 220)\n"
            "\n"
            "  Records contain shell command text by default, which can include secrets; use\n"
-           "  --no-commands before sharing them. Nothing is sent anywhere. Keys, always present (null\n"
-           "  when not applicable): host (claude | copilot | vscode), sessionId, timestamp, project,\n"
-           "  projectPath, tool, isSubagent, isShell, command, head (first of heads), heads, exitCode,\n"
-           "  error (the host's own failure flag: Claude is_error, Copilot !success; VS Code has none).\n"
+           "  --no-commands before sharing them. Nothing is sent anywhere. Keys for --tools, always\n"
+           "  present (null when not applicable): host (claude | copilot | vscode), sessionId,\n"
+           "  timestamp, project, projectPath, tool, isSubagent, isShell, command, head (first of\n"
+           "  heads), heads, target (first of targets, resolving script/subcommand targets such as\n"
+           "  build.sh or git status), targets, failStreak, exitCode, error (the host's own failure\n"
+           "  flag: Claude is_error, Copilot !success; VS Code has none).\n"
            "  Shell tools: Claude Bash and PowerShell, Copilot powershell and bash, VS Code\n"
-           "  run_in_terminal. Heads are heuristic: a segment ends at an unquoted | || && ; & or newline;\n"
-           "  each head is the segment's first word after cd/Set-Location/exit segments, NAME=value and\n"
-           "  PowerShell $/@/[ expressions, -operators, sudo/env/time/nohup/exec and shell keywords are\n"
-           "  dropped, without its directory or .exe (rules: toolkit/README.md). Example:\n"
-           "    forge retro --tools --all-projects --since 30d | forge table --group-by tool --count\n"
+           "  run_in_terminal. Heads are heuristic: a segment ends at an unquoted | || && ; & or\n"
+           "  newline; each head is the segment's first word after cd/Set-Location/exit segments,\n"
+           "  NAME=value and PowerShell $/@/[ expressions, -operators, sudo/env/time/nohup/exec and\n"
+           "  shell keywords are dropped, without its directory or .exe (rules: toolkit/README.md).\n"
+           "  Example:\n"
+           "    forge retro --tools --all-projects --since 30d | forge table --group-by target --count\n"
            "\n"
            "retro correlates git history with Claude Code, Copilot CLI / Agent Host, and VS Code Chat\n"
            "transcripts to report token/credit cost, skill context footprint + active-span cost, and\n"
@@ -201,10 +212,46 @@ struct ToolCall {
     std::optional<bool> error; // the host's own failure flag for the call
 };
 
+// One chronological timeline item within a single agent stream, collected only for `--episodes`.
+struct TimelineEvent {
+    enum class Kind : std::uint8_t { userPrompt,
+                                     assistantText,
+                                     toolCall };
+    std::string ts;
+    std::string text;
+    std::string tool;
+    std::string filePath;
+    std::string command;
+    std::string resultSnippet;
+    std::optional<std::int64_t> exitCode;
+    std::optional<bool> error;
+    Kind kind = Kind::userPrompt;
+    bool isSubagent = false;
+    bool isShell = false;
+    bool powershell = false;
+};
+
+// One compact conversational episode (`--episodes`): a tool failure, user correction, or claim.
+struct Episode {
+    std::string kind;      // "fail" | "correction" | "claim"
+    std::string timestamp;
+    std::string status;    // "verified" | "refuted" | "unverified" (claims); "recovered" | "unrecovered" (fail); "" (correction)
+    std::string target;    // primary command target or tool name
+    std::string command;   // shell command text when applicable
+    std::optional<std::int64_t> exitCode;
+    std::int64_t streak = 0; // consecutive failures on target in this stream
+    bool isSubagent = false;
+    std::vector<std::string> files; // recent file paths/basenames in context
+    std::string hypothesis;         // preceding assistant sentence/reasoning
+    std::string text;               // claim sentence or user correction text
+    std::string evidence;           // error/result snippet
+};
+
 struct SessionFacts {
     std::string sessionId;
     std::string projectPath; // the directory the host tied the session to
     std::vector<ToolCall> toolCalls;
+    std::vector<Episode> episodes;
     std::string startedAt;
     std::string endedAt;
     std::string branch;
@@ -570,1485 +617,16 @@ bool withinSpan(std::string_view commitTs, std::string_view started, std::string
     return c && a && b && *a <= *c && *c <= *b;
 }
 
-// --- Git Collector ---
+// --- Command Segment & Episode Helpers ---
 
-std::vector<Commit> parseGitLog(std::string_view text)
-{
-    std::vector<Commit> commits;
-    std::size_t pos = 0;
-    while (pos < text.size()) {
-        auto nextRec = text.find('\x1e', pos);
-        std::string_view rec = (nextRec == std::string_view::npos) ? text.substr(pos) : text.substr(pos, nextRec - pos);
-        pos = (nextRec == std::string_view::npos) ? text.size() : nextRec + 1;
-        while (!rec.empty() && (rec.front() == '\n' || rec.front() == '\r'))
-            rec.remove_prefix(1);
-        while (!rec.empty() && (rec.back() == '\n' || rec.back() == '\r'))
-            rec.remove_suffix(1);
-        if (rec.empty())
-            continue;
-
-        auto firstNl = rec.find('\n');
-        std::string_view header = (firstNl == std::string_view::npos) ? rec : rec.substr(0, firstNl);
-        if (!header.empty() && header.back() == '\r')
-            header.remove_suffix(1);
-
-        std::vector<std::string_view> hparts;
-        std::size_t hp = 0;
-        while (true) {
-            auto sep = header.find('\x1f', hp);
-            if (sep == std::string_view::npos) {
-                hparts.push_back(header.substr(hp));
-                break;
-            }
-            hparts.push_back(header.substr(hp, sep - hp));
-            hp = sep + 1;
-        }
-        if (hparts.size() < 5)
-            continue;
-
-        Commit c;
-        c.sha = std::string(hparts[0]);
-        c.ts = std::string(hparts[1]);
-        c.author = std::string(hparts[2]);
-        std::string_view parents = trim(hparts[3]);
-        c.isMerge = parents.find(' ') != std::string_view::npos;
-        c.subject = std::string(hparts[4]);
-
-        if (firstNl != std::string_view::npos) {
-            std::string_view rest = rec.substr(firstNl + 1);
-            for (std::string_view line : splitLines(rest)) {
-                line = trim(line);
-                if (line.empty())
-                    continue;
-                auto t1 = line.find('\t');
-                if (t1 == std::string_view::npos)
-                    continue;
-                auto t2 = line.find('\t', t1 + 1);
-                if (t2 == std::string_view::npos)
-                    continue;
-                std::string_view insS = line.substr(0, t1);
-                std::string_view delS = line.substr(t1 + 1, t2 - (t1 + 1));
-                std::string_view fpath = line.substr(t2 + 1);
-                std::int64_t ins = 0, dele = 0;
-                if (insS != "-")
-                    std::from_chars(insS.data(), insS.data() + insS.size(), ins);
-                if (delS != "-")
-                    std::from_chars(delS.data(), delS.data() + delS.size(), dele);
-                c.files.push_back(FileChurn{ std::string(fpath), ins, dele });
-                c.insertions += ins;
-                c.deletions += dele;
-            }
-        }
-        commits.push_back(std::move(c));
-    }
-    return commits;
-}
-
-std::expected<std::vector<Commit>, std::string> collectCommits(
-    std::string_view repo, std::string_view since, std::string_view until, std::string_view branch)
-{
-    std::vector<std::string> args = {
-        "-C", std::string(repo), "log", "--no-color", "--numstat",
-        "--date=iso-strict", "--pretty=format:\x1e%H\x1f%ad\x1f%an\x1f%P\x1f%s"
-    };
-    if (!since.empty()) {
-        args.push_back("--since");
-        args.push_back(std::string(since));
-    }
-    if (!until.empty()) {
-        args.push_back("--until");
-        args.push_back(std::string(until));
-    }
-    if (!branch.empty())
-        args.push_back(std::string(branch));
-
-    auto res = runProcess("git", args, "");
-    if (!res)
-        return std::unexpected(res.error());
-    if (res->exitCode != 0)
-        return std::unexpected(std::string(trim(res->err)));
-    return parseGitLog(res->out);
-}
-
-// --- Adapter 1: Claude Code ---
-
-struct ClaudeEvent {
-    enum class Type {
-        userMsg,
-        skillPrompt,
-        thinking,
-        toolCall,
-        toolResult,
-        turnMeta
-    };
-    Type type;
-    std::string text;
-    std::string id;
-    std::string messageId;
-    std::string name;
-    std::string filePath;
-    std::string skillName;
-    std::string subagentType;
-    std::string commandName;
-    std::string model;
-    std::int64_t durationMs = 0;
-    TokenUsage usage;
-    std::string ts;
-    std::string command;                  // toolCall: input.command
-    std::optional<bool> isError;          // toolResult: is_error
-    std::optional<std::int64_t> exitCode; // toolResult: the "Exit code N" an error result starts with
+struct CommandSegments {
+    std::vector<std::string> heads;
+    std::vector<std::string> targets;
 };
 
-struct ParsedClaudeStream {
-    std::string sessionId;
-    std::string project;
-    std::string cwd;
-    std::string branch;
-    std::string firstTs;
-    std::string lastTs;
-    std::optional<double> costUsd; // last cost-state; they are cumulative and sometimes repeated
-    bool unknownModelCost = false;
-    std::vector<ClaudeEvent> events;
-};
-
-std::string flattenToolResultContent(JsonRef content)
-{
-    if (!content)
-        return {};
-    if (content->isString())
-        return std::string(content->str());
-    if (!content->isArray())
-        return {};
-    std::string out;
-    for (JsonRef block : content->items()) {
-        if (block.isString())
-            out += block.str();
-        else if (block.isObject()) {
-            if (auto t = block.get("text"); t && t->isString())
-                out += t->str();
-            else if (auto c = block.get("content"); c && c->isString())
-                out += c->str();
-        }
-    }
-    return out;
-}
-
-// Calls onObject(object, line) for each line of a JSON-lines text that parses to an object; blank
-// lines, unparseable lines and non-object lines are skipped. object is valid only during the call
-// (one document is reused for every line, so reading allocates nothing per value); line, a view
-// into text, outlives it.
-template <typename F>
-void forEachJsonObject(std::string_view text, F&& onObject)
-{
-    // Finding line ends first is a second pass over the text, but parsing each line in place
-    // instead (newline-terminated whitespace, resync on a bad line) measured 862 -> 865 ms on all
-    // history: the search's samples were the first touch of each mapped page, which then moved
-    // into the parser, so it was dropped.
-    JsonDocument doc;
-    for (std::string_view line : splitLines(text)) {
-        line = trim(line);
-        if (line.empty())
-            continue;
-        auto parsed = doc.parse(line);
-        if (parsed && parsed->isObject())
-            onObject(*parsed, line);
-    }
-}
-
-ParsedClaudeStream parseClaudeJsonlFile(const fs::path& jsonlPath)
-{
-    ParsedClaudeStream out;
-    auto bytes = mapFile(toUtf8(jsonlPath)); // mapped: readFile's zero-fill and copy were 10% of forge retro
-    if (!bytes)
-        return out;
-
-    std::unordered_map<std::string, std::size_t> reqTurnIdx;
-    std::string_view text = bytes->bytes();
-    forEachJsonObject(text, [&](JsonRef obj, std::string_view) {
-        if (out.sessionId.empty())
-            if (auto sid = obj.get("sessionId"); sid && sid->isString() && !sid->str().empty())
-                out.sessionId = sid->str();
-        if (out.cwd.empty())
-            if (auto c = obj.get("cwd"); c && c->isString() && !c->str().empty()) {
-                out.cwd = c->str();
-                out.project = basenameOf(out.cwd);
-            }
-        if (out.branch.empty())
-            if (auto b = obj.get("gitBranch"); b && b->isString() && !b->str().empty())
-                out.branch = b->str();
-
-        std::string_view ltype = obj.get("type") ? obj.get("type")->strOr() : "";
-        if (ltype == "cost-state") {
-            // Cumulative running totals (measured: 2.0508, 2.0508, 15.7737, 15.7737 in one
-            // transcript), so the last line is the session total; adding them would double count.
-            if (auto c = obj.get("totalCostUSD"); c && c->isNumber()) {
-                out.costUsd = c->doubleOr();
-                out.unknownModelCost = obj.get("hasUnknownModelCost") && obj.get("hasUnknownModelCost")->boolOr(false);
-            }
-            return;
-        }
-        if (ltype != "user" && ltype != "assistant")
-            return;
-        if (auto isMeta = obj.get("isMeta"); isMeta && isMeta->boolOr(false)) {
-            // Claude records the injected prompt separately from the Skill tool acknowledgement.
-            JsonRef message = obj.get("message");
-            std::string prompt = flattenToolResultContent(message ? message->get("content") : JsonRef{});
-            if (ltype == "user" && prompt.starts_with("Base directory for this skill:")) {
-                ClaudeEvent ev{};
-                ev.type = ClaudeEvent::Type::skillPrompt;
-                ev.text = std::move(prompt);
-                if (auto id = obj.get("sourceToolUseID"))
-                    ev.id = id->strOr();
-                if (auto parent = obj.get("parentUuid"))
-                    ev.messageId = parent->strOr();
-                out.events.push_back(std::move(ev));
-            }
-            return;
-        }
-
-        std::string lineTs;
-        if (auto tsV = obj.get("timestamp"); tsV && tsV->isString() && !tsV->str().empty()) {
-            if (out.firstTs.empty())
-                out.firstTs = tsV->str();
-            out.lastTs = tsV->str();
-            lineTs = tsV->str();
-        }
-
-        std::string commandName;
-        if (auto tur = obj.get("toolUseResult"); tur && tur->isObject())
-            if (auto cn = tur->get("commandName"); cn && cn->isString())
-                commandName = cn->str();
-
-        JsonRef message = obj.get("message");
-        std::string_view role = ltype;
-        if (message && message->isObject())
-            if (auto r = message->get("role"); r && r->isString())
-                role = r->str();
-
-        JsonRef content = (message && message->isObject()) ? message->get("content") : JsonRef{};
-        if (content && content->isString()) {
-            if (!content->str().empty()) {
-                auto tagStart = content->str().find("<command-name>/");
-                auto tagEnd = content->str().find("</command-name>");
-                if (role == "user" && tagStart != std::string::npos && tagEnd != std::string::npos && tagEnd > tagStart + 15) {
-                    ClaudeEvent ev{};
-                    ev.ts = lineTs;
-                    ev.type = ClaudeEvent::Type::toolResult;
-                    ev.commandName = std::string(trim(std::string_view(content->str()).substr(tagStart + 15, tagEnd - (tagStart + 15))));
-                    out.events.push_back(std::move(ev));
-                } else if (role == "user") {
-                    ClaudeEvent ev{};
-                    ev.ts = lineTs;
-                    ev.type = ClaudeEvent::Type::userMsg;
-                    ev.text = content->str();
-                    out.events.push_back(std::move(ev));
-                }
-            }
-            return;
-        }
-        if (!content || !content->isArray())
-            return;
-
-        for (JsonRef block : content->items()) {
-            if (!block.isObject())
-                continue;
-            std::string_view btype = block.get("type") ? block.get("type")->strOr() : "";
-            if (btype == "text" && role == "user") {
-                ClaudeEvent ev{};
-                ev.ts = lineTs;
-                ev.type = ClaudeEvent::Type::userMsg;
-                if (auto t = block.get("text"); t && t->isString())
-                    ev.text = t->str();
-                out.events.push_back(std::move(ev));
-            } else if (btype == "thinking") {
-                ClaudeEvent ev{};
-                ev.ts = lineTs;
-                ev.type = ClaudeEvent::Type::thinking;
-                if (auto t = block.get("thinking"); t && t->isString())
-                    ev.text = t->str();
-                out.events.push_back(std::move(ev));
-            } else if (btype == "tool_use") {
-                ClaudeEvent ev{};
-                ev.ts = lineTs;
-                ev.type = ClaudeEvent::Type::toolCall;
-                if (auto idV = block.get("id"); idV && idV->isString())
-                    ev.id = idV->str();
-                if (auto nV = block.get("name"); nV && nV->isString())
-                    ev.name = nV->str();
-                if (auto inp = block.get("input"); inp && inp->isObject()) {
-                    if (auto fp = inp->get("file_path"); fp && fp->isString())
-                        ev.filePath = fp->str();
-                    if (auto sk = inp->get("skill"); sk && sk->isString())
-                        ev.skillName = sk->str();
-                    if (auto ag = inp->get("subagent_type"); ag && ag->isString())
-                        ev.subagentType = ag->str();
-                    if (auto cmd = inp->get("command"); cmd && cmd->isString())
-                        ev.command = cmd->str();
-                }
-                out.events.push_back(std::move(ev));
-            } else if (btype == "tool_result") {
-                ClaudeEvent ev{};
-                ev.ts = lineTs;
-                ev.type = ClaudeEvent::Type::toolResult;
-                if (auto tid = block.get("tool_use_id"); tid && tid->isString())
-                    ev.id = tid->str();
-                if (auto id = obj.get("uuid"))
-                    ev.messageId = id->strOr();
-                ev.commandName = commandName;
-                // Bash and PowerShell report a non-zero exit as an error whose text starts "Exit
-                // code N" (measured: every such result in this machine's transcripts); success
-                // states no code.
-                if (auto e = block.get("is_error"); e && e->isBool()) {
-                    ev.isError = e->boolOr();
-                    std::string text = e->boolOr() ? flattenToolResultContent(block.get("content")) : std::string();
-                    std::int64_t code = 0;
-                    if (std::string_view t = text; t.starts_with("Exit code ")) {
-                        t.remove_prefix(10);
-                        auto [p, ec] = std::from_chars(t.data(), t.data() + t.size(), code);
-                        if (ec == std::errc())
-                            ev.exitCode = code;
-                    }
-                }
-                out.events.push_back(std::move(ev));
-            }
-        }
-
-        if (role == "assistant" && message && message->isObject()) {
-            JsonRef usage = message->get("usage");
-            JsonRef modelV = message->get("model");
-            JsonRef stopV = message->get("stop_reason");
-            JsonRef durV = obj.get("durationMs");
-            if (modelV || usage || durV || stopV) {
-                ClaudeEvent meta{};
-                meta.ts = lineTs;
-                meta.type = ClaudeEvent::Type::turnMeta;
-                if (modelV && modelV->isString())
-                    meta.model = modelV->str();
-                if (durV && durV->isNumber())
-                    meta.durationMs = durV->intOr();
-                if (usage && usage->isObject()) {
-                    if (auto v = usage->get("input_tokens")) meta.usage.inputTokens = v->intOr();
-                    if (auto v = usage->get("output_tokens")) meta.usage.outputTokens = v->intOr();
-                    if (auto v = usage->get("cache_read_input_tokens")) meta.usage.cacheReadTokens = v->intOr();
-                    if (auto v = usage->get("cache_creation_input_tokens")) meta.usage.cacheCreationTokens = v->intOr();
-                }
-
-                std::string reqId;
-                if (auto r = obj.get("requestId"); r && r->isString())
-                    reqId = r->str();
-                else if (auto mid = message->get("id"); mid && mid->isString())
-                    reqId = mid->str();
-
-                if (!reqId.empty()) {
-                    auto it = reqTurnIdx.find(reqId);
-                    if (it != reqTurnIdx.end()) {
-                        ClaudeEvent prev = out.events[it->second];
-                        if (!meta.model.empty())
-                            prev.model = meta.model;
-                        if (meta.durationMs > 0)
-                            prev.durationMs = meta.durationMs;
-                        prev.usage = meta.usage;
-                        prev.ts = meta.ts;
-                        out.events.erase(out.events.begin() + static_cast<std::ptrdiff_t>(it->second));
-                        for (auto& kv : reqTurnIdx)
-                            if (kv.second > it->second)
-                                --kv.second;
-                        reqTurnIdx[reqId] = out.events.size();
-                        out.events.push_back(std::move(prev));
-                    } else {
-                        reqTurnIdx[reqId] = out.events.size();
-                        out.events.push_back(std::move(meta));
-                    }
-                } else {
-                    out.events.push_back(std::move(meta));
-                }
-            }
-        }
-    });
-    return out;
-}
-
-// Appends stream's tool calls to calls in transcript order, each with its result's error flag and
-// exit code. Bash (Git Bash on Windows) and PowerShell are the shell tools. isSubagent: stream is a
-// subagent transcript.
-void appendClaudeToolCalls(const ParsedClaudeStream& stream, bool isSubagent, std::vector<ToolCall>& calls)
-{
-    std::unordered_map<std::string, std::size_t> byId;
-    for (const auto& ev : stream.events) {
-        if (ev.type == ClaudeEvent::Type::toolCall) {
-            ToolCall call;
-            call.tool = ev.name;
-            call.id = ev.id;
-            call.timestamp = ev.ts;
-            call.isSubagent = isSubagent;
-            call.isShell = ev.name == "Bash" || ev.name == "PowerShell";
-            call.powershell = ev.name == "PowerShell";
-            if (call.isShell)
-                call.command = ev.command;
-            if (!ev.id.empty())
-                byId[ev.id] = calls.size();
-            calls.push_back(std::move(call));
-        } else if (ev.type == ClaudeEvent::Type::toolResult && !ev.id.empty()) {
-            if (auto it = byId.find(ev.id); it != byId.end()) {
-                calls[it->second].error = ev.isError;
-                calls[it->second].exitCode = ev.exitCode;
-            }
-        }
-    }
-}
-
-SessionFacts parseClaudeSession(const fs::path& jsonlPath)
-{
-    ParsedClaudeStream stream = parseClaudeJsonlFile(jsonlPath);
-    SessionFacts sf;
-    sf.sessionId = stream.sessionId;
-    sf.projectPath = stream.cwd;
-    appendClaudeToolCalls(stream, false, sf.toolCalls);
-    sf.startedAt = stream.firstTs;
-    sf.endedAt = stream.lastTs;
-    sf.branch = stream.branch;
-    sf.source = "claude-code";
-
-    std::int64_t turnmetaMs = 0;
-    std::size_t activeSpanIdx = std::numeric_limits<std::size_t>::max();
-    std::unordered_map<std::string, std::size_t> skillCallSpanIdx;
-    std::unordered_map<std::string, std::size_t> skillResultSpanIdx;
-    // A prompt is a user text message or a slash command (a tool result with no tool_use_id);
-    // every other timestamped event is agent work.
-    std::vector<std::pair<std::string, bool>> marks;
-
-    for (const auto& ev : stream.events) {
-        if (!ev.ts.empty())
-            marks.emplace_back(ev.ts, ev.type == ClaudeEvent::Type::userMsg || (ev.type == ClaudeEvent::Type::toolResult && ev.id.empty()));
-        if (ev.type == ClaudeEvent::Type::userMsg) {
-            activeSpanIdx = std::numeric_limits<std::size_t>::max();
-        } else if (ev.type == ClaudeEvent::Type::toolCall) {
-            sf.toolCounts[ev.name]++;
-            if ((ev.name == "Edit" || ev.name == "Write") && !ev.filePath.empty())
-                sf.filesTouched[ev.filePath]++;
-            if (ev.name == "Skill") {
-                std::string sk = ev.skillName.empty() ? "?" : ev.skillName;
-                sf.skills[sk]++;
-                activeSpanIdx = sf.skillSpans.size();
-                SkillSpan sp;
-                sp.name = sk;
-                sf.skillSpans.push_back(std::move(sp));
-                if (!ev.id.empty())
-                    skillCallSpanIdx[ev.id] = activeSpanIdx;
-            } else {
-                if (activeSpanIdx < sf.skillSpans.size())
-                    sf.skillSpans[activeSpanIdx].toolCalls++;
-                if (ev.name == "Agent" || ev.name == "Task") {
-                    std::string ag = ev.subagentType.empty() ? "?" : ev.subagentType;
-                    sf.agents[ag]++;
-                    if (activeSpanIdx < sf.skillSpans.size())
-                        sf.skillSpans[activeSpanIdx].subagents++;
-                }
-            }
-        } else if (ev.type == ClaudeEvent::Type::thinking) {
-            sf.thinkingBlocks++;
-            if (!trim(ev.text).empty())
-                sf.nonemptyThinkingBlocks++;
-        } else if (ev.type == ClaudeEvent::Type::toolResult) {
-            if (!ev.commandName.empty())
-                sf.commands[ev.commandName]++;
-            if (!ev.id.empty() && !ev.messageId.empty()) {
-                auto it = skillCallSpanIdx.find(ev.id);
-                if (it != skillCallSpanIdx.end())
-                    skillResultSpanIdx[ev.messageId] = it->second;
-            }
-        } else if (ev.type == ClaudeEvent::Type::skillPrompt) {
-            std::size_t spanIdx = sf.skillSpans.size();
-            if (auto call = skillCallSpanIdx.find(ev.id); call != skillCallSpanIdx.end())
-                spanIdx = call->second;
-            else if (auto result = skillResultSpanIdx.find(ev.messageId); result != skillResultSpanIdx.end())
-                spanIdx = result->second;
-            if (spanIdx < sf.skillSpans.size()) {
-                auto& sp = sf.skillSpans[spanIdx];
-                sp.contentChars = utf8CodePointCount(ev.text);
-                sp.estContextTokens = sp.contentChars / 4;
-            }
-        } else if (ev.type == ClaudeEvent::Type::turnMeta) {
-            sf.turns++;
-            sf.usage.add(ev.usage);
-            if (activeSpanIdx < sf.skillSpans.size()) {
-                sf.skillSpans[activeSpanIdx].turns++;
-                sf.skillSpans[activeSpanIdx].usage.add(ev.usage);
-            }
-            if (!ev.model.empty())
-                sf.models[ev.model]++;
-            if (ev.durationMs > 0)
-                turnmetaMs += ev.durationMs;
-        }
-    }
-
-    // Parse subagents directory if present
-    fs::path subDir = jsonlPath.parent_path() / jsonlPath.stem() / "subagents";
-    std::error_code ec;
-    if (fs::is_directory(subDir, ec)) {
-        std::vector<fs::path> subFiles;
-        for (const auto& entry : fs::directory_iterator(subDir, ec))
-            if (entry.is_regular_file() && entry.path().extension() == ".jsonl")
-                subFiles.push_back(entry.path());
-        std::sort(subFiles.begin(), subFiles.end());
-
-        std::map<std::string, std::int64_t> sidechainCounts;
-        for (const auto& spath : subFiles) {
-            fs::path metaPath = spath;
-            metaPath.replace_extension(".meta.json");
-            std::string agentType = "general-purpose";
-            std::string model;
-            int spawnDepth = 1;
-            if (fs::is_regular_file(metaPath, ec)) {
-                if (auto mbytes = readFile(toUtf8(metaPath))) {
-                    if (auto mobj = parseJson(*mbytes); mobj && mobj->isObject()) {
-                        if (auto* at = mobj->get("agentType"); at && at->isString() && !at->strVal.empty())
-                            agentType = at->strVal;
-                        if (auto* m = mobj->get("model"); m && m->isString())
-                            model = m->strVal;
-                        if (auto* sd = mobj->get("spawnDepth"))
-                            spawnDepth = static_cast<int>(sd->intOr(1));
-                    }
-                }
-            }
-            ParsedClaudeStream subStream = parseClaudeJsonlFile(spath);
-            appendClaudeToolCalls(subStream, true, sf.toolCalls);
-            SubagentRun sr;
-            std::string stem = toUtf8(spath.stem());
-            sr.agentId = stem.starts_with("agent-") ? stem.substr(6) : stem;
-            sr.agentType = agentType;
-            sr.model = model;
-            sr.spawnDepth = spawnDepth;
-            for (const auto& sev : subStream.events) {
-                if (sev.type == ClaudeEvent::Type::toolCall)
-                    sr.toolCalls++;
-                else if (sev.type == ClaudeEvent::Type::turnMeta) {
-                    sr.turns++;
-                    sr.usage.add(sev.usage);
-                    if (!sev.model.empty() && sev.model != "<synthetic>")
-                        sr.model = sev.model;
-                }
-            }
-            sf.subagentUsage.add(sr.usage);
-            sidechainCounts[sr.agentType]++;
-            sf.subagentRuns.push_back(std::move(sr));
-        }
-        for (const auto& [k, v] : sidechainCounts)
-            sf.agents[k] = std::max(sf.agents[k], v);
-    }
-
-    sf.outputTokens = sf.usage.outputTokens;
-    sf.durationMs = spanMs(sf.startedAt, sf.endedAt);
-    if (!sf.durationMs && turnmetaMs > 0)
-        sf.durationMs = turnmetaMs;
-    sf.activeMs = activeMsOf(marks);
-    sf.costUsd = stream.costUsd;
-    sf.unknownModelCost = stream.unknownModelCost;
-    return sf;
-}
-
-// --- Adapter 2: Copilot CLI & VS Code Agent Host ---
-
-// Events that mark the agent doing work. Checkpoints, hooks, permission prompts and
-// session.shutdown are bookkeeping and can land days later: Copilot session a034f209 had 62 s of
-// work and a shutdown five days after, wall clock 7361 min.
-bool isCopilotAgentWork(std::string_view etype)
-{
-    return etype == "assistant.message" || etype == "assistant.turn_end" ||
-           etype == "tool.execution_complete" || etype == "subagent.completed";
-}
-
-std::pair<std::string, std::optional<SessionFacts>> parseCopilotSession(const fs::path& eventsPath)
-{
-    auto bytes = mapFile(toUtf8(eventsPath)); // mapped: readFile's zero-fill and copy were 10% of forge retro
-    if (!bytes)
-        return { "", std::nullopt };
-
-    SessionFacts sf;
-    sf.sessionId = toUtf8(eventsPath.parent_path().filename());
-    sf.source = "copilot-cli";
-    std::string cwd;
-    std::string selectedModel;
-
-    struct UsageRec {
-        std::string model;
-        TokenUsage usage;
-        double premiumReq = 0.0;
-    };
-    std::vector<UsageRec> usageRecs;
-    std::string_view shutdownLine; // the last session.shutdown event, reparsed after the scan
-    std::int64_t lastCheckpointNano = 0;
-    double lastCheckpointReq = 0.0;
-
-    std::size_t activeSpanIdx = std::numeric_limits<std::size_t>::max();
-    std::int64_t spanStartNano = 0;
-    double spanStartReq = 0.0;
-
-    std::map<std::string, SubagentRun> subById;
-    std::map<std::string, std::string> callToAgentId;
-    std::unordered_map<std::string, std::size_t> callIdx; // toolCallId -> index in sf.toolCalls
-    std::vector<std::pair<std::string, bool>> marks;      // (timestamp, isPrompt) for activeMs
-
-    std::string_view text = bytes->bytes();
-    forEachJsonObject(text, [&](JsonRef obj, std::string_view line) {
-        std::string_view etype = obj.get("type") ? obj.get("type")->strOr() : "";
-        JsonRef data = obj.get("data");
-        if (!data || !data->isObject())
-            return;
-
-        if (auto tsV = obj.get("timestamp"); tsV && tsV->isString() && !tsV->str().empty()) {
-            if (sf.startedAt.empty())
-                sf.startedAt = tsV->str();
-            sf.endedAt = tsV->str();
-            if (etype == "user.message")
-                marks.emplace_back(tsV->str(), true);
-            else if (isCopilotAgentWork(etype))
-                marks.emplace_back(tsV->str(), false);
-        }
-
-        if (etype == "session.start") {
-            if (auto sid = data->get("sessionId"); sid && sid->isString() && !sid->str().empty())
-                sf.sessionId = sid->str();
-            if (sf.startedAt.empty())
-                if (auto st = data->get("startTime"); st && st->isString())
-                    sf.startedAt = st->str();
-            if (auto sm = data->get("selectedModel"); sm && sm->isString())
-                selectedModel = sm->str();
-            if (auto ctx = data->get("context"); ctx && ctx->isObject()) {
-                if (auto gr = ctx->get("gitRoot"); gr && gr->isString() && !gr->str().empty())
-                    cwd = gr->str();
-                else if (auto c = ctx->get("cwd"); c && c->isString() && !c->str().empty())
-                    cwd = c->str();
-                if (auto br = ctx->get("branch"); br && br->isString() && !br->str().empty())
-                    sf.branch = br->str();
-            }
-            if (data->get("githubMcpToolConfig"))
-                sf.source = "vscode-agent";
-        } else if (etype == "user.message") {
-            if (activeSpanIdx < sf.skillSpans.size()) {
-                auto& sp = sf.skillSpans[activeSpanIdx];
-                sp.nanoAiu = std::max<std::int64_t>(0, lastCheckpointNano - spanStartNano);
-                sp.premiumRequests = std::max(sp.premiumRequests, std::max(0.0, lastCheckpointReq - spanStartReq));
-                activeSpanIdx = std::numeric_limits<std::size_t>::max();
-            }
-            std::string_view utext = data->get("content") ? trim(data->get("content")->strOr()) : "";
-            if (utext.starts_with("/")) {
-                auto sp = utext.find_first_of(" \t\r\n");
-                std::string_view cmd = utext.substr(1, sp == std::string_view::npos ? utext.size() - 1 : sp - 1);
-                if (!cmd.empty())
-                    sf.commands[std::string(cmd)]++;
-            }
-        } else if (etype == "assistant.message") {
-            sf.turns++;
-            std::string m = data->get("model") ? std::string(data->get("model")->strOr()) : selectedModel;
-            if (!m.empty())
-                sf.models[m]++;
-            JsonRef rblocks = data->get("reasoningBlocks");
-            JsonRef bList;
-            if (rblocks && rblocks->isObject())
-                bList = rblocks->get("blocks");
-            else if (rblocks && rblocks->isArray())
-                bList = rblocks;
-            if (bList && bList->isArray() && bList->size() > 0) {
-                for (JsonRef rb : bList->items()) {
-                    sf.thinkingBlocks++;
-                    if (rb.isObject()) {
-                        bool hasText = false;
-                        if (auto t = rb.get("text"); t && t->isString() && !trim(t->str()).empty())
-                            hasText = true;
-                        if (auto ec = rb.get("encrypted_content"); ec && ec->isString() && !trim(ec->str()).empty())
-                            hasText = true;
-                        if (auto c = rb.get("content")) {
-                            if (c->isString() && !trim(c->str()).empty())
-                                hasText = true;
-                            else if (c->isArray() && c->size() > 0)
-                                hasText = true;
-                        }
-                        if (hasText)
-                            sf.nonemptyThinkingBlocks++;
-                    }
-                }
-            } else if ((data->get("reasoningOpaque") && !data->get("reasoningOpaque")->strOr().empty()) ||
-                       (data->get("encryptedContent") && !data->get("encryptedContent")->strOr().empty())) {
-                sf.thinkingBlocks++;
-                sf.nonemptyThinkingBlocks++;
-            }
-            if (activeSpanIdx < sf.skillSpans.size())
-                sf.skillSpans[activeSpanIdx].turns++;
-        } else if (etype == "tool.execution_start") {
-            std::string tname = data->get("toolName") ? std::string(data->get("toolName")->strOr()) : (data->get("name") ? std::string(data->get("name")->strOr()) : "?");
-            if (tname.empty())
-                tname = "?";
-            sf.toolCounts[tname]++;
-            JsonRef args = data->get("arguments");
-            // A subagent's calls carry a top-level agentId (measured); powershell is the shell tool
-            // on Windows, bash its POSIX counterpart.
-            ToolCall call;
-            call.tool = tname;
-            call.id = data->get("toolCallId") ? std::string(data->get("toolCallId")->strOr()) : std::string();
-            call.timestamp = obj.get("timestamp") ? std::string(obj.get("timestamp")->strOr()) : std::string();
-            call.isSubagent = obj.get("agentId") && !obj.get("agentId")->strOr().empty();
-            call.isShell = tname == "powershell" || tname == "bash";
-            call.powershell = tname == "powershell";
-            if (call.isShell && args && args->isObject())
-                if (auto c = args->get("command"); c && c->isString())
-                    call.command = c->str();
-            if (!call.id.empty())
-                callIdx[call.id] = sf.toolCalls.size();
-            sf.toolCalls.push_back(std::move(call));
-            if ((tname == "edit" || tname == "create" || tname == "apply_patch") && args && args->isObject()) {
-                std::string_view fp = args->get("path") ? args->get("path")->strOr() : (args->get("file_path") ? args->get("file_path")->strOr() : "");
-                if (!fp.empty())
-                    sf.filesTouched[std::string(fp)]++;
-            }
-            if (activeSpanIdx < sf.skillSpans.size() && tname != "skill")
-                sf.skillSpans[activeSpanIdx].toolCalls++;
-            if (tname == "task" && args && args->isObject()) {
-                std::string_view ag = args->get("agent_type") ? args->get("agent_type")->strOr() : (args->get("subagent_type") ? args->get("subagent_type")->strOr() : "?");
-                sf.agents[std::string(ag.empty() ? "?" : ag)]++;
-                if (activeSpanIdx < sf.skillSpans.size())
-                    sf.skillSpans[activeSpanIdx].subagents++;
-            }
-        } else if (etype == "tool.execution_complete") {
-            // success is the tool's own outcome, not the exit status: 40 of this machine's sessions
-            // held at least 217 non-zero shellExecution.exitCode values but 82 success=false
-            // events, so the two are reported separately.
-            std::string id = data->get("toolCallId") ? std::string(data->get("toolCallId")->strOr()) : std::string();
-            if (auto it = callIdx.find(id); it != callIdx.end()) {
-                ToolCall& call = sf.toolCalls[it->second];
-                if (auto s = data->get("success"); s && s->isBool())
-                    call.error = !s->boolOr();
-                if (auto se = data->get("shellExecution"); se && se->isObject())
-                    if (auto code = se->get("exitCode"); code && code->isNumber())
-                        call.exitCode = code->intOr();
-            }
-        } else if (etype == "skill.invoked" || etype == "skill.invoked_ref") {
-            std::string sname = data->get("name") ? std::string(data->get("name")->strOr("?")) : "?";
-            std::int64_t chars = 0;
-            if (auto cl = data->get("contentLength"); cl && cl->isNumber())
-                chars = cl->intOr();
-            else if (auto c = data->get("content"); c && c->isString())
-                chars = utf8CodePointCount(c->str());
-            sf.skills[sname]++;
-            if (activeSpanIdx < sf.skillSpans.size()) {
-                auto& prev = sf.skillSpans[activeSpanIdx];
-                prev.nanoAiu = std::max<std::int64_t>(0, lastCheckpointNano - spanStartNano);
-                prev.premiumRequests = std::max(prev.premiumRequests, std::max(0.0, lastCheckpointReq - spanStartReq));
-            }
-            activeSpanIdx = sf.skillSpans.size();
-            SkillSpan sp;
-            sp.name = sname;
-            sp.contentChars = chars;
-            sp.estContextTokens = chars / 4;
-            sf.skillSpans.push_back(std::move(sp));
-            spanStartNano = lastCheckpointNano;
-            spanStartReq = lastCheckpointReq;
-        } else if (etype == "subagent.started") {
-            std::string aid = obj.get("agentId") ? std::string(obj.get("agentId")->strOr()) : "";
-            std::string tcid = data->get("toolCallId") ? std::string(data->get("toolCallId")->strOr()) : "";
-            if (aid.empty())
-                aid = tcid.empty() ? ("sub-" + std::to_string(subById.size())) : tcid;
-            std::string atype = data->get("agentType") ? std::string(data->get("agentType")->strOr()) : (data->get("agentName") ? std::string(data->get("agentName")->strOr()) : "general-purpose");
-            if (sf.toolCounts.find("task") == sf.toolCounts.end()) {
-                sf.agents[atype]++;
-                if (activeSpanIdx < sf.skillSpans.size())
-                    sf.skillSpans[activeSpanIdx].subagents++;
-            }
-            SubagentRun sr;
-            sr.agentId = aid;
-            sr.agentType = atype;
-            if (auto m = data->get("model"); m && m->isString())
-                sr.model = m->str();
-            subById[aid] = std::move(sr);
-            if (!tcid.empty())
-                callToAgentId[tcid] = aid;
-        } else if (etype == "subagent.completed") {
-            std::string aid = obj.get("agentId") ? std::string(obj.get("agentId")->strOr()) : "";
-            std::string tcid = data->get("toolCallId") ? std::string(data->get("toolCallId")->strOr()) : "";
-            if (aid.empty() && !tcid.empty() && callToAgentId.count(tcid))
-                aid = callToAgentId[tcid];
-            if (aid.empty())
-                aid = tcid.empty() ? "sub" : tcid;
-            auto& sr = subById[aid];
-            if (sr.agentId.empty()) {
-                sr.agentId = aid;
-                sr.agentType = data->get("agentName") ? std::string(data->get("agentName")->strOr("general-purpose")) : "general-purpose";
-            }
-            if (auto m = data->get("model"); m && m->isString())
-                sr.model = m->str();
-            if (auto tc = data->get("totalToolCalls"); tc && tc->isNumber())
-                sr.toolCalls = tc->intOr();
-            if (auto d = data->get("durationMs"); d && d->isNumber())
-                sr.durationMs = d->intOr();
-            if (auto tt = data->get("totalTokens"); tt && tt->isNumber() && sr.usage.totalTokens() == 0)
-                sr.usage.inputTokens = tt->intOr();
-        } else if (etype == "session.usage_record") {
-            if (auto u = data->get("usage"); u && u->isObject()) {
-                double cost = u->get("cost") ? u->get("cost")->doubleOr() : 0.0;
-                TokenUsage tu = usageFromObject(u);
-                usageRecs.push_back(UsageRec{
-                    u->get("model") ? std::string(u->get("model")->strOr()) : "",
-                    tu,
-                    cost });
-                if (activeSpanIdx < sf.skillSpans.size()) {
-                    sf.skillSpans[activeSpanIdx].usage.add(tu);
-                    sf.skillSpans[activeSpanIdx].premiumRequests += cost;
-                }
-            }
-        } else if (etype == "session.usage_checkpoint") {
-            if (auto n = data->get("totalNanoAiu"); n && n->isNumber())
-                lastCheckpointNano = n->intOr();
-            if (auto p = data->get("totalPremiumRequests"); p && p->isNumber())
-                lastCheckpointReq = p->doubleOr();
-        } else if (etype == "session.compaction_complete") {
-            if (!data->get("success") || data->get("success")->boolOr(true))
-                sf.compactions++;
-        } else if (etype == "session.shutdown") {
-            shutdownLine = line;
-        }
-    });
-    JsonDocument shutdownDoc;
-    JsonRef shutdownData;
-    if (!shutdownLine.empty())
-        if (auto root = shutdownDoc.parse(shutdownLine))
-            shutdownData = root->get("data");
-
-    if (activeSpanIdx < sf.skillSpans.size()) {
-        auto& sp = sf.skillSpans[activeSpanIdx];
-        sp.nanoAiu = std::max<std::int64_t>(0, lastCheckpointNano - spanStartNano);
-        sp.premiumRequests = std::max(sp.premiumRequests, std::max(0.0, lastCheckpointReq - spanStartReq));
-    }
-
-    sf.premiumRequests = lastCheckpointReq;
-    sf.nanoAiu = lastCheckpointNano;
-
-    // Span tokens come only from per-request usage_record events, so without any the span's tokens
-    // are unknown, not zero.
-    if (usageRecs.empty())
-        for (auto& sp : sf.skillSpans)
-            sp.usageGap = "Copilot wrote no per-request session.usage_record events, so tokens cannot be attributed to this skill's span";
-    // session-store.db (assistant_usage_events) is not read: on 2026-10-20 all 8 sessions with rows
-    // there also had a session.shutdown carrying the same totals, so it added no data.
-    if (!shutdownData && usageRecs.empty())
-        sf.usageGap = "Copilot wrote no session.shutdown or session.usage_record events for this session (typically one that was never closed); only nano-AIU checkpoints exist";
-
-    if (shutdownData) {
-        if (auto p = shutdownData->get("totalPremiumRequests"); p && p->isNumber())
-            sf.premiumRequests = p->doubleOr();
-        if (auto n = shutdownData->get("totalNanoAiu"); n && n->isNumber())
-            sf.nanoAiu = n->intOr();
-        if (auto am = shutdownData->get("agentMetrics"); am && am->isObject() && am->size() > 0) {
-            for (auto [agentKey, aVal] : am->members()) {
-                if (!aVal.isObject())
-                    continue;
-                TokenUsage aUsage;
-                std::int64_t aTurns = 0;
-                std::int64_t aNano = 0;
-                std::string aModel;
-                if (auto mm = aVal.get("modelMetrics"); mm && mm->isObject()) {
-                    for (auto [mName, mData] : mm->members()) {
-                        aModel = mName;
-                        // Per-agent nano-AIU lives here. shutdown.accountingSnapshot (newer Copilot
-                        // versions) was checked and carries the same totals as the top-level fields
-                        // in every session on this machine (2026-10-20), so it is not read.
-                        if (auto n = mData.get("totalNanoAiu"); n && n->isNumber())
-                            aNano += n->intOr();
-                        if (auto reqs = mData.get("requests"); reqs && reqs->isObject())
-                            if (auto c = reqs->get("count"); c && c->isNumber())
-                                aTurns += c->intOr();
-                        JsonRef td = mData.get("tokenDetails");
-                        JsonRef u = mData.get("usage");
-                        TokenUsage fromUsage = (u && u->isObject()) ? usageFromObject(u) : TokenUsage{};
-                        if (td && td->isObject()) {
-                            aUsage.add(usageFromTokenDetails(td, fromUsage.reasoningTokens));
-                        } else if (u && u->isObject()) {
-                            aUsage.add(fromUsage);
-                        }
-                    }
-                }
-                if (agentKey == "main") {
-                    sf.usage.add(aUsage);
-                } else {
-                    sf.subagentUsage.add(aUsage);
-                    auto& sr = subById[std::string(agentKey)];
-                    if (sr.agentId.empty()) {
-                        sr.agentId = agentKey;
-                        sr.agentType = aVal.get("agentName") ? std::string(aVal.get("agentName")->strOr("general-purpose")) : "general-purpose";
-                    }
-                    if (aTurns > 0)
-                        sr.turns = aTurns;
-                    if (!aModel.empty())
-                        sr.model = aModel;
-                    if (auto d = aVal.get("totalApiDurationMs"); d && d->isNumber())
-                        sr.durationMs = d->intOr();
-                    sr.usage = aUsage;
-                    sr.nanoAiu = aNano;
-                }
-            }
-        } else if (auto td = shutdownData->get("tokenDetails"); td && td->isObject()) {
-            sf.usage = usageFromTokenDetails(td, 0);
-        }
-    } else if (!usageRecs.empty()) {
-        sf.models.clear();
-        sf.turns = static_cast<std::int64_t>(usageRecs.size());
-        sf.premiumRequests = 0.0;
-        for (const auto& r : usageRecs) {
-            if (!r.model.empty())
-                sf.models[r.model]++;
-            sf.usage.add(r.usage);
-            sf.premiumRequests += r.premiumReq;
-        }
-    }
-
-    for (const auto& [aid, sr] : subById) {
-        if (sr.usage.totalTokens() > 0 && sf.subagentUsage.totalTokens() == 0)
-            sf.subagentUsage.add(sr.usage);
-        sf.subagentRuns.push_back(sr);
-    }
-
-    sf.outputTokens = sf.usage.outputTokens + sf.subagentUsage.outputTokens;
-    sf.durationMs = spanMs(sf.startedAt, sf.endedAt);
-    if (!sf.durationMs && shutdownData)
-        if (auto d = shutdownData->get("totalApiDurationMs"); d && d->isNumber())
-            sf.durationMs = d->intOr();
-    sf.activeMs = activeMsOf(marks);
-    sf.projectPath = cwd;
-
-    return { cwd, std::move(sf) };
-}
-
-// --- Adapter 3: VS Code Native Chat ---
-
-std::optional<std::string> skillNameFromPath(std::string_view fp)
-{
-    std::string norm = slashes(std::string(fp));
-    if (!norm.ends_with("/SKILL.md") && norm != "SKILL.md")
-        return std::nullopt;
-    auto slash = norm.rfind('/');
-    if (slash == std::string::npos || slash == 0)
-        return std::string("SKILL");
-    auto prev = norm.rfind('/', slash - 1);
-    return prev == std::string::npos ? norm.substr(0, slash) : norm.substr(prev + 1, slash - prev - 1);
-}
-
-std::optional<SessionFacts> parseVscodeChatSession(const fs::path& jsonlPath)
-{
-    auto bytes = mapFile(toUtf8(jsonlPath)); // mapped: readFile's zero-fill and copy were 10% of forge retro
-    if (!bytes)
-        return std::nullopt;
-
-    std::string sessionId = toUtf8(jsonlPath.stem());
-    std::optional<std::int64_t> creationMs;
-    std::map<int, JsonValue> reqs;
-
-    // Tool invocations among the requests' response parts, by toolCallId. Only these hold a
-    // terminal command's exit code and a subagent's own calls (subAgentInvocationId); a part is
-    // written again as its call progresses, so later copies update earlier ones.
-    struct ResponsePart {
-        std::string toolId;
-        bool subagent = false;
-        bool terminal = false;
-        bool powershell = false;
-        std::string command;
-        std::optional<std::int64_t> exitCode;
-    };
-    std::unordered_map<std::string, ResponsePart> parts;
-    std::map<int, std::vector<std::string>> partOrder; // request index -> toolCallIds, first seen first
-    auto scanParts = [&](int reqIdx, JsonRef response) {
-        if (!response || !response->isArray())
-            return;
-        for (JsonRef part : response->items()) {
-            JsonRef idV = part.get("toolCallId");
-            if (!idV || !idV->isString() || idV->str().empty())
-                continue;
-            auto [it, inserted] = parts.try_emplace(std::string(idV->str()));
-            if (inserted)
-                partOrder[reqIdx].emplace_back(idV->str());
-            ResponsePart& p = it->second;
-            if (auto t = part.get("toolId"); t && t->isString())
-                p.toolId = t->str();
-            if (auto s = part.get("subAgentInvocationId"); s && s->isString() && !s->str().empty())
-                p.subagent = true;
-            JsonRef tsd = part.get("toolSpecificData");
-            if (!tsd || !tsd->get("kind") || tsd->get("kind")->strOr() != "terminal")
-                continue;
-            p.terminal = true;
-            if (auto lang = tsd->get("language"); lang && lang->isString())
-                p.powershell = lang->str() == "pwsh" || lang->str() == "powershell";
-            if (auto cl = tsd->get("commandLine"))
-                if (auto o = cl->get("original"); o && o->isString())
-                    p.command = o->str();
-            if (auto st = tsd->get("terminalCommandState"))
-                if (auto code = st->get("exitCode"); code && code->isNumber())
-                    p.exitCode = code->intOr();
-        }
-    };
-
-    std::string_view text = bytes->bytes();
-    forEachJsonObject(text, [&](JsonRef obj, std::string_view) {
-        std::int64_t kind = obj.get("kind") ? obj.get("kind")->intOr(-1) : -1;
-        JsonRef k = obj.get("k");
-        JsonRef v = obj.get("v");
-
-        if (kind == 0 && v && v->isObject()) {
-            if (auto sid = v->get("sessionId"); sid && sid->isString() && !sid->str().empty())
-                sessionId = sid->str();
-            if (auto cd = v->get("creationDate"); cd && cd->isNumber())
-                creationMs = cd->intOr();
-            if (auto rlist = v->get("requests"); rlist && rlist->isArray()) {
-                int i = 0;
-                for (JsonRef req : rlist->items()) {
-                    if (req.isObject()) {
-                        reqs[i] = req.toValue();
-                        scanParts(i, req.get("response"));
-                    }
-                    ++i;
-                }
-            }
-        } else if (kind == 2 && k && k->isArray() && k->size() == 1 &&
-                   k->at(0).strOr() == "requests" && v && v->isArray()) {
-            int i = reqs.empty() ? 0 : (reqs.rbegin()->first + 1);
-            for (JsonRef req : v->items()) {
-                if (req.isObject()) {
-                    reqs[i] = req.toValue();
-                    scanParts(i, req.get("response"));
-                }
-                ++i;
-            }
-        } else if (kind == 2 && k && k->isArray() && k->size() == 3 && k->at(0).strOr() == "requests" &&
-                   k->at(1).isNumber() && k->at(2).strOr() == "response") {
-            scanParts(static_cast<int>(k->at(1).intOr()), v);
-        } else if (kind == 1 && k && k->isArray() && k->size() == 3 &&
-                   k->at(0).strOr() == "requests" && k->at(1).isNumber() &&
-                   k->at(2).isString() && v) {
-            int idx = static_cast<int>(k->at(1).intOr());
-            reqs[idx].setKey(std::string(k->at(2).str()), v.toValue());
-            if (k->at(2).str() == "response")
-                scanParts(idx, v);
-        }
-    });
-
-    if (reqs.empty())
-        return std::nullopt;
-
-    SessionFacts sf;
-    sf.sessionId = sessionId;
-    sf.source = "vscode-chat";
-    std::optional<std::int64_t> firstMs = creationMs;
-    std::optional<std::int64_t> lastMs = creationMs;
-    std::int64_t elapsedTotalMs = 0;
-    std::int64_t activeTotalMs = 0; // each request is one prompt's agent time, resulted or not
-
-    for (const auto& [idx, r] : reqs) {
-        if (!r.isObject())
-            continue;
-        std::int64_t tsMs = r.get("timestamp") ? r.get("timestamp")->intOr() : 0;
-        std::int64_t respMs = r.get("responseTimestamp") ? r.get("responseTimestamp")->intOr() : 0;
-        std::int64_t elapsedMs = r.get("elapsedMs") ? r.get("elapsedMs")->intOr() : 0;
-        if (tsMs > 0) {
-            if (!firstMs || tsMs < *firstMs)
-                firstMs = tsMs;
-            std::int64_t endCand = respMs > 0 ? respMs : (tsMs + elapsedMs);
-            if (!lastMs || endCand > *lastMs)
-                lastMs = endCand;
-            activeTotalMs += std::max<std::int64_t>(0, endCand - tsMs);
-        } else {
-            activeTotalMs += elapsedMs;
-        }
-        elapsedTotalMs += elapsedMs;
-
-        if (auto* msg = r.get("message"); msg && msg->isObject()) {
-            std::string_view mtext = msg->get("text") ? trim(msg->get("text")->strOr()) : "";
-            if (mtext.starts_with("/")) {
-                auto sp = mtext.find_first_of(" \t\r\n");
-                std::string_view cmd = mtext.substr(1, sp == std::string_view::npos ? mtext.size() - 1 : sp - 1);
-                if (!cmd.empty())
-                    sf.commands[std::string(cmd)]++;
-            }
-        }
-
-        const JsonValue* res = r.get("result");
-        const JsonValue* meta = (res && res->isObject()) ? res->get("metadata") : nullptr;
-
-        std::int64_t pTok = r.get("promptTokens") ? r.get("promptTokens")->intOr() : ((meta && meta->isObject() && meta->get("promptTokens")) ? meta->get("promptTokens")->intOr() : 0);
-        std::int64_t cTok = r.get("completionTokens") ? r.get("completionTokens")->intOr() : ((meta && meta->isObject() && meta->get("outputTokens")) ? meta->get("outputTokens")->intOr() : 0);
-        double cred = r.get("copilotCredits") ? r.get("copilotCredits")->doubleOr() : 0.0;
-
-        const JsonValue* tcr = (meta && meta->isObject()) ? meta->get("toolCallRounds") : nullptr;
-        bool hasTcr = tcr && tcr->isArray() && !tcr->arrVal.empty();
-        bool hasRes = res && res->isObject() && !res->objKeys.empty();
-
-        // Tool calls: each in toolCallRounds (its id is a response part's toolCallId plus
-        // "__vscode-<n>", measured), then each response part no round lists. A call with a part is
-        // named by the part's toolId, so one tool keeps one name whichever lists it.
-        std::string reqTs = tsMs > 0 ? msToIso(tsMs) : std::string();
-        std::set<std::string> listed;
-        auto applyPart = [](ToolCall& call, const ResponsePart& part) {
-            if (!part.toolId.empty())
-                call.tool = part.toolId;
-            call.isSubagent = part.subagent;
-            if (part.terminal) {
-                call.isShell = true;
-                call.powershell = part.powershell;
-                if (!part.command.empty())
-                    call.command = part.command;
-                call.exitCode = part.exitCode;
-            }
-        };
-        if (hasTcr)
-            for (const auto& rnd : tcr->arrVal)
-                if (const JsonValue* tcalls = rnd.get("toolCalls"); tcalls && tcalls->isArray())
-                    for (const auto& tc : tcalls->arrVal) {
-                        if (!tc.isObject())
-                            continue;
-                        ToolCall call;
-                        call.tool = tc.get("name") ? std::string(tc.get("name")->strOr("?")) : "?";
-                        call.id = tc.get("id") ? std::string(tc.get("id")->strOr()) : std::string();
-                        call.timestamp = reqTs;
-                        if (call.tool == "run_in_terminal") {
-                            call.isShell = true;
-                            if (auto* a = tc.get("arguments"); a && a->isString())
-                                if (auto args = parseJson(a->strVal); args && args->get("command"))
-                                    call.command = args->get("command")->strOr();
-                        }
-                        std::string key = call.id.substr(0, call.id.find("__vscode-"));
-                        if (auto it = parts.find(key); !key.empty() && it != parts.end()) {
-                            listed.insert(key);
-                            applyPart(call, it->second);
-                        }
-                        sf.toolCalls.push_back(std::move(call));
-                    }
-        if (auto order = partOrder.find(idx); order != partOrder.end())
-            for (const auto& key : order->second)
-                if (!listed.count(key)) {
-                    ToolCall call;
-                    call.id = key;
-                    call.timestamp = reqTs;
-                    applyPart(call, parts[key]);
-                    if (call.tool.empty())
-                        call.tool = "?";
-                    sf.toolCalls.push_back(std::move(call));
-                }
-
-        if (pTok == 0 && cTok == 0 && !hasTcr && !hasRes)
-            continue;
-
-        sf.turns++;
-        sf.usage.inputTokens += pTok;
-        sf.usage.outputTokens += cTok;
-        sf.copilotCredits += cred;
-
-        std::string model = (meta && meta->isObject() && meta->get("resolvedModel"))
-                                ? std::string(meta->get("resolvedModel")->strOr())
-                                : (r.get("modelId") ? std::string(r.get("modelId")->strOr()) : "");
-        if (!model.empty())
-            sf.models[model]++;
-
-        std::vector<std::string> turnSkills;
-        std::int64_t turnToolCalls = 0;
-        std::int64_t turnSubagents = 0;
-
-        if (hasTcr) {
-            for (const auto& rnd : tcr->arrVal) {
-                if (!rnd.isObject())
-                    continue;
-                if (auto* th = rnd.get("thinking")) {
-                    sf.thinkingBlocks++;
-                    std::string thText;
-                    if (th->isString())
-                        thText = th->strVal;
-                    else if (th->isArray()) {
-                        for (const auto& item : th->arrVal)
-                            if (item.isString())
-                                thText += item.strVal;
-                    } else if (th->isObject()) {
-                        if (auto* tv = th->get("text"); tv && tv->isString())
-                            thText = tv->strVal;
-                    }
-                    if (!trim(thText).empty())
-                        sf.nonemptyThinkingBlocks++;
-                }
-                const JsonValue* tcalls = rnd.get("toolCalls");
-                if (!tcalls || !tcalls->isArray())
-                    continue;
-                for (const auto& tc : tcalls->arrVal) {
-                    if (!tc.isObject())
-                        continue;
-                    std::string tname = tc.get("name") ? std::string(tc.get("name")->strOr("?")) : "?";
-                    sf.toolCounts[tname]++;
-                    turnToolCalls++;
-
-                    std::optional<JsonValue> parsedArgs;
-                    const JsonValue* argsObj = tc.get("arguments");
-                    if (argsObj && argsObj->isString() && !argsObj->strVal.empty()) {
-                        parsedArgs = parseJson(argsObj->strVal);
-                        argsObj = parsedArgs ? &*parsedArgs : nullptr;
-                    }
-                    if (argsObj && !argsObj->isObject())
-                        argsObj = nullptr;
-
-                    if ((tname == "apply_patch" || tname == "insert_edit_into_file" ||
-                         tname == "replace_string_in_file" || tname == "multi_replace_string_in_file" ||
-                         tname == "create_file") &&
-                        argsObj) {
-                        std::string_view fp = argsObj->get("filePath") ? argsObj->get("filePath")->strOr() : (argsObj->get("path") ? argsObj->get("path")->strOr() : "");
-                        if (!fp.empty())
-                            sf.filesTouched[std::string(fp)]++;
-                    } else if (tname == "read_file" && argsObj) {
-                        std::string_view fp = argsObj->get("filePath") ? argsObj->get("filePath")->strOr() : "";
-                        if (auto sk = skillNameFromPath(fp)) {
-                            sf.skills[*sk]++;
-                            turnSkills.push_back(*sk);
-                        }
-                    } else if (tname == "runSubagent" || tname == "execution_subagent" || tname == "explore_subagent") {
-                        std::string ag = tname;
-                        if (argsObj) {
-                            if (auto* an = argsObj->get("agentName"); an && an->isString() && !an->strVal.empty())
-                                ag = an->strVal;
-                            else if (auto* st = argsObj->get("subagent_type"); st && st->isString() && !st->strVal.empty())
-                                ag = st->strVal;
-                        }
-                        sf.agents[ag]++;
-                        turnSubagents++;
-                        SubagentRun sr;
-                        sr.agentId = tc.get("id") ? std::string(tc.get("id")->strOr()) : ("sub-" + std::to_string(sf.subagentRuns.size()));
-                        sr.agentType = ag;
-                        sr.model = model;
-                        sr.turns = 1;
-                        sf.subagentRuns.push_back(std::move(sr));
-                    }
-                }
-            }
-        }
-
-        if (!turnSkills.empty()) {
-            std::int64_t nSk = static_cast<std::int64_t>(turnSkills.size());
-            for (const auto& sk : turnSkills) {
-                SkillSpan sp;
-                sp.name = sk;
-                sp.turns = 1;
-                sp.toolCalls = turnToolCalls / nSk;
-                sp.subagents = turnSubagents / nSk;
-                sp.usage.inputTokens = pTok / nSk;
-                sp.usage.outputTokens = cTok / nSk;
-                sp.copilotCredits = cred / static_cast<double>(nSk);
-                sf.skillSpans.push_back(std::move(sp));
-            }
-        }
-    }
-
-    if (sf.turns == 0)
-        return std::nullopt;
-
-    if (firstMs)
-        sf.startedAt = msToIso(*firstMs);
-    if (lastMs)
-        sf.endedAt = msToIso(*lastMs);
-    if (firstMs && lastMs && *lastMs >= *firstMs)
-        sf.durationMs = *lastMs - *firstMs;
-    else if (elapsedTotalMs > 0)
-        sf.durationMs = elapsedTotalMs;
-    if (activeTotalMs > 0)
-        sf.activeMs = activeTotalMs;
-    sf.outputTokens = sf.usage.outputTokens;
-    sf.copilotCredits = std::round(sf.copilotCredits * 10000.0) / 10000.0;
-    return sf;
-}
-
-// --- Multi-Store Session Collector ---
-
-// Whether file was last written before since (an ISO timestamp; empty: never). No event in a
-// transcript is newer than the file's last write, so such a file holds no session inside the
-// window and need not be read: most of the Copilot history is older than a --since week.
-bool lastWrittenBefore(const fs::path& file, std::string_view since)
-{
-    if (since.empty())
-        return false;
-    std::error_code ec;
-    auto written = fs::last_write_time(file, ec);
-    if (ec)
-        return false;
-    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                  std::chrono::clock_cast<std::chrono::system_clock>(written).time_since_epoch())
-                  .count();
-    return msToIso(ms) < since;
-}
-
-std::vector<SessionFacts> collectAllSessions(
-    std::string_view projectPath,
-    std::string_view projectName,
-    std::string_view since,
-    std::string_view until,
-    std::string_view claudeProjectsDir,
-    std::string_view copilotDir,
-    std::string_view vscodeStorageDir,
-    std::string_view sourceFilter,
-    bool allProjects = false)
-{
-    // Transcripts are listed in a fixed order and parsed on all cores, each worker writing only its
-    // own slot; sessions are kept in list order, so the result does not depend on scheduling.
-    enum class Host { claude, copilot, vscode };
-    struct Transcript {
-        Host host;
-        fs::path path;
-        std::string folderUri; // vscode: the workspace's folder, which the transcript does not name
-    };
-    std::vector<Transcript> transcripts;
-    std::error_code ec;
-
-    if (sourceFilter == "all" || sourceFilter == "claude") {
-        fs::path cRoot = claudeProjectsDir.empty() ? (homeDir() / ".claude" / "projects") : fromUtf8(claudeProjectsDir);
-        std::vector<fs::path> projDirs;
-        if (allProjects) {
-            for (const auto& entry : fs::directory_iterator(cRoot, ec))
-                if (entry.is_directory())
-                    projDirs.push_back(entry.path());
-        } else if (fs::is_directory(cRoot / encodedCwd(projectPath), ec)) {
-            projDirs.push_back(cRoot / encodedCwd(projectPath));
-        }
-        std::vector<fs::path> files;
-        for (const auto& projDir : projDirs)
-            for (const auto& entry : fs::directory_iterator(projDir, ec))
-                if (entry.is_regular_file() && entry.path().extension() == ".jsonl" &&
-                    !lastWrittenBefore(entry.path(), since))
-                    files.push_back(entry.path());
-        std::sort(files.begin(), files.end());
-        for (auto& f : files)
-            transcripts.push_back({ Host::claude, std::move(f), {} });
-    }
-
-    if (sourceFilter == "all" || sourceFilter == "copilot") {
-        fs::path copRoot = copilotDir.empty() ? (homeDir() / ".copilot") : fromUtf8(copilotDir);
-        fs::path ssDir = copRoot / "session-state";
-        if (fs::is_directory(ssDir, ec)) {
-            std::vector<fs::path> dirs;
-            for (const auto& entry : fs::directory_iterator(ssDir, ec))
-                if (entry.is_directory() && !toUtf8(entry.path().filename()).starts_with("."))
-                    dirs.push_back(entry.path());
-            std::sort(dirs.begin(), dirs.end());
-            for (const auto& d : dirs) {
-                fs::path ef = d / "events.jsonl";
-                if (fs::is_regular_file(ef, ec) && !lastWrittenBefore(ef, since))
-                    transcripts.push_back({ Host::copilot, std::move(ef), {} });
-            }
-        }
-    }
-
-    const std::string targetNorm = normPathCompare(projectPath);
-    if (sourceFilter == "all" || sourceFilter == "vscode") {
-        fs::path vscRoot;
-        if (!vscodeStorageDir.empty())
-            vscRoot = fromUtf8(vscodeStorageDir);
-        else {
-#ifdef _WIN32
-            std::string appdata = envVar("APPDATA");
-            fs::path base = appdata.empty() ? (homeDir() / "AppData" / "Roaming") : fromUtf8(appdata);
-            vscRoot = base / "Code" / "User" / "workspaceStorage";
-#else
-            vscRoot = homeDir() / ".config" / "Code" / "User" / "workspaceStorage";
-#endif
-        }
-        if (fs::is_directory(vscRoot, ec)) {
-            std::vector<fs::path> wsDirs;
-            for (const auto& entry : fs::directory_iterator(vscRoot, ec))
-                if (entry.is_directory())
-                    wsDirs.push_back(entry.path());
-            std::sort(wsDirs.begin(), wsDirs.end());
-            for (const auto& wd : wsDirs) {
-                fs::path wj = wd / "workspace.json";
-                fs::path cs = wd / "chatSessions";
-                if (!fs::is_regular_file(wj, ec) || !fs::is_directory(cs, ec))
-                    continue;
-                auto wbytes = readFile(toUtf8(wj));
-                if (!wbytes)
-                    continue;
-                auto wobj = parseJson(*wbytes);
-                if (!wobj || !wobj->isObject())
-                    continue;
-                std::string_view folderUri = wobj->get("folder") ? wobj->get("folder")->strOr() : "";
-                if (!allProjects && (folderUri.empty() || normPathCompare(uriToPath(folderUri)) != targetNorm))
-                    continue;
-                std::vector<fs::path> chatFiles;
-                for (const auto& ce : fs::directory_iterator(cs, ec))
-                    if (ce.is_regular_file() && ce.path().extension() == ".jsonl" &&
-                        !lastWrittenBefore(ce.path(), since))
-                        chatFiles.push_back(ce.path());
-                std::sort(chatFiles.begin(), chatFiles.end());
-                for (auto& cf : chatFiles)
-                    transcripts.push_back({ Host::vscode, std::move(cf), std::string(folderUri) });
-            }
-        }
-    }
-
-    auto inWindow = [&](const SessionFacts& s) -> bool {
-        std::string_view ref = !s.endedAt.empty() ? std::string_view(s.endedAt) : std::string_view(s.startedAt);
-        if (!ref.empty() && !since.empty() && ref < since)
-            return false;
-        if (!ref.empty() && !until.empty() && ref > until)
-            return false;
-        return true;
-    };
-    auto parse = [&](const Transcript& t) -> std::optional<SessionFacts> {
-        switch (t.host) {
-        case Host::claude: {
-            SessionFacts sf = parseClaudeSession(t.path);
-            if (sf.sessionId.empty() || !inWindow(sf))
-                return std::nullopt;
-            std::string project = basenameOf(sf.projectPath);
-            if (!allProjects && !projectName.empty() && !project.empty() && project != projectName)
-                return std::nullopt;
-            return sf;
-        }
-        case Host::copilot: {
-            auto [cwd, sfOpt] = parseCopilotSession(t.path);
-            if (!sfOpt || (!allProjects && (cwd.empty() || normPathCompare(cwd) != targetNorm)) || !inWindow(*sfOpt))
-                return std::nullopt;
-            return std::move(sfOpt);
-        }
-        case Host::vscode: {
-            auto sfOpt = parseVscodeChatSession(t.path);
-            if (!sfOpt || !inWindow(*sfOpt))
-                return std::nullopt;
-            sfOpt->projectPath = t.folderUri.empty() ? std::string() : uriToPath(t.folderUri);
-            return sfOpt;
-        }
-        }
-        return std::nullopt;
-    };
-    // Largest first, so the biggest transcript is not the last one started: one 242 MB Copilot
-    // transcript took 355-376 ms alone, about the whole run's CPU time divided among the cores.
-    // Reading it differently did not help (all history, warm, interleaved medians on this laptop):
-    // PrefetchVirtualMemory on the mapping 887 -> 908 ms, ReadFile into a reused buffer 898 -> 959 ms.
-    std::vector<std::uintmax_t> sizes(transcripts.size());
-    for (std::size_t i = 0; i < transcripts.size(); ++i) {
-        sizes[i] = fs::file_size(transcripts[i].path, ec);
-        if (ec)
-            sizes[i] = 0;
-    }
-    std::vector<std::size_t> order(transcripts.size());
-    for (std::size_t i = 0; i < order.size(); ++i)
-        order[i] = i;
-    std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return sizes[a] > sizes[b]; });
-    std::vector<std::optional<SessionFacts>> parsed(transcripts.size());
-    forEachIndex(order.size(), std::max(1u, std::thread::hardware_concurrency()),
-                 [&](std::size_t k) { parsed[order[k]] = parse(transcripts[order[k]]); });
-    std::vector<SessionFacts> out;
-    for (auto& sf : parsed)
-        if (sf)
-            out.push_back(std::move(*sf));
-
-    std::sort(out.begin(), out.end(), [](const SessionFacts& a, const SessionFacts& b) {
-        if (a.startedAt != b.startedAt)
-            return a.startedAt < b.startedAt;
-        return a.sessionId < b.sessionId;
-    });
-    return out;
-}
-
-// --- Tool-call records (`--tools`) ---
-
-// The program each segment of a shell command line starts, in order: a heuristic word splitter,
-// not a shell parser, so counts are directional. Rules:
+// The program each segment of a shell command line starts, in order, together with its resolved
+// script or subcommand target: a heuristic word splitter, not a shell parser, so counts are
+// directional. Rules:
 // - Segments end at an unquoted |, ||, &&, ;, a newline, or a & that is not a redirection or
 //   PowerShell's leading call operator. Quotes ('...', "..."), escapes (\ in POSIX, ` in
 //   PowerShell), $( ... ), PowerShell @( ... ) and @{ ... }, and POSIX `...` keep their contents
@@ -2064,8 +642,11 @@ std::vector<SessionFacts> collectAllSessions(
 //   chdir, Set-Location, sl), opens or closes a loop (for, foreach, done, fi, esac, case), or is
 //   control flow or a definition (exit, return, break, continue, throw, function, export).
 // - The head is that word without trailing ) or }, directories, or a .exe suffix (any case).
+// - The target resolves script runners (bash/sh/pwsh/python/node/uv/...) to their script or
+//   module name (build.sh, pytest) and subcommand runners (git/forge/npm/cargo/...) to "<head>
+//   <sub>"; other commands use their head.
 // command: the command line. powershell: PowerShell syntax rather than POSIX shell.
-std::vector<std::string> commandHeads(std::string_view command, bool powershell)
+CommandSegments extractHeadsAndTargets(std::string_view command, bool powershell)
 {
     std::vector<std::vector<std::string>> segments(1);
     std::string word;
@@ -2214,6 +795,15 @@ std::vector<std::string> commandHeads(std::string_view command, bool powershell)
                 ch = static_cast<char>(ch - 'A' + 'a');
         return out;
     };
+    auto cleanWord = [&](std::string_view w) {
+        while (!w.empty() && (w.back() == ')' || w.back() == '}'))
+            w.remove_suffix(1);
+        if (auto slash = w.find_last_of("/\\"); slash != std::string_view::npos)
+            w.remove_prefix(slash + 1);
+        if (w.size() > 4 && lower(w.substr(w.size() - 4)) == ".exe")
+            w.remove_suffix(4);
+        return w;
+    };
     static const std::set<std::string, std::less<>> skipped = {
         "sudo", "env", "nice", "time", "nohup", "exec", "command", "builtin", "!", "if", "elif", "elseif",
         "then", "else", "do", "while", "until", "switch", "try", "catch", "finally"
@@ -2222,9 +812,121 @@ std::vector<std::string> commandHeads(std::string_view command, bool powershell)
         "cd", "pushd", "popd", "chdir", "set-location", "sl", "for", "foreach", "done", "fi", "esac", "case",
         "exit", "return", "break", "continue", "throw", "function", "export"
     };
-    std::vector<std::string> heads;
+    static const std::set<std::string, std::less<>> scriptRunners = {
+        "bash", "sh", "zsh", "dash", "ash", "ksh", "pwsh", "powershell", "cmd",
+        "python", "python3", "py", "node", "deno", "bun", "ruby", "perl", "uv", "npx", "tsx"
+    };
+    static const std::set<std::string, std::less<>> subcmdRunners = {
+        "git", "forge", "npm", "pnpm", "yarn", "cargo", "go", "dotnet", "gh", "docker", "kubectl", "pip", "pip3"
+    };
+
+    auto resolveTarget = [&](std::string_view head, const std::vector<std::string>& words, std::size_t headIdx) -> std::string {
+        std::string curHead(head);
+        std::string h = lower(curHead);
+        std::size_t k = headIdx + 1;
+
+        if (scriptRunners.count(h)) {
+            for (int hop = 0; hop < 2 && scriptRunners.count(h); ++hop) {
+                bool resolved = false;
+                for (; k < words.size(); ++k) {
+                    std::string_view w = words[k];
+                    if (w.empty())
+                        continue;
+                    std::string lw = lower(w);
+                    if (h == "uv" && (lw == "run" || lw == "tool"))
+                        continue;
+                    if (h == "bash" || h == "sh" || h == "zsh" || h == "dash" || h == "ash" || h == "ksh") {
+                        if (w == "--")
+                            continue;
+                        if (w.starts_with('-')) {
+                            if (!w.starts_with("--") && w.find('c') != std::string_view::npos)
+                                return curHead; // inline -c / -lc script
+                            if (!w.starts_with("--") && w.back() == 'o' && k + 1 < words.size())
+                                ++k; // e.g. `-o pipefail`
+                            continue;
+                        }
+                    } else if (h == "pwsh" || h == "powershell") {
+                        if (w.starts_with('-')) {
+                            if (lw == "-c" || lw == "-command" || lw == "-encodedcommand" || lw == "-enc")
+                                return curHead;
+                            if ((lw == "-executionpolicy" || lw == "-ep") && k + 1 < words.size())
+                                ++k;
+                            continue; // -NoProfile, -File, etc.
+                        }
+                    } else if (h == "cmd") {
+                        if (lw == "/c" || lw == "/k")
+                            continue;
+                        if (w.starts_with('/'))
+                            continue;
+                    } else if (h == "python" || h == "python3" || h == "py") {
+                        if (w.starts_with('-')) {
+                            if (lw == "-c")
+                                return curHead;
+                            if (lw == "-m" && k + 1 < words.size()) {
+                                std::string_view mod = cleanWord(words[k + 1]);
+                                return mod.empty() ? curHead : std::string(mod);
+                            }
+                            continue;
+                        }
+                    } else {
+                        if (w.starts_with('-')) {
+                            if (lw == "-e" || lw == "--eval" || lw == "-p")
+                                return curHead;
+                            continue;
+                        }
+                    }
+                    if (std::string_view("$@[({").find(w.front()) != std::string_view::npos)
+                        return curHead;
+                    if (w.find_first_of("\r\n;") != std::string_view::npos)
+                        return curHead;
+                    std::string_view cleaned = cleanWord(w);
+                    if (cleaned.empty() || cleaned.size() > 64 || cleaned.find_first_of(" \t<>(){}") != std::string_view::npos)
+                        return curHead;
+                    std::string lc = lower(cleaned);
+                    if ((h == "uv" || h == "npx") && scriptRunners.count(lc)) {
+                        curHead = std::string(cleaned);
+                        h = lc;
+                        ++k;
+                        resolved = true;
+                        break;
+                    }
+                    return std::string(cleaned);
+                }
+                if (!resolved)
+                    return curHead;
+            }
+            return curHead;
+        }
+
+        if (subcmdRunners.count(h)) {
+            for (; k < words.size(); ++k) {
+                std::string_view w = words[k];
+                if (w.empty())
+                    continue;
+                if (w.starts_with('-')) {
+                    std::string lw = lower(w);
+                    if (h == "git" && (w == "-C" || lw == "-c" || lw == "--git-dir" || lw == "--work-tree") && k + 1 < words.size())
+                        ++k;
+                    continue;
+                }
+                while (!w.empty() && (w.back() == ')' || w.back() == '}'))
+                    w.remove_suffix(1);
+                if (w.empty())
+                    continue;
+                unsigned char c0 = static_cast<unsigned char>(w.front());
+                if (((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) &&
+                    w.find_first_of("/\\") == std::string_view::npos)
+                    return curHead + " " + std::string(w);
+                break;
+            }
+        }
+        return curHead;
+    };
+
+    CommandSegments out;
     for (const auto& words : segments) {
         std::string_view head;
+        std::size_t headIdx = 0;
         for (std::size_t k = 0; k < words.size(); ++k) {
             std::string_view w = words[k];
             // A keyword glued to its condition or block, as in if( or foreach(.
@@ -2232,6 +934,7 @@ std::vector<std::string> commandHeads(std::string_view command, bool powershell)
                 std::string keyword = lower(w.substr(0, glue));
                 if (noHead.count(keyword)) {
                     head = w.substr(0, glue);
+                    headIdx = k;
                     break;
                 }
                 if (skipped.count(keyword))
@@ -2249,26 +952,2231 @@ std::vector<std::string> commandHeads(std::string_view command, bool powershell)
                 continue;
             if (std::string l = lower(w); skipped.count(l)) {
                 if (l == "sudo" || l == "env" || l == "nice")
-                    while (k + 1 < words.size() && words[k + 1].starts_with("-"))
+                    while (k + 1 < words.size() && words[k + 1].starts_with('-'))
                         ++k;
                 continue;
             }
             head = w;
+            headIdx = k;
             break;
         }
         if (head.empty() || (powershell && std::string_view("$@[").find(head.front()) != std::string_view::npos))
             continue; // a PowerShell assignment, literal or .NET type expression
-        while (!head.empty() && (head.back() == ')' || head.back() == '}'))
-            head.remove_suffix(1);
-        if (auto slash = head.find_last_of("/\\"); slash != std::string_view::npos)
-            head.remove_prefix(slash + 1);
-        if (head.size() > 4 && lower(head.substr(head.size() - 4)) == ".exe")
-            head.remove_suffix(4);
-        if (!head.empty() && !noHead.count(lower(head)))
-            heads.emplace_back(head);
+        head = cleanWord(head);
+        if (!head.empty() && !noHead.count(lower(head))) {
+            out.targets.push_back(resolveTarget(head, words, headIdx));
+            out.heads.emplace_back(head);
+        }
     }
-    return heads;
+    return out;
 }
+
+// Collapses ASCII whitespace to single spaces, trims, sanitizes invalid UTF-8, and truncates on a
+// UTF-8 code-point boundary so extracted snippets never corrupt JSONL output.
+std::string truncateUtf8Snippet(std::string_view text, std::size_t maxBytes)
+{
+    std::string clean = sanitizeUtf8(text);
+    std::string flat;
+    flat.reserve(std::min<std::size_t>(clean.size(), maxBytes + 8));
+    bool prevSpace = true;
+    for (unsigned char c : clean) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            if (!prevSpace) {
+                flat.push_back(' ');
+                prevSpace = true;
+            }
+        } else {
+            flat.push_back(static_cast<char>(c));
+            prevSpace = false;
+        }
+    }
+    while (!flat.empty() && flat.back() == ' ')
+        flat.pop_back();
+    if (flat.size() <= maxBytes)
+        return flat;
+    std::size_t cut = maxBytes > 3 ? maxBytes - 3 : 0;
+    while (cut > 0 && (static_cast<unsigned char>(flat[cut]) & 0xC0) == 0x80)
+        --cut;
+    flat.resize(cut);
+    while (!flat.empty() && flat.back() == ' ')
+        flat.pop_back();
+    flat += "...";
+    return flat;
+}
+
+std::string lowerAscii(std::string_view s)
+{
+    std::string out(s);
+    for (char& c : out)
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c - 'A' + 'a');
+    return out;
+}
+
+// Episode extraction options (`--episodes`).
+struct EvidenceOptions {
+    bool enabled = false;
+    std::vector<std::string> matchPatterns; // lowercase user-provided substrings (--evidence-match)
+    std::size_t maxChars = 220;             // --evidence-chars
+};
+
+// Extracts the most informative error snippet from a failed tool output: user `--evidence-match`
+// patterns first, then common compiler/test/runtime failure markers, else the tail of the output
+// (where build/test runners write their summary).
+std::string extractEvidenceSnippet(std::string_view raw, const EvidenceOptions& opts)
+{
+    std::vector<std::string_view> lines;
+    for (std::string_view line : splitLines(raw)) {
+        line = trim(line);
+        if (!line.empty())
+            lines.push_back(line);
+    }
+    if (lines.empty())
+        return {};
+    auto isShellFooter = [](std::string_view l) {
+        return l.starts_with("<shellId:") && l.find("completed with exit code") != std::string_view::npos;
+    };
+    while (lines.size() > 1 && isShellFooter(lines.back()))
+        lines.pop_back();
+    if (lines.size() > 1 && lines.front().starts_with("Exit code "))
+        lines.erase(lines.begin());
+
+    auto joinFrom = [&](std::size_t start) {
+        std::string joined;
+        for (std::size_t i = start; i < lines.size(); ++i) {
+            if (!joined.empty())
+                joined.push_back(' ');
+            joined.append(lines[i]);
+            if (joined.size() >= opts.maxChars + 32)
+                break;
+        }
+        return truncateUtf8Snippet(joined, opts.maxChars);
+    };
+
+    if (!opts.matchPatterns.empty()) {
+        for (std::size_t i = 0; i < lines.size(); ++i) {
+            std::string low = lowerAscii(lines[i]);
+            for (const auto& pat : opts.matchPatterns)
+                if (!pat.empty() && low.find(pat) != std::string::npos)
+                    return joinFrom(i);
+        }
+    }
+
+    static constexpr std::string_view markers[] = {
+        "error:", "fatal error:", "check failed:", "failed:", "assertion",
+        "undefined symbol", "lld-link:", "traceback", "exception:", "panic:",
+        "segfault", "cannot open", "not found", "multiple matches found",
+        "invalid enum", "exit=-"
+    };
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        std::string low = lowerAscii(lines[i]);
+        for (std::string_view m : markers)
+            if (low.find(m) != std::string::npos)
+                return joinFrom(i);
+    }
+
+    // Fallback: take the tail lines up to maxChars so progress banners at the top are skipped.
+    std::size_t total = 0;
+    std::size_t start = lines.size() - 1;
+    total = lines[start].size();
+    while (start > 0 && total + 1 + lines[start - 1].size() <= opts.maxChars) {
+        --start;
+        total += 1 + lines[start].size();
+    }
+    return joinFrom(start);
+}
+
+// Strips fenced ```...``` blocks so code examples are not mistaken for prose claims/hypotheses.
+std::string stripCodeFences(std::string_view text)
+{
+    std::string out;
+    bool inFence = false;
+    for (std::string_view line : splitLines(text)) {
+        std::string_view t = trim(line);
+        if (t.starts_with("```")) {
+            inFence = !inFence;
+            continue;
+        }
+        if (!inFence) {
+            out.append(line);
+            out.push_back('\n');
+        }
+    }
+    return out;
+}
+
+// Last prose sentence or clause from assistant output (truncated to maxBytes).
+std::string lastProseSentence(std::string_view text, std::size_t maxBytes = 220)
+{
+    std::string prose = stripCodeFences(text);
+    std::string best;
+    std::string cur;
+    for (std::size_t i = 0; i < prose.size(); ++i) {
+        char c = prose[i];
+        cur.push_back(c);
+        bool endSent = (c == '.' || c == '!' || c == '?') && (i + 1 >= prose.size() || prose[i + 1] == ' ' || prose[i + 1] == '\n' || prose[i + 1] == '\r');
+        bool blankBreak = (c == '\n' && i + 1 < prose.size() && prose[i + 1] == '\n');
+        if (endSent || blankBreak) {
+            std::string s = truncateUtf8Snippet(cur, maxBytes);
+            if (s.size() >= 12)
+                best = std::move(s);
+            cur.clear();
+        }
+    }
+    std::string tail = truncateUtf8Snippet(cur, maxBytes);
+    if (tail.size() >= 12)
+        best = std::move(tail);
+    if (best.empty())
+        best = truncateUtf8Snippet(prose, maxBytes);
+    return best;
+}
+
+bool containsWordBoundaryPhrase(std::string_view lowerText, std::string_view phrase)
+{
+    auto isWord = [](unsigned char c) {
+        return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '\'';
+    };
+    std::size_t pos = 0;
+    while ((pos = lowerText.find(phrase, pos)) != std::string_view::npos) {
+        bool leftOk = pos == 0 || !isWord(static_cast<unsigned char>(lowerText[pos - 1]));
+        std::size_t end = pos + phrase.size();
+        bool rightOk = end >= lowerText.size() || !isWord(static_cast<unsigned char>(lowerText[end]));
+        if (leftOk && rightOk)
+            return true;
+        ++pos;
+    }
+    return false;
+}
+
+// Heuristic check for user corrections/redirects (short turns pushing back on the agent).
+bool isUserCorrection(std::string_view text)
+{
+    std::string_view trimmed = trim(text);
+    if (trimmed.empty() || trimmed.size() > 600 || trimmed.starts_with('/'))
+        return false;
+    std::string head = lowerAscii(truncateUtf8Snippet(trimmed, 180));
+    if (head.starts_with("no problem") || head.starts_with("no worries"))
+        return false;
+    if (head == "no" || head.starts_with("no,") || head.starts_with("no.") || head.starts_with("no ") ||
+        head.starts_with("nope") || head.starts_with("wait,") || head.starts_with("wait ") ||
+        head.starts_with("stop"))
+        return true;
+    auto clauseStartPhrase = [&](std::string_view phrase) {
+        if (head.starts_with(phrase)) {
+            std::size_t end = phrase.size();
+            return end >= head.size() || head[end] == ' ' || head[end] == ',';
+        }
+        for (std::string_view sep : { ", ", "; ", ". " }) {
+            std::string needle = std::string(sep) + std::string(phrase);
+            std::size_t pos = head.find(needle);
+            if (pos != std::string::npos) {
+                std::size_t end = pos + needle.size();
+                if (end >= head.size() || head[end] == ' ' || head[end] == ',')
+                    return true;
+            }
+        }
+        return false;
+    };
+    if (clauseStartPhrase("actually") || clauseStartPhrase("instead"))
+        return true;
+    for (std::string_view cue : { "don't", "do not", "that's wrong", "that is wrong",
+                                  "you forgot", "why did you", "not what i", "not right", "revert" }) {
+        if (containsWordBoundaryPhrase(head, cue))
+            return true;
+    }
+    return false;
+}
+
+// Extracts up to 2 verifiable/conditional claims from assistant prose (outside code fences).
+std::vector<std::string> extractClaimsFromProse(std::string_view text)
+{
+    std::string prose = stripCodeFences(text);
+    std::vector<std::string> sentences;
+    std::string cur;
+    for (std::size_t i = 0; i < prose.size(); ++i) {
+        char c = prose[i];
+        cur.push_back(c);
+        bool endSent = (c == '.' || c == '!' || c == '?') && (i + 1 >= prose.size() || prose[i + 1] == ' ' || prose[i + 1] == '\n' || prose[i + 1] == '\r');
+        bool lineBreak = (c == '\n');
+        if (endSent || lineBreak) {
+            std::string s = truncateUtf8Snippet(cur, 220);
+            if (s.size() >= 20)
+                sentences.push_back(std::move(s));
+            cur.clear();
+        }
+    }
+    std::string tail = truncateUtf8Snippet(cur, 220);
+    if (tail.size() >= 20)
+        sentences.push_back(std::move(tail));
+
+    std::vector<std::string> claims;
+    for (const auto& s : sentences) {
+        if (s.ends_with('?'))
+            continue;
+        std::string ls = lowerAscii(s);
+        // Skip future-intent announcements ("I'll check...", "Let me...") rather than factual
+        // claims.
+        if (ls.starts_with("i'll ") || ls.starts_with("i\xe2\x80\x99ll ") || ls.starts_with("i will ") ||
+            ls.starts_with("let's ") || ls.starts_with("let\xe2\x80\x99s ") || ls.starts_with("let me ") ||
+            ls.starts_with("we'll ") || ls.starts_with("we\xe2\x80\x99ll ") || ls.starts_with("we will "))
+            continue;
+        bool match = false;
+        for (std::string_view cue : { "if and only if", "only if", "unless", "because", "root cause",
+                                      "caused by", "this fixes", "that fixes", "fixed the",
+                                      "all tests pass", "tests pass", "verified", "therefore", "so the issue is" }) {
+            if (containsWordBoundaryPhrase(ls, cue)) {
+                match = true;
+                break;
+            }
+        }
+        if (!match && ls.starts_with("if "))
+            match = true;
+        if (match) {
+            claims.push_back(s);
+            if (claims.size() >= 2)
+                break;
+        }
+    }
+    return claims;
+}
+
+bool isCheckTarget(std::string_view target)
+{
+    std::string lt = lowerAscii(target);
+    return lt.find("build") != std::string::npos || lt.find("test") != std::string::npos ||
+           lt.find("pytest") != std::string::npos || lt.find("ctest") != std::string::npos ||
+           lt.find("lint") != std::string::npos || lt.find("check") != std::string::npos ||
+           lt.find("cargo") != std::string::npos || lt.find("make") != std::string::npos ||
+           lt.find("cmake") != std::string::npos || lt.find("forge") != std::string::npos ||
+           lt.find("vitest") != std::string::npos || lt.find("jest") != std::string::npos ||
+           lt.find("ninja") != std::string::npos || lt.find("msbuild") != std::string::npos;
+}
+
+bool isEditTool(std::string_view tool)
+{
+    return tool == "Edit" || tool == "Write" || tool == "MultiEdit" || tool == "edit" ||
+           tool == "create" || tool == "apply_patch" || tool == "insert_edit_into_file" ||
+           tool == "replace_string_in_file" || tool == "multi_replace_string_in_file" ||
+           tool == "create_file";
+}
+
+// Turns one stream's chronological timeline into compact fail, correction, and claim episodes.
+std::vector<Episode> extractEpisodesFromTimeline(const std::vector<TimelineEvent>& timeline)
+{
+    std::vector<Episode> out;
+    std::deque<std::string> recentFiles;
+    auto pushFile = [&](std::string_view fp) {
+        if (fp.empty())
+            return;
+        std::string b = basenameOf(fp);
+        if (b.empty())
+            b = std::string(fp);
+        if (b.find("-copilot-tool-output-") != std::string::npos)
+            return;
+        for (auto it = recentFiles.begin(); it != recentFiles.end(); ++it) {
+            if (*it == b) {
+                recentFiles.erase(it);
+                break;
+            }
+        }
+        recentFiles.push_back(std::move(b));
+        if (recentFiles.size() > 5)
+            recentFiles.pop_front();
+    };
+    auto snapshotFiles = [&] {
+        return std::vector<std::string>(recentFiles.begin(), recentFiles.end());
+    };
+
+    std::unordered_map<std::string, std::int64_t> targetStreak;
+    std::unordered_map<std::string, std::vector<std::size_t>> unrecoveredFails;
+    std::vector<std::size_t> pendingTurnClaims;
+    std::string lastAssistantHyp;
+    std::string lastTurnPassTarget;
+    bool seenAgentActivity = false;
+
+    for (const auto& ev : timeline) {
+        if (ev.kind == TimelineEvent::Kind::userPrompt) {
+            if (seenAgentActivity && isUserCorrection(ev.text)) {
+                for (std::size_t idx : pendingTurnClaims)
+                    out[idx].status = "refuted";
+                Episode ep;
+                ep.kind = "correction";
+                ep.timestamp = ev.ts;
+                ep.text = truncateUtf8Snippet(ev.text, 220);
+                ep.hypothesis = lastAssistantHyp;
+                ep.files = snapshotFiles();
+                out.push_back(std::move(ep));
+            }
+            pendingTurnClaims.clear();
+            lastAssistantHyp.clear();
+            lastTurnPassTarget.clear();
+            seenAgentActivity = false;
+        } else if (ev.kind == TimelineEvent::Kind::assistantText) {
+            seenAgentActivity = true;
+            std::string hyp = lastProseSentence(ev.text);
+            if (!hyp.empty())
+                lastAssistantHyp = hyp;
+            for (const auto& cl : extractClaimsFromProse(ev.text)) {
+                Episode ep;
+                ep.kind = "claim";
+                ep.timestamp = ev.ts;
+                if (!lastTurnPassTarget.empty()) {
+                    ep.status = "verified";
+                    ep.target = lastTurnPassTarget;
+                } else {
+                    ep.status = "unverified";
+                    pendingTurnClaims.push_back(out.size());
+                }
+                ep.text = cl;
+                ep.files = snapshotFiles();
+                out.push_back(std::move(ep));
+            }
+        } else if (ev.kind == TimelineEvent::Kind::toolCall) {
+            seenAgentActivity = true;
+            pushFile(ev.filePath);
+            std::string target = ev.tool;
+            if (ev.isShell) {
+                auto seg = extractHeadsAndTargets(ev.command, ev.powershell);
+                if (!seg.targets.empty())
+                    target = seg.targets.front();
+            }
+            bool failed = ev.error.value_or(false) || (ev.exitCode && *ev.exitCode != 0);
+            bool passed = !failed && ((ev.exitCode && *ev.exitCode == 0) || (ev.error && !*ev.error));
+            if (failed) {
+                lastTurnPassTarget.clear();
+                std::int64_t streak = ++targetStreak[target];
+                for (std::size_t idx : pendingTurnClaims) {
+                    out[idx].status = "refuted";
+                    if (out[idx].target.empty())
+                        out[idx].target = target;
+                }
+                pendingTurnClaims.clear();
+                Episode ep;
+                ep.kind = "fail";
+                ep.timestamp = ev.ts;
+                ep.status = "unrecovered";
+                ep.target = target;
+                if (ev.isShell)
+                    ep.command = ev.command;
+                ep.exitCode = ev.exitCode;
+                ep.streak = streak;
+                ep.isSubagent = ev.isSubagent;
+                ep.files = snapshotFiles();
+                ep.hypothesis = lastAssistantHyp;
+                ep.evidence = ev.resultSnippet;
+                unrecoveredFails[target].push_back(out.size());
+                out.push_back(std::move(ep));
+            } else if (passed) {
+                targetStreak[target] = 0;
+                if (auto it = unrecoveredFails.find(target); it != unrecoveredFails.end()) {
+                    for (std::size_t idx : it->second)
+                        out[idx].status = "recovered";
+                    it->second.clear();
+                }
+                if (isEditTool(ev.tool)) {
+                    lastTurnPassTarget.clear();
+                } else if (isCheckTarget(target)) {
+                    lastTurnPassTarget = target;
+                    for (std::size_t idx : pendingTurnClaims) {
+                        if (out[idx].status == "unverified") {
+                            out[idx].status = "verified";
+                            if (out[idx].target.empty())
+                                out[idx].target = target;
+                        }
+                    }
+                    pendingTurnClaims.clear();
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// --- Git Collector ---
+
+std::vector<Commit> parseGitLog(std::string_view text)
+{
+    std::vector<Commit> commits;
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        auto nextRec = text.find('\x1e', pos);
+        std::string_view rec = (nextRec == std::string_view::npos) ? text.substr(pos) : text.substr(pos, nextRec - pos);
+        pos = (nextRec == std::string_view::npos) ? text.size() : nextRec + 1;
+        while (!rec.empty() && (rec.front() == '\n' || rec.front() == '\r'))
+            rec.remove_prefix(1);
+        while (!rec.empty() && (rec.back() == '\n' || rec.back() == '\r'))
+            rec.remove_suffix(1);
+        if (rec.empty())
+            continue;
+
+        auto firstNl = rec.find('\n');
+        std::string_view header = (firstNl == std::string_view::npos) ? rec : rec.substr(0, firstNl);
+        if (!header.empty() && header.back() == '\r')
+            header.remove_suffix(1);
+
+        std::vector<std::string_view> hparts;
+        std::size_t hp = 0;
+        while (true) {
+            auto sep = header.find('\x1f', hp);
+            if (sep == std::string_view::npos) {
+                hparts.push_back(header.substr(hp));
+                break;
+            }
+            hparts.push_back(header.substr(hp, sep - hp));
+            hp = sep + 1;
+        }
+        if (hparts.size() < 5)
+            continue;
+
+        Commit c;
+        c.sha = std::string(hparts[0]);
+        c.ts = std::string(hparts[1]);
+        c.author = std::string(hparts[2]);
+        std::string_view parents = trim(hparts[3]);
+        c.isMerge = parents.find(' ') != std::string_view::npos;
+        c.subject = std::string(hparts[4]);
+
+        if (firstNl != std::string_view::npos) {
+            std::string_view rest = rec.substr(firstNl + 1);
+            for (std::string_view line : splitLines(rest)) {
+                line = trim(line);
+                if (line.empty())
+                    continue;
+                auto t1 = line.find('\t');
+                if (t1 == std::string_view::npos)
+                    continue;
+                auto t2 = line.find('\t', t1 + 1);
+                if (t2 == std::string_view::npos)
+                    continue;
+                std::string_view insS = line.substr(0, t1);
+                std::string_view delS = line.substr(t1 + 1, t2 - (t1 + 1));
+                std::string_view fpath = line.substr(t2 + 1);
+                std::int64_t ins = 0, dele = 0;
+                if (insS != "-")
+                    std::from_chars(insS.data(), insS.data() + insS.size(), ins);
+                if (delS != "-")
+                    std::from_chars(delS.data(), delS.data() + delS.size(), dele);
+                c.files.push_back(FileChurn{ std::string(fpath), ins, dele });
+                c.insertions += ins;
+                c.deletions += dele;
+            }
+        }
+        commits.push_back(std::move(c));
+    }
+    return commits;
+}
+
+std::expected<std::vector<Commit>, std::string> collectCommits(
+    std::string_view repo, std::string_view since, std::string_view until, std::string_view branch)
+{
+    std::vector<std::string> args = {
+        "-C", std::string(repo), "log", "--no-color", "--numstat",
+        "--date=iso-strict", "--pretty=format:\x1e%H\x1f%ad\x1f%an\x1f%P\x1f%s"
+    };
+    if (!since.empty()) {
+        args.push_back("--since");
+        args.push_back(std::string(since));
+    }
+    if (!until.empty()) {
+        args.push_back("--until");
+        args.push_back(std::string(until));
+    }
+    if (!branch.empty())
+        args.push_back(std::string(branch));
+
+    auto res = runProcess("git", args, "");
+    if (!res)
+        return std::unexpected(res.error());
+    if (res->exitCode != 0)
+        return std::unexpected(std::string(trim(res->err)));
+    return parseGitLog(res->out);
+}
+
+// --- Adapter 1: Claude Code ---
+
+struct ClaudeEvent {
+    enum class Type {
+        userMsg,
+        assistantText,
+        skillPrompt,
+        thinking,
+        toolCall,
+        toolResult,
+        turnMeta
+    };
+    Type type;
+    std::string text;
+    std::string id;
+    std::string messageId;
+    std::string name;
+    std::string filePath;
+    std::string skillName;
+    std::string subagentType;
+    std::string commandName;
+    std::string model;
+    std::int64_t durationMs = 0;
+    TokenUsage usage;
+    std::string ts;
+    std::string command;                  // toolCall: input.command
+    std::optional<bool> isError;          // toolResult: is_error
+    std::optional<std::int64_t> exitCode; // toolResult: the "Exit code N" an error result starts with
+};
+
+struct ParsedClaudeStream {
+    std::string sessionId;
+    std::string project;
+    std::string cwd;
+    std::string branch;
+    std::string firstTs;
+    std::string lastTs;
+    std::optional<double> costUsd; // last cost-state; they are cumulative and sometimes repeated
+    bool unknownModelCost = false;
+    std::vector<ClaudeEvent> events;
+};
+
+std::string flattenToolResultContent(JsonRef content)
+{
+    if (!content)
+        return {};
+    if (content->isString())
+        return std::string(content->str());
+    if (!content->isArray())
+        return {};
+    std::string out;
+    for (JsonRef block : content->items()) {
+        if (block.isString())
+            out += block.str();
+        else if (block.isObject()) {
+            if (auto t = block.get("text"); t && t->isString())
+                out += t->str();
+            else if (auto c = block.get("content"); c && c->isString())
+                out += c->str();
+        }
+    }
+    return out;
+}
+
+// Calls onObject(object, line) for each line of a JSON-lines text that parses to an object; blank
+// lines, unparseable lines and non-object lines are skipped. object is valid only during the call
+// (one document is reused for every line, so reading allocates nothing per value); line, a view
+// into text, outlives it.
+template <typename F>
+void forEachJsonObject(std::string_view text, F&& onObject)
+{
+    // Finding line ends first is a second pass over the text, but parsing each line in place
+    // instead (newline-terminated whitespace, resync on a bad line) measured 862 -> 865 ms on all
+    // history: the search's samples were the first touch of each mapped page, which then moved into
+    // the parser, so it was dropped.
+    JsonDocument doc;
+    for (std::string_view line : splitLines(text)) {
+        line = trim(line);
+        if (line.empty())
+            continue;
+        auto parsed = doc.parse(line);
+        if (parsed && parsed->isObject())
+            onObject(*parsed, line);
+    }
+}
+
+ParsedClaudeStream parseClaudeJsonlFile(const fs::path& jsonlPath, const EvidenceOptions& episodeOpts = {})
+{
+    ParsedClaudeStream out;
+    auto bytes = mapFile(toUtf8(jsonlPath)); // mapped: readFile's zero-fill and copy were 10% of forge retro
+    if (!bytes)
+        return out;
+
+    std::unordered_map<std::string, std::size_t> reqTurnIdx;
+    std::string_view text = bytes->bytes();
+    forEachJsonObject(text, [&](JsonRef obj, std::string_view) {
+        if (out.sessionId.empty())
+            if (auto sid = obj.get("sessionId"); sid && sid->isString() && !sid->str().empty())
+                out.sessionId = sid->str();
+        if (out.cwd.empty())
+            if (auto c = obj.get("cwd"); c && c->isString() && !c->str().empty()) {
+                out.cwd = c->str();
+                out.project = basenameOf(out.cwd);
+            }
+        if (out.branch.empty())
+            if (auto b = obj.get("gitBranch"); b && b->isString() && !b->str().empty())
+                out.branch = b->str();
+
+        std::string_view ltype = obj.get("type") ? obj.get("type")->strOr() : "";
+        if (ltype == "cost-state") {
+            // Cumulative running totals (measured: 2.0508, 2.0508, 15.7737, 15.7737 in one
+            // transcript), so the last line is the session total; adding them would double count.
+            if (auto c = obj.get("totalCostUSD"); c && c->isNumber()) {
+                out.costUsd = c->doubleOr();
+                out.unknownModelCost = obj.get("hasUnknownModelCost") && obj.get("hasUnknownModelCost")->boolOr(false);
+            }
+            return;
+        }
+        if (ltype != "user" && ltype != "assistant")
+            return;
+        if (auto isMeta = obj.get("isMeta"); isMeta && isMeta->boolOr(false)) {
+            // Claude records the injected prompt separately from the Skill tool acknowledgement.
+            JsonRef message = obj.get("message");
+            std::string prompt = flattenToolResultContent(message ? message->get("content") : JsonRef{});
+            if (ltype == "user" && prompt.starts_with("Base directory for this skill:")) {
+                ClaudeEvent ev{};
+                ev.type = ClaudeEvent::Type::skillPrompt;
+                ev.text = std::move(prompt);
+                if (auto id = obj.get("sourceToolUseID"))
+                    ev.id = id->strOr();
+                if (auto parent = obj.get("parentUuid"))
+                    ev.messageId = parent->strOr();
+                out.events.push_back(std::move(ev));
+            }
+            return;
+        }
+
+        std::string lineTs;
+        if (auto tsV = obj.get("timestamp"); tsV && tsV->isString() && !tsV->str().empty()) {
+            if (out.firstTs.empty())
+                out.firstTs = tsV->str();
+            out.lastTs = tsV->str();
+            lineTs = tsV->str();
+        }
+
+        std::string commandName;
+        if (auto tur = obj.get("toolUseResult"); tur && tur->isObject())
+            if (auto cn = tur->get("commandName"); cn && cn->isString())
+                commandName = cn->str();
+
+        JsonRef message = obj.get("message");
+        std::string_view role = ltype;
+        if (message && message->isObject())
+            if (auto r = message->get("role"); r && r->isString())
+                role = r->str();
+
+        JsonRef content = (message && message->isObject()) ? message->get("content") : JsonRef{};
+        if (content && content->isString()) {
+            if (!content->str().empty()) {
+                auto tagStart = content->str().find("<command-name>/");
+                auto tagEnd = content->str().find("</command-name>");
+                if (role == "user" && tagStart != std::string::npos && tagEnd != std::string::npos && tagEnd > tagStart + 15) {
+                    ClaudeEvent ev{};
+                    ev.ts = lineTs;
+                    ev.type = ClaudeEvent::Type::toolResult;
+                    ev.commandName = std::string(trim(std::string_view(content->str()).substr(tagStart + 15, tagEnd - (tagStart + 15))));
+                    out.events.push_back(std::move(ev));
+                } else if (role == "user") {
+                    ClaudeEvent ev{};
+                    ev.ts = lineTs;
+                    ev.type = ClaudeEvent::Type::userMsg;
+                    ev.text = content->str();
+                    out.events.push_back(std::move(ev));
+                }
+            }
+            return;
+        }
+        if (!content || !content->isArray())
+            return;
+
+        for (JsonRef block : content->items()) {
+            if (!block.isObject())
+                continue;
+            std::string_view btype = block.get("type") ? block.get("type")->strOr() : "";
+            if (btype == "text" && role == "user") {
+                ClaudeEvent ev{};
+                ev.ts = lineTs;
+                ev.type = ClaudeEvent::Type::userMsg;
+                if (auto t = block.get("text"); t && t->isString())
+                    ev.text = t->str();
+                out.events.push_back(std::move(ev));
+            } else if (episodeOpts.enabled && btype == "text" && role == "assistant") {
+                if (auto t = block.get("text"); t && t->isString() && !trim(t->str()).empty()) {
+                    ClaudeEvent ev{};
+                    ev.ts = lineTs;
+                    ev.type = ClaudeEvent::Type::assistantText;
+                    ev.text = t->str();
+                    out.events.push_back(std::move(ev));
+                }
+            } else if (btype == "thinking") {
+                ClaudeEvent ev{};
+                ev.ts = lineTs;
+                ev.type = ClaudeEvent::Type::thinking;
+                if (auto t = block.get("thinking"); t && t->isString())
+                    ev.text = t->str();
+                out.events.push_back(std::move(ev));
+            } else if (btype == "tool_use") {
+                ClaudeEvent ev{};
+                ev.ts = lineTs;
+                ev.type = ClaudeEvent::Type::toolCall;
+                if (auto idV = block.get("id"); idV && idV->isString())
+                    ev.id = idV->str();
+                if (auto nV = block.get("name"); nV && nV->isString())
+                    ev.name = nV->str();
+                if (auto inp = block.get("input"); inp && inp->isObject()) {
+                    if (auto fp = inp->get("file_path"); fp && fp->isString())
+                        ev.filePath = fp->str();
+                    if (auto sk = inp->get("skill"); sk && sk->isString())
+                        ev.skillName = sk->str();
+                    if (auto ag = inp->get("subagent_type"); ag && ag->isString())
+                        ev.subagentType = ag->str();
+                    if (auto cmd = inp->get("command"); cmd && cmd->isString())
+                        ev.command = cmd->str();
+                }
+                out.events.push_back(std::move(ev));
+            } else if (btype == "tool_result") {
+                ClaudeEvent ev{};
+                ev.ts = lineTs;
+                ev.type = ClaudeEvent::Type::toolResult;
+                if (auto tid = block.get("tool_use_id"); tid && tid->isString())
+                    ev.id = tid->str();
+                if (auto id = obj.get("uuid"))
+                    ev.messageId = id->strOr();
+                ev.commandName = commandName;
+                // Bash and PowerShell report a non-zero exit as an error whose text starts "Exit
+                // code N" (measured: every such result in this machine's transcripts); success
+                // states no code.
+                if (auto e = block.get("is_error"); e && e->isBool()) {
+                    ev.isError = e->boolOr();
+                    std::string text = e->boolOr() ? flattenToolResultContent(block.get("content")) : std::string();
+                    std::int64_t code = 0;
+                    if (std::string_view t = text; t.starts_with("Exit code ")) {
+                        t.remove_prefix(10);
+                        auto [p, ec] = std::from_chars(t.data(), t.data() + t.size(), code);
+                        if (ec == std::errc())
+                            ev.exitCode = code;
+                    }
+                    if (episodeOpts.enabled && e->boolOr() && !text.empty())
+                        ev.text = extractEvidenceSnippet(text, episodeOpts);
+                } else {
+                    ev.isError = false; // Anthropic omits is_error on normal tool_result success
+                }
+                out.events.push_back(std::move(ev));
+            }
+        }
+
+        if (role == "assistant" && message && message->isObject()) {
+            JsonRef usage = message->get("usage");
+            JsonRef modelV = message->get("model");
+            JsonRef stopV = message->get("stop_reason");
+            JsonRef durV = obj.get("durationMs");
+            if (modelV || usage || durV || stopV) {
+                ClaudeEvent meta{};
+                meta.ts = lineTs;
+                meta.type = ClaudeEvent::Type::turnMeta;
+                if (modelV && modelV->isString())
+                    meta.model = modelV->str();
+                if (durV && durV->isNumber())
+                    meta.durationMs = durV->intOr();
+                if (usage && usage->isObject()) {
+                    if (auto v = usage->get("input_tokens")) meta.usage.inputTokens = v->intOr();
+                    if (auto v = usage->get("output_tokens")) meta.usage.outputTokens = v->intOr();
+                    if (auto v = usage->get("cache_read_input_tokens")) meta.usage.cacheReadTokens = v->intOr();
+                    if (auto v = usage->get("cache_creation_input_tokens")) meta.usage.cacheCreationTokens = v->intOr();
+                }
+
+                std::string reqId;
+                if (auto r = obj.get("requestId"); r && r->isString())
+                    reqId = r->str();
+                else if (auto mid = message->get("id"); mid && mid->isString())
+                    reqId = mid->str();
+
+                if (!reqId.empty()) {
+                    auto it = reqTurnIdx.find(reqId);
+                    if (it != reqTurnIdx.end()) {
+                        ClaudeEvent prev = out.events[it->second];
+                        if (!meta.model.empty())
+                            prev.model = meta.model;
+                        if (meta.durationMs > 0)
+                            prev.durationMs = meta.durationMs;
+                        prev.usage = meta.usage;
+                        prev.ts = meta.ts;
+                        out.events.erase(out.events.begin() + static_cast<std::ptrdiff_t>(it->second));
+                        for (auto& kv : reqTurnIdx)
+                            if (kv.second > it->second)
+                                --kv.second;
+                        reqTurnIdx[reqId] = out.events.size();
+                        out.events.push_back(std::move(prev));
+                    } else {
+                        reqTurnIdx[reqId] = out.events.size();
+                        out.events.push_back(std::move(meta));
+                    }
+                } else {
+                    out.events.push_back(std::move(meta));
+                }
+            }
+        }
+    });
+    return out;
+}
+
+// Appends stream's tool calls to calls in transcript order, each with its result's error flag and
+// exit code. Bash (Git Bash on Windows) and PowerShell are the shell tools. isSubagent: stream is a
+// subagent transcript.
+void appendClaudeToolCalls(const ParsedClaudeStream& stream, bool isSubagent, std::vector<ToolCall>& calls)
+{
+    std::unordered_map<std::string, std::size_t> byId;
+    for (const auto& ev : stream.events) {
+        if (ev.type == ClaudeEvent::Type::toolCall) {
+            ToolCall call;
+            call.tool = ev.name;
+            call.id = ev.id;
+            call.timestamp = ev.ts;
+            call.isSubagent = isSubagent;
+            call.isShell = ev.name == "Bash" || ev.name == "PowerShell";
+            call.powershell = ev.name == "PowerShell";
+            if (call.isShell)
+                call.command = ev.command;
+            if (!ev.id.empty())
+                byId[ev.id] = calls.size();
+            calls.push_back(std::move(call));
+        } else if (ev.type == ClaudeEvent::Type::toolResult && !ev.id.empty()) {
+            if (auto it = byId.find(ev.id); it != byId.end()) {
+                calls[it->second].error = ev.isError;
+                calls[it->second].exitCode = ev.exitCode;
+            }
+        }
+    }
+}
+
+void appendClaudeEpisodes(const ParsedClaudeStream& stream, bool isSubagent, std::vector<Episode>& episodes)
+{
+    std::vector<TimelineEvent> timeline;
+    std::unordered_map<std::string, std::size_t> callById;
+    for (const auto& ev : stream.events) {
+        if (ev.type == ClaudeEvent::Type::userMsg && !trim(ev.text).empty()) {
+            TimelineEvent te;
+            te.kind = TimelineEvent::Kind::userPrompt;
+            te.ts = ev.ts;
+            te.text = ev.text;
+            timeline.push_back(std::move(te));
+        } else if (ev.type == ClaudeEvent::Type::assistantText && !trim(ev.text).empty()) {
+            TimelineEvent te;
+            te.kind = TimelineEvent::Kind::assistantText;
+            te.ts = ev.ts;
+            te.text = ev.text;
+            timeline.push_back(std::move(te));
+        } else if (ev.type == ClaudeEvent::Type::toolCall) {
+            TimelineEvent te;
+            te.kind = TimelineEvent::Kind::toolCall;
+            te.ts = ev.ts;
+            te.tool = ev.name;
+            te.filePath = ev.filePath;
+            te.isSubagent = isSubagent;
+            te.isShell = ev.name == "Bash" || ev.name == "PowerShell";
+            te.powershell = ev.name == "PowerShell";
+            if (te.isShell)
+                te.command = ev.command;
+            if (!ev.id.empty())
+                callById[ev.id] = timeline.size();
+            timeline.push_back(std::move(te));
+        } else if (ev.type == ClaudeEvent::Type::toolResult && !ev.id.empty()) {
+            if (auto it = callById.find(ev.id); it != callById.end()) {
+                timeline[it->second].error = ev.isError;
+                timeline[it->second].exitCode = ev.exitCode;
+                if (!ev.text.empty())
+                    timeline[it->second].resultSnippet = ev.text;
+            }
+        }
+    }
+    auto eps = extractEpisodesFromTimeline(timeline);
+    episodes.insert(episodes.end(), std::make_move_iterator(eps.begin()), std::make_move_iterator(eps.end()));
+}
+
+SessionFacts parseClaudeSession(const fs::path& jsonlPath, const EvidenceOptions& episodeOpts = {})
+{
+    ParsedClaudeStream stream = parseClaudeJsonlFile(jsonlPath, episodeOpts);
+    SessionFacts sf;
+    sf.sessionId = stream.sessionId;
+    sf.projectPath = stream.cwd;
+    appendClaudeToolCalls(stream, false, sf.toolCalls);
+    if (episodeOpts.enabled)
+        appendClaudeEpisodes(stream, false, sf.episodes);
+    sf.startedAt = stream.firstTs;
+    sf.endedAt = stream.lastTs;
+    sf.branch = stream.branch;
+    sf.source = "claude-code";
+
+    std::int64_t turnmetaMs = 0;
+    std::size_t activeSpanIdx = std::numeric_limits<std::size_t>::max();
+    std::unordered_map<std::string, std::size_t> skillCallSpanIdx;
+    std::unordered_map<std::string, std::size_t> skillResultSpanIdx;
+    // A prompt is a user text message or a slash command (a tool result with no tool_use_id);
+    // every other timestamped event is agent work.
+    std::vector<std::pair<std::string, bool>> marks;
+
+    for (const auto& ev : stream.events) {
+        if (!ev.ts.empty())
+            marks.emplace_back(ev.ts, ev.type == ClaudeEvent::Type::userMsg || (ev.type == ClaudeEvent::Type::toolResult && ev.id.empty()));
+        if (ev.type == ClaudeEvent::Type::userMsg) {
+            activeSpanIdx = std::numeric_limits<std::size_t>::max();
+        } else if (ev.type == ClaudeEvent::Type::toolCall) {
+            sf.toolCounts[ev.name]++;
+            if ((ev.name == "Edit" || ev.name == "Write") && !ev.filePath.empty())
+                sf.filesTouched[ev.filePath]++;
+            if (ev.name == "Skill") {
+                std::string sk = ev.skillName.empty() ? "?" : ev.skillName;
+                sf.skills[sk]++;
+                activeSpanIdx = sf.skillSpans.size();
+                SkillSpan sp;
+                sp.name = sk;
+                sf.skillSpans.push_back(std::move(sp));
+                if (!ev.id.empty())
+                    skillCallSpanIdx[ev.id] = activeSpanIdx;
+            } else {
+                if (activeSpanIdx < sf.skillSpans.size())
+                    sf.skillSpans[activeSpanIdx].toolCalls++;
+                if (ev.name == "Agent" || ev.name == "Task") {
+                    std::string ag = ev.subagentType.empty() ? "?" : ev.subagentType;
+                    sf.agents[ag]++;
+                    if (activeSpanIdx < sf.skillSpans.size())
+                        sf.skillSpans[activeSpanIdx].subagents++;
+                }
+            }
+        } else if (ev.type == ClaudeEvent::Type::thinking) {
+            sf.thinkingBlocks++;
+            if (!trim(ev.text).empty())
+                sf.nonemptyThinkingBlocks++;
+        } else if (ev.type == ClaudeEvent::Type::toolResult) {
+            if (!ev.commandName.empty())
+                sf.commands[ev.commandName]++;
+            if (!ev.id.empty() && !ev.messageId.empty()) {
+                auto it = skillCallSpanIdx.find(ev.id);
+                if (it != skillCallSpanIdx.end())
+                    skillResultSpanIdx[ev.messageId] = it->second;
+            }
+        } else if (ev.type == ClaudeEvent::Type::skillPrompt) {
+            std::size_t spanIdx = sf.skillSpans.size();
+            if (auto call = skillCallSpanIdx.find(ev.id); call != skillCallSpanIdx.end())
+                spanIdx = call->second;
+            else if (auto result = skillResultSpanIdx.find(ev.messageId); result != skillResultSpanIdx.end())
+                spanIdx = result->second;
+            if (spanIdx < sf.skillSpans.size()) {
+                auto& sp = sf.skillSpans[spanIdx];
+                sp.contentChars = utf8CodePointCount(ev.text);
+                sp.estContextTokens = sp.contentChars / 4;
+            }
+        } else if (ev.type == ClaudeEvent::Type::turnMeta) {
+            sf.turns++;
+            sf.usage.add(ev.usage);
+            if (activeSpanIdx < sf.skillSpans.size()) {
+                sf.skillSpans[activeSpanIdx].turns++;
+                sf.skillSpans[activeSpanIdx].usage.add(ev.usage);
+            }
+            if (!ev.model.empty())
+                sf.models[ev.model]++;
+            if (ev.durationMs > 0)
+                turnmetaMs += ev.durationMs;
+        }
+    }
+
+    // Parse subagents directory if present
+    fs::path subDir = jsonlPath.parent_path() / jsonlPath.stem() / "subagents";
+    std::error_code ec;
+    if (fs::is_directory(subDir, ec)) {
+        std::vector<fs::path> subFiles;
+        for (const auto& entry : fs::directory_iterator(subDir, ec))
+            if (entry.is_regular_file() && entry.path().extension() == ".jsonl")
+                subFiles.push_back(entry.path());
+        std::sort(subFiles.begin(), subFiles.end());
+
+        std::map<std::string, std::int64_t> sidechainCounts;
+        for (const auto& spath : subFiles) {
+            fs::path metaPath = spath;
+            metaPath.replace_extension(".meta.json");
+            std::string agentType = "general-purpose";
+            std::string model;
+            int spawnDepth = 1;
+            if (fs::is_regular_file(metaPath, ec)) {
+                if (auto mbytes = readFile(toUtf8(metaPath))) {
+                    if (auto mobj = parseJson(*mbytes); mobj && mobj->isObject()) {
+                        if (auto* at = mobj->get("agentType"); at && at->isString() && !at->strVal.empty())
+                            agentType = at->strVal;
+                        if (auto* m = mobj->get("model"); m && m->isString())
+                            model = m->strVal;
+                        if (auto* sd = mobj->get("spawnDepth"))
+                            spawnDepth = static_cast<int>(sd->intOr(1));
+                    }
+                }
+            }
+            ParsedClaudeStream subStream = parseClaudeJsonlFile(spath, episodeOpts);
+            appendClaudeToolCalls(subStream, true, sf.toolCalls);
+            if (episodeOpts.enabled)
+                appendClaudeEpisodes(subStream, true, sf.episodes);
+            SubagentRun sr;
+            std::string stem = toUtf8(spath.stem());
+            sr.agentId = stem.starts_with("agent-") ? stem.substr(6) : stem;
+            sr.agentType = agentType;
+            sr.model = model;
+            sr.spawnDepth = spawnDepth;
+            for (const auto& sev : subStream.events) {
+                if (sev.type == ClaudeEvent::Type::toolCall)
+                    sr.toolCalls++;
+                else if (sev.type == ClaudeEvent::Type::turnMeta) {
+                    sr.turns++;
+                    sr.usage.add(sev.usage);
+                    if (!sev.model.empty() && sev.model != "<synthetic>")
+                        sr.model = sev.model;
+                }
+            }
+            sf.subagentUsage.add(sr.usage);
+            sidechainCounts[sr.agentType]++;
+            sf.subagentRuns.push_back(std::move(sr));
+        }
+        for (const auto& [k, v] : sidechainCounts)
+            sf.agents[k] = std::max(sf.agents[k], v);
+    }
+
+    sf.outputTokens = sf.usage.outputTokens;
+    sf.durationMs = spanMs(sf.startedAt, sf.endedAt);
+    if (!sf.durationMs && turnmetaMs > 0)
+        sf.durationMs = turnmetaMs;
+    sf.activeMs = activeMsOf(marks);
+    sf.costUsd = stream.costUsd;
+    sf.unknownModelCost = stream.unknownModelCost;
+    return sf;
+}
+
+// --- Adapter 2: Copilot CLI & VS Code Agent Host ---
+
+// Events that mark the agent doing work. Checkpoints, hooks, permission prompts and
+// session.shutdown are bookkeeping and can land days later: Copilot session a034f209 had 62 s of
+// work and a shutdown five days after, wall clock 7361 min.
+bool isCopilotAgentWork(std::string_view etype)
+{
+    return etype == "assistant.message" || etype == "assistant.turn_end" ||
+           etype == "tool.execution_complete" || etype == "subagent.completed";
+}
+
+std::pair<std::string, std::optional<SessionFacts>> parseCopilotSession(const fs::path& eventsPath, const EvidenceOptions& episodeOpts = {})
+{
+    const bool collectEpisodes = episodeOpts.enabled;
+    auto bytes = mapFile(toUtf8(eventsPath)); // mapped: readFile's zero-fill and copy were 10% of forge retro
+    if (!bytes)
+        return { "", std::nullopt };
+
+    SessionFacts sf;
+    sf.sessionId = toUtf8(eventsPath.parent_path().filename());
+    sf.source = "copilot-cli";
+    std::string cwd;
+    std::string selectedModel;
+
+    struct UsageRec {
+        std::string agentId; // empty: the main agent
+        TokenUsage usage;
+        double premiumReq = 0.0;
+    };
+    std::vector<UsageRec> usageRecs;
+    std::string_view shutdownLine; // the last session.shutdown event, reparsed after the scan
+    // A resumed session appends to the same events.jsonl after its session.shutdown. Shutdown
+    // totals are cumulative over the runs before it (measured: a second shutdown's modelMetrics was
+    // the first's 43986702 tokens plus the 154291505 recorded between them) and checkpoints stay
+    // cumulative after a resume, so what follows the last shutdown adds to it or supersedes it.
+    std::size_t recsBeforeShutdown = 0;
+    bool checkpointAfterShutdown = false;
+    std::int64_t lastCheckpointNano = 0;
+    double lastCheckpointReq = 0.0;
+    // One model call can write several assistant.message events, one per output item, all with its
+    // apiCallId, while the call has one usage record (measured: 137 messages in one second for a
+    // call that ran server tools); a message without an apiCallId is written by the harness, not a
+    // model (measured on Copilot 1.0.67 to 1.0.114).
+    std::unordered_set<std::string> modelCalls;
+    std::map<std::string, std::int64_t> completedTokens; // subagent.completed totalTokens by agent
+
+    std::size_t activeSpanIdx = std::numeric_limits<std::size_t>::max();
+    std::int64_t spanStartNano = 0;
+    double spanStartReq = 0.0;
+
+    std::map<std::string, SubagentRun> subById;
+    std::map<std::string, std::string> callToAgentId;
+    std::unordered_map<std::string, std::size_t> callIdx; // toolCallId -> index in sf.toolCalls
+    std::vector<std::pair<std::string, bool>> marks;      // (timestamp, isPrompt) for activeMs
+    std::map<std::string, std::vector<TimelineEvent>> timelines; // "" = main, agentId = subagent
+    std::unordered_map<std::string, std::pair<std::string, std::size_t>> epCallIdx;
+
+    std::string_view text = bytes->bytes();
+    forEachJsonObject(text, [&](JsonRef obj, std::string_view line) {
+        std::string_view etype = obj.get("type") ? obj.get("type")->strOr() : "";
+        JsonRef data = obj.get("data");
+        if (!data || !data->isObject())
+            return;
+
+        if (auto tsV = obj.get("timestamp"); tsV && tsV->isString() && !tsV->str().empty()) {
+            if (sf.startedAt.empty())
+                sf.startedAt = tsV->str();
+            sf.endedAt = tsV->str();
+            if (etype == "user.message")
+                marks.emplace_back(tsV->str(), true);
+            else if (isCopilotAgentWork(etype))
+                marks.emplace_back(tsV->str(), false);
+        }
+
+        if (etype == "session.start") {
+            if (auto sid = data->get("sessionId"); sid && sid->isString() && !sid->str().empty())
+                sf.sessionId = sid->str();
+            if (sf.startedAt.empty())
+                if (auto st = data->get("startTime"); st && st->isString())
+                    sf.startedAt = st->str();
+            if (auto sm = data->get("selectedModel"); sm && sm->isString())
+                selectedModel = sm->str();
+            if (auto ctx = data->get("context"); ctx && ctx->isObject()) {
+                if (auto gr = ctx->get("gitRoot"); gr && gr->isString() && !gr->str().empty())
+                    cwd = gr->str();
+                else if (auto c = ctx->get("cwd"); c && c->isString() && !c->str().empty())
+                    cwd = c->str();
+                if (auto br = ctx->get("branch"); br && br->isString() && !br->str().empty())
+                    sf.branch = br->str();
+            }
+            if (data->get("githubMcpToolConfig"))
+                sf.source = "vscode-agent";
+        } else if (etype == "user.message") {
+            if (activeSpanIdx < sf.skillSpans.size()) {
+                auto& sp = sf.skillSpans[activeSpanIdx];
+                sp.nanoAiu = std::max<std::int64_t>(0, lastCheckpointNano - spanStartNano);
+                sp.premiumRequests = std::max(sp.premiumRequests, std::max(0.0, lastCheckpointReq - spanStartReq));
+                activeSpanIdx = std::numeric_limits<std::size_t>::max();
+            }
+            std::string_view utext = data->get("content") ? trim(data->get("content")->strOr()) : "";
+            if (utext.starts_with("/")) {
+                auto sp = utext.find_first_of(" \t\r\n");
+                std::string_view cmd = utext.substr(1, sp == std::string_view::npos ? utext.size() - 1 : sp - 1);
+                if (!cmd.empty())
+                    sf.commands[std::string(cmd)]++;
+            } else if (collectEpisodes && !utext.empty()) {
+                TimelineEvent te;
+                te.kind = TimelineEvent::Kind::userPrompt;
+                te.ts = obj.get("timestamp") ? std::string(obj.get("timestamp")->strOr()) : std::string();
+                te.text = std::string(utext);
+                timelines[std::string()].push_back(std::move(te));
+            }
+        } else if (etype == "assistant.message") {
+            std::string_view apiCallId = data->get("apiCallId") ? data->get("apiCallId")->strOr() : "";
+            bool newCall = !apiCallId.empty() && modelCalls.emplace(apiCallId).second;
+            if (newCall)
+                sf.turns++;
+            if (collectEpisodes) {
+                if (auto c = data->get("content"); c && c->isString() && !trim(c->str()).empty()) {
+                    std::string aid = obj.get("agentId") ? std::string(obj.get("agentId")->strOr()) : std::string();
+                    TimelineEvent te;
+                    te.kind = TimelineEvent::Kind::assistantText;
+                    te.ts = obj.get("timestamp") ? std::string(obj.get("timestamp")->strOr()) : std::string();
+                    te.text = c->str();
+                    timelines[aid].push_back(std::move(te));
+                }
+            }
+            std::string m = data->get("model") ? std::string(data->get("model")->strOr()) : selectedModel;
+            if (newCall && !m.empty())
+                sf.models[m]++;
+            JsonRef rblocks = data->get("reasoningBlocks");
+            JsonRef bList;
+            if (rblocks && rblocks->isObject())
+                bList = rblocks->get("blocks");
+            else if (rblocks && rblocks->isArray())
+                bList = rblocks;
+            if (bList && bList->isArray() && bList->size() > 0) {
+                for (JsonRef rb : bList->items()) {
+                    sf.thinkingBlocks++;
+                    if (rb.isObject()) {
+                        bool hasText = false;
+                        if (auto t = rb.get("text"); t && t->isString() && !trim(t->str()).empty())
+                            hasText = true;
+                        if (auto ec = rb.get("encrypted_content"); ec && ec->isString() && !trim(ec->str()).empty())
+                            hasText = true;
+                        if (auto c = rb.get("content")) {
+                            if (c->isString() && !trim(c->str()).empty())
+                                hasText = true;
+                            else if (c->isArray() && c->size() > 0)
+                                hasText = true;
+                        }
+                        if (hasText)
+                            sf.nonemptyThinkingBlocks++;
+                    }
+                }
+            } else if ((data->get("reasoningOpaque") && !data->get("reasoningOpaque")->strOr().empty()) ||
+                       (data->get("encryptedContent") && !data->get("encryptedContent")->strOr().empty())) {
+                sf.thinkingBlocks++;
+                sf.nonemptyThinkingBlocks++;
+            }
+            if (newCall && activeSpanIdx < sf.skillSpans.size())
+                sf.skillSpans[activeSpanIdx].turns++;
+        } else if (etype == "tool.execution_start") {
+            std::string tname = data->get("toolName") ? std::string(data->get("toolName")->strOr()) : (data->get("name") ? std::string(data->get("name")->strOr()) : "?");
+            if (tname.empty())
+                tname = "?";
+            sf.toolCounts[tname]++;
+            JsonRef args = data->get("arguments");
+            // A subagent's calls carry a top-level agentId (measured); powershell is the shell tool
+            // on Windows, bash its POSIX counterpart.
+            ToolCall call;
+            call.tool = tname;
+            call.id = data->get("toolCallId") ? std::string(data->get("toolCallId")->strOr()) : std::string();
+            call.timestamp = obj.get("timestamp") ? std::string(obj.get("timestamp")->strOr()) : std::string();
+            call.isSubagent = obj.get("agentId") && !obj.get("agentId")->strOr().empty();
+            call.isShell = tname == "powershell" || tname == "bash";
+            call.powershell = tname == "powershell";
+            if (call.isShell && args && args->isObject())
+                if (auto c = args->get("command"); c && c->isString())
+                    call.command = c->str();
+            if (!call.id.empty())
+                callIdx[call.id] = sf.toolCalls.size();
+            if (collectEpisodes) {
+                std::string aid = obj.get("agentId") ? std::string(obj.get("agentId")->strOr()) : std::string();
+                TimelineEvent te;
+                te.kind = TimelineEvent::Kind::toolCall;
+                te.ts = call.timestamp;
+                te.tool = call.tool;
+                te.isSubagent = call.isSubagent;
+                te.isShell = call.isShell;
+                te.powershell = call.powershell;
+                te.command = call.command;
+                if (args && args->isObject()) {
+                    std::string_view fp = args->get("path") ? args->get("path")->strOr() : (args->get("file_path") ? args->get("file_path")->strOr() : "");
+                    if (!fp.empty())
+                        te.filePath = std::string(fp);
+                }
+                auto& streamTl = timelines[aid];
+                if (!call.id.empty())
+                    epCallIdx[call.id] = { aid, streamTl.size() };
+                streamTl.push_back(std::move(te));
+            }
+            sf.toolCalls.push_back(std::move(call));
+            if ((tname == "edit" || tname == "create" || tname == "apply_patch") && args && args->isObject()) {
+                std::string_view fp = args->get("path") ? args->get("path")->strOr() : (args->get("file_path") ? args->get("file_path")->strOr() : "");
+                if (!fp.empty())
+                    sf.filesTouched[std::string(fp)]++;
+            }
+            if (activeSpanIdx < sf.skillSpans.size() && tname != "skill")
+                sf.skillSpans[activeSpanIdx].toolCalls++;
+            if (tname == "task" && args && args->isObject()) {
+                std::string_view ag = args->get("agent_type") ? args->get("agent_type")->strOr() : (args->get("subagent_type") ? args->get("subagent_type")->strOr() : "?");
+                sf.agents[std::string(ag.empty() ? "?" : ag)]++;
+                if (activeSpanIdx < sf.skillSpans.size())
+                    sf.skillSpans[activeSpanIdx].subagents++;
+            }
+        } else if (etype == "tool.execution_complete") {
+            // success is the tool's own outcome, not the exit status: 40 of this machine's sessions
+            // held at least 217 non-zero shellExecution.exitCode values but 82 success=false
+            // events, so the two are reported separately.
+            std::string id = data->get("toolCallId") ? std::string(data->get("toolCallId")->strOr()) : std::string();
+            if (auto it = callIdx.find(id); it != callIdx.end()) {
+                ToolCall& call = sf.toolCalls[it->second];
+                if (auto s = data->get("success"); s && s->isBool())
+                    call.error = !s->boolOr();
+                if (auto se = data->get("shellExecution"); se && se->isObject())
+                    if (auto code = se->get("exitCode"); code && code->isNumber())
+                        call.exitCode = code->intOr();
+            }
+            if (collectEpisodes) {
+                if (auto it = epCallIdx.find(id); it != epCallIdx.end()) {
+                    TimelineEvent& te = timelines[it->second.first][it->second.second];
+                    if (auto s = data->get("success"); s && s->isBool())
+                        te.error = !s->boolOr();
+                    if (auto se = data->get("shellExecution"); se && se->isObject())
+                        if (auto code = se->get("exitCode"); code && code->isNumber())
+                            te.exitCode = code->intOr();
+                    bool failed = te.error.value_or(false) || (te.exitCode && *te.exitCode != 0);
+                    if (failed) {
+                        if (auto eobj = data->get("error"); eobj && eobj->isObject()) {
+                            if (auto msg = eobj->get("message"); msg && msg->isString())
+                                te.resultSnippet = extractEvidenceSnippet(msg->str(), episodeOpts);
+                        }
+                        if (te.resultSnippet.empty()) {
+                            if (auto res = data->get("result"); res && res->isObject())
+                                if (auto c = res->get("content"); c && c->isString())
+                                    te.resultSnippet = extractEvidenceSnippet(c->str(), episodeOpts);
+                        }
+                    }
+                }
+            }
+        } else if (etype == "skill.invoked" || etype == "skill.invoked_ref") {
+            std::string sname = data->get("name") ? std::string(data->get("name")->strOr("?")) : "?";
+            std::int64_t chars = 0;
+            if (auto cl = data->get("contentLength"); cl && cl->isNumber())
+                chars = cl->intOr();
+            else if (auto c = data->get("content"); c && c->isString())
+                chars = utf8CodePointCount(c->str());
+            sf.skills[sname]++;
+            if (activeSpanIdx < sf.skillSpans.size()) {
+                auto& prev = sf.skillSpans[activeSpanIdx];
+                prev.nanoAiu = std::max<std::int64_t>(0, lastCheckpointNano - spanStartNano);
+                prev.premiumRequests = std::max(prev.premiumRequests, std::max(0.0, lastCheckpointReq - spanStartReq));
+            }
+            activeSpanIdx = sf.skillSpans.size();
+            SkillSpan sp;
+            sp.name = sname;
+            sp.contentChars = chars;
+            sp.estContextTokens = chars / 4;
+            sf.skillSpans.push_back(std::move(sp));
+            spanStartNano = lastCheckpointNano;
+            spanStartReq = lastCheckpointReq;
+        } else if (etype == "subagent.started") {
+            std::string aid = obj.get("agentId") ? std::string(obj.get("agentId")->strOr()) : "";
+            std::string tcid = data->get("toolCallId") ? std::string(data->get("toolCallId")->strOr()) : "";
+            if (aid.empty())
+                aid = tcid.empty() ? ("sub-" + std::to_string(subById.size())) : tcid;
+            std::string atype = data->get("agentType") ? std::string(data->get("agentType")->strOr()) : (data->get("agentName") ? std::string(data->get("agentName")->strOr()) : "general-purpose");
+            if (sf.toolCounts.find("task") == sf.toolCounts.end()) {
+                sf.agents[atype]++;
+                if (activeSpanIdx < sf.skillSpans.size())
+                    sf.skillSpans[activeSpanIdx].subagents++;
+            }
+            SubagentRun sr;
+            sr.agentId = aid;
+            sr.agentType = atype;
+            if (auto m = data->get("model"); m && m->isString())
+                sr.model = m->str();
+            subById[aid] = std::move(sr);
+            if (!tcid.empty())
+                callToAgentId[tcid] = aid;
+        } else if (etype == "subagent.completed") {
+            std::string aid = obj.get("agentId") ? std::string(obj.get("agentId")->strOr()) : "";
+            std::string tcid = data->get("toolCallId") ? std::string(data->get("toolCallId")->strOr()) : "";
+            if (aid.empty() && !tcid.empty() && callToAgentId.count(tcid))
+                aid = callToAgentId[tcid];
+            if (aid.empty())
+                aid = tcid.empty() ? "sub" : tcid;
+            auto& sr = subById[aid];
+            if (sr.agentId.empty()) {
+                sr.agentId = aid;
+                sr.agentType = data->get("agentName") ? std::string(data->get("agentName")->strOr("general-purpose")) : "general-purpose";
+            }
+            if (auto m = data->get("model"); m && m->isString())
+                sr.model = m->str();
+            if (auto tc = data->get("totalToolCalls"); tc && tc->isNumber())
+                sr.toolCalls = tc->intOr();
+            if (auto d = data->get("durationMs"); d && d->isNumber())
+                sr.durationMs = d->intOr();
+            if (auto tt = data->get("totalTokens"); tt && tt->isNumber())
+                completedTokens[aid] = tt->intOr();
+        } else if (etype == "session.usage_record") {
+            if (auto u = data->get("usage"); u && u->isObject()) {
+                double cost = u->get("cost") ? u->get("cost")->doubleOr() : 0.0;
+                TokenUsage tu = usageFromObject(u);
+                usageRecs.push_back(UsageRec{
+                    obj.get("agentId") ? std::string(obj.get("agentId")->strOr()) : std::string(),
+                    tu,
+                    cost });
+                if (activeSpanIdx < sf.skillSpans.size()) {
+                    sf.skillSpans[activeSpanIdx].usage.add(tu);
+                    sf.skillSpans[activeSpanIdx].premiumRequests += cost;
+                }
+            }
+        } else if (etype == "session.usage_checkpoint") {
+            if (auto n = data->get("totalNanoAiu"); n && n->isNumber())
+                lastCheckpointNano = n->intOr();
+            if (auto p = data->get("totalPremiumRequests"); p && p->isNumber())
+                lastCheckpointReq = p->doubleOr();
+            checkpointAfterShutdown = !shutdownLine.empty();
+        } else if (etype == "session.compaction_complete") {
+            if (!data->get("success") || data->get("success")->boolOr(true))
+                sf.compactions++;
+        } else if (etype == "session.shutdown") {
+            shutdownLine = line;
+            recsBeforeShutdown = usageRecs.size();
+            checkpointAfterShutdown = false;
+        }
+    });
+    JsonDocument shutdownDoc;
+    JsonRef shutdownData;
+    if (!shutdownLine.empty())
+        if (auto root = shutdownDoc.parse(shutdownLine))
+            shutdownData = root->get("data");
+
+    if (activeSpanIdx < sf.skillSpans.size()) {
+        auto& sp = sf.skillSpans[activeSpanIdx];
+        sp.nanoAiu = std::max<std::int64_t>(0, lastCheckpointNano - spanStartNano);
+        sp.premiumRequests = std::max(sp.premiumRequests, std::max(0.0, lastCheckpointReq - spanStartReq));
+    }
+
+    sf.premiumRequests = lastCheckpointReq;
+    sf.nanoAiu = lastCheckpointNano;
+
+    // Span tokens come only from per-request usage_record events, so without any the span's tokens
+    // are unknown, not zero.
+    if (usageRecs.empty())
+        for (auto& sp : sf.skillSpans)
+            sp.usageGap = "Copilot wrote no per-request session.usage_record events, so tokens cannot be attributed to this skill's span";
+    // session-store.db (assistant_usage_events) is not read: on 2026-10-20 all 8 sessions with rows
+    // there also had a session.shutdown carrying the same totals, so it added no data.
+    if (!shutdownData && usageRecs.empty())
+        sf.usageGap = "Copilot wrote no session.shutdown or session.usage_record events for this session (typically one that was never closed); only nano-AIU checkpoints exist";
+
+    if (shutdownData) {
+        if (!checkpointAfterShutdown) {
+            if (auto p = shutdownData->get("totalPremiumRequests"); p && p->isNumber())
+                sf.premiumRequests = p->doubleOr();
+            if (auto n = shutdownData->get("totalNanoAiu"); n && n->isNumber())
+                sf.nanoAiu = n->intOr();
+        }
+        if (auto am = shutdownData->get("agentMetrics"); am && am->isObject() && am->size() > 0) {
+            for (auto [agentKey, aVal] : am->members()) {
+                if (!aVal.isObject())
+                    continue;
+                TokenUsage aUsage;
+                std::int64_t aTurns = 0;
+                std::int64_t aNano = 0;
+                std::string aModel;
+                if (auto mm = aVal.get("modelMetrics"); mm && mm->isObject()) {
+                    for (auto [mName, mData] : mm->members()) {
+                        aModel = mName;
+                        // Per-agent nano-AIU lives here. shutdown.accountingSnapshot (newer Copilot
+                        // versions) was checked and carries the same totals as the top-level fields
+                        // in every session on this machine (2026-10-20), so it is not read.
+                        if (auto n = mData.get("totalNanoAiu"); n && n->isNumber())
+                            aNano += n->intOr();
+                        if (auto reqs = mData.get("requests"); reqs && reqs->isObject())
+                            if (auto c = reqs->get("count"); c && c->isNumber())
+                                aTurns += c->intOr();
+                        JsonRef td = mData.get("tokenDetails");
+                        JsonRef u = mData.get("usage");
+                        TokenUsage fromUsage = (u && u->isObject()) ? usageFromObject(u) : TokenUsage{};
+                        if (td && td->isObject()) {
+                            aUsage.add(usageFromTokenDetails(td, fromUsage.reasoningTokens));
+                        } else if (u && u->isObject()) {
+                            aUsage.add(fromUsage);
+                        }
+                    }
+                }
+                if (agentKey == "main") {
+                    sf.usage.add(aUsage);
+                } else {
+                    auto& sr = subById[std::string(agentKey)];
+                    if (sr.agentId.empty()) {
+                        sr.agentId = agentKey;
+                        sr.agentType = aVal.get("agentName") ? std::string(aVal.get("agentName")->strOr("general-purpose")) : "general-purpose";
+                    }
+                    if (aTurns > 0)
+                        sr.turns = aTurns;
+                    if (!aModel.empty())
+                        sr.model = aModel;
+                    if (auto d = aVal.get("totalApiDurationMs"); d && d->isNumber())
+                        sr.durationMs = d->intOr();
+                    sr.usage = aUsage;
+                    sr.nanoAiu = aNano;
+                }
+            }
+        } else if (auto td = shutdownData->get("tokenDetails"); td && td->isObject()) {
+            sf.usage = usageFromTokenDetails(td, 0);
+        }
+    } else if (!usageRecs.empty()) {
+        sf.premiumRequests = 0.0;
+        for (const auto& r : usageRecs)
+            sf.premiumRequests += r.premiumReq;
+    }
+    // Records the shutdown does not cover: all of them without one, else those after it.
+    for (std::size_t i = shutdownData ? recsBeforeShutdown : 0; i < usageRecs.size(); ++i) {
+        const UsageRec& r = usageRecs[i];
+        if (r.agentId.empty()) {
+            sf.usage.add(r.usage);
+            continue;
+        }
+        auto& sr = subById[r.agentId];
+        if (sr.agentId.empty()) {
+            sr.agentId = r.agentId;
+            sr.agentType = "general-purpose";
+        }
+        sr.usage.add(r.usage);
+    }
+
+    // subagent.completed's totalTokens is the fallback for a subagent with neither metrics nor
+    // records: it is one number, kept as input.
+    for (auto& [aid, sr] : subById) {
+        if (sr.usage.totalTokens() == 0)
+            if (auto it = completedTokens.find(aid); it != completedTokens.end())
+                sr.usage.inputTokens = it->second;
+        sf.subagentUsage.add(sr.usage);
+        sf.subagentRuns.push_back(sr);
+    }
+
+    sf.outputTokens = sf.usage.outputTokens + sf.subagentUsage.outputTokens;
+    sf.durationMs = spanMs(sf.startedAt, sf.endedAt);
+    if (!sf.durationMs && shutdownData)
+        if (auto d = shutdownData->get("totalApiDurationMs"); d && d->isNumber())
+            sf.durationMs = d->intOr();
+    sf.activeMs = activeMsOf(marks);
+    sf.projectPath = cwd;
+    if (collectEpisodes) {
+        for (const auto& [aid, tl] : timelines) {
+            auto eps = extractEpisodesFromTimeline(tl);
+            sf.episodes.insert(sf.episodes.end(), std::make_move_iterator(eps.begin()), std::make_move_iterator(eps.end()));
+        }
+        std::sort(sf.episodes.begin(), sf.episodes.end(), [](const Episode& a, const Episode& b) {
+            return a.timestamp < b.timestamp;
+        });
+    }
+
+    return { cwd, std::move(sf) };
+}
+
+// --- Adapter 3: VS Code Native Chat ---
+
+std::optional<std::string> skillNameFromPath(std::string_view fp)
+{
+    std::string norm = slashes(std::string(fp));
+    if (!norm.ends_with("/SKILL.md") && norm != "SKILL.md")
+        return std::nullopt;
+    auto slash = norm.rfind('/');
+    if (slash == std::string::npos || slash == 0)
+        return std::string("SKILL");
+    auto prev = norm.rfind('/', slash - 1);
+    return prev == std::string::npos ? norm.substr(0, slash) : norm.substr(prev + 1, slash - prev - 1);
+}
+
+// Applies one entry of a VS Code chat session log (chatSessions/*.jsonl) to doc as VS Code's own
+// reader does (`read`, `_applySet` and `_applyPush` in workbench.desktop.main.js, November 2026
+// build): kind 0 makes v the document; 1 sets the value at path k to v; 2 truncates the array at k
+// to length i when i is present, then appends v's items; 3 deletes the value at k. k: object keys
+// and array indices from the root. Returns false for an entry that VS Code's writer never produces
+// and its reader cannot apply (an unknown kind, a path through a missing value, an index past the
+// end), after which the log is unreadable.
+bool applyChatLogEntry(JsonValue& doc, JsonRef entry)
+{
+    std::int64_t kind = entry.get("kind") ? entry.get("kind")->intOr(-1) : -1;
+    JsonRef v = entry.get("v");
+    if (kind == 0) {
+        doc = v ? v.toValue() : JsonValue{};
+        return true;
+    }
+    JsonRef k = entry.get("k");
+    if (kind < 1 || kind > 3 || !k || !k->isArray())
+        return false;
+    if (k->size() == 0)
+        return kind == 1; // VS Code ignores a set at the root
+    // node's member or element named by key, or null when there is none.
+    auto child = [](JsonValue& node, JsonRef key) -> JsonValue* {
+        if (key.isString())
+            return node.getMut(key.str());
+        if (key.isNumber() && node.isArray() && key.intOr(-1) >= 0 &&
+            static_cast<std::uint64_t>(key.intOr()) < node.arrVal.size())
+            return &node.arrVal[static_cast<std::size_t>(key.intOr())];
+        return nullptr;
+    };
+    JsonValue* parent = &doc;
+    for (std::size_t i = 0; i + 1 < k->size(); ++i)
+        if (!(parent = child(*parent, k->at(i))))
+            return false;
+    JsonRef last = k->at(k->size() - 1);
+
+    if (kind == 3) {
+        if (last.isString() && parent->isObject()) {
+            for (std::size_t i = 0; i < parent->objKeys.size(); ++i)
+                if (parent->objKeys[i] == last.str()) {
+                    parent->objKeys.erase(parent->objKeys.begin() + static_cast<std::ptrdiff_t>(i));
+                    parent->objVals.erase(parent->objVals.begin() + static_cast<std::ptrdiff_t>(i));
+                    break;
+                }
+        } else if (JsonValue* slot = child(*parent, last)) {
+            *slot = JsonValue{}; // an array element set to undefined, written as null
+        }
+        return true;
+    }
+    JsonValue* slot = child(*parent, last);
+    if (!slot) {
+        if (last.isString() && parent->isObject())
+            parent->setKey(std::string(last.str()), JsonValue{});
+        else if (last.isNumber() && parent->isArray() && last.intOr(-1) == static_cast<std::int64_t>(parent->arrVal.size()))
+            parent->arrVal.emplace_back();
+        else
+            return false;
+        slot = child(*parent, last);
+    }
+    if (kind == 1) {
+        *slot = v ? v.toValue() : JsonValue{};
+        return true;
+    }
+    if (slot->isNull())
+        slot->kind = JsonValue::Kind::array;
+    if (!slot->isArray())
+        return false;
+    if (JsonRef len = entry.get("i")) {
+        if (!len->isNumber() || len->intOr(-1) < 0 || static_cast<std::uint64_t>(len->intOr()) > slot->arrVal.size())
+            return false;
+        slot->arrVal.resize(static_cast<std::size_t>(len->intOr()));
+    }
+    if (v && v->isArray())
+        for (JsonRef item : v->items())
+            slot->arrVal.push_back(item.toValue());
+    return true;
+}
+
+std::optional<SessionFacts> parseVscodeChatSession(const fs::path& jsonlPath, const EvidenceOptions& episodeOpts = {})
+{
+    const bool collectEpisodes = episodeOpts.enabled;
+    auto bytes = mapFile(toUtf8(jsonlPath)); // mapped: readFile's zero-fill and copy were 10% of forge retro
+    if (!bytes)
+        return std::nullopt;
+
+    std::string sessionId = toUtf8(jsonlPath.stem());
+    std::optional<std::int64_t> creationMs;
+    std::map<int, JsonValue> reqs;
+
+    // Tool invocations among the requests' response parts, by toolCallId. Only these hold a
+    // terminal command's exit code and a subagent's own calls (subAgentInvocationId).
+    struct ResponsePart {
+        std::string toolId;
+        bool subagent = false;
+        bool terminal = false;
+        bool powershell = false;
+        std::string command;
+        std::optional<std::int64_t> exitCode;
+    };
+    std::unordered_map<std::string, ResponsePart> parts;
+    std::map<int, std::vector<std::string>> partOrder; // request index -> toolCallIds, first seen first
+    std::map<int, std::string> preToolText;
+    std::map<int, std::string> postToolText;
+    auto scanParts = [&](int reqIdx, const JsonValue* response) {
+        if (!response || !response->isArray())
+            return;
+        bool sawTool = false;
+        std::set<std::string> seenPre, seenPost; // a text part repeated in one response is kept once
+        for (const JsonValue& part : response->arrVal) {
+            const JsonValue* idV = part.get("toolCallId");
+            if (!idV || !idV->isString() || idV->strVal.empty()) {
+                if (collectEpisodes && part.isObject()) {
+                    std::string_view kind = part.get("kind") ? part.get("kind")->strOr() : "";
+                    if (kind.empty() || kind == "markdownContent") {
+                        std::string_view val;
+                        if (const JsonValue* v = part.get("value")) {
+                            if (v->isString())
+                                val = v->strVal;
+                            else if (const JsonValue* inner = v->get("value"); inner && inner->isString())
+                                val = inner->strVal;
+                        }
+                        if (!trim(val).empty()) {
+                            std::string s(val);
+                            if (!sawTool || !seenPre.count(s)) {
+                                if ((sawTool ? seenPost : seenPre).insert(s).second) {
+                                    auto& acc = sawTool ? postToolText[reqIdx] : preToolText[reqIdx];
+                                    if (!acc.empty())
+                                        acc.push_back('\n');
+                                    acc.append(s);
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if (collectEpisodes)
+                sawTool = true;
+            auto [it, inserted] = parts.try_emplace(idV->strVal);
+            if (inserted)
+                partOrder[reqIdx].push_back(idV->strVal);
+            ResponsePart& p = it->second;
+            if (const JsonValue* t = part.get("toolId"); t && t->isString())
+                p.toolId = t->strVal;
+            if (const JsonValue* s = part.get("subAgentInvocationId"); s && s->isString() && !s->strVal.empty())
+                p.subagent = true;
+            const JsonValue* tsd = part.get("toolSpecificData");
+            if (!tsd || !tsd->get("kind") || tsd->get("kind")->strOr() != "terminal")
+                continue;
+            p.terminal = true;
+            if (const JsonValue* lang = tsd->get("language"); lang && lang->isString())
+                p.powershell = lang->strVal == "pwsh" || lang->strVal == "powershell";
+            if (const JsonValue* cl = tsd->get("commandLine"))
+                if (const JsonValue* o = cl->get("original"); o && o->isString())
+                    p.command = o->strVal;
+            if (const JsonValue* st = tsd->get("terminalCommandState"))
+                if (const JsonValue* code = st->get("exitCode"); code && code->isNumber())
+                    p.exitCode = code->intOr();
+        }
+    };
+
+    // The log is replayed whole and only its final state read: reading its entries one by one
+    // without the truncation (i) VS Code applies counted a replaced request twice and shifted every
+    // later request's updates onto its neighbour (measured on this machine's 46 chat logs: 3 had
+    // such entries, 249 requests read instead of 246).
+    JsonValue doc;
+    bool readable = true;
+    forEachJsonObject(bytes->bytes(), [&](JsonRef obj, std::string_view) {
+        readable = readable && applyChatLogEntry(doc, obj);
+    });
+    if (!readable)
+        return std::nullopt;
+    if (const JsonValue* sid = doc.get("sessionId"); sid && sid->isString() && !sid->strVal.empty())
+        sessionId = sid->strVal;
+    if (const JsonValue* cd = doc.get("creationDate"); cd && cd->isNumber())
+        creationMs = cd->intOr();
+    if (JsonValue* rlist = doc.getMut("requests"); rlist && rlist->isArray())
+        for (std::size_t i = 0; i < rlist->arrVal.size(); ++i)
+            if (rlist->arrVal[i].isObject()) {
+                scanParts(static_cast<int>(i), rlist->arrVal[i].get("response"));
+                reqs[static_cast<int>(i)] = std::move(rlist->arrVal[i]);
+            }
+
+    if (reqs.empty())
+        return std::nullopt;
+
+    SessionFacts sf;
+    sf.sessionId = sessionId;
+    sf.source = "vscode-chat";
+    std::optional<std::int64_t> firstMs = creationMs;
+    std::optional<std::int64_t> lastMs = creationMs;
+    std::int64_t elapsedTotalMs = 0;
+    std::int64_t activeTotalMs = 0; // each request is one prompt's agent time, resulted or not
+    std::vector<TimelineEvent> timeline;
+
+    for (const auto& [idx, r] : reqs) {
+        if (!r.isObject())
+            continue;
+        std::int64_t tsMs = r.get("timestamp") ? r.get("timestamp")->intOr() : 0;
+        std::int64_t respMs = r.get("responseTimestamp") ? r.get("responseTimestamp")->intOr() : 0;
+        std::int64_t elapsedMs = r.get("elapsedMs") ? r.get("elapsedMs")->intOr() : 0;
+        if (tsMs > 0) {
+            if (!firstMs || tsMs < *firstMs)
+                firstMs = tsMs;
+            std::int64_t endCand = respMs > 0 ? respMs : (tsMs + elapsedMs);
+            if (!lastMs || endCand > *lastMs)
+                lastMs = endCand;
+            activeTotalMs += std::max<std::int64_t>(0, endCand - tsMs);
+        } else {
+            activeTotalMs += elapsedMs;
+        }
+        elapsedTotalMs += elapsedMs;
+
+        if (auto* msg = r.get("message"); msg && msg->isObject()) {
+            std::string_view mtext = msg->get("text") ? trim(msg->get("text")->strOr()) : "";
+            if (mtext.starts_with("/")) {
+                auto sp = mtext.find_first_of(" \t\r\n");
+                std::string_view cmd = mtext.substr(1, sp == std::string_view::npos ? mtext.size() - 1 : sp - 1);
+                if (!cmd.empty())
+                    sf.commands[std::string(cmd)]++;
+            } else if (collectEpisodes && !mtext.empty()) {
+                TimelineEvent te;
+                te.kind = TimelineEvent::Kind::userPrompt;
+                te.ts = tsMs > 0 ? msToIso(tsMs) : std::string();
+                te.text = std::string(mtext);
+                timeline.push_back(std::move(te));
+            }
+        }
+
+        const JsonValue* res = r.get("result");
+        const JsonValue* meta = (res && res->isObject()) ? res->get("metadata") : nullptr;
+
+        std::int64_t pTok = r.get("promptTokens") ? r.get("promptTokens")->intOr() : ((meta && meta->isObject() && meta->get("promptTokens")) ? meta->get("promptTokens")->intOr() : 0);
+        std::int64_t cTok = r.get("completionTokens") ? r.get("completionTokens")->intOr() : ((meta && meta->isObject() && meta->get("outputTokens")) ? meta->get("outputTokens")->intOr() : 0);
+        double cred = r.get("copilotCredits") ? r.get("copilotCredits")->doubleOr() : 0.0;
+
+        const JsonValue* tcr = (meta && meta->isObject()) ? meta->get("toolCallRounds") : nullptr;
+        bool hasTcr = tcr && tcr->isArray() && !tcr->arrVal.empty();
+        bool hasRes = res && res->isObject() && !res->objKeys.empty();
+
+        // Tool calls: each in toolCallRounds (its id is a response part's toolCallId plus
+        // "__vscode-<n>", measured), then each response part no round lists. A call with a part is
+        // named by the part's toolId, so one tool keeps one name whichever lists it.
+        std::string reqTs = tsMs > 0 ? msToIso(tsMs) : std::string();
+        if (collectEpisodes) {
+            if (auto it = preToolText.find(idx); it != preToolText.end() && !it->second.empty()) {
+                TimelineEvent te;
+                te.kind = TimelineEvent::Kind::assistantText;
+                te.ts = reqTs;
+                te.text = it->second;
+                timeline.push_back(std::move(te));
+            }
+        }
+        std::set<std::string> listed;
+        auto applyPart = [](ToolCall& call, const ResponsePart& part) {
+            if (!part.toolId.empty())
+                call.tool = part.toolId;
+            call.isSubagent = part.subagent;
+            if (part.terminal) {
+                call.isShell = true;
+                call.powershell = part.powershell;
+                if (!part.command.empty())
+                    call.command = part.command;
+                call.exitCode = part.exitCode;
+            }
+        };
+        if (hasTcr)
+            for (const auto& rnd : tcr->arrVal)
+                if (const JsonValue* tcalls = rnd.get("toolCalls"); tcalls && tcalls->isArray())
+                    for (const auto& tc : tcalls->arrVal) {
+                        if (!tc.isObject())
+                            continue;
+                        ToolCall call;
+                        call.tool = tc.get("name") ? std::string(tc.get("name")->strOr("?")) : "?";
+                        call.id = tc.get("id") ? std::string(tc.get("id")->strOr()) : std::string();
+                        call.timestamp = reqTs;
+                        if (call.tool == "run_in_terminal") {
+                            call.isShell = true;
+                            if (auto* a = tc.get("arguments"); a && a->isString())
+                                if (auto args = parseJson(a->strVal); args && args->get("command"))
+                                    call.command = args->get("command")->strOr();
+                        }
+                        std::string key = call.id.substr(0, call.id.find("__vscode-"));
+                        if (auto it = parts.find(key); !key.empty() && it != parts.end()) {
+                            listed.insert(key);
+                            applyPart(call, it->second);
+                        }
+                        if (collectEpisodes) {
+                            TimelineEvent te;
+                            te.kind = TimelineEvent::Kind::toolCall;
+                            te.ts = call.timestamp;
+                            te.tool = call.tool;
+                            te.isSubagent = call.isSubagent;
+                            te.isShell = call.isShell;
+                            te.powershell = call.powershell;
+                            te.command = call.command;
+                            te.exitCode = call.exitCode;
+                            if (auto* a = tc.get("arguments"); a && a->isString() && !a->strVal.empty()) {
+                                if (auto args = parseJson(a->strVal); args && args->isObject()) {
+                                    std::string_view fp = args->get("filePath") ? args->get("filePath")->strOr() : (args->get("path") ? args->get("path")->strOr() : "");
+                                    if (!fp.empty())
+                                        te.filePath = std::string(fp);
+                                }
+                            }
+                            timeline.push_back(std::move(te));
+                        }
+                        sf.toolCalls.push_back(std::move(call));
+                    }
+        if (auto order = partOrder.find(idx); order != partOrder.end())
+            for (const auto& key : order->second)
+                if (!listed.count(key)) {
+                    ToolCall call;
+                    call.id = key;
+                    call.timestamp = reqTs;
+                    applyPart(call, parts[key]);
+                    if (call.tool.empty())
+                        call.tool = "?";
+                    if (collectEpisodes) {
+                        TimelineEvent te;
+                        te.kind = TimelineEvent::Kind::toolCall;
+                        te.ts = call.timestamp;
+                        te.tool = call.tool;
+                        te.isSubagent = call.isSubagent;
+                        te.isShell = call.isShell;
+                        te.powershell = call.powershell;
+                        te.command = call.command;
+                        te.exitCode = call.exitCode;
+                        timeline.push_back(std::move(te));
+                    }
+                    sf.toolCalls.push_back(std::move(call));
+                }
+        if (collectEpisodes) {
+            if (auto it = postToolText.find(idx); it != postToolText.end() && !it->second.empty()) {
+                TimelineEvent te;
+                te.kind = TimelineEvent::Kind::assistantText;
+                te.ts = respMs > 0 ? msToIso(respMs) : reqTs;
+                te.text = it->second;
+                timeline.push_back(std::move(te));
+            }
+        }
+
+        if (pTok == 0 && cTok == 0 && !hasTcr && !hasRes)
+            continue;
+
+        sf.turns++;
+        sf.usage.inputTokens += pTok;
+        sf.usage.outputTokens += cTok;
+        sf.copilotCredits += cred;
+
+        std::string model = (meta && meta->isObject() && meta->get("resolvedModel"))
+                                ? std::string(meta->get("resolvedModel")->strOr())
+                                : (r.get("modelId") ? std::string(r.get("modelId")->strOr()) : "");
+        if (!model.empty())
+            sf.models[model]++;
+
+        std::vector<std::string> turnSkills;
+        std::int64_t turnToolCalls = 0;
+        std::int64_t turnSubagents = 0;
+
+        if (hasTcr) {
+            for (const auto& rnd : tcr->arrVal) {
+                if (!rnd.isObject())
+                    continue;
+                if (auto* th = rnd.get("thinking")) {
+                    sf.thinkingBlocks++;
+                    std::string thText;
+                    if (th->isString())
+                        thText = th->strVal;
+                    else if (th->isArray()) {
+                        for (const auto& item : th->arrVal)
+                            if (item.isString())
+                                thText += item.strVal;
+                    } else if (th->isObject()) {
+                        if (auto* tv = th->get("text"); tv && tv->isString())
+                            thText = tv->strVal;
+                    }
+                    if (!trim(thText).empty())
+                        sf.nonemptyThinkingBlocks++;
+                }
+                const JsonValue* tcalls = rnd.get("toolCalls");
+                if (!tcalls || !tcalls->isArray())
+                    continue;
+                for (const auto& tc : tcalls->arrVal) {
+                    if (!tc.isObject())
+                        continue;
+                    std::string tname = tc.get("name") ? std::string(tc.get("name")->strOr("?")) : "?";
+                    sf.toolCounts[tname]++;
+                    turnToolCalls++;
+
+                    std::optional<JsonValue> parsedArgs;
+                    const JsonValue* argsObj = tc.get("arguments");
+                    if (argsObj && argsObj->isString() && !argsObj->strVal.empty()) {
+                        parsedArgs = parseJson(argsObj->strVal);
+                        argsObj = parsedArgs ? &*parsedArgs : nullptr;
+                    }
+                    if (argsObj && !argsObj->isObject())
+                        argsObj = nullptr;
+
+                    if ((tname == "apply_patch" || tname == "insert_edit_into_file" ||
+                         tname == "replace_string_in_file" || tname == "multi_replace_string_in_file" ||
+                         tname == "create_file") &&
+                        argsObj) {
+                        std::string_view fp = argsObj->get("filePath") ? argsObj->get("filePath")->strOr() : (argsObj->get("path") ? argsObj->get("path")->strOr() : "");
+                        if (!fp.empty())
+                            sf.filesTouched[std::string(fp)]++;
+                    } else if (tname == "read_file" && argsObj) {
+                        std::string_view fp = argsObj->get("filePath") ? argsObj->get("filePath")->strOr() : "";
+                        if (auto sk = skillNameFromPath(fp)) {
+                            sf.skills[*sk]++;
+                            turnSkills.push_back(*sk);
+                        }
+                    } else if (tname == "runSubagent" || tname == "execution_subagent" || tname == "explore_subagent") {
+                        std::string ag = tname;
+                        if (argsObj) {
+                            if (auto* an = argsObj->get("agentName"); an && an->isString() && !an->strVal.empty())
+                                ag = an->strVal;
+                            else if (auto* st = argsObj->get("subagent_type"); st && st->isString() && !st->strVal.empty())
+                                ag = st->strVal;
+                        }
+                        sf.agents[ag]++;
+                        turnSubagents++;
+                        SubagentRun sr;
+                        sr.agentId = tc.get("id") ? std::string(tc.get("id")->strOr()) : ("sub-" + std::to_string(sf.subagentRuns.size()));
+                        sr.agentType = ag;
+                        sr.model = model;
+                        sr.turns = 1;
+                        sf.subagentRuns.push_back(std::move(sr));
+                    }
+                }
+            }
+        }
+
+        if (!turnSkills.empty()) {
+            std::int64_t nSk = static_cast<std::int64_t>(turnSkills.size());
+            for (const auto& sk : turnSkills) {
+                SkillSpan sp;
+                sp.name = sk;
+                sp.turns = 1;
+                sp.toolCalls = turnToolCalls / nSk;
+                sp.subagents = turnSubagents / nSk;
+                sp.usage.inputTokens = pTok / nSk;
+                sp.usage.outputTokens = cTok / nSk;
+                sp.copilotCredits = cred / static_cast<double>(nSk);
+                sf.skillSpans.push_back(std::move(sp));
+            }
+        }
+    }
+
+    if (sf.turns == 0)
+        return std::nullopt;
+
+    if (firstMs)
+        sf.startedAt = msToIso(*firstMs);
+    if (lastMs)
+        sf.endedAt = msToIso(*lastMs);
+    if (firstMs && lastMs && *lastMs >= *firstMs)
+        sf.durationMs = *lastMs - *firstMs;
+    else if (elapsedTotalMs > 0)
+        sf.durationMs = elapsedTotalMs;
+    if (activeTotalMs > 0)
+        sf.activeMs = activeTotalMs;
+    sf.outputTokens = sf.usage.outputTokens;
+    sf.copilotCredits = std::round(sf.copilotCredits * 10000.0) / 10000.0;
+    if (collectEpisodes)
+        sf.episodes = extractEpisodesFromTimeline(timeline);
+    return sf;
+}
+
+// --- Multi-Store Session Collector ---
+
+// Whether file was last written before since (an ISO timestamp; empty: never). No event in a
+// transcript is newer than the file's last write, so such a file holds no session inside the window
+// and need not be read: most of the Copilot history is older than a --since week.
+bool lastWrittenBefore(const fs::path& file, std::string_view since)
+{
+    if (since.empty())
+        return false;
+    std::error_code ec;
+    auto written = fs::last_write_time(file, ec);
+    if (ec)
+        return false;
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::clock_cast<std::chrono::system_clock>(written).time_since_epoch())
+                  .count();
+    return msToIso(ms) < since;
+}
+
+std::vector<SessionFacts> collectAllSessions(
+    std::string_view projectPath,
+    std::string_view projectName,
+    std::string_view since,
+    std::string_view until,
+    std::string_view claudeProjectsDir,
+    std::string_view copilotDir,
+    std::string_view vscodeStorageDir,
+    std::string_view sourceFilter,
+    bool allProjects = false,
+    const EvidenceOptions& episodeOpts = {})
+{
+    // Transcripts are listed in a fixed order and parsed on all cores, each worker writing only its
+    // own slot; sessions are kept in list order, so the result does not depend on scheduling.
+    enum class Host { claude,
+                      copilot,
+                      vscode };
+    struct Transcript {
+        Host host;
+        fs::path path;
+        std::string folderUri; // vscode: the workspace's folder, which the transcript does not name
+    };
+    std::vector<Transcript> transcripts;
+    std::error_code ec;
+
+    if (sourceFilter == "all" || sourceFilter == "claude") {
+        fs::path cRoot = claudeProjectsDir.empty() ? (homeDir() / ".claude" / "projects") : fromUtf8(claudeProjectsDir);
+        std::vector<fs::path> projDirs;
+        if (allProjects) {
+            for (const auto& entry : fs::directory_iterator(cRoot, ec))
+                if (entry.is_directory())
+                    projDirs.push_back(entry.path());
+        } else if (fs::is_directory(cRoot / encodedCwd(projectPath), ec)) {
+            projDirs.push_back(cRoot / encodedCwd(projectPath));
+        }
+        std::vector<fs::path> files;
+        for (const auto& projDir : projDirs)
+            for (const auto& entry : fs::directory_iterator(projDir, ec))
+                if (entry.is_regular_file() && entry.path().extension() == ".jsonl" &&
+                    !lastWrittenBefore(entry.path(), since))
+                    files.push_back(entry.path());
+        std::sort(files.begin(), files.end());
+        for (auto& f : files)
+            transcripts.push_back({ Host::claude, std::move(f), {} });
+    }
+
+    if (sourceFilter == "all" || sourceFilter == "copilot") {
+        fs::path copRoot = copilotDir.empty() ? (homeDir() / ".copilot") : fromUtf8(copilotDir);
+        fs::path ssDir = copRoot / "session-state";
+        if (fs::is_directory(ssDir, ec)) {
+            std::vector<fs::path> dirs;
+            for (const auto& entry : fs::directory_iterator(ssDir, ec))
+                if (entry.is_directory() && !toUtf8(entry.path().filename()).starts_with("."))
+                    dirs.push_back(entry.path());
+            std::sort(dirs.begin(), dirs.end());
+            for (const auto& d : dirs) {
+                fs::path ef = d / "events.jsonl";
+                if (fs::is_regular_file(ef, ec) && !lastWrittenBefore(ef, since))
+                    transcripts.push_back({ Host::copilot, std::move(ef), {} });
+            }
+        }
+    }
+
+    const std::string targetNorm = normPathCompare(projectPath);
+    if (sourceFilter == "all" || sourceFilter == "vscode") {
+        fs::path vscRoot;
+        if (!vscodeStorageDir.empty())
+            vscRoot = fromUtf8(vscodeStorageDir);
+        else {
+#ifdef _WIN32
+            std::string appdata = envVar("APPDATA");
+            fs::path base = appdata.empty() ? (homeDir() / "AppData" / "Roaming") : fromUtf8(appdata);
+            vscRoot = base / "Code" / "User" / "workspaceStorage";
+#else
+            vscRoot = homeDir() / ".config" / "Code" / "User" / "workspaceStorage";
+#endif
+        }
+        if (fs::is_directory(vscRoot, ec)) {
+            std::vector<fs::path> wsDirs;
+            for (const auto& entry : fs::directory_iterator(vscRoot, ec))
+                if (entry.is_directory())
+                    wsDirs.push_back(entry.path());
+            std::sort(wsDirs.begin(), wsDirs.end());
+            for (const auto& wd : wsDirs) {
+                fs::path wj = wd / "workspace.json";
+                fs::path cs = wd / "chatSessions";
+                if (!fs::is_regular_file(wj, ec) || !fs::is_directory(cs, ec))
+                    continue;
+                auto wbytes = readFile(toUtf8(wj));
+                if (!wbytes)
+                    continue;
+                auto wobj = parseJson(*wbytes);
+                if (!wobj || !wobj->isObject())
+                    continue;
+                std::string_view folderUri = wobj->get("folder") ? wobj->get("folder")->strOr() : "";
+                if (!allProjects && (folderUri.empty() || normPathCompare(uriToPath(folderUri)) != targetNorm))
+                    continue;
+                std::vector<fs::path> chatFiles;
+                for (const auto& ce : fs::directory_iterator(cs, ec))
+                    if (ce.is_regular_file() && ce.path().extension() == ".jsonl" &&
+                        !lastWrittenBefore(ce.path(), since))
+                        chatFiles.push_back(ce.path());
+                std::sort(chatFiles.begin(), chatFiles.end());
+                for (auto& cf : chatFiles)
+                    transcripts.push_back({ Host::vscode, std::move(cf), std::string(folderUri) });
+            }
+        }
+    }
+
+    auto inWindow = [&](const SessionFacts& s) -> bool {
+        std::string_view ref = !s.endedAt.empty() ? std::string_view(s.endedAt) : std::string_view(s.startedAt);
+        if (!ref.empty() && !since.empty() && ref < since)
+            return false;
+        if (!ref.empty() && !until.empty() && ref > until)
+            return false;
+        return true;
+    };
+    auto parse = [&](const Transcript& t) -> std::optional<SessionFacts> {
+        switch (t.host) {
+        case Host::claude: {
+            SessionFacts sf = parseClaudeSession(t.path, episodeOpts);
+            if (sf.sessionId.empty() || !inWindow(sf))
+                return std::nullopt;
+            std::string project = basenameOf(sf.projectPath);
+            if (!allProjects && !projectName.empty() && !project.empty() && project != projectName)
+                return std::nullopt;
+            return sf;
+        }
+        case Host::copilot: {
+            auto [cwd, sfOpt] = parseCopilotSession(t.path, episodeOpts);
+            if (!sfOpt || (!allProjects && (cwd.empty() || normPathCompare(cwd) != targetNorm)) || !inWindow(*sfOpt))
+                return std::nullopt;
+            return std::move(sfOpt);
+        }
+        case Host::vscode: {
+            auto sfOpt = parseVscodeChatSession(t.path, episodeOpts);
+            if (!sfOpt || !inWindow(*sfOpt))
+                return std::nullopt;
+            sfOpt->projectPath = t.folderUri.empty() ? std::string() : uriToPath(t.folderUri);
+            return sfOpt;
+        }
+        }
+        return std::nullopt;
+    };
+    // Largest first, so the biggest transcript is not the last one started: one 242 MB Copilot
+    // transcript took 355-376 ms alone, about the whole run's CPU time divided among the cores.
+    // Reading it differently did not help (all history, warm, interleaved medians on this laptop):
+    // PrefetchVirtualMemory on the mapping 887 -> 908 ms, ReadFile into a reused buffer 898 -> 959
+    // ms.
+    std::vector<std::uintmax_t> sizes(transcripts.size());
+    for (std::size_t i = 0; i < transcripts.size(); ++i) {
+        sizes[i] = fs::file_size(transcripts[i].path, ec);
+        if (ec)
+            sizes[i] = 0;
+    }
+    std::vector<std::size_t> order(transcripts.size());
+    for (std::size_t i = 0; i < order.size(); ++i)
+        order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return sizes[a] > sizes[b]; });
+    std::vector<std::optional<SessionFacts>> parsed(transcripts.size());
+    forEachIndex(order.size(), std::max(1u, std::thread::hardware_concurrency()),
+                 [&](std::size_t k) { parsed[order[k]] = parse(transcripts[order[k]]); });
+    std::vector<SessionFacts> out;
+    for (auto& sf : parsed)
+        if (sf)
+            out.push_back(std::move(*sf));
+
+    std::sort(out.begin(), out.end(), [](const SessionFacts& a, const SessionFacts& b) {
+        if (a.startedAt != b.startedAt)
+            return a.startedAt < b.startedAt;
+        return a.sessionId < b.sessionId;
+    });
+    return out;
+}
+
+// --- Tool-call records (`--tools`) ---
 
 // The --tools host name for a session's source.
 std::string_view toolHost(std::string_view source)
@@ -2288,14 +3196,30 @@ bool callInWindow(std::string_view ts, std::string_view since, std::string_view 
 
 // One JSON line per tool call, keys always present (null when not applicable) so the records group
 // and filter as flat rows. Invalid UTF-8 in transcripts becomes U+FFFD. withCommands: false writes
-// null instead of command text (heads are kept).
+// null instead of command text (heads and targets are kept).
 void writeToolRecords(Sink out, const std::vector<SessionFacts>& sessions, std::string_view since,
                       std::string_view until, bool withCommands)
 {
     std::string buffer;
     for (const auto& s : sessions) {
         std::string project = basenameOf(s.projectPath);
+        std::unordered_map<std::string, std::int64_t> targetStreak;
         for (const auto& call : s.toolCalls) {
+            CommandSegments seg = call.isShell ? extractHeadsAndTargets(call.command, call.powershell) : CommandSegments{};
+            std::optional<std::int64_t> streak;
+            if (call.isShell && !seg.targets.empty()) {
+                const std::string& primary = seg.targets.front();
+                bool failed = call.error.value_or(false) || (call.exitCode && *call.exitCode != 0);
+                bool passed = !failed && ((call.exitCode && *call.exitCode == 0) || (call.error && !*call.error));
+                if (failed)
+                    streak = ++targetStreak[primary];
+                else if (passed) {
+                    targetStreak[primary] = 0;
+                    streak = 0;
+                } else {
+                    streak = 0;
+                }
+            }
             if (!callInWindow(call.timestamp, since, until))
                 continue;
             JsonWriter json;
@@ -2313,18 +3237,30 @@ void writeToolRecords(Sink out, const std::vector<SessionFacts>& sessions, std::
             json.key("isShell").boolean(call.isShell);
             json.key("command");
             call.isShell&& withCommands ? json.string(call.command) : json.null();
-            std::vector<std::string> heads = call.isShell ? commandHeads(call.command, call.powershell) : std::vector<std::string>();
             json.key("head");
-            call.isShell && !heads.empty() ? json.string(heads.front()) : json.null();
+            call.isShell && !seg.heads.empty() ? json.string(seg.heads.front()) : json.null();
             json.key("heads");
             if (call.isShell) {
                 json.beginArray();
-                for (const auto& h : heads)
+                for (const auto& h : seg.heads)
                     json.string(h);
                 json.endArray();
             } else {
                 json.null();
             }
+            json.key("target");
+            call.isShell && !seg.targets.empty() ? json.string(seg.targets.front()) : json.null();
+            json.key("targets");
+            if (call.isShell) {
+                json.beginArray();
+                for (const auto& t : seg.targets)
+                    json.string(t);
+                json.endArray();
+            } else {
+                json.null();
+            }
+            json.key("failStreak");
+            streak ? json.integer(*streak) : json.null();
             json.key("exitCode");
             call.exitCode ? json.integer(*call.exitCode) : json.null();
             json.key("error");
@@ -2341,16 +3277,34 @@ void writeToolRecords(Sink out, const std::vector<SessionFacts>& sessions, std::
     say(out, buffer);
 }
 
-// Calls by host and tool (most first), then the top command heads over every pipeline segment. top:
-// how many heads to list.
+// Calls by host and tool (most first), then the top command heads and resolved targets over every
+// pipeline segment. top: how many heads/targets to list.
 void writeToolSummary(Sink out, const std::vector<SessionFacts>& sessions, std::string_view since,
                       std::string_view until, std::size_t top)
 {
+    struct TargetStats {
+        std::int64_t calls = 0;
+        std::int64_t fails = 0;
+        std::int64_t maxStreak = 0;
+    };
     std::map<std::pair<std::string, std::string>, std::int64_t> byTool;
     std::map<std::string, std::int64_t> byHead;
+    std::map<std::string, TargetStats> byTarget;
     std::int64_t calls = 0, shellCalls = 0, segments = 0;
-    for (const auto& s : sessions)
+    for (const auto& s : sessions) {
+        std::unordered_map<std::string, std::int64_t> targetStreak;
         for (const auto& call : s.toolCalls) {
+            CommandSegments seg = call.isShell ? extractHeadsAndTargets(call.command, call.powershell) : CommandSegments{};
+            bool failed = call.error.value_or(false) || (call.exitCode && *call.exitCode != 0);
+            bool passed = !failed && ((call.exitCode && *call.exitCode == 0) || (call.error && !*call.error));
+            std::int64_t curStreak = 0;
+            if (call.isShell && !seg.targets.empty()) {
+                const std::string& primary = seg.targets.front();
+                if (failed)
+                    curStreak = ++targetStreak[primary];
+                else if (passed)
+                    targetStreak[primary] = 0;
+            }
             if (!callInWindow(call.timestamp, since, until))
                 continue;
             ++calls;
@@ -2358,11 +3312,21 @@ void writeToolSummary(Sink out, const std::vector<SessionFacts>& sessions, std::
             if (!call.isShell)
                 continue;
             ++shellCalls;
-            for (auto& head : commandHeads(call.command, call.powershell)) {
+            for (const auto& head : seg.heads) {
                 byHead[sanitizeUtf8(head)]++;
                 ++segments;
             }
+            for (std::size_t idx = 0; idx < seg.targets.size(); ++idx) {
+                std::string tgt = sanitizeUtf8(seg.targets[idx]);
+                TargetStats& st = byTarget[tgt];
+                st.calls++;
+                if (failed && idx == 0) {
+                    st.fails++;
+                    st.maxStreak = std::max(st.maxStreak, curStreak);
+                }
+            }
         }
+    }
     std::vector<std::pair<std::pair<std::string, std::string>, std::int64_t>> toolRows(byTool.begin(), byTool.end());
     std::sort(toolRows.begin(), toolRows.end(), [](const auto& a, const auto& b) {
         if (a.first.first != b.first.first)
@@ -2375,6 +3339,17 @@ void writeToolSummary(Sink out, const std::vector<SessionFacts>& sessions, std::
     });
     if (headRows.size() > top)
         headRows.resize(top);
+
+    std::vector<std::pair<std::string, TargetStats>> targetRows(byTarget.begin(), byTarget.end());
+    std::sort(targetRows.begin(), targetRows.end(), [](const auto& a, const auto& b) {
+        if (a.second.calls != b.second.calls)
+            return a.second.calls > b.second.calls;
+        if (a.second.fails != b.second.fails)
+            return a.second.fails > b.second.fails;
+        return a.first < b.first;
+    });
+    if (targetRows.size() > top)
+        targetRows.resize(top);
 
     std::size_t toolWidth = 4;
     for (const auto& [key, count] : toolRows)
@@ -2389,6 +3364,323 @@ void writeToolSummary(Sink out, const std::vector<SessionFacts>& sessions, std::
     text << "\ntop " << headRows.size() << " command heads (every pipeline segment)\n";
     for (const auto& [head, count] : headRows)
         text << "  " << std::setw(24) << head << "  " << count << "\n";
+    if (!targetRows.empty()) {
+        std::size_t tgtWidth = 6;
+        for (const auto& [tgt, st] : targetRows)
+            tgtWidth = std::max(tgtWidth, tgt.size());
+        text << "\ntop " << targetRows.size() << " targets (every pipeline segment)\n";
+        text << "  " << std::setw(static_cast<int>(tgtWidth)) << "target" << "  calls  fails  maxStreak\n";
+        for (const auto& [tgt, st] : targetRows)
+            text << "  " << std::setw(static_cast<int>(tgtWidth)) << tgt << "  "
+                 << std::setw(5) << st.calls << "  " << std::setw(5) << st.fails << "  " << st.maxStreak << "\n";
+    }
+    say(out, text.str());
+}
+
+// --- Episode records (`--episodes`) ---
+
+// One JSON line per extracted episode (claim, fail, or correction), flat keys always present (null
+// when not applicable). withCommands: false writes command as null.
+void writeEpisodeRecords(Sink out, const std::vector<SessionFacts>& sessions, std::string_view since,
+                         std::string_view until, bool withCommands)
+{
+    std::string buffer;
+    for (const auto& s : sessions) {
+        std::string project = basenameOf(s.projectPath);
+        for (const auto& ep : s.episodes) {
+            if (!callInWindow(ep.timestamp, since, until))
+                continue;
+            JsonWriter json;
+            json.beginObject();
+            json.key("host").string(toolHost(s.source));
+            json.key("sessionId").string(s.sessionId);
+            json.key("timestamp");
+            ep.timestamp.empty() ? json.null() : json.string(ep.timestamp);
+            json.key("project");
+            project.empty() ? json.null() : json.string(project);
+            json.key("projectPath");
+            s.projectPath.empty() ? json.null() : json.string(s.projectPath);
+            json.key("kind").string(ep.kind);
+            json.key("status");
+            ep.status.empty() ? json.null() : json.string(ep.status);
+            json.key("target");
+            ep.target.empty() ? json.null() : json.string(ep.target);
+            json.key("command");
+            !ep.command.empty() && withCommands ? json.string(ep.command) : json.null();
+            json.key("exitCode");
+            ep.exitCode ? json.integer(*ep.exitCode) : json.null();
+            json.key("streak");
+            ep.kind == "fail" ? json.integer(ep.streak) : json.null();
+            json.key("isSubagent").boolean(ep.isSubagent);
+            json.key("files");
+            json.beginArray();
+            for (const auto& f : ep.files)
+                json.string(f);
+            json.endArray();
+            json.key("hypothesis");
+            ep.hypothesis.empty() ? json.null() : json.string(ep.hypothesis);
+            json.key("text");
+            ep.text.empty() ? json.null() : json.string(ep.text);
+            json.key("evidence");
+            ep.evidence.empty() ? json.null() : json.string(ep.evidence);
+            json.endObject();
+            buffer += sanitizeUtf8(json.text());
+            buffer += '\n';
+            if (buffer.size() >= 65536) {
+                say(out, buffer);
+                buffer.clear();
+            }
+        }
+    }
+    say(out, buffer);
+}
+
+// Tokenizes episode text/target/files into lowercase keywords for cross-session clustering.
+std::set<std::string> episodeTokens(const Episode& ep)
+{
+    static const std::set<std::string, std::less<>> stop = {
+        "the", "and", "for", "that", "this", "with", "from", "have", "has", "had", "was", "were",
+        "are", "not", "but", "you", "can", "will", "should", "would", "could", "just", "into",
+        "your", "they", "them", "then", "than", "when", "what", "which", "where", "there", "here",
+        "also", "only", "more", "some", "such", "each", "both", "same", "now", "already", "still",
+        "need", "needs", "used", "using", "make", "made", "file", "files", "line", "lines", "code",
+        "error", "failed", "exit", "command", "running", "because", "unless", "instead", "actually"
+    };
+    std::set<std::string> toks;
+    auto addWords = [&](std::string_view text) {
+        std::string cur;
+        auto flush = [&] {
+            if (cur.size() >= 3 && !stop.count(cur))
+                toks.insert(cur);
+            cur.clear();
+        };
+        for (unsigned char c : text) {
+            if (c >= 'A' && c <= 'Z')
+                cur.push_back(static_cast<char>(c - 'A' + 'a'));
+            else if ((c >= 'a' && c <= 'z') || c == '_')
+                cur.push_back(static_cast<char>(c));
+            else
+                flush();
+        }
+        flush();
+    };
+    addWords(ep.hypothesis);
+    addWords(ep.text);
+    addWords(ep.evidence);
+    addWords(ep.target);
+    for (const auto& f : ep.files)
+        addWords(f);
+    return toks;
+}
+
+// Prints counts, failing targets, and cross-session repeated hypothesis/friction clusters.
+void writeEpisodeSummary(Sink out, const std::vector<SessionFacts>& sessions, std::string_view since,
+                         std::string_view until, std::size_t top)
+{
+    struct Row {
+        std::string sessionId;
+        const Episode* ep;
+        std::set<std::string> tokens;
+        std::set<std::string> fileSet;
+    };
+    std::vector<Row> rows;
+    std::int64_t fails = 0, corrections = 0, claims = 0;
+    std::int64_t verified = 0, refuted = 0, unverified = 0;
+    std::int64_t recovered = 0, unrecovered = 0;
+
+    struct TargetFail {
+        std::int64_t fails = 0;
+        std::int64_t maxStreak = 0;
+        std::int64_t unrecovered = 0;
+    };
+    std::map<std::string, TargetFail> failTargets;
+
+    for (const auto& s : sessions) {
+        for (const auto& ep : s.episodes) {
+            if (!callInWindow(ep.timestamp, since, until))
+                continue;
+            if (ep.kind == "fail") {
+                ++fails;
+                if (ep.status == "recovered")
+                    ++recovered;
+                else
+                    ++unrecovered;
+                TargetFail& tf = failTargets[ep.target];
+                tf.fails++;
+                tf.maxStreak = std::max(tf.maxStreak, ep.streak);
+                if (ep.status != "recovered")
+                    tf.unrecovered++;
+            } else if (ep.kind == "correction") {
+                ++corrections;
+            } else if (ep.kind == "claim") {
+                ++claims;
+                if (ep.status == "verified")
+                    ++verified;
+                else if (ep.status == "refuted")
+                    ++refuted;
+                else
+                    ++unverified;
+            }
+            Row r;
+            r.sessionId = s.sessionId;
+            r.ep = &ep;
+            r.tokens = episodeTokens(ep);
+            for (const auto& f : ep.files)
+                r.fileSet.insert(lowerAscii(f));
+            rows.push_back(std::move(r));
+        }
+    }
+
+    struct Cluster {
+        std::vector<std::size_t> members;
+        std::set<std::string> sessions;
+        std::set<std::string> seedTokens; // fixed seed tokens so growing clusters do not dilute similarity
+        std::set<std::string> targets;
+        std::set<std::string> files;
+        std::int64_t fails = 0;
+        std::int64_t corrections = 0;
+        std::int64_t refutedClaims = 0;
+        std::int64_t unverifiedClaims = 0;
+    };
+    std::vector<Cluster> clusters;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const Row& r = rows[i];
+        // Verified claims alone are normal workflow, not friction to cluster.
+        if (r.ep->kind == "claim" && r.ep->status == "verified")
+            continue;
+        if (r.tokens.size() < 2)
+            continue;
+        std::size_t bestCluster = clusters.size();
+        double bestScore = 0.0;
+        for (std::size_t c = 0; c < clusters.size(); ++c) {
+            const Cluster& cl = clusters[c];
+            bool sharedAnchor = (!r.ep->target.empty() && cl.targets.count(r.ep->target) > 0);
+            if (!sharedAnchor) {
+                for (const auto& f : r.fileSet)
+                    if (cl.files.count(f)) {
+                        sharedAnchor = true;
+                        break;
+                    }
+            }
+            std::size_t inter = 0;
+            for (const auto& t : r.tokens)
+                if (cl.seedTokens.count(t))
+                    ++inter;
+            if (inter < 2)
+                continue;
+            std::size_t minSz = std::min(r.tokens.size(), cl.seedTokens.size());
+            std::size_t uni = r.tokens.size() + cl.seedTokens.size() - inter;
+            double overlap = minSz > 0 ? static_cast<double>(inter) / static_cast<double>(minSz) : 0.0;
+            double jaccard = uni > 0 ? static_cast<double>(inter) / static_cast<double>(uni) : 0.0;
+            if ((sharedAnchor && inter >= 3 && overlap >= 0.45) || (!sharedAnchor && inter >= 4 && jaccard >= 0.40)) {
+                double score = sharedAnchor ? overlap : jaccard;
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestCluster = c;
+                }
+            }
+        }
+        bool isNew = bestCluster == clusters.size();
+        if (isNew)
+            clusters.emplace_back();
+        Cluster& dst = clusters[bestCluster];
+        if (isNew)
+            dst.seedTokens = r.tokens;
+        dst.members.push_back(i);
+        dst.sessions.insert(r.sessionId);
+        if (!r.ep->target.empty())
+            dst.targets.insert(r.ep->target);
+        dst.files.insert(r.fileSet.begin(), r.fileSet.end());
+        if (r.ep->kind == "fail")
+            dst.fails++;
+        else if (r.ep->kind == "correction")
+            dst.corrections++;
+        else if (r.ep->kind == "claim") {
+            if (r.ep->status == "refuted")
+                dst.refutedClaims++;
+            else
+                dst.unverifiedClaims++;
+        }
+    }
+
+    std::vector<const Cluster*> recurring;
+    for (const auto& cl : clusters)
+        if (cl.sessions.size() >= 2)
+            recurring.push_back(&cl);
+    std::sort(recurring.begin(), recurring.end(), [](const Cluster* a, const Cluster* b) {
+        if (a->sessions.size() != b->sessions.size())
+            return a->sessions.size() > b->sessions.size();
+        if (a->members.size() != b->members.size())
+            return a->members.size() > b->members.size();
+        return a->targets < b->targets;
+    });
+    if (recurring.size() > top)
+        recurring.resize(top);
+
+    std::ostringstream text;
+    text << rows.size() << " episodes in " << sessions.size() << " sessions: "
+         << fails << " failures (" << recovered << " recovered, " << unrecovered << " unrecovered), "
+         << corrections << " user corrections, "
+         << claims << " claims (" << verified << " verified, " << refuted << " refuted, " << unverified << " unverified)\n";
+
+    if (!failTargets.empty()) {
+        std::vector<std::pair<std::string, TargetFail>> frows(failTargets.begin(), failTargets.end());
+        std::sort(frows.begin(), frows.end(), [](const auto& a, const auto& b) {
+            if (a.second.fails != b.second.fails)
+                return a.second.fails > b.second.fails;
+            return a.first < b.first;
+        });
+        if (frows.size() > top)
+            frows.resize(top);
+        std::size_t w = 6;
+        for (const auto& [t, tf] : frows)
+            w = std::max(w, t.size());
+        text << "\ntop failing targets\n";
+        text << "  " << std::left << std::setw(static_cast<int>(w)) << "target" << "  fails  maxStreak  unrecovered\n";
+        for (const auto& [t, tf] : frows)
+            text << "  " << std::setw(static_cast<int>(w)) << sanitizeUtf8(t) << "  "
+                 << std::setw(5) << tf.fails << "  " << std::setw(9) << tf.maxStreak << "  " << tf.unrecovered << "\n";
+    }
+
+    text << "\ncross-session repeated hypotheses / friction (" << recurring.size() << " clusters)\n";
+    if (recurring.empty()) {
+        text << "  _none (no cluster spanned >= 2 sessions)_\n";
+    } else {
+        for (const Cluster* cl : recurring) {
+            const Episode* rep = rows[cl->members.front()].ep;
+            text << "  - [" << cl->sessions.size() << " sessions, " << cl->members.size() << " episodes]";
+            if (!cl->targets.empty()) {
+                text << " target=";
+                int cnt = 0;
+                for (const auto& t : cl->targets) {
+                    if (cnt > 0) text << ",";
+                    text << t;
+                    if (++cnt >= 4) break;
+                }
+            }
+            if (!cl->files.empty()) {
+                text << " files=";
+                int cnt = 0;
+                for (const auto& f : cl->files) {
+                    if (cnt > 0) text << ",";
+                    text << f;
+                    if (++cnt >= 4) break;
+                }
+            }
+            text << "\n";
+            std::string sample = !rep->hypothesis.empty() ? rep->hypothesis : (!rep->text.empty() ? rep->text : rep->evidence);
+            if (!sample.empty())
+                text << "    sample: \"" << sample << "\"\n";
+            std::string hint;
+            if (cl->corrections >= cl->fails && cl->corrections > 0)
+                hint = "candidate for instructions / SKILL.md (repeated user correction)";
+            else if (cl->fails > 0 && !cl->targets.empty())
+                hint = "candidate for hook / pre-flight check / build error hint (repeated target failures)";
+            else
+                hint = "candidate for code comment / invariant (repeated unverified/refuted claim)";
+            text << "    hint: " << hint << "\n";
+        }
+    }
     say(out, text.str());
 }
 
@@ -3159,11 +4451,14 @@ int retroCommand(std::span<const std::string_view> args, Sink out, Sink err)
     bool watchMode = false;
     bool watchOnce = false;
     bool toolsMode = false;
+    bool episodesMode = false;
     bool toolsSummary = false;
     bool noCommands = false;
     bool allProjects = false;
+    bool hasEvidenceChars = false;
     bool reportOnly = false; // a flag that only applies to the report or the watcher
     std::optional<std::size_t> topArg;
+    EvidenceOptions episodeOpts;
     Thresholds thresholds;
 
     for (std::size_t i = 0; i < args.size(); ++i) {
@@ -3173,6 +4468,7 @@ int retroCommand(std::span<const std::string_view> args, Sink out, Sink err)
             return 0;
         }
         bool* toolsFlag = a == "--tools"          ? &toolsMode
+                          : a == "--episodes"     ? &episodesMode
                           : a == "--summary"      ? &toolsSummary
                           : a == "--no-commands"  ? &noCommands
                           : a == "--all-projects" ? &allProjects
@@ -3282,6 +4578,21 @@ int retroCommand(std::span<const std::string_view> args, Sink out, Sink err)
             auto v = needVal("--vscode-storage-dir");
             if (!v) return 2;
             vscodeDirArg = std::string(*v);
+        } else if (a == "--evidence-match") {
+            auto v = needVal("--evidence-match");
+            if (!v) return 2;
+            episodeOpts.matchPatterns.push_back(lowerAscii(*v));
+        } else if (a == "--evidence-chars") {
+            auto v = needVal("--evidence-chars");
+            if (!v) return 2;
+            std::size_t n = 0;
+            auto [p, ec] = std::from_chars(v->data(), v->data() + v->size(), n);
+            if (ec != std::errc() || n == 0) {
+                say(err, "forge retro: invalid --evidence-chars value\n");
+                return 2;
+            }
+            episodeOpts.maxChars = n;
+            hasEvidenceChars = true;
         } else if (a == "--live-path") {
             auto v = needVal("--live-path");
             if (!v) return 2;
@@ -3292,12 +4603,21 @@ int retroCommand(std::span<const std::string_view> args, Sink out, Sink err)
         }
     }
 
-    if (!toolsMode && (toolsSummary || noCommands || allProjects)) {
-        say(err, "forge retro: --summary, --no-commands and --all-projects need --tools\n");
+    if (toolsMode && episodesMode) {
+        say(err, "forge retro: --tools and --episodes cannot be combined\n");
         return 2;
     }
-    if (toolsMode && reportOnly) {
-        say(err, "forge retro: --tools writes JSONL to stdout; --json, --stdout, --watch, --threshold and --live-path do not apply\n");
+    if (!toolsMode && !episodesMode && (toolsSummary || noCommands || allProjects)) {
+        say(err, "forge retro: --summary, --no-commands and --all-projects need --tools or --episodes\n");
+        return 2;
+    }
+    if (!episodesMode && (!episodeOpts.matchPatterns.empty() || hasEvidenceChars)) {
+        say(err, "forge retro: --evidence-match and --evidence-chars need --episodes\n");
+        return 2;
+    }
+    if ((toolsMode || episodesMode) && reportOnly) {
+        say(err, std::string("forge retro: ") + (toolsMode ? "--tools" : "--episodes") +
+                     " writes JSONL to stdout; --json, --stdout, --watch, --threshold and --live-path do not apply\n");
         return 2;
     }
 
@@ -3308,25 +4628,39 @@ int retroCommand(std::span<const std::string_view> args, Sink out, Sink err)
     std::string since = sinceArg.empty() ? defaultSinceDate() : normalizeWindowDate(sinceArg);
     std::string until = normalizeWindowDate(untilArg);
 
-    if (toolsMode) {
+    if (toolsMode || episodesMode) {
+        episodeOpts.enabled = episodesMode;
         say(err, "forge retro: scanning " + (allProjects ? std::string("all projects'") : projName + "'s") +
                      " sessions since " + since + "...\n");
         std::vector<SessionFacts> sessions = collectAllSessions(
-            projStr, projName, since, until, claudeDirArg, copilotDirArg, vscodeDirArg, sourceArg, allProjects);
+            projStr, projName, since, until, claudeDirArg, copilotDirArg, vscodeDirArg, sourceArg, allProjects, episodeOpts);
         std::erase_if(sessions, [&](const SessionFacts& s) {
             return (!branchArg.empty() && s.branch != branchArg) || (!sessionArg.empty() && s.sessionId != sessionArg);
         });
-        std::size_t calls = 0;
-        for (const auto& s : sessions)
-            for (const auto& call : s.toolCalls)
-                calls += callInWindow(call.timestamp, since, until) ? 1 : 0;
-        say(err, "forge retro: " + std::to_string(calls) + " tool calls in " + std::to_string(sessions.size()) + " sessions" +
+        auto countInWindow = [&](auto itemsGetter) {
+            std::size_t n = 0;
+            for (const auto& s : sessions)
+                for (const auto& item : itemsGetter(s))
+                    n += callInWindow(item.timestamp, since, until) ? 1 : 0;
+            return n;
+        };
+        std::size_t count = toolsMode
+                                ? countInWindow([](const SessionFacts& s) -> const auto& { return s.toolCalls; })
+                                : countInWindow([](const SessionFacts& s) -> const auto& { return s.episodes; });
+        say(err, "forge retro: " + std::to_string(count) + (toolsMode ? " tool calls in " : " episodes in ") +
+                     std::to_string(sessions.size()) + " sessions" +
                      (sessions.empty() && !allProjects ? " (no session of this project in the window; --all-projects reads every project)" : "") +
                      "\n");
-        if (toolsSummary)
-            writeToolSummary(out, sessions, since, until, topArg.value_or(15));
-        else
-            writeToolRecords(out, sessions, since, until, !noCommands);
+        if (toolsMode) {
+            if (toolsSummary)
+                writeToolSummary(out, sessions, since, until, topArg.value_or(15));
+            else
+                writeToolRecords(out, sessions, since, until, !noCommands);
+        } else if (toolsSummary) {
+            writeEpisodeSummary(out, sessions, since, until, topArg.value_or(10));
+        } else {
+            writeEpisodeRecords(out, sessions, since, until, !noCommands);
+        }
         return 0;
     }
 
