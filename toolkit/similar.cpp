@@ -2304,11 +2304,21 @@ std::string similarHelp()
            "                         a swap of neighbours is one edit), fewest first.\n"
            "                         Then the rest by BM25 over names, comments,\n"
            "                         signatures (parameter and return types) and\n"
-           "                         calls; a query word no function has is scored\n"
-           "                         as its nearest misspelling, noted on stderr and\n"
-           "                         in \"corrected\". Each file's functions are kept\n"
-           "                         in build/similar/functions.index and re-read\n"
-           "                         when its size or time changes, or when it was\n"
+           "                         calls: functions outside test code first (by\n"
+           "                         path: test/ or tests/ directories, test_*,\n"
+           "                         *_test.*, *.test.* files and the like), then\n"
+           "                         those matching a query word before those\n"
+           "                         matching only its synonyms. A request's filler\n"
+           "                         words (need, routine, into) are left out while\n"
+           "                         another word remains; a word and its synonyms\n"
+           "                         in forge's thesaurus (read, load, slurp) count\n"
+           "                         once, by the best one a function has; a word no\n"
+           "                         function has nor the thesaurus lists is scored\n"
+           "                         as its nearest misspelling. stderr and the JSON\n"
+           "                         (\"dropped\", \"expanded\", \"corrected\") say each.\n"
+           "                         Each file's functions are kept in\n"
+           "                         build/similar/functions.index and re-read when\n"
+           "                         its size or time changes, or when it was\n"
            "                         modified within 2 s of the index being written.\n"
            "  --top N                cap results for --find or --like (1..10000,\n"
            "                         default 10).\n"
@@ -2333,7 +2343,7 @@ std::string similarHelp()
            ".\n"
            "stdout: one line of compact JSON unless --text is used. Each --find result\n"
            "has \"match\": exact, prefix, substring, subsequence, typo (with \"distance\")\n"
-           "or bm25.\n"
+           "or bm25, and \"test\": whether its file is test code.\n"
            "stderr: progress and errors.\n"
            "Exit 0 when the query ran; 2 for an argument, a missing or unreadable\n"
            "database, or a unit that did not compile (it is named with clang's first\n"
@@ -4745,7 +4755,69 @@ std::vector<IndexedFunction> extractFileFunctions(std::string_view relPath, std:
     return out;
 }
 
+std::expected<Thesaurus, std::string> parseThesaurus(std::string_view text)
+{
+    Thesaurus thesaurus;
+    std::set<std::string, std::less<>> grouped;
+    std::size_t number = 0;
+    for (std::string_view line : splitLines(text)) {
+        ++number;
+        const std::string where = "line " + std::to_string(number) + ": ";
+        line = trim(line.substr(0, line.find('#')));
+        const bool filler = line.starts_with("filler:");
+        if (filler)
+            line.remove_prefix(std::string_view("filler:").size());
+        std::vector<std::string> words;
+        for (std::size_t at = 0; at < line.size();) {
+            std::size_t end = line.find_first_of(" \t", at);
+            end = end == std::string_view::npos ? line.size() : end;
+            if (std::string_view word = line.substr(at, end - at); !word.empty()) {
+                // The form `splitIdentifierTerms` gives a part of an identifier; anything else
+                // would never match.
+                if (word.size() < 2 || !std::all_of(word.begin(), word.end(), [](char c) { return c >= 'a' && c <= 'z'; }))
+                    return std::unexpected(where + "'" + std::string(word) + "' is not two or more lowercase ASCII letters");
+                if (filler ? grouped.contains(word) : thesaurus.filler.contains(word))
+                    return std::unexpected(where + "'" + std::string(word) + "' is both filler and in a group");
+                words.emplace_back(word);
+            }
+            at = end + 1;
+        }
+        if (filler) {
+            thesaurus.filler.insert(words.begin(), words.end());
+            continue;
+        }
+        if (words.empty())
+            continue;
+        if (words.size() < 2)
+            return std::unexpected(where + "a group needs two or more words");
+        for (const std::string& word : words) {
+            grouped.insert(word);
+            std::vector<std::string>& others = thesaurus.synonyms[word];
+            for (const std::string& other : words)
+                if (other != word)
+                    others.push_back(other);
+            std::sort(others.begin(), others.end());
+            others.erase(std::unique(others.begin(), others.end()), others.end());
+        }
+    }
+    return thesaurus;
+}
+
 namespace {
+
+// toolkit/synonyms.txt, compiled in by build.sh; tests.cpp's
+// thesaurusParsesAndRejectsMalformedGroups fails on any error, so one here is a build that skipped
+// the tests.
+const Thesaurus& compiledThesaurus()
+{
+    static const Thesaurus thesaurus = [] {
+        auto parsed = parseThesaurus(std::string_view(synonymWordsText, synonymWordsSize));
+        if (!parsed)
+            throw std::runtime_error("toolkit/synonyms.txt: " + parsed.error());
+        return std::move(*parsed);
+    }();
+    return thesaurus;
+}
 
 // How many edits a misspelled word or name of length characters may hold and still match: none
 // below 4 characters, 1 for 4 to 7, 2 from 8. A convention (about one edit per four characters, the
@@ -4792,10 +4864,10 @@ std::size_t typoDistance(std::string_view a, std::string_view b, std::size_t bou
 } // namespace
 
 std::vector<SimilarFindHit> searchFunctionsByIntent(std::span<const IndexedFunction> functions, std::string_view query,
-                                                    std::size_t limit, std::map<std::string, std::vector<std::string>>* corrected)
+                                                    std::size_t limit, FindNotes* notes)
 {
-    if (corrected)
-        corrected->clear();
+    if (notes)
+        *notes = FindNotes{};
     // The query without whitespace, matched against each name the way seek matches file names.
     // Names are ASCII (`extractFuncNameFromHeader` keeps ASCII letters, digits, '_', '~' and '$'),
     // so folding ASCII case suffices, and a query with any other byte names nothing.
@@ -4829,12 +4901,22 @@ std::vector<SimilarFindHit> searchFunctionsByIntent(std::span<const IndexedFunct
         return match;
     };
 
+    const Thesaurus& thesaurus = compiledThesaurus();
     std::vector<std::string> qTerms;
     splitIdentifierTerms(query, qTerms);
     if ((qTerms.empty() && !nameable) || functions.empty() || limit == 0)
         return {};
     std::sort(qTerms.begin(), qTerms.end());
     qTerms.erase(std::unique(qTerms.begin(), qTerms.end()), qTerms.end());
+    // A request's filler words (need, routine, into) carry no intent, yet are parts of names
+    // (`formatInto`): BM25 leaves them out while another word remains. The name tiers above still
+    // see the whole query, so `format into` names `formatInto`.
+    auto filler = [&](const std::string& word) { return thesaurus.filler.contains(word); };
+    if (!std::all_of(qTerms.begin(), qTerms.end(), filler)) {
+        if (notes)
+            std::copy_if(qTerms.begin(), qTerms.end(), std::back_inserter(notes->dropped), filler);
+        std::erase_if(qTerms, filler);
+    }
 
     struct DocTerms {
         std::unordered_map<std::string, double> tf;
@@ -4866,13 +4948,32 @@ std::vector<SimilarFindHit> searchFunctionsByIntent(std::span<const IndexedFunct
             ++df[term];
     }
 
-    // A query word no function has, nor begins (the prefix fallback below), is scored as the words
-    // at the fewest edits from it within `typoBound`; a word some function has is never replaced.
-    std::vector<std::string> scored;
+    // A query word and its synonyms are one concept, which scores a function by the member it
+    // scores best on: a function naming two members, or a query listing two, counts once. literal:
+    // the words of the query, or a misspelled word's replacements, which also match as a prefix; a
+    // synonym matches only whole.
+    struct Concept {
+        std::set<std::string> literal;
+        std::set<std::string> members;
+    };
+    std::vector<Concept> concepts;
+    auto addConcept = [&](const std::string& word, std::span<const std::string> synonyms) {
+        auto same = std::find_if(concepts.begin(), concepts.end(), [&](const Concept& c) { return c.members.contains(word); });
+        Concept& idea = same != concepts.end() ? *same : concepts.emplace_back();
+        idea.literal.insert(word);
+        idea.members.insert(word);
+        idea.members.insert(synonyms.begin(), synonyms.end());
+    };
+    // A query word no function has, nor begins (the prefix fallback below), nor the thesaurus
+    // lists, is scored as the words at the fewest edits from it within `typoBound`; a word some
+    // function has is never replaced, and a listed word is known vocabulary, so slurp never becomes
+    // slurm.
     for (const std::string& qt : qTerms) {
-        bool known = df.contains(qt) || (qt.size() >= 4 && std::any_of(df.begin(), df.end(), [&](const auto& entry) {
-                                             return entry.first.size() > qt.size() && entry.first.starts_with(qt);
-                                         }));
+        const auto listed = thesaurus.synonyms.find(qt);
+        bool known = listed != thesaurus.synonyms.end() || df.contains(qt) ||
+                     (qt.size() >= 4 && std::any_of(df.begin(), df.end(), [&](const auto& entry) {
+                          return entry.first.size() > qt.size() && entry.first.starts_with(qt);
+                      }));
         const std::size_t bound = typoBound(qt.size());
         std::size_t fewest = bound + 1;
         std::vector<std::string> nearest;
@@ -4888,53 +4989,83 @@ std::vector<SimilarFindHit> searchFunctionsByIntent(std::span<const IndexedFunct
             }
         }
         if (nearest.empty()) {
-            scored.push_back(qt);
+            const std::span<const std::string> synonyms =
+                listed != thesaurus.synonyms.end() ? std::span<const std::string>(listed->second) : std::span<const std::string>();
+            addConcept(qt, synonyms);
+            if (notes) {
+                std::vector<std::string> present;
+                std::copy_if(synonyms.begin(), synonyms.end(), std::back_inserter(present),
+                             [&](const std::string& synonym) { return df.contains(synonym); });
+                if (!present.empty())
+                    notes->expanded[qt] = std::move(present);
+            }
             continue;
         }
         std::sort(nearest.begin(), nearest.end());
-        scored.insert(scored.end(), nearest.begin(), nearest.end());
-        if (corrected)
-            (*corrected)[qt] = std::move(nearest);
+        for (const std::string& replacement : nearest)
+            addConcept(replacement, {});
+        if (notes)
+            notes->corrected[qt] = std::move(nearest);
     }
-    std::sort(scored.begin(), scored.end());
-    scored.erase(std::unique(scored.begin(), scored.end()), scored.end());
 
     const double N = static_cast<double>(functions.size());
     const double avgLen = std::max(1.0, totalLen / N);
     constexpr double k1 = 1.5;
     constexpr double b = 0.75;
+    // n: how many functions have the term.
+    auto bm25 = [&](double n, double tf, const DocTerms& doc) {
+        double idf = std::log((N - n + 0.5) / (n + 0.5) + 1.0);
+        return idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * (doc.length / avgLen)));
+    };
+    // A concept is one term to BM25: its document frequency is the number of functions having any
+    // member, so a rare spelling (del) weighs no more than the common word (delete) it stands for.
+    std::vector<double> conceptDf;
+    for (const Concept& idea : concepts)
+        conceptDf.push_back(static_cast<double>(std::count_if(docs.begin(), docs.end(), [&](const DocTerms& doc) {
+            return std::any_of(idea.members.begin(), idea.members.end(), [&](const std::string& m) { return doc.tf.contains(m); });
+        })));
 
-    std::vector<SimilarFindHit> hits;
+    // literal: a literal word scored, not only synonyms.
+    struct Ranked {
+        SimilarFindHit hit;
+        bool literal = false;
+    };
+    std::vector<Ranked> hits;
     for (std::size_t i = 0; i < functions.size(); ++i) {
         const DocTerms& doc = docs[i];
         double score = 0.0;
-        for (const std::string& qt : scored) {
-            if (auto it = doc.tf.find(qt); it != doc.tf.end()) {
-                double n = static_cast<double>(df[qt]);
-                double idf = std::log((N - n + 0.5) / (n + 0.5) + 1.0);
-                double tf = it->second;
-                score += idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * (doc.length / avgLen)));
-            } else if (qt.size() >= 4) {
-                // Deterministic prefix fallback (e.g. `escap` -> `escape`, `serializ` -> `serialize`)
-                double bestPrefix = 0.0;
-                for (const auto& [term, tf] : doc.tf) {
-                    if (term.size() > qt.size() && term.starts_with(qt)) {
-                        double n = static_cast<double>(df[term]);
-                        double idf = std::log((N - n + 0.5) / (n + 0.5) + 1.0);
-                        double s = 0.5 * idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * (doc.length / avgLen)));
-                        bestPrefix = std::max(bestPrefix, s);
-                    }
+        bool literal = false;
+        for (std::size_t c = 0; c < concepts.size(); ++c) {
+            const Concept& idea = concepts[c];
+            double best = 0.0;
+            for (const std::string& member : idea.members) {
+                double s = 0.0;
+                if (auto it = doc.tf.find(member); it != doc.tf.end()) {
+                    s = bm25(conceptDf[c], it->second, doc);
+                } else if (member.size() >= 4 && idea.literal.contains(member)) {
+                    // Deterministic prefix fallback (e.g. `escap` -> `escape`, `serializ` ->
+                    // `serialize`)
+                    for (const auto& [term, tf] : doc.tf)
+                        if (term.size() > member.size() && term.starts_with(member))
+                            s = std::max(s, 0.5 * bm25(static_cast<double>(df.find(term)->second), tf, doc));
                 }
-                score += bestPrefix;
+                best = std::max(best, s);
+                literal = literal || (s > 0.0 && idea.literal.contains(member));
             }
+            score += best;
         }
         auto match = nameMatch(functions[i].name);
         if (score > 0.0 || match)
-            hits.push_back(SimilarFindHit{ score, functions[i], match });
+            hits.push_back(Ranked{ SimilarFindHit{ score, functions[i], match, isTestPath(functions[i].file, {}) }, literal });
     }
 
     // Every name match before every BM25-only hit, each by seek's order; no weight blends the two.
-    std::sort(hits.begin(), hits.end(), [](const SimilarFindHit& a, const SimilarFindHit& b) {
+    // Among BM25 hits, those outside test code first (a test calls the helper it tests and repeats
+    // its words, but is not the code to reuse), then those a query word matched before those only
+    // its synonyms did, each by score. The README has the measurement behind both orders.
+    std::sort(hits.begin(), hits.end(), [](const Ranked& ra, const Ranked& rb) {
+        const SimilarFindHit& a = ra.hit;
+        const SimilarFindHit& b = rb.hit;
         if (a.nameMatch.has_value() != b.nameMatch.has_value())
             return a.nameMatch.has_value();
         if (a.nameMatch) {
@@ -4942,6 +5073,10 @@ std::vector<SimilarFindHit> searchFunctionsByIntent(std::span<const IndexedFunct
             const TextScore& y = *b.nameMatch;
             if (std::tie(x.tier, x.gaps, x.start, x.length) != std::tie(y.tier, y.gaps, y.start, y.length))
                 return std::tie(x.tier, x.gaps, x.start, x.length) < std::tie(y.tier, y.gaps, y.start, y.length);
+        } else if (a.test != b.test) {
+            return b.test;
+        } else if (ra.literal != rb.literal) {
+            return ra.literal;
         } else if (std::fabs(a.score - b.score) > 1e-9) {
             return a.score > b.score;
         }
@@ -4949,7 +5084,10 @@ std::vector<SimilarFindHit> searchFunctionsByIntent(std::span<const IndexedFunct
     });
     if (hits.size() > limit)
         hits.resize(limit);
-    return hits;
+    std::vector<SimilarFindHit> ranked;
+    for (Ranked& r : hits)
+        ranked.push_back(std::move(r.hit));
+    return ranked;
 }
 
 std::vector<SimilarFunctionHit> findLikeFunctions(std::span<const SimilarUnit> units, std::string_view file, int first, int last,
@@ -5112,23 +5250,35 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
         RepoFunctions repo = indexRepoFunctions(exclusions, langFilter);
         const std::size_t indexedFiles = repo.files;
         const std::vector<IndexedFunction>& allFunctions = repo.functions;
-        std::map<std::string, std::vector<std::string>> corrected;
-        auto hits = searchFunctionsByIntent(allFunctions, *findQuery, limit, &corrected);
+        FindNotes notes;
+        auto hits = searchFunctionsByIntent(allFunctions, *findQuery, limit, &notes);
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
         char elapsed[32];
         std::snprintf(elapsed, sizeof elapsed, "%.1f", ms);
         say(err, name + "indexed " + std::to_string(indexedFiles) + " files (" + std::to_string(repo.reread) + " re-read, " +
                      std::to_string(indexedFiles - repo.reread) + " from the index), " + std::to_string(allFunctions.size()) +
                      " functions, " + std::to_string(hits.size()) + " hits, " + elapsed + " ms\n");
-        // A rewritten word is said, so that a near match never reads as an exact one.
-        if (!corrected.empty()) {
+        // A rewritten, widened or dropped word is said, so that a near or synonym match never reads
+        // as an exact one.
+        auto sayRewritten = [&](std::string_view verb, const std::map<std::string, std::vector<std::string>>& rewritten,
+                                std::string_view why) {
+            if (rewritten.empty())
+                return;
             std::string words;
-            for (const auto& [word, replacements] : corrected) {
+            for (const auto& [word, replacements] : rewritten) {
                 words += (words.empty() ? "" : ", ") + word + " ->";
                 for (std::size_t r = 0; r < replacements.size(); ++r)
                     words += (r ? " or " : " ") + replacements[r];
             }
-            say(err, name + "corrected " + words + " (words no function has)\n");
+            say(err, name + std::string(verb) + " " + words + " (" + std::string(why) + ")\n");
+        };
+        sayRewritten("corrected", notes.corrected, "words no function has");
+        sayRewritten("expanded", notes.expanded, "synonyms searched too");
+        if (!notes.dropped.empty()) {
+            std::string words;
+            for (const std::string& word : notes.dropped)
+                words += (words.empty() ? "" : ", ") + word;
+            say(err, name + "dropped " + words + " (filler words)\n");
         }
 
         constexpr std::string_view matchKinds[] = { "exact", "prefix", "substring", "subsequence", "typo" };
@@ -5152,36 +5302,26 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
             .key("indexedFiles")
             .integer(indexedFiles)
             .key("indexedFunctions")
-            .integer(allFunctions.size())
-            .key("corrected")
-            .beginObject();
-        for (const auto& [word, replacements] : corrected) {
-            json.key(word).beginArray();
-            for (const std::string& replacement : replacements)
-                json.string(replacement);
-            json.endArray();
+            .integer(allFunctions.size());
+        for (const auto& [key, rewritten] : { std::pair{ "corrected", &notes.corrected }, std::pair{ "expanded", &notes.expanded } }) {
+            json.key(key).beginObject();
+            for (const auto& [word, replacements] : *rewritten) {
+                json.key(word).beginArray();
+                for (const std::string& replacement : replacements)
+                    json.string(replacement);
+                json.endArray();
+            }
+            json.endObject();
         }
-        json.endObject().key("results").beginArray();
+        json.key("dropped").beginArray();
+        for (const std::string& word : notes.dropped)
+            json.string(word);
+        json.endArray().key("results").beginArray();
         for (const SimilarFindHit& hit : hits) {
             json.beginObject().key("score").number(hit.score, 2).key("match").string(kind(hit));
             if (hit.nameMatch && hit.nameMatch->tier == 4)
                 json.key("distance").integer(hit.nameMatch->gaps);
-            json.key("file")
-                .string(hit.fn.file)
-                .key("first")
-                .integer(hit.fn.first)
-                .key("last")
-                .integer(hit.fn.last)
-                .key("lang")
-                .string(hit.fn.lang)
-                .key("name")
-                .string(hit.fn.name)
-                .key("signature")
-                .string(hit.fn.signature)
-                .key("comment")
-                .string(hit.fn.comment)
-                .key("calls")
-                .beginArray();
+            json.key("test").boolean(hit.test).key("file").string(hit.fn.file).key("first").integer(hit.fn.first).key("last").integer(hit.fn.last).key("lang").string(hit.fn.lang).key("name").string(hit.fn.name).key("signature").string(hit.fn.signature).key("comment").string(hit.fn.comment).key("calls").beginArray();
             for (const std::string& c : hit.fn.calls)
                 json.string(c);
             json.endArray().endObject();

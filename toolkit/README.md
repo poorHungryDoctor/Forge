@@ -1468,11 +1468,51 @@ and limits: [`docs/similar.md`](../docs/similar.md).
   3. Then the rest by BM25 over camelCase/snake_case-split names (weight 3), adjacent doc comments
      (2), signatures (1.5: parameter and return types find a function whose name and comment share
      no word with the query) and body calls (1), with a half-weight prefix fallback for a query word
-     of 4 or more letters. A query word that no function has, and that begins no word, is scored as
-     the vocabulary words at the fewest edits within the bound (`unsinged` as `unsigned`); every
-     such replacement is listed in `corrected` and on stderr. A word some function has is never
-     replaced. A query that matches no name and has no word replaced ranks exactly as before
-     the name tiers existed.
+     of 4 or more letters. A query word that no function has, that begins no word, and that the
+     thesaurus does not list, is scored as the vocabulary words at the fewest edits within the
+     bound (`unsinged` as `unsigned`); every such replacement is listed in `corrected` and on
+     stderr. A word some function has is never replaced, nor is a thesaurus word (`slurp` is not
+     read as `slurm`). Functions outside test code come first, then those a query word matched
+     before those only its synonyms matched, each by score.
+
+  **Requests.** A plain-English request (`I need a routine to read a whole file`) is searched as
+  its intent:
+  - Filler words, the `filler:` line of `toolkit/synonyms.txt` (`need`, `routine`, `function`,
+    `to`, `into`, `with`, `the`, ...; 68 words), are left out of BM25 while another word remains,
+    and listed in `dropped`. The name tiers still see the whole query, so `format into` names
+    `formatInto`. `get`, `set`, `is`, `new` and `all` are not filler: they are parts of names.
+    Words of one letter (`a`, `I`) were never BM25 terms.
+  - A query word and the other words of every thesaurus group holding it are one concept, one
+    BM25 term: its document frequency counts the functions having any member, and a function
+    scores by its best member (the one it has most, by field weight), not their sum. A function
+    holding two members, or a query listing
+    two (`read load`), counts once; a rare spelling (`del`) weighs no more than the common word
+    (`delete`). Synonyms match whole words only (no prefix fallback). `expanded` lists, for each
+    query word, its synonyms that some function has (`{}` when none); stderr says it too.
+  - A function in test code ranks after every other BM25 hit (a name match keeps its place) and
+    has `"test": true`. Test code is a path convention, `isTestPath`, shared with `forge deps`
+    and `forge impact`: a directory named `test`, `tests`, `__tests__`, `spec` or `specs`, or a
+    file named `test_*`, `*.test.*`, `*.spec.*`, `test.*`, `tests.*`, `*_test.*`, `*_tests.*` or
+    `*_spec.*`. A test calls the helper it tests and repeats its words, but is not the code to
+    reuse.
+
+  **Thesaurus.** `toolkit/synonyms.txt`: one group of interchangeable words per line, lowercase,
+  `#` comments, and the `filler:` line; a word may be in several groups (`make` builds and
+  creates). It is compiled into forge by `build.sh`, the same loop that compiles `english.txt`
+  and `words.txt` into `words.cpp`, so nothing is read at run time. 50 groups: build terms
+  (`build make compile cmake ninja link`), verbs (`read load fetch slurp`, `write save store
+  emit`, `remove delete erase unlink drop del`, `parse decode convert`, `run execute exec spawn
+  launch`, `find search lookup locate`, `format print render`, ...), and abbreviations (`dir`,
+  `tmp`, `str`, `int`, `cfg`, `arg`, `cmd`, `buf`, `src`, `idx`, ...). It is a programming
+  thesaurus, checked against this repository's identifiers: `new` is not with `create`
+  (`newSize`, `newPath`, `newVal` mean the newer value), `rm` is not with `remove` (`RmGetList` is
+  Windows Restart Manager), `err` is not with `error` (the `Sink err` parameter of most commands),
+  and `help usage` is not a group (`TokenUsage`, `subagentUsage`: resource use). A word is two or
+  more lowercase ASCII letters, the form a part of an identifier takes; `tests.cpp` rejects any
+  other, a one-word group, and a word both filler and in a group. To add a group, for this
+  repository or another, edit the file and rebuild. That mirrors `forge spell`, whose only
+  added words are `toolkit/words.txt` (edited and rebuilt) and the checked files' own
+  identifiers; neither command reads a word list from the repository it searches.
 
   The bound: no edit below 4 characters, 1 edit for 4 to 7, 2 for 8 or more, of the query (names)
   or the query word (BM25). This is a convention (about one edit per four characters, the "auto"
@@ -1482,7 +1522,8 @@ and limits: [`docs/similar.md`](../docs/similar.md).
   within the bound of the diagonal.
 
   Each JSON result has `match`: `exact`, `prefix`, `substring`, `subsequence`, `typo` (with
-  `distance`) or `bm25`; the document has `corrected` (`{}` when nothing was replaced).
+  `distance`) or `bm25`, and `test`; the document has `corrected` and `expanded` (`{}` when
+  empty) and `dropped` (`[]` when empty).
 
   **Index.** Inside a git repository the extracted functions are kept per file in
   `build/similar/functions.index` (tag, write time, then per file its path, size, modification
@@ -1525,13 +1566,110 @@ and limits: [`docs/similar.md`](../docs/similar.md).
   | --- | --- |
   | `prsUInt64` (abbreviation) | `parseUint64`, `parseUint64Arg`, `parseUnsignedInt64` (subsequence) |
   | `parseUnsignde` (swapped letters) | `parseUnsignedInt64` first, via `unsignde` corrected to `unsigned` |
-  | `unsinged integer` (misspelled word) | `readUnsigned`, `readLe`, `parseUnsignedInt64` (bm25, `unsinged` corrected) |
+  | `unsinged integer` (misspelled word) | `parseUnsignedInt64`, `decodeHeap`, `readUnsigned` (bm25, `unsinged` corrected, `integer` expanded) |
   | `std::optional<std::uint64_t> std::string_view` (types only) | `parseUint64`, `parseUint64Arg`, `parseUnsignedInt64` (bm25, by signature) |
   | `parseUnsignedInt64` | itself (exact), `parseSignedInt64` (typo 2), then `parseUint64` (bm25) |
 
   A name typo needs the whole name within the bound, so `parseUnsinged` against
   `parseUnsignedInt64` (5 characters longer) is found through the corrected word, not the name
   tier. One or two letters rank every name containing them first (`io`, `ab`).
+
+  **Measured: requests.** 43 plain-English queries against this repository (2026-12-08, the
+  commit before this change plus its working tree: 136 source files, about 3,020 functions),
+  `--top 10`, each scored by the rank of its first right answer. The right answers were chosen by
+  reading the code before the ranking changed; after the first run, 17 queries' lists were
+  extended with answers the results showed had been missed (four wide-to-UTF-8 converters, number
+  parsers, `writeAtomicIndexFile`, process starters), and both columns are scored with the final
+  lists. Two queries have no answer in the repository and should come back weak; they do (e-mail
+  address scanners, `readImage`). The thesaurus was written with these queries in view, so this is
+  a development measure, not a held-out one.
+
+  | Query | Before | After |
+  | --- | ---: | ---: |
+  | `I need a routine to turn a string into a number` | >10 | >10 |
+  | `I need a routine to read a whole file into memory` | >10 | >10 |
+  | `I need a routine to slurp a file` | >10 | 2 |
+  | `I need a routine to print a number with thousands separators` | 7 | 1 |
+  | `parse an unsigned integer from text` | 2 | 1 |
+  | `make a temporary directory` | 9 | 1 |
+  | `check whether a path is ignored by git` | 1 | 1 |
+  | `compare two strings ignoring case` | 3 | 3 |
+  | `I need a function that writes a file atomically` | 2 | 1 |
+  | `save bytes to disk without leaving a half-written file` | >10 | 4 |
+  | `convert utf16 to utf8` | 1 | 1 |
+  | `turn a wide string into UTF-8` | 1 | 1 |
+  | `quote an argument for the windows command line` | 1 | 2 |
+  | `split a shell command into words` | 1 | 1 |
+  | `trim whitespace from a string` | 10 | 6 |
+  | `strip leading and trailing spaces` | 1 | 1 |
+  | `split text into lines` | 3 | 1 |
+  | `lowercase a string` | >10 | 2 |
+  | `pretty print json` | >10 | 2 |
+  | `parse a json document` | 3 | 3 |
+  | `escape a string for json` | 1 | 1 |
+  | `unified diff of two texts` | 2 | 1 |
+  | `run a program and wait for its exit code` | 6 | 2 |
+  | `spawn a child process` | 2 | 1 |
+  | `find the root of the git repo` | 4 | 10 |
+  | `check that bytes are valid utf8` | 4 | 2 |
+  | `replace invalid utf-8 sequences` | >10 | >10 |
+  | `join a directory and a file name` | 1 | 1 |
+  | `format a byte count as a human readable size` | 9 | 2 |
+  | `edit distance between two strings` | 1 | 1 |
+  | `list files changed since HEAD` | 1 | 1 |
+  | `hash a string` | 4 | 1 |
+  | `tmp dir` | 9 | 1 |
+  | `str to int` | >10 | 1 |
+  | `repo root` | 1 | 1 |
+  | `atomicaly write a file` | 1 | 1 |
+  | `valdiate utf8` | 1 | 1 |
+  | `sanitise utf8` | 1 | 1 |
+  | `delete a directory tree` | 3 | >10 |
+  | `compare version strings` | 1 | 1 |
+  | `load a whole file` | 3 | 2 |
+  | `I need a routine to send an email` | none | none |
+  | `resize an image` | none | none |
+
+  Of the 41 queries with an answer, in the top 1 / 3 / 10, each part alone and all together (the
+  last three rows are rejected variants, all parts on):
+
+  | Search | Top 1 | Top 3 | Top 10 |
+  | --- | ---: | ---: | ---: |
+  | before | 15 | 24 | 33 |
+  | synonyms alone | 20 | 26 | 33 |
+  | filler alone | 16 | 29 | 33 |
+  | test order alone | 17 | 25 | 32 |
+  | all but synonyms | 18 | 29 | 32 |
+  | all but filler | 23 | 30 | 35 |
+  | all but test order | 22 | 31 | 36 |
+  | **all (shipped)** | **24** | **34** | **37** |
+  | no literal-first order | 23 | 34 | 37 |
+  | each synonym its own document frequency | 25 | 30 | 39 |
+  | the same, with literal-first order | 25 | 30 | 39 |
+
+  With every part off the ranks are those of the binary before the change, query for query. The
+  concept's shared document frequency was chosen over each member's own by top 3, the three
+  results `forge nudge` shows; top 1 and top 10 favour each member's own by one and two queries.
+  With its own frequency a rare synonym outranks the query's word: `delete` reaches `jsonDel`
+  through `del`. Literal-first order moves one query (`str to int`, 3 to 1). One answer in the
+  top 3 before is lost: `delete a directory tree`, whose only answer, `removeAll`, is a test
+  helper in `tests.cpp`; test order puts it after every other hit, and the synonyms (`dir`,
+  `remove`) bring more hits above it (it is out of the top 10 with either part alone). `find the
+  root of the git repo` falls from 4 to 10: `repo` and `repository` share one, lower, document
+  frequency, and `runGitInRoot`, which mentions git, root and the repository, leads. Still
+  failing: `turn a string into a number` (no query word names parsing, and `string` and `number`
+  are in hundreds of signatures), `read a whole file into memory` (`memory` matches `forge
+  memory`'s functions), `replace invalid utf-8 sequences`. In the last two the right answer's
+  description (`readFile`: "The whole contents of the file at path"; `sanitizeUtf8`: "replaced by
+  U+FFFD") is on its declaration in `forge.h`, and the index reads only definitions, whose
+  comment is the one above the definition.
+  A plural fold (`separators` to `separator` when no function has the plural) was not built: no
+  query word in the set is missing as a plural (every `corrected` entry is a misspelling), so it
+  would move nothing.
+
+  Cost (i5-1035G4, Windows 11, warm index, interleaved, minimum of 9): 114, 116 and 119 ms for
+  three queries (a request, a name, a phrase) against 112, 112 and 116 ms before; `forge.exe` grew
+  from 14,169,088 to 14,200,320 bytes (31,232: the thesaurus and its code).
 
 Measured on the development machine (8 threads, 7.6 GB, about 1.0 to 1.6 GB free), 2026-10-21, this
 repository's 13 units (the toolkit and its tests, 26 compiles): 143,661 tokens as built, 86,075 with
@@ -2558,7 +2696,11 @@ Cost per call (i5-1035G4, Windows 11, from Git Bash, minimum of 7): 88 ms for a 
 84 ms for `forge --version`. For an edit that defines a function, in this repository (136 files,
 3,000 functions), 145 ms with a warm `forge similar` function index against 216 ms before the
 index existed (2026-12-08, interleaved; same advice). Files edited since the index was written are
-re-read and the index rewritten, as for `forge similar --find`.
+re-read and the index rewritten, as for `forge similar --find`. With the thesaurus, filler words
+and test code last (2026-12-08, same machine, interleaved, minimum of 9), an edit adding
+`parseUnsignedNumber` ("Parses an unsigned decimal integer.") to `ps.cpp` took 112 ms against 109
+ms before, and the advice changed from `parseDecimal`, `upperNumber` (a JSON number writer),
+`parseCountArg` to `parseSize`, `parseCountArg`, `parseDecimal`: three parsers.
 
 Exit 0 with or without advice, 1 when stdin is not a JSON object (Claude Code then runs the call
 anyway), 2 on bad arguments. Copilot CLI's `preToolUse` hook has no documented way to add context

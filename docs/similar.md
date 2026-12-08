@@ -4,8 +4,13 @@ Use `forge similar --find "intent"` before writing a helper. This is a local
 source search across C/C++, Python, and JavaScript/TypeScript: functions whose
 name the query matches (exactly, as a prefix, substring or abbreviation, or
 misspelled) come first, then BM25 ranks names, signatures, nearby comments, and
-callees (`toolkit/README.md`, "forge similar", has the rules). It is not
-semantic clone detection and does not need a compilation database.
+callees, functions in test code last. A plain-English request works: its filler
+words (`I need a routine to`) are dropped, and a word and its synonyms in
+`toolkit/synonyms.txt` (read, load, slurp) are one concept, with functions having
+the word itself before those having only a synonym; the JSON names both
+in `dropped` and `expanded` (`toolkit/README.md`, "forge similar", has the
+rules). It is not semantic clone detection and does not need a compilation
+database.
 Use repeatable `--exclude` patterns to skip vendored sources before indexing, for
 example `forge similar --find "parse duration" --exclude "vendor/" --exclude "deps/**"`.
 The patterns use `.gitignore` syntax without negation and are evaluated relative

@@ -1603,11 +1603,14 @@ std::expected<std::vector<FormatTarget>, std::string> listChangedFiles(std::stri
 
 // The word lists compiled into forge, one word per line: english.txt, SCOWL's English Speller
 // Database at size 85 with US, GB, CA and AU spellings (its header holds the licence), and
-// words.txt, forge's own words. build.sh generates their definitions.
+// words.txt, forge's own words. synonymWordsText is synonyms.txt, `forge similar --find`'s
+// thesaurus, one group per line (`parseThesaurus`). build.sh generates their definitions.
 extern const char englishWordsText[];
 extern const std::size_t englishWordsSize;
 extern const char addedWordsText[];
 extern const std::size_t addedWordsSize;
+extern const char synonymWordsText[];
+extern const std::size_t synonymWordsSize;
 
 // Hashes std::string and std::string_view alike, so a set of strings can be searched with a view.
 struct TextHash
@@ -2259,10 +2262,40 @@ struct IndexedFunction {
 // One ranked result from proactive intent search (--find). score: BM25 relevance, 0 when only the
 // name matches. nameMatch: how the query, whitespace removed, matches the name: `scoreText`'s tiers
 // 0 to 3, or tier 4 for a misspelling within `typoBound`, with gaps holding its edit distance.
+// test: the function's file is test code by `isTestPath`.
 struct SimilarFindHit {
     double score = 0.0;
     IndexedFunction fn;
     std::optional<TextScore> nameMatch;
+    bool test = false;
+};
+
+// `forge similar --find`'s thesaurus. synonyms: each word of a group, mapped to the other words of
+// every group holding it, sorted. filler: the words of a request that carry no intent.
+struct Thesaurus {
+    std::map<std::string, std::vector<std::string>, std::less<>> synonyms;
+    std::set<std::string, std::less<>> filler;
+};
+
+// Reads a thesaurus in synonyms.txt's form: one group of words per line, a `filler:` line of filler
+// words, `#` to the end of a line a comment. A word is two or more lowercase ASCII letters; a group
+// has at least two words, and no word is both filler and in a group. Returns the thesaurus, or a
+// named error giving the line.
+std::expected<Thesaurus, std::string> parseThesaurus(std::string_view text);
+
+// Whether the repository-relative path relPath is test code, by path convention: a directory named
+// test, tests, __tests__, spec or specs; a file named test_*, *.test.*, *.spec.*, test.*, tests.*,
+// *_test.*, *_tests.* or *_spec.*; or a match of one of extraTestGlobs.
+bool isTestPath(std::string_view relPath, std::span<const GrepIgnoreRule> extraTestGlobs);
+
+// What `searchFunctionsByIntent` did to the query's words, so that the caller can say it.
+// corrected: each word no function has, nor begins, and the nearest words it was scored as, sorted.
+// expanded: each word and those of its synonyms that some function has, sorted. dropped: the filler
+// words left out of BM25, sorted.
+struct FindNotes {
+    std::map<std::string, std::vector<std::string>> corrected;
+    std::map<std::string, std::vector<std::string>> expanded;
+    std::vector<std::string> dropped;
 };
 
 // Extracts function/method definitions with adjacent doc comments and called identifiers from one
@@ -2297,12 +2330,14 @@ int nudgeCommand(std::span<const std::string_view> args, Sink out, Sink err);
 // Ranks functions for a query: functions whose name the query, whitespace removed, matches (by
 // `scoreText`, a subsequence only from three characters, else a misspelling within `typoBound`)
 // first, best match first; then the rest by BM25 relevance over names, comments, signatures and
-// calls, in which a query word no function has, nor begins, is scored as the vocabulary words
-// nearest to it within `typoBound`. limit: most results. corrected: when given, set to each word so
-// replaced and its replacements, sorted.
+// calls, functions outside test code (`isTestPath`) first, then those a query word matched before
+// those only its synonyms did. In BM25 the query's filler words are dropped while another word
+// remains; a word and its synonyms are one concept, one term whose document frequency counts the
+// functions having any member, scored by its best member; and a word no function has, nor begins,
+// nor the thesaurus lists, is scored as the vocabulary words nearest to it within `typoBound`.
+// limit: most results. notes: when given, set to what was done to the query's words.
 std::vector<SimilarFindHit> searchFunctionsByIntent(std::span<const IndexedFunction> functions, std::string_view query,
-                                                    std::size_t limit = 10,
-                                                    std::map<std::string, std::vector<std::string>>* corrected = nullptr);
+                                                    std::size_t limit = 10, FindNotes* notes = nullptr);
 
 // One function-level weighted IR-shingle similarity match (--like).
 struct SimilarFunctionHit {

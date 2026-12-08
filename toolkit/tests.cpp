@@ -9918,6 +9918,21 @@ export function formatDurationMs(ms) {
         if (results && !results->arrVal.empty())
             CHECK(results->arrVal[0].get("name")->strVal == "quoteWinCommandArg");
 
+        // The JSON says which filler words were dropped and which synonyms were searched, and marks
+        // each result in test code.
+        Result request = runForge({ "similar", "--find", "I need to escape windows argv" });
+        JsonValue requestDoc = parseOutput(request);
+        const JsonValue* dropped = requestDoc.get("dropped");
+        CHECK(request.code == 0 && dropped && dropped->isArray() && dropped->arrVal.size() == 2 &&
+              dropped->arrVal[0].strOr() == "need" && dropped->arrVal[1].strOr() == "to");
+        const JsonValue* expanded = requestDoc.get("expanded");
+        const JsonValue* argv = expanded ? expanded->get("argv") : nullptr;
+        CHECK(argv && argv->isArray() && argv->arrVal.size() == 2 && argv->arrVal[0].strOr() == "arg" &&
+              argv->arrVal[1].strOr() == "arguments");
+        const JsonValue* requestHits = requestDoc.get("results");
+        const JsonValue* test = requestHits && !requestHits->arrVal.empty() ? requestHits->arrVal[0].get("test") : nullptr;
+        CHECK(test && test->isBool() && !test->boolVal);
+
         Result pyOnly = runForge({ "similar", "--find", "unsigned integer", "--lang", "py" });
         CHECK(pyOnly.code == 0);
         JsonValue pyDoc = parseOutput(pyOnly);
@@ -9986,10 +10001,11 @@ void findRanksNameMatchesBeforeBm25()
         fn.comment = comment;
         functions.push_back(std::move(fn));
     }
-    std::map<std::string, std::vector<std::string>> corrected;
+    FindNotes notes;
+    const auto& corrected = notes.corrected;
     auto ranked = [&](std::string_view query) {
         std::vector<std::pair<std::string, int>> order; // name, tier (5 for BM25 alone)
-        for (const SimilarFindHit& hit : searchFunctionsByIntent(functions, query, 10, &corrected))
+        for (const SimilarFindHit& hit : searchFunctionsByIntent(functions, query, 10, &notes))
             order.emplace_back(hit.fn.name, hit.nameMatch ? static_cast<int>(hit.nameMatch->tier) : 5);
         return order;
     };
@@ -10051,6 +10067,123 @@ void findRanksNameMatchesBeforeBm25()
     }
     CHECK(first("std::optional<std::uint64_t> std::string_view") == std::make_pair(std::string("readCount"), 5));
     CHECK(corrected.empty());
+}
+
+// Functions named name in file, with comment, no signature and no calls, for `--find` fixtures.
+std::vector<IndexedFunction> findFixture(std::initializer_list<std::tuple<const char*, const char*, const char*>> rows)
+{
+    std::vector<IndexedFunction> functions;
+    for (auto [file, name, comment] : rows) {
+        IndexedFunction fn;
+        fn.file = file;
+        fn.first = 1;
+        fn.last = 4;
+        fn.lang = "cpp";
+        fn.name = name;
+        fn.comment = comment;
+        functions.push_back(std::move(fn));
+    }
+    return functions;
+}
+
+// `--find` scores a query word and its synonyms in toolkit/synonyms.txt (read load fetch slurp,
+// write save store emit) as one concept, by the best member a function has: a function holding two
+// members scores as one holding one, and listing a synonym in the query adds nothing. The concept's
+// document frequency counts the functions having any member, so a rare member (read, in one
+// function) weighs as much as a common one (fetch, in two). Every word of a group finds the others,
+// but a function matching a query word ranks before one matching only its synonyms. A thesaurus
+// word is never corrected to a near spelling, and `expanded` lists only the synonyms some function
+// has.
+void findScoresAQueryWordAndItsSynonymsAsOneConcept()
+{
+    const auto functions = findFixture({ { "src/a.cpp", "loadFetch", "" },
+                                         { "src/b.cpp", "loadThing", "" },
+                                         { "src/c.cpp", "fetchOther", "" },
+                                         { "src/d.cpp", "readBytes", "" },
+                                         { "src/e.cpp", "saveState", "" },
+                                         { "src/f.cpp", "probeSlurmJob", "" } });
+    FindNotes notes;
+    auto scores = [&](std::string_view query) {
+        std::map<std::string, double> byName;
+        for (const SimilarFindHit& hit : searchFunctionsByIntent(functions, query, 10, &notes))
+            byName[hit.fn.name] = hit.score;
+        return byName;
+    };
+    auto load = scores("load");
+    CHECK(load.contains("loadFetch") && load.contains("fetchOther") &&
+          std::fabs(load["loadFetch"] - load["fetchOther"]) < 1e-9);
+    CHECK(load.contains("readBytes") && load.contains("loadThing") && !load.contains("saveState"));
+    CHECK(std::fabs(load["readBytes"] - load["fetchOther"]) < 1e-9);
+    auto loadFetch = scores("load fetch");
+    CHECK(loadFetch.contains("loadFetch") && std::fabs(loadFetch["loadFetch"] - load["loadFetch"]) < 1e-9);
+
+    // The first word of a group finds the last, and the last the first.
+    CHECK(scores("read").contains("fetchOther"));
+    // fetchAll scores higher (fetch in its name, a shorter function), but only takeAll has read.
+    const auto literalFirst = findFixture({ { "src/a.cpp", "fetchAll", "" }, { "src/b.cpp", "takeAll", "Read all." } });
+    auto read = searchFunctionsByIntent(literalFirst, "read", 10);
+    CHECK(read.size() == 2 && read[0].fn.name == "takeAll" && read[0].score < read[1].score);
+    auto slurp = scores("slurp");
+    CHECK(slurp.contains("readBytes") && !slurp.contains("probeSlurmJob"));
+    CHECK(notes.corrected.empty());
+    const std::map<std::string, std::vector<std::string>> slurpExpanded = { { "slurp", { "fetch", "load", "read" } } };
+    CHECK(notes.expanded == slurpExpanded);
+    CHECK(scores("write").contains("saveState"));
+    const std::map<std::string, std::vector<std::string>> writeExpanded = { { "write", { "save" } } };
+    CHECK(notes.expanded == writeExpanded);
+}
+
+// `--find` leaves a request's filler words (toolkit/synonyms.txt's filler: line) out of BM25 while
+// another word remains, never from the name tiers, and ranks BM25 hits in test code (`isTestPath`)
+// after the others; a name match keeps its place even in test code.
+void findDropsFillerWordsAndRanksTestCodeAfterHelpers()
+{
+    const auto functions = findFixture({ { "src/a.cpp", "loadThing", "" },
+                                         { "src/b.cpp", "scheduleJobs", "Runs the nightly routine." },
+                                         { "src/c.cpp", "formatInto", "" },
+                                         { "tests/io_test.cpp", "loadEveryLoad", "Load, load and load again." },
+                                         { "tests/io_test.cpp", "load", "" } });
+    FindNotes notes;
+    auto names = [&](std::string_view query) {
+        std::vector<std::pair<std::string, bool>> order; // name, in test code
+        for (const SimilarFindHit& hit : searchFunctionsByIntent(functions, query, 10, &notes))
+            order.emplace_back(hit.fn.name, hit.test);
+        return order;
+    };
+    using Order = std::vector<std::pair<std::string, bool>>;
+    // By BM25 alone the two test functions score higher: `load` is shorter, `loadEveryLoad` says
+    // load more often.
+    Order request = names("I need a routine to load");
+    CHECK(request.size() == 3 && request[0] == std::make_pair(std::string("loadThing"), false) && request[1].second &&
+          request[2].second);
+    const std::vector<std::string> dropped = { "need", "routine", "to" };
+    CHECK(notes.dropped == dropped);
+    const Order load = { { "load", true }, { "loadThing", false }, { "loadEveryLoad", true } };
+    CHECK(names("load") == load);
+    const Order routine = { { "scheduleJobs", false } };
+    CHECK(names("routine") == routine && notes.dropped.empty());
+    auto formatInto = searchFunctionsByIntent(functions, "format into", 10, &notes);
+    CHECK(!formatInto.empty() && formatInto[0].fn.name == "formatInto" && formatInto[0].nameMatch &&
+          formatInto[0].nameMatch->tier == 0);
+}
+
+// synonyms.txt parses (every word a term `--find` can match), and a malformed thesaurus is a named
+// error giving the line.
+void thesaurusParsesAndRejectsMalformedGroups()
+{
+    auto compiled = parseThesaurus(std::string_view(synonymWordsText, synonymWordsSize));
+    CHECK(compiled.has_value());
+    if (compiled) {
+        CHECK(compiled->synonyms.at("make") ==
+              (std::vector<std::string>{ "build", "cmake", "compile", "create", "link", "ninja" }));
+        CHECK(compiled->filler.contains("routine") && !compiled->filler.contains("is"));
+    }
+    auto parsed = parseThesaurus("# comment\nread load  # trailing\n\nfiller: the to\n");
+    CHECK(parsed && parsed->synonyms.size() == 2 && parsed->filler.size() == 2);
+    for (std::string_view bad : { "utf-8 utf8\n", "read Load\n", "x read\n", "read\n", "read load\nfiller: read\n" }) {
+        auto rejected = parseThesaurus(bad);
+        CHECK(!rejected && rejected.error().starts_with("line "));
+    }
 }
 
 // `forge similar --find` keeps each file's functions in build/similar/functions.index and re-reads
@@ -10409,6 +10542,9 @@ int runSimilarTests()
     relativeIncludeDirectoryAndBinaryTokenCacheWork();
     proactiveIntentSearchExtractsPolyglotFunctionsAndRanksByBm25();
     findRanksNameMatchesBeforeBm25();
+    findScoresAQueryWordAndItsSynonymsAsOneConcept();
+    findDropsFillerWordsAndRanksTestCodeAfterHelpers();
+    thesaurusParsesAndRejectsMalformedGroups();
     findIndexReusesUnchangedFilesAndRereadsTheRest();
     likeModeRanksEditedAndReorderedFunctionsByIrShingles();
     persistentManifestAndShingleIndexHitRecoverAndInvalidate();
@@ -20651,6 +20787,9 @@ int runAllTests()
     relativeIncludeDirectoryAndBinaryTokenCacheWork();
     proactiveIntentSearchExtractsPolyglotFunctionsAndRanksByBm25();
     findRanksNameMatchesBeforeBm25();
+    findScoresAQueryWordAndItsSynonymsAsOneConcept();
+    findDropsFillerWordsAndRanksTestCodeAfterHelpers();
+    thesaurusParsesAndRejectsMalformedGroups();
     findIndexReusesUnchangedFilesAndRereadsTheRest();
     likeModeRanksEditedAndReorderedFunctionsByIrShingles();
     persistentManifestAndShingleIndexHitRecoverAndInvalidate();

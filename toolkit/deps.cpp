@@ -267,6 +267,8 @@ bool matchesAnyGlob(std::span<const GrepIgnoreRule> rules, std::string_view relP
     return false;
 }
 
+} // namespace
+
 bool isTestPath(std::string_view relPath, std::span<const GrepIgnoreRule> extraTestGlobs)
 {
     if (matchesAnyGlob(extraTestGlobs, relPath, false))
@@ -298,6 +300,8 @@ bool isTestPath(std::string_view relPath, std::span<const GrepIgnoreRule> extraT
         return true;
     return false;
 }
+
+namespace {
 
 bool isEntryFileName(std::string_view relPath)
 {

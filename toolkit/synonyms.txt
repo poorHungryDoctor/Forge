@@ -1,0 +1,67 @@
+# forge similar --find's thesaurus, compiled into forge by build.sh beside words.txt. Each line is
+# one group of words that name the same idea in code: a query word and the other words of every group
+# holding it are one concept, and a function scores for the concept by its best member word. A word
+# may be in more than one group (make builds and creates). The `filler:` line lists the words of a
+# request that carry no intent; they are left out of BM25 when another word remains.
+#
+# A word is two or more lowercase ASCII letters, the form splitIdentifierTerms gives an identifier's
+# part; forge's tests reject any other. This is a programming thesaurus, not an English one: a group
+# belongs here only when code uses its words interchangeably, checked against this repository's
+# identifiers. To add a group, edit this file and rebuild, as words.txt for forge spell.
+#
+# Left out, with the reason found in this repository's identifiers: new (newSize, newPath, newVal:
+# the newer value, not creating), rm (RmStartSession: Windows Restart Manager), err (the Sink err
+# parameter of most commands), usage (TokenUsage, subagentUsage: resource use, not help).
+
+build make compile cmake ninja link
+read load fetch slurp
+write save store emit
+create make
+remove delete erase unlink drop del
+parse decode convert
+error fail failed failure
+duplicate clone dedup similar reuse
+test check assert expect
+check verify validate
+directory dir folder
+temporary temp tmp
+string text str
+number integer int num
+config configuration cfg settings
+argument arguments arg args argv parameter parameters param params
+command cmd
+message msg
+buffer buf
+source src
+destination dest dst
+index idx
+value val
+pointer ptr
+reference ref
+repository repo
+environment env
+information info
+attribute attr
+library lib
+initialize init
+character char
+length len
+process proc
+previous prev
+current cur
+run execute exec spawn launch
+allocate alloc malloc
+lower lowercase
+upper uppercase
+hash digest checksum
+trim strip
+split tokenize
+join concat concatenate
+find search lookup locate
+format print render
+separator delimiter sep
+compare cmp
+equal equals eq
+unique distinct
+
+filler: me my we our you your need needs want wants routine routines function functions method methods helper helpers procedure to that which for of into with from in on at by as and or the an it its this these those there some any how whether be can could would should will do does so just please something thing way using via given if when like already existing
