@@ -98,6 +98,31 @@ def test_native_help_colors_only_terminal_handles_and_honors_opt_out(forge, args
         assert terminalOutput(forge, args, {**environment, **override}) == plain.stdout
 
 
+def test_plugin_hook_command_advises_without_blocking(forge):
+    """The command harness/hooks/hooks.json wires, run as Claude Code runs it."""
+    import json
+
+    hooks = json.loads((Path(__file__).parents[1] / "hooks/hooks.json").read_text())
+    (entry,) = hooks["hooks"]["PreToolUse"]
+    (hook,) = entry["hooks"]
+    assert re.fullmatch(entry["matcher"], "Bash") and not re.fullmatch(entry["matcher"], "BashOutput")
+    program, *args = hook["command"].split()
+    assert program == "forge"
+
+    def run(payload):
+        return subprocess.run([forge, *args], input=json.dumps(payload).encode(), capture_output=True, timeout=20)
+
+    advised = run({"tool_name": "Bash", "tool_input": {"command": "grep -rn x . | head -3"}})
+    assert advised.returncode == 0 and advised.stderr == b""
+    output = json.loads(advised.stdout)["hookSpecificOutput"]
+    assert set(output) == {"hookEventName", "additionalContext"} and output["hookEventName"] == "PreToolUse"
+    assert "`grep` -> `forge grep`" in output["additionalContext"]
+    quiet = run({"tool_name": "Bash", "tool_input": {"command": "git status"}})
+    assert (quiet.returncode, quiet.stdout, quiet.stderr) == (0, b"", b"")
+    broken = subprocess.run([forge, *args], input=b"not json", capture_output=True, timeout=20)
+    assert broken.returncode == 1 and broken.stdout == b""  # not 2: Claude Code blocks the call on 2
+
+
 def test_native_version_survives_copy_without_source_or_runtime_git(forge, tmp_path):
     header = Path(forge).parent / "version.h"
     copied = tmp_path / Path(forge).name

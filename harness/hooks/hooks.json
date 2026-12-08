@@ -1,0 +1,17 @@
+{
+  "description": "Point pending shell calls at Forge commands and new functions at existing helpers; never blocks.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^(Bash|PowerShell|Edit|Write)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "forge nudge",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

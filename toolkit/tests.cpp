@@ -6536,6 +6536,83 @@ void retroCountsEachModelCallAndTokenOnce();
 void retroToolsEmitsOneRecordPerCallWithCommandHeads();
 void retroEpisodesExtractsClaimsFailuresCorrectionsAndClusters();
 
+// `forge nudge` advises on a pending shell call that uses a tool forge replaces, and on an edit
+// that defines a new function while the repository holds likely helpers; it says nothing otherwise
+// and lists the repository only when an edit defines a function.
+void nudgeAdvisesShellIncumbentsAndNewFunctionsOnly()
+{
+    int listed = 0;
+    std::vector<IndexedFunction> repo;
+    for (auto [file, first, name, comment] : std::initializer_list<std::tuple<const char*, int, const char*, const char*>>{
+             { "toolkit/forge.cpp", 120, "parseUnsignedInt64", "Parses a decimal unsigned count." },
+             { "toolkit/json.cpp", 40, "writeIndent", "Writes indentation." },
+             { "toolkit/new.cpp", 7, "parseCount", "Parses a count." } }) {
+        IndexedFunction fn;
+        fn.file = file;
+        fn.first = first;
+        fn.last = first + 5;
+        fn.lang = "cpp";
+        fn.name = name;
+        fn.signature = std::string("int ") + name + "(std::string_view text)";
+        fn.comment = comment;
+        repo.push_back(std::move(fn));
+    }
+    auto advice = [&](std::string_view hook) {
+        auto parsed = parseJson(hook);
+        CHECK(parsed.has_value());
+        return parsed ? nudgeAdvice(*parsed, [&] {
+            ++listed;
+            return repo;
+        })
+                      : std::string();
+    };
+
+    std::string lines = advice(R"({"tool_name":"Bash","tool_input":{"command":"sed -n '1,5p' a.txt | head -3 | sed s/a/b/"}})");
+    CHECK(lines.find("`sed`, `head` -> `forge lines`") != std::string::npos);
+    CHECK(lines.find("forge lines", lines.find("forge lines") + 1) == std::string::npos);
+    std::string search = advice(R"({"tool_name":"Bash","tool_input":{"command":"grep -rn foo src | sort | wc -l"}})");
+    CHECK(search.find("`grep` -> `forge grep`") != std::string::npos);
+    CHECK(search.find("`wc` -> `forge lines`") != std::string::npos);
+    CHECK(search.find("forge sort") == std::string::npos);
+    std::string power = advice(R"({"tool_name":"PowerShell","tool_input":{"command":"Get-Content a.txt | Select-String foo | ConvertFrom-Json"}})");
+    CHECK(power.find("`Get-Content` -> `forge lines`") != std::string::npos);
+    CHECK(power.find("`Select-String` -> `forge grep`") != std::string::npos);
+    CHECK(power.find("`ConvertFrom-Json` -> `forge json`") != std::string::npos);
+#ifdef _WIN32
+    CHECK(advice(R"({"tool_name":"Bash","tool_input":{"command":"tasklist"}})").find("`tasklist` -> `forge ps`") != std::string::npos);
+#else
+    CHECK(advice(R"({"tool_name":"Bash","tool_input":{"command":"tasklist"}})").empty());
+#endif
+    for (std::string_view quiet : { R"({"tool_name":"Bash","tool_input":{"command":"git status && forge lines a.txt --head 3"}})",
+                                    R"({"tool_name":"Bash","tool_input":{"command":"echo \"sed | head | grep\""}})",
+                                    R"({"tool_name":"Read","tool_input":{"file_path":"a.cpp"}})", R"({"tool_name":"Bash"})", R"([])" })
+        CHECK(advice(quiet).empty());
+    CHECK(listed == 0);
+
+    std::string added = advice(
+        R"({"tool_name":"Edit","tool_input":{"file_path":"toolkit/new.cpp","old_string":"int keep(int a)\n{\n    return a;\n}\n",)"
+        R"("new_string":"int keep(int a)\n{\n    return a + 1;\n}\n\n// Parses a count.\nint parseCount(std::string_view text)\n{\n    return 0;\n}\n"}})");
+    CHECK(listed == 1);
+    CHECK(added.find("new function `parseCount`") != std::string::npos);
+    CHECK(added.find("toolkit/forge.cpp:120 parseUnsignedInt64") != std::string::npos);
+    CHECK(added.find("writeIndent") == std::string::npos);
+    CHECK(added.find("toolkit/new.cpp:7") == std::string::npos);
+    CHECK(added.find("`keep`") == std::string::npos);
+    CHECK(added.find("forge similar --find") != std::string::npos);
+
+    std::string written = advice(
+        R"({"tool_name":"Write","tool_input":{"file_path":"toolkit/absent/other.cpp","content":"int parseCount(std::string_view text)\n{\n    return 0;\n}\n"}})");
+    CHECK(listed == 2);
+    CHECK(written.find("toolkit/forge.cpp:120 parseUnsignedInt64") != std::string::npos);
+
+    for (std::string_view quiet :
+         { R"({"tool_name":"Edit","tool_input":{"file_path":"a.cpp","old_string":"int keep(int a)\n{\n    return a;\n}\n","new_string":"int keep(int a)\n{\n    return a + 1;\n}\n"}})",
+           R"({"tool_name":"Edit","tool_input":{"file_path":"notes.md","old_string":"a","new_string":"int parseCount(std::string_view text)\n{\n    return 0;\n}\n"}})",
+           R"({"tool_name":"Edit","tool_input":{"file_path":"a.cpp","old_string":"x","new_string":"int zebraQuux(int a)\n{\n    return a;\n}\n"}})" })
+        CHECK(advice(quiet).empty());
+    CHECK(listed == 3);
+}
+
 int runSeekTests()
 {
     int before = checks;
@@ -6550,6 +6627,7 @@ int runSeekTests()
     retroCountsEachModelCallAndTokenOnce();
     retroToolsEmitsOneRecordPerCallWithCommandHeads();
     retroEpisodesExtractsClaimsFailuresCorrectionsAndClusters();
+    nudgeAdvisesShellIncumbentsAndNewFunctionsOnly();
     std::fprintf(stderr, "seek: %d checks, %d total failures\n", checks - before, failures);
     return failures ? 1 : 0;
 }

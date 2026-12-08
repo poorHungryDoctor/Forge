@@ -67,6 +67,7 @@ description of the checkout it was built from. Forge is built from source
 | Live AI workflow watcher | `forge retro --watch` | Keeps `~/.forge/retros/live.json` continuously updated as session transcripts change. |
 | Session tool & shell-command records | `forge retro --tools [--summary] [--all-projects] [--since 30d] [--no-commands]` | One JSONL record per tool call across Claude Code, Copilot CLI and VS Code Chat (`host`, `sessionId`, `tool`, `isSubagent`, `command`, `heads`, `target`/`targets`, `failStreak`, `exitCode`, `error`); pipe into `forge table --group-by target --count`. Records include command text (may hold secrets) unless `--no-commands`. |
 | Session claims, failures & cross-session episodes | `forge retro --episodes [--summary] [--all-projects] [--since 30d] [--no-commands] [--evidence-match S] [--evidence-chars N]` | Extracts compact `fail`, `correction`, and `claim` (`verified`/`refuted`/`unverified`) JSONL episodes (`--evidence-match` customizes error-line search, defaulting to error markers then tail); `--summary` counts failing targets and clusters repeated hypotheses/friction across sessions with routing hints (instructions/skills, hooks, or code comments). |
+| Agent hook: steer shell calls and new functions | `forge nudge < hook.json` | Claude Code `PreToolUse` hook wired by `harness/hooks/hooks.json`; adds advice to the agent's context, never blocks. |
 
 Format/spell support `.c .h .cc .cpp .hpp .cu`. With no paths, staged and unstaged
 changes relative to HEAD plus whole untracked C/C++ files are selected. `--all`

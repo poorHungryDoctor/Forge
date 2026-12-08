@@ -2309,3 +2309,37 @@ forge retro --episodes --no-commands --since 30d --evidence-chars 300 > episodes
 2. Hand `episodes.jsonl` (typically a few hundred KB instead of tens of MB of raw transcripts,
    with shell commands stripped by `--no-commands`) to a fast model to group semantically
    related root causes across sessions and propose prompt, code-comment, or hook improvements.
+
+## forge nudge
+
+```
+forge nudge < hook.json
+```
+
+A Claude Code `PreToolUse` hook, wired by `harness/hooks/hooks.json` for `Bash`, `PowerShell`, `Edit`
+and `Write`. It reads the hook's JSON from stdin and, when it has advice, prints the hook JSON that
+adds it to the agent's context beside the tool result. It never blocks or changes the call.
+
+- A shell command that starts `sed`, `head`, `tail`, `wc`, `grep`, `egrep`, `fgrep`, `findstr`, `awk`,
+  `jq`, `file`, `Get-Content`, `Select-String`, `Group-Object` or `ConvertFrom-Json` (on Windows also
+  `ps`, `tasklist`, `Get-Process`, `du`) is pointed at the forge command for the job. Heads come from
+  the command parser of `forge retro --tools`, so a quoted `"sed | head"` is not a head. `sort` is
+  not on the list: `forge sort` measured no faster than GNU `sort`.
+- An `Edit` or `Write` that defines a function its file did not define is shown up to three
+  functions of the repository that rank highest for the new function's name and comment, by the
+  ranking of `forge similar --find`, without the function itself. No new function, no listing of the
+  repository.
+
+Why a hook: over 2026-11-09 to 2026-12-08 this repository's sessions (`forge retro --tools --since 30d`,
+5,143 shell calls) started `grep` 3,084 times, `sed` 1,743, `head` 1,696 and `tail` 1,154, against 41
+uses of `forge grep` and 29 of `forge lines`, with the preference already written in the agent
+instructions. Whether the hook changes that is not measured yet; the same command over a later
+window is the measurement.
+
+Cost per call (i5-1035G4, Windows 11, from Git Bash, minimum of 7): 88 ms for a shell call, against
+84 ms for `forge --version`; 271 ms for an edit that defines a function, in this repository (136
+files, 2,986 functions listed on every such edit; there is no index).
+
+Exit 0 with or without advice, 1 when stdin is not a JSON object (Claude Code then runs the call
+anyway), 2 on bad arguments. Copilot CLI's `preToolUse` hook has no documented way to add context
+without denying the call, so it is not wired. Tests run under `bash toolkit/build.sh --seek`.

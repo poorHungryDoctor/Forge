@@ -4451,7 +4451,214 @@ int writeLiveSnapshot(
     return 0;
 }
 
+// A shell program and the forge command `forge nudge` points to instead. The pairs are the ones the
+// repository's own agent instructions name, plus the heads `forge retro --tools` counted most in
+// this repository's sessions (2026-11-09 to 2026-12-08: grep 3,084, sed 1,743, head 1,696, tail
+// 1,154). `sort` is left out: forge sort measured no faster than GNU sort.
+struct NudgeIncumbent {
+    std::string_view head;
+    std::string_view forgeCommand;
+};
+constexpr NudgeIncumbent nudgeIncumbents[] = {
+    { "sed", "lines" },
+    { "head", "lines" },
+    { "tail", "lines" },
+    { "wc", "lines" },
+    { "Get-Content", "lines" },
+    { "gc", "lines" },
+    { "grep", "grep" },
+    { "egrep", "grep" },
+    { "fgrep", "grep" },
+    { "findstr", "grep" },
+    { "Select-String", "grep" },
+    { "sls", "grep" },
+    { "awk", "table" },
+    { "Group-Object", "table" },
+    { "jq", "json" },
+    { "ConvertFrom-Json", "json" },
+    { "file", "file" },
+#ifdef _WIN32
+    // These forge commands exist on Windows only.
+    { "ps", "ps" },
+    { "tasklist", "ps" },
+    { "Get-Process", "ps" },
+    { "du", "du" },
+#endif
+};
+
+bool equalsIgnoringAsciiCase(std::string_view a, std::string_view b)
+{
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+               return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+           });
+}
+
+// The advice for a shell command line: each incumbent head once, grouped by the forge command that
+// replaces it, in order of first appearance. command: the command line. powershell: its syntax.
+std::string nudgeShellAdvice(std::string_view command, bool powershell)
+{
+    std::vector<std::pair<std::string_view, std::vector<std::string>>> groups; // forge command, heads
+    for (const std::string& head : extractHeadsAndTargets(command, powershell).heads) {
+        for (const NudgeIncumbent& incumbent : nudgeIncumbents) {
+            if (!equalsIgnoringAsciiCase(head, incumbent.head))
+                continue;
+            auto group = std::find_if(groups.begin(), groups.end(),
+                                      [&](const auto& entry) { return entry.first == incumbent.forgeCommand; });
+            if (group == groups.end()) {
+                groups.emplace_back(incumbent.forgeCommand, std::vector<std::string>());
+                group = groups.end() - 1;
+            }
+            if (std::find(group->second.begin(), group->second.end(), head) == group->second.end())
+                group->second.push_back(head);
+        }
+    }
+    if (groups.empty())
+        return {};
+    std::string advice = "forge: prefer ";
+    for (std::size_t g = 0; g < groups.size(); ++g) {
+        if (g)
+            advice += "; ";
+        for (std::size_t h = 0; h < groups[g].second.size(); ++h)
+            advice += (h ? ", `" : "`") + groups[g].second[h] + "`";
+        advice += " -> `forge " + std::string(groups[g].first) + "`";
+    }
+    return advice + ". `forge <command> --help` gives the forms.";
+}
+
+// The advice for an edit: for each function newText defines and oldText did not (at most three),
+// the three repository functions ranking highest for its name and comment, leaving out the function
+// itself. path: the edited file, as the tool named it.
+std::string nudgeEditAdvice(std::string_view path, std::string_view oldText, std::string_view newText,
+                            const std::function<std::vector<IndexedFunction>()>& repoFunctions)
+{
+    std::string normal(path);
+    std::replace(normal.begin(), normal.end(), '\\', '/');
+    std::vector<IndexedFunction> before = extractFileFunctions(normal, oldText);
+    std::vector<IndexedFunction> added;
+    for (IndexedFunction& fn : extractFileFunctions(normal, newText)) {
+        auto sameName = [&](const IndexedFunction& other) { return other.name == fn.name; };
+        if (std::none_of(before.begin(), before.end(), sameName) && std::none_of(added.begin(), added.end(), sameName))
+            added.push_back(std::move(fn));
+    }
+    constexpr std::size_t shown = 3; // enough to act on; the command named in the advice lists more
+    if (added.empty())
+        return {};
+    if (added.size() > shown)
+        added.resize(shown);
+
+    std::vector<IndexedFunction> repo = repoFunctions();
+    std::string advice;
+    for (const IndexedFunction& fn : added) {
+        std::string found;
+        std::size_t count = 0;
+        // One more than shown, since the function itself may already be in the repository.
+        for (const SimilarFindHit& hit : searchFunctionsByIntent(repo, fn.name + " " + fn.comment, shown + 1)) {
+            bool itself = hit.fn.name == fn.name &&
+                          (normal == hit.fn.file || normal.ends_with("/" + hit.fn.file));
+            if (itself || count == shown)
+                continue;
+            found += (count++ ? ", " : "") + hit.fn.file + ":" + std::to_string(hit.fn.first) + " " + hit.fn.name;
+        }
+        if (found.empty())
+            continue;
+        if (!advice.empty())
+            advice += " ";
+        advice += "forge: new function `" + fn.name + "` may repeat an existing helper: " + found +
+                  ". Reuse one if it fits; `forge similar --find \"" + fn.name + "\"` lists more.";
+    }
+    return advice;
+}
+
+constexpr std::string_view nudgeUsage =
+    "usage: forge nudge < hook.json\n"
+    "       forge nudge --help | -h\n"
+    "\n"
+    "A Claude Code PreToolUse hook. It reads the hook's JSON from stdin and, when it\n"
+    "has advice for the pending tool call, prints the hook JSON that adds the advice\n"
+    "to the agent's context. It never blocks or changes the call.\n"
+    "\n"
+    "advice:\n"
+    "  Bash, PowerShell  a command that starts a tool forge replaces (sed, head,\n"
+    "                    tail, wc, grep, findstr, awk, jq, file, Get-Content,\n"
+    "                    Select-String, ConvertFrom-Json; on Windows also ps,\n"
+    "                    tasklist, Get-Process, du) names the forge command\n"
+    "  Edit, Write       a function the file did not define before is shown up to\n"
+    "                    three existing functions of the repository that rank\n"
+    "                    highest for its name and comment (the ranking of\n"
+    "                    forge similar --find)\n"
+    "\n"
+    "stdout: nothing, or {\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\n"
+    "    \"additionalContext\":\"...\"}}.\n"
+    "stderr: errors.\n"
+    "Exit 0 with or without advice, 1 when stdin is not a JSON object (Claude Code\n"
+    "then runs the call anyway), 2 on bad arguments.\n";
+
 } // namespace
+
+std::string nudgeAdvice(const JsonValue& hook, const std::function<std::vector<IndexedFunction>()>& repoFunctions)
+{
+    const JsonValue* tool = hook.get("tool_name");
+    const JsonValue* input = hook.get("tool_input");
+    if (!tool || !tool->isString() || !input)
+        return {};
+    auto text = [&](std::string_view key) -> std::optional<std::string_view> {
+        const JsonValue* value = input->get(key);
+        return value && value->isString() ? std::optional<std::string_view>(value->strVal) : std::nullopt;
+    };
+    if (tool->strVal == "Bash" || tool->strVal == "PowerShell") {
+        auto command = text("command");
+        return command ? nudgeShellAdvice(*command, tool->strVal == "PowerShell") : std::string();
+    }
+    auto path = text("file_path");
+    if (!path)
+        return {};
+    if (tool->strVal == "Edit") {
+        auto oldText = text("old_string");
+        auto newText = text("new_string");
+        return oldText && newText ? nudgeEditAdvice(*path, *oldText, *newText, repoFunctions) : std::string();
+    }
+    if (tool->strVal == "Write") {
+        auto content = text("content");
+        if (!content)
+            return {};
+        // A file that cannot be read is a new file: every function in it is new.
+        auto existing = readFile(*path);
+        return nudgeEditAdvice(*path, existing ? std::string_view(*existing) : std::string_view(), *content, repoFunctions);
+    }
+    return {};
+}
+
+int nudgeCommand(std::span<const std::string_view> args, Sink out, Sink err)
+{
+    if (args.size() == 1 && (args[0] == "--help" || args[0] == "-h")) {
+        sayHelp(out, nudgeUsage);
+        return 0;
+    }
+    if (!args.empty()) {
+        say(err, "forge nudge: no arguments expected; the hook input is read from stdin\n");
+        return 2;
+    }
+    auto input = readRealStdin();
+    if (!input) {
+        say(err, "forge nudge: " + input.error() + "\n");
+        return 1;
+    }
+    auto hook = parseJson(*input);
+    if (!hook || !hook->isObject()) {
+        say(err, "forge nudge: stdin is not a JSON object\n");
+        return 1;
+    }
+    std::string advice = nudgeAdvice(*hook, [] {
+        std::size_t files = 0;
+        return indexRepoFunctions({}, "", files);
+    });
+    if (advice.empty())
+        return 0;
+    JsonWriter json;
+    json.beginObject().key("hookSpecificOutput").beginObject().key("hookEventName").string("PreToolUse").key("additionalContext").string(advice).endObject().endObject();
+    say(out, json.text() + "\n");
+    return 0;
+}
 
 int retroCommand(std::span<const std::string_view> args, Sink out, Sink err)
 {

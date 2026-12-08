@@ -4369,6 +4369,32 @@ void collectRepoSourceFiles(const std::filesystem::path& dir, const std::string&
 
 } // namespace
 
+std::vector<IndexedFunction> indexRepoFunctions(std::span<const GrepIgnoreRule> exclusions, std::string_view langFilter,
+                                                std::size_t& files)
+{
+    std::filesystem::path rootPath;
+    if (auto pos = repositoryPosition()) {
+        rootPath = pathFromUtf8(pos->root);
+    } else {
+        std::error_code ec;
+        rootPath = std::filesystem::current_path(ec);
+    }
+    std::vector<std::string> relFiles;
+    std::vector<std::pair<std::string, std::vector<GrepIgnoreRule>>> ignoreStack;
+    collectRepoSourceFiles(rootPath, "", ignoreStack, exclusions, langFilter, relFiles);
+    files = relFiles.size();
+
+    std::vector<IndexedFunction> all;
+    for (const std::string& rel : relFiles) {
+        auto bytes = readFile(pathToUtf8(rootPath / pathFromUtf8(rel)));
+        if (!bytes)
+            continue;
+        auto fns = extractFileFunctions(rel, *bytes);
+        all.insert(all.end(), std::make_move_iterator(fns.begin()), std::make_move_iterator(fns.end()));
+    }
+    return all;
+}
+
 std::vector<IndexedFunction> extractFileFunctions(std::string_view relPath, std::string_view text)
 {
     std::vector<IndexedFunction> out;
@@ -4773,30 +4799,13 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
             return 2;
         }
         auto started = std::chrono::steady_clock::now();
-        std::filesystem::path rootPath;
-        if (auto pos = repositoryPosition()) {
-            rootPath = pathFromUtf8(pos->root);
-        } else {
-            std::error_code ec;
-            rootPath = std::filesystem::current_path(ec);
-        }
-        std::vector<std::string> relFiles;
-        std::vector<std::pair<std::string, std::vector<GrepIgnoreRule>>> ignoreStack;
-        collectRepoSourceFiles(rootPath, "", ignoreStack, exclusions, langFilter, relFiles);
-
-        std::vector<IndexedFunction> allFunctions;
-        for (const std::string& rel : relFiles) {
-            auto bytes = readFile(pathToUtf8(rootPath / pathFromUtf8(rel)));
-            if (!bytes)
-                continue;
-            auto fns = extractFileFunctions(rel, *bytes);
-            allFunctions.insert(allFunctions.end(), std::make_move_iterator(fns.begin()), std::make_move_iterator(fns.end()));
-        }
+        std::size_t indexedFiles = 0;
+        std::vector<IndexedFunction> allFunctions = indexRepoFunctions(exclusions, langFilter, indexedFiles);
         auto hits = searchFunctionsByIntent(allFunctions, *findQuery, limit);
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
         char elapsed[32];
         std::snprintf(elapsed, sizeof elapsed, "%.1f", ms);
-        say(err, name + "indexed " + std::to_string(relFiles.size()) + " files, " + std::to_string(allFunctions.size()) +
+        say(err, name + "indexed " + std::to_string(indexedFiles) + " files, " + std::to_string(allFunctions.size()) +
                      " functions, " + std::to_string(hits.size()) + " hits, " + elapsed + " ms\n");
 
         JsonWriter json;
@@ -4804,7 +4813,7 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
             .key("query")
             .string(*findQuery)
             .key("indexedFiles")
-            .integer(relFiles.size())
+            .integer(indexedFiles)
             .key("indexedFunctions")
             .integer(allFunctions.size())
             .key("results")

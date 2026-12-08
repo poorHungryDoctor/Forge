@@ -2247,6 +2247,22 @@ struct SimilarFindHit {
 // source file (C/C++ sources & headers, JS/TS, Python).
 std::vector<IndexedFunction> extractFileFunctions(std::string_view relPath, std::string_view text);
 
+// Every function `extractFileFunctions` finds in the source files of the working directory's
+// repository (of the working directory itself outside one), honouring .gitignore. exclusions: extra
+// gitignore globs to skip. langFilter: "cpp", "js" or "py", or empty for all. files: set to the
+// number of source files listed.
+std::vector<IndexedFunction> indexRepoFunctions(std::span<const GrepIgnoreRule> exclusions, std::string_view langFilter,
+                                                std::size_t& files);
+
+// The advice `forge nudge` gives an agent about one pending tool call, or an empty string for none.
+// A shell call that starts a tool forge replaces is pointed at the forge command; an Edit or Write
+// that defines a function its file did not have is shown up to three repository functions that rank
+// highest for the new function's name and comment. hook: Claude Code's PreToolUse hook input
+// (tool_name, tool_input). repoFunctions: lists the repository's functions; called only when an
+// edit defines a function.
+std::string nudgeAdvice(const JsonValue& hook, const std::function<std::vector<IndexedFunction>()>& repoFunctions);
+int nudgeCommand(std::span<const std::string_view> args, Sink out, Sink err);
+
 // Ranks functions by BM25 relevance to natural-language / symbol intent query.
 std::vector<SimilarFindHit> searchFunctionsByIntent(std::span<const IndexedFunction> functions, std::string_view query,
                                                     std::size_t limit = 10);

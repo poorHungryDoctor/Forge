@@ -849,6 +849,7 @@ constexpr std::string_view usage =
     "  shrink      minimize a failing text, JSONL, or binary input\n"
     "  shake       rerun a command across perturbed worktrees for nondeterminism\n"
     "  retro       retrospective and AI workflow cost from git and sessions\n"
+    "  nudge       agent hook: point a pending tool call at forge commands\n"
     "\n"
     "Run `forge <command> --help` for its forms, options, output and exit codes.\n"
     "Help uses color on terminals only; NO_COLOR=1 or TERM=dumb disables it.\n"
@@ -1229,6 +1230,8 @@ int run(std::span<const std::string_view> args, Sink out, Sink err)
         return cpuCommand(args.subspan(1), out, err);
     if (args[0] == "retro")
         return retroCommand(args.subspan(1), out, err);
+    if (args[0] == "nudge")
+        return nudgeCommand(args.subspan(1), out, err);
     if (args[0] == "seek")
         return seekCommand(args.subspan(1), out, err);
     if (args[0] == "ps")
