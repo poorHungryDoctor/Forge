@@ -239,3 +239,19 @@ def test_sanitized_build_leaves_normal_outputs_alone(versionBuild):
     assert "-dirty" in header.read_text()
     assert release_header.read_bytes() == release_version
     assert database.read_bytes() == compile_commands
+
+
+def test_skill_table_names_exactly_the_commands_forge_help_lists(forge):
+    """An agent picks a tool from the forge-tools skill's table, so a command the table lacks is,
+    to the agent, a command that does not exist: clean, watch, bounds, keys and claims were missing
+    for a week, and an agent told its owner Forge had no data-cleaning tool. A row for a command
+    forge no longer has would send the agent to an error instead."""
+    index = subprocess.run([forge, "help"], capture_output=True, text=True, timeout=20)
+    assert index.returncode == 0, index.stderr
+    listed = set(re.findall(r"^  ([a-z]+)  +\S", index.stdout, re.MULTILINE))
+    assert len(listed) >= 40, index.stdout  # the check must have read the real index
+    skill = (Path(__file__).parents[1] / "skills/forge-tools/SKILL.md").read_text(encoding="utf-8")
+    table = skill.split("## Select the tool", 1)[1].split("\n## ", 1)[0]
+    named = set(re.findall(r"`forge ([a-z]+)\b", table))
+    assert listed - named == set(), "forge help lists commands the skill's table does not name"
+    assert named - listed == set(), "the skill's table names commands forge help does not list"
