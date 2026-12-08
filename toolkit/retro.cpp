@@ -4869,10 +4869,7 @@ int nudgeCommand(std::span<const std::string_view> args, Sink out, Sink err)
         say(err, "forge nudge: stdin is not a JSON object\n");
         return 1;
     }
-    std::string advice = nudgeAdvice(*hook, [] {
-        std::size_t files = 0;
-        return indexRepoFunctions({}, "", files);
-    });
+    std::string advice = nudgeAdvice(*hook, [] { return indexRepoFunctions({}, "").functions; });
     if (advice.empty())
         return 0;
     JsonWriter json;

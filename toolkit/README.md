@@ -1385,7 +1385,7 @@ forge similar --all                                  audit: every group in the r
 forge similar --changed --cross-file --min-bits 50 --top 10 --text
 forge similar --like <file>:<first>-<last> ...       function-level IDF-weighted IR shingle similarity
 forge similar --explain <left>:<a>-<b> <right>:<a>-<b>  align one clone pair for review
-forge similar --find <query> [--limit N] [--lang L] [--exclude PAT ...]  proactive BM25 helper/intent search
+forge similar --find <query> [--limit N] [--lang L] [--exclude PAT ...] [--text]  existing helpers by name, misspelling, intent or types
 ```
 
 It finds code that does the same work under other names (a helper written twice, a loop copied and
@@ -1438,12 +1438,93 @@ and limits: [`docs/similar.md`](../docs/similar.md).
   reported savings are duplicated lines and pair-local information bits before any helper or
   call overhead. It only compiles the selected units. Ranges are capped at 512 lines and 2,048
   line-attributed tokens each; no files are rewritten.
-- `--find <query> [--limit N] [--lang cpp|js|py]`: proactive BM25 search across all repository
-  functions (C/C++ sources **and headers**, JS/TS, Python), indexing camelCase/snake_case-split
-  names, signatures, adjacent doc comments, and body calls. Respects `.gitignore`, needs no
-  `compile_commands.json`, or LLVM. Repeat `--exclude PAT` to skip files or whole directories
-  before indexing, e.g. `--exclude "vendor/" --exclude "deps/**"`. Patterns use `.gitignore`
-  syntax, without negation, relative to the search root.
+- `--find <query> [--limit N] [--lang cpp|js|py] [--text]`: searches the functions of the
+  repository (C/C++ sources **and headers**, JS/TS, Python) for an existing helper. Respects
+  `.gitignore`, needs no `compile_commands.json` or LLVM. Repeat `--exclude PAT` to skip files or
+  whole directories, e.g. `--exclude "vendor/" --exclude "deps/**"`. Patterns use `.gitignore`
+  syntax, without negation, relative to the search root. JSON by default; `--text` prints one
+  `<file>:<line>: <signature>  [<match>]` line per hit.
+
+  Ranking, lexicographic, with no weight blending its parts:
+  1. Functions whose name the query matches, case-insensitively, with whitespace removed
+     (`parse unsigned` is `parseunsigned`), by `forge seek`'s scorer (one shared copy, `scoreText`):
+     exact, prefix, substring, then in-order subsequence (`prsUInt64` for `parseUnsignedInt64`),
+     each by fewest skipped characters, earliest start, shortest name. A subsequence needs a query of
+     at least 3 characters: one or two letters occur in order in most names. It also needs a query of
+     one word: the letters of several words occur in order in long names (`slurp a file` matched
+     `spellCommandReportsUnknownWordsAndPassesCleanFiles` here), so a description matches a name
+     only by spelling it out. `forge seek` itself has neither rule.
+  2. Then misspelled names (`match` `typo`, with `distance`): the optimal-string-alignment edit
+     distance (insert, delete, substitute, swap two neighbours; one edit each) within the bound,
+     fewest edits first, then shortest name. A dropped letter is already a subsequence; this tier
+     catches a wrong or swapped letter (`parseUnsignde`).
+  3. Then the rest by BM25 over camelCase/snake_case-split names (weight 3), adjacent doc comments
+     (2), signatures (1.5: parameter and return types find a function whose name and comment share
+     no word with the query) and body calls (1), with a half-weight prefix fallback for a query word
+     of 4 or more letters. A query word that no function has, and that begins no word, is scored as
+     the vocabulary words at the fewest edits within the bound (`unsinged` as `unsigned`); every
+     such replacement is listed in `corrected` and on stderr. A word some function has is never
+     replaced. A query that matches no name and has no word replaced ranks exactly as before
+     the name tiers existed.
+
+  The bound: no edit below 4 characters, 1 edit for 4 to 7, 2 for 8 or more, of the query (names)
+  or the query word (BM25). This is a convention (about one edit per four characters, the "auto"
+  fuzziness of common text search engines), not a derived constant; it lives in `typoBound` as a
+  knob to re-measure. Whether another bound gives fewer false matches here is not measured. The
+  distance skips pairs whose lengths differ by more than the bound and computes only the cells
+  within the bound of the diagonal.
+
+  Each JSON result has `match`: `exact`, `prefix`, `substring`, `subsequence`, `typo` (with
+  `distance`) or `bm25`; the document has `corrected` (`{}` when nothing was replaced).
+
+  **Index.** Inside a git repository the extracted functions are kept per file in
+  `build/similar/functions.index` (tag, write time, then per file its path, size, modification
+  time and functions, then a checksum; written atomically). A run lists the tree as before, takes
+  a file's functions from the index when its size and modification time are unchanged, re-reads
+  new and changed files, drops files that are gone, and rewrites the index only when it read or
+  dropped something. Size and time are the identity git's own index trusts, with the same hole: a
+  file rewritten within the timestamp's resolution of the index write, at the same size, looks
+  unchanged. As git does, such a file is not trusted: one whose time is not older than the
+  writing run's start by more than 2 s (the existing similar caches' racy window, which covers
+  FAT's 2 s timestamps) is re-read on every run until a run sees it older. A truncated, altered or
+  other-version index is ignored and rebuilt; the tag changes whenever the layout or what
+  `extractFileFunctions` emits does. `--lang` and `--exclude` runs keep the index entries of
+  files they do not list. Outside a repository nothing is written. The summary on stderr says how
+  many files were re-read and how many came from the index. `build/similar/` holds a `.gitignore`
+  of `*`, written by every similar cache, so none of them shows in `git status` of a repository
+  that does not ignore `build/`.
+
+  Measured 2026-12-08 on this repository (i5-1035G4, Windows 11; 136 source files, 3,000
+  functions, an index of 689,321 bytes), `--find "parse unsigned integer"`, wall time from
+  Python `subprocess` and, in parentheses, the stderr summary's clock, minimum of 9 interleaved
+  runs: before the index 188 ms (175 ms); cold index 261 ms (249 ms); warm index 113 ms (102 ms);
+  warm after touching one file 152 ms (141 ms). `forge bench --runs 20`, before against warm:
+  median 214.7 ms to 140.9 ms, -35% (95% interval -38% to -29%). A cold run, and a run after an
+  edit, costs more than no index did: in one sampled profile about 35 ms of it is writing the
+  index (`FlushFileBuffers` and `ReplaceFileW` in the atomic write all similar caches share).
+  Warm, the largest remaining costs are `git rev-parse` finding the repository root (about
+  40 ms, a process start) and building the per-query BM25 tables (about 30 ms, of which
+  splitting the words is about 11 ms, the most that storing split words in the index could
+  save); measured with timers in one temporary build. Scoring with the name tiers, misspellings
+  and corrections took 3.7 to 4.1 ms for a query that needs no correction and 5.1 to 10.3 ms for
+  one that does (3 runs each).
+
+  On the same queries the warm index's stdout is byte-identical to a cold run's, and four
+  multi-word queries that match no name (`parse unsigned integer`, `escape windows command line
+  argv`, `read file contents`, `hash bytes checksum`) give the same results in the same order as
+  before the change, apart from the added keys. Examples (top hits, `--text`):
+
+  | Query | Top hits |
+  | --- | --- |
+  | `prsUInt64` (abbreviation) | `parseUint64`, `parseUint64Arg`, `parseUnsignedInt64` (subsequence) |
+  | `parseUnsignde` (swapped letters) | `parseUnsignedInt64` first, via `unsignde` corrected to `unsigned` |
+  | `unsinged integer` (misspelled word) | `readUnsigned`, `readLe`, `parseUnsignedInt64` (bm25, `unsinged` corrected) |
+  | `std::optional<std::uint64_t> std::string_view` (types only) | `parseUint64`, `parseUint64Arg`, `parseUnsignedInt64` (bm25, by signature) |
+  | `parseUnsignedInt64` | itself (exact), `parseSignedInt64` (typo 2), then `parseUint64` (bm25) |
+
+  A name typo needs the whole name within the bound, so `parseUnsinged` against
+  `parseUnsignedInt64` (5 characters longer) is found through the corrected word, not the name
+  tier. One or two letters rank every name containing them first (`io`, `ab`).
 
 Measured on the development machine (8 threads, 7.6 GB, about 1.0 to 1.6 GB free), 2026-10-21, this
 repository's 13 units (the toolkit and its tests, 26 compiles): 143,661 tokens as built, 86,075 with
@@ -2400,8 +2481,10 @@ instructions. Whether the hook changes that is not measured yet; the same comman
 window is the measurement.
 
 Cost per call (i5-1035G4, Windows 11, from Git Bash, minimum of 7): 88 ms for a shell call, against
-84 ms for `forge --version`; 271 ms for an edit that defines a function, in this repository (136
-files, 2,986 functions listed on every such edit; there is no index).
+84 ms for `forge --version`. For an edit that defines a function, in this repository (136 files,
+3,000 functions), 145 ms with a warm `forge similar` function index against 216 ms before the
+index existed (2026-12-08, interleaved; same advice). Files edited since the index was written are
+re-read and the index rewritten, as for `forge similar --find`.
 
 Exit 0 with or without advice, 1 when stdin is not a JSON object (Claude Code then runs the call
 anyway), 2 on bad arguments. Copilot CLI's `preToolUse` hook has no documented way to add context

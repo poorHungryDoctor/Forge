@@ -314,6 +314,20 @@ std::expected<std::vector<std::string>, std::string> searchSeekIndex(std::string
                                                                      std::size_t limit, unsigned workers,
                                                                      std::string_view overlay = {});
 
+// How a query matches a text, for seek's names and `forge similar --find`'s function names. tier: 0
+// the whole text, 1 a prefix, 2 a substring, 3 an in-order subsequence; gaps: characters skipped
+// between the first and last matched (0 below tier 3); start: where the match begins; length: the
+// text's length. Lower is better, compared in that order.
+struct TextScore {
+    unsigned tier;
+    std::size_t gaps;
+    std::size_t start;
+    std::size_t length;
+};
+
+// How query matches text, or nothing. text, query: case-folded UTF-8; points: query's code points.
+std::optional<TextScore> scoreText(std::string_view text, std::string_view query, std::u32string_view points);
+
 // Sink-based memory help and syntax validation; valid runtime modes return a named error directing
 // callers to the native CLI entry, whose streaming JSON and fixture protocol use OS handles.
 int memoryCommand(std::span<const std::string_view> args, Sink out, Sink err);
@@ -2237,22 +2251,34 @@ struct IndexedFunction {
     std::vector<std::string> calls;
 };
 
-// One ranked result from proactive intent search (--find).
+// One ranked result from proactive intent search (--find). score: BM25 relevance, 0 when only the
+// name matches. nameMatch: how the query, whitespace removed, matches the name: `scoreText`'s tiers
+// 0 to 3, or tier 4 for a misspelling within `typoBound`, with gaps holding its edit distance.
 struct SimilarFindHit {
     double score = 0.0;
     IndexedFunction fn;
+    std::optional<TextScore> nameMatch;
 };
 
 // Extracts function/method definitions with adjacent doc comments and called identifiers from one
 // source file (C/C++ sources & headers, JS/TS, Python).
 std::vector<IndexedFunction> extractFileFunctions(std::string_view relPath, std::string_view text);
 
+// The functions of a repository's source files, and how many files were listed and how many of them
+// were read rather than taken from the function index.
+struct RepoFunctions {
+    std::vector<IndexedFunction> functions;
+    std::size_t files = 0;
+    std::size_t reread = 0;
+};
+
 // Every function `extractFileFunctions` finds in the source files of the working directory's
-// repository (of the working directory itself outside one), honouring .gitignore. exclusions: extra
-// gitignore globs to skip. langFilter: "cpp", "js" or "py", or empty for all. files: set to the
-// number of source files listed.
-std::vector<IndexedFunction> indexRepoFunctions(std::span<const GrepIgnoreRule> exclusions, std::string_view langFilter,
-                                                std::size_t& files);
+// repository (of the working directory itself outside one), honouring .gitignore. Inside a
+// repository, a file whose size and modification time match build/similar/functions.index, and
+// whose time is older than the index's write by more than timestamps can blur, is not read; the
+// index is rewritten when anything else was. exclusions: extra gitignore globs to skip. langFilter:
+// "cpp", "js" or "py", or empty for all.
+RepoFunctions indexRepoFunctions(std::span<const GrepIgnoreRule> exclusions, std::string_view langFilter);
 
 // The advice `forge nudge` gives an agent about one pending tool call, or an empty string for none.
 // A shell call that starts a tool forge replaces is pointed at the forge command; an Edit or Write
@@ -2263,9 +2289,15 @@ std::vector<IndexedFunction> indexRepoFunctions(std::span<const GrepIgnoreRule> 
 std::string nudgeAdvice(const JsonValue& hook, const std::function<std::vector<IndexedFunction>()>& repoFunctions);
 int nudgeCommand(std::span<const std::string_view> args, Sink out, Sink err);
 
-// Ranks functions by BM25 relevance to natural-language / symbol intent query.
+// Ranks functions for a query: functions whose name the query, whitespace removed, matches (by
+// `scoreText`, a subsequence only from three characters, else a misspelling within `typoBound`)
+// first, best match first; then the rest by BM25 relevance over names, comments, signatures and
+// calls, in which a query word no function has, nor begins, is scored as the vocabulary words
+// nearest to it within `typoBound`. limit: most results. corrected: when given, set to each word so
+// replaced and its replacements, sorted.
 std::vector<SimilarFindHit> searchFunctionsByIntent(std::span<const IndexedFunction> functions, std::string_view query,
-                                                    std::size_t limit = 10);
+                                                    std::size_t limit = 10,
+                                                    std::map<std::string, std::vector<std::string>>* corrected = nullptr);
 
 // One function-level weighted IR-shingle similarity match (--like).
 struct SimilarFunctionHit {

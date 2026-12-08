@@ -1176,6 +1176,25 @@ std::expected<std::string, std::string> findPinnedClang(const CompileCommand& co
 
 namespace {
 
+// Creates cacheRoot's build/similar, the directory of every similar cache, holding a .gitignore of
+// "*" so that nothing in it shows in `git status` of a repository that does not ignore build/.
+// cacheRoot: the repository root.
+std::expected<void, std::string> makeSimilarCacheDirectory(std::string_view cacheRoot)
+{
+    const std::string dir = joinPath(cacheRoot, "build/similar");
+    std::error_code ec;
+    std::filesystem::create_directories(pathFromUtf8(dir), ec);
+    if (ec)
+        return std::unexpected("cannot create " + dir + ": " + ec.message());
+    // Compile workers get here in parallel, and two atomic replacements of one file at once fail.
+    static std::mutex writing;
+    std::lock_guard<std::mutex> lock(writing);
+    const std::string ignore = joinPath(dir, ".gitignore");
+    if (std::filesystem::exists(pathFromUtf8(ignore), ec))
+        return {};
+    return writeFileAtomically(ignore, "*\n");
+}
+
 std::string cacheSlotPrefix(const CompileCommand& command, bool inlined, std::string_view cacheRoot)
 {
     std::error_code ec;
@@ -1308,10 +1327,9 @@ std::expected<UnitIr, std::string> compileUnitIr(std::string_view clang, const C
             return UnitIr{ std::move(*cachedIr), true };
     }
 
+    if (auto made = makeSimilarCacheDirectory(cacheRoot); !made)
+        return std::unexpected(made.error());
     std::error_code ec;
-    std::filesystem::create_directories(pathFromUtf8(joinPath(cacheRoot, "build/similar")), ec);
-    if (ec)
-        return std::unexpected("cannot create " + joinPath(cacheRoot, "build/similar") + ": " + ec.message());
     // A compile that fails part-way must not leave a key that matches the files it left.
     std::filesystem::remove(pathFromUtf8(keyPath), ec);
 
@@ -1363,10 +1381,9 @@ std::expected<UnitTokens, std::string> compileUnitTokensCached(std::string_view 
         }
     }
 
+    if (auto made = makeSimilarCacheDirectory(cacheRoot); !made)
+        return std::unexpected(made.error());
     std::error_code ec;
-    std::filesystem::create_directories(pathFromUtf8(joinPath(cacheRoot, "build/similar")), ec);
-    if (ec)
-        return std::unexpected("cannot create " + joinPath(cacheRoot, "build/similar") + ": " + ec.message());
     std::filesystem::remove(pathFromUtf8(keyPath), ec);
     std::filesystem::remove(pathFromUtf8(tokPath), ec);
 
@@ -2242,7 +2259,7 @@ std::string similarHelp()
            "       forge similar --like <file>:<first>-<last> ... [--limit N]\n"
            "       forge similar --explain <file>:<first>-<last> <file>:<first>-<last>\n"
            "       forge similar --find <query> [--limit N] [--lang cpp|js|py]\n"
-           "                     [--exclude PAT ...]\n"
+           "                     [--exclude PAT ...] [--text]\n"
            "       forge similar --help | -h\n"
            "\n"
            "forge similar finds code that does what other code does, under other names,\n"
@@ -2277,13 +2294,28 @@ std::string similarHelp()
            "  --explain <a> <b>      align two source and canonical IR ranges and\n"
            "                         report extraction evidence, advisory parameters,\n"
            "                         and estimates before helper or call overhead.\n"
-           "  --find <query>         proactive BM25 helper/intent search across C/C++\n"
-           "                         sources & headers, JS/TS, and Python (names,\n"
-           "                         signatures, comments, calls; no compile needed).\n"
+           "  --find <query>         search existing functions of C/C++ sources and\n"
+           "                         headers, JS/TS and Python; no compile needed.\n"
+           "                         First the functions whose name the query, spaces\n"
+           "                         removed, matches: exact, prefix, substring, then\n"
+           "                         in-order subsequence (one word, 3+ characters), by\n"
+           "                         fewest gaps, earliest start, shortest name; then\n"
+           "                         misspellings (1 edit from 4 characters, 2 from 8;\n"
+           "                         a swap of neighbours is one edit), fewest first.\n"
+           "                         Then the rest by BM25 over names, comments,\n"
+           "                         signatures (parameter and return types) and\n"
+           "                         calls; a query word no function has is scored\n"
+           "                         as its nearest misspelling, noted on stderr and\n"
+           "                         in \"corrected\". Each file's functions are kept\n"
+           "                         in build/similar/functions.index and re-read\n"
+           "                         when its size or time changes, or when it was\n"
+           "                         modified within 2 s of the index being written.\n"
            "  --limit N              cap results for --find or --like (default 10).\n"
            "  --lang cpp|js|py       restrict --find to one language family.\n"
            "  --exclude PAT          skip files/directories matching a gitignore glob\n"
            "                         in --find; repeatable.\n"
+           "  --text                 with --find: one line per function,\n"
+           "                         <file>:<line>: <signature>  [<match>].\n"
            "  --compile-commands P   explicit compile_commands.json path or directory\n"
            "                         (otherwise checks repo root, cwd, and build/).\n"
            "\n"
@@ -2298,7 +2330,9 @@ std::string similarHelp()
            "clang-cl / clang / clang++ " +
            version +
            ".\n"
-           "stdout: one line of compact JSON unless --text is used.\n"
+           "stdout: one line of compact JSON unless --text is used. Each --find result\n"
+           "has \"match\": exact, prefix, substring, subsequence, typo (with \"distance\")\n"
+           "or bm25.\n"
            "stderr: progress and errors.\n"
            "Exit 0 when the query ran; 2 for an argument, a missing or unreadable\n"
            "database, or a unit that did not compile (it is named with clang's first\n"
@@ -4367,14 +4401,120 @@ void collectRepoSourceFiles(const std::filesystem::path& dir, const std::string&
         ignoreStack.pop_back();
 }
 
+// build/similar/functions.index: the tag; the time the run that wrote it started and the racy
+// window (both in the ticks `statFileMeta` gives); the file count; per source file its
+// repository-relative path, size, modification time and function count, and per function its first
+// and last line, language, name, signature, comment and calls; then the checksum of everything
+// before it. Bump the tag when this layout or anything `extractFileFunctions` emits changes, so
+// that an index written by an older build is rebuilt rather than trusted.
+constexpr std::string_view functionIndexTag = "FSF1";
+
+// One source file as the function index last read it.
+struct IndexedFile {
+    std::uint64_t size = 0;
+    std::int64_t mtimeTicks = 0;
+    std::vector<IndexedFunction> functions;
+};
+
+// The function index as read. racyCutoff: a file modified at or after this time may have changed
+// after the index read it without its size or time showing it.
+struct FunctionIndex {
+    std::int64_t racyCutoff = 0;
+    std::map<std::string, IndexedFile> files; // by repository-relative path
+};
+
+// The index at path, or nothing when it is missing, truncated, altered or of another tag.
+std::optional<FunctionIndex> readFunctionIndex(std::string_view path)
+{
+    std::error_code ec;
+    auto fileSize = std::filesystem::file_size(pathFromUtf8(path), ec);
+    if (ec || fileSize < 40 || fileSize > cloneIndexMaxBytes)
+        return std::nullopt;
+    auto raw = readFile(path);
+    if (!raw || raw->size() < 40 || std::string_view(*raw).substr(0, 4) != functionIndexTag)
+        return std::nullopt;
+    std::string_view bytes(raw->data(), raw->size() - 16);
+    if (checksum(bytes) != std::string_view(raw->data() + raw->size() - 16, 16))
+        return std::nullopt;
+    std::size_t pos = 4;
+    std::uint64_t savedTicks = 0, racyWindow = 0;
+    std::uint32_t fileCount = 0;
+    if (!readU64(bytes, pos, savedTicks) || !readU64(bytes, pos, racyWindow) || !readU32(bytes, pos, fileCount))
+        return std::nullopt;
+    FunctionIndex index;
+    index.racyCutoff = static_cast<std::int64_t>(savedTicks) - static_cast<std::int64_t>(racyWindow);
+    for (std::uint32_t f = 0; f < fileCount; ++f) {
+        std::string path;
+        IndexedFile file;
+        std::uint64_t mtime = 0;
+        std::uint32_t functionCount = 0;
+        if (!readStr(bytes, pos, path) || !readU64(bytes, pos, file.size) || !readU64(bytes, pos, mtime) ||
+            !readU32(bytes, pos, functionCount))
+            return std::nullopt;
+        file.mtimeTicks = static_cast<std::int64_t>(mtime);
+        for (std::uint32_t i = 0; i < functionCount; ++i) {
+            IndexedFunction fn;
+            fn.file = path;
+            std::uint32_t first = 0, last = 0, callCount = 0;
+            if (!readU32(bytes, pos, first) || !readU32(bytes, pos, last) || !readStr(bytes, pos, fn.lang) ||
+                !readStr(bytes, pos, fn.name) || !readStr(bytes, pos, fn.signature) || !readStr(bytes, pos, fn.comment) ||
+                !readU32(bytes, pos, callCount))
+                return std::nullopt;
+            fn.first = static_cast<int>(first);
+            fn.last = static_cast<int>(last);
+            for (std::uint32_t c = 0; c < callCount; ++c)
+                if (!readStr(bytes, pos, fn.calls.emplace_back()))
+                    return std::nullopt;
+            file.functions.push_back(std::move(fn));
+        }
+        index.files.emplace(std::move(path), std::move(file));
+    }
+    if (pos != bytes.size())
+        return std::nullopt;
+    return index;
+}
+
+// Replaces root's function index with files. startTicks: when the run that read them started.
+void writeFunctionIndex(std::string_view root, std::int64_t startTicks, const std::map<std::string, IndexedFile>& files)
+{
+    std::string bytes(functionIndexTag);
+    appendU64(bytes, static_cast<std::uint64_t>(startTicks));
+    appendU64(bytes, static_cast<std::uint64_t>(racyGuardWindowTicks()));
+    appendU32(bytes, static_cast<std::uint32_t>(files.size()));
+    for (const auto& [path, file] : files) {
+        appendStr(bytes, path);
+        appendU64(bytes, file.size);
+        appendU64(bytes, static_cast<std::uint64_t>(file.mtimeTicks));
+        appendU32(bytes, static_cast<std::uint32_t>(file.functions.size()));
+        for (const IndexedFunction& fn : file.functions) {
+            appendU32(bytes, static_cast<std::uint32_t>(fn.first));
+            appendU32(bytes, static_cast<std::uint32_t>(fn.last));
+            appendStr(bytes, fn.lang);
+            appendStr(bytes, fn.name);
+            appendStr(bytes, fn.signature);
+            appendStr(bytes, fn.comment);
+            appendU32(bytes, static_cast<std::uint32_t>(fn.calls.size()));
+            for (const std::string& call : fn.calls)
+                appendStr(bytes, call);
+        }
+    }
+    bytes += checksum(bytes);
+    // A cache that cannot be written costs the next run its reads, which its summary line shows.
+    if (bytes.size() <= cloneIndexMaxBytes && makeSimilarCacheDirectory(root))
+        writeAtomicIndexFile(joinPath(root, "build/similar/functions.index"), bytes);
+}
+
 } // namespace
 
-std::vector<IndexedFunction> indexRepoFunctions(std::span<const GrepIgnoreRule> exclusions, std::string_view langFilter,
-                                                std::size_t& files)
+RepoFunctions indexRepoFunctions(std::span<const GrepIgnoreRule> exclusions, std::string_view langFilter)
 {
+    // Taken before any file is looked at, so that no file this run reads was modified before it
+    // without its time showing that.
+    const std::int64_t startTicks = currentFileTimeTicks();
     std::filesystem::path rootPath;
-    if (auto pos = repositoryPosition()) {
-        rootPath = pathFromUtf8(pos->root);
+    auto position = repositoryPosition();
+    if (position) {
+        rootPath = pathFromUtf8(position->root);
     } else {
         std::error_code ec;
         rootPath = std::filesystem::current_path(ec);
@@ -4382,17 +4522,56 @@ std::vector<IndexedFunction> indexRepoFunctions(std::span<const GrepIgnoreRule> 
     std::vector<std::string> relFiles;
     std::vector<std::pair<std::string, std::vector<GrepIgnoreRule>>> ignoreStack;
     collectRepoSourceFiles(rootPath, "", ignoreStack, exclusions, langFilter, relFiles);
-    files = relFiles.size();
 
-    std::vector<IndexedFunction> all;
+    // Outside a repository there is no cache directory, so nothing is kept between runs.
+    FunctionIndex index;
+    if (position)
+        if (auto read = readFunctionIndex(joinPath(position->root, "build/similar/functions.index")))
+            index = std::move(*read);
+    RepoFunctions result;
+    result.files = relFiles.size();
+    std::map<std::string, IndexedFile> kept;
+    bool changed = false;
     for (const std::string& rel : relFiles) {
-        auto bytes = readFile(pathToUtf8(rootPath / pathFromUtf8(rel)));
-        if (!bytes)
-            continue;
-        auto fns = extractFileFunctions(rel, *bytes);
-        all.insert(all.end(), std::make_move_iterator(fns.begin()), std::make_move_iterator(fns.end()));
+        const std::string path = pathToUtf8(rootPath / pathFromUtf8(rel));
+        // Size and time first, then the bytes: a write in between changes the time, and the next
+        // run re-reads.
+        FileStatMeta meta = statFileMeta(path);
+        auto old = index.files.find(rel);
+        IndexedFile file;
+        bool fresh = old != index.files.end() && meta.exists && old->second.size == meta.size &&
+                     old->second.mtimeTicks == meta.mtimeTicks && meta.mtimeTicks < index.racyCutoff;
+        if (fresh) {
+            file = std::move(old->second);
+        } else {
+            ++result.reread;
+            changed = true;
+            auto bytes = readFile(path);
+            if (!meta.exists || !bytes) {
+                if (old != index.files.end())
+                    index.files.erase(old);
+                continue;
+            }
+            file = IndexedFile{ meta.size, meta.mtimeTicks, extractFileFunctions(rel, *bytes) };
+        }
+        if (old != index.files.end())
+            index.files.erase(old);
+        result.functions.insert(result.functions.end(), file.functions.begin(), file.functions.end());
+        kept.emplace(rel, std::move(file));
     }
-    return all;
+    // What is left was not listed: gone, or left out by --exclude or --lang. A filtered run keeps
+    // the files the index still vouches for; one that could have changed unseen is dropped, since
+    // the index written now carries a later time that would vouch for it.
+    const bool filtered = !exclusions.empty() || !langFilter.empty();
+    for (auto& [rel, file] : index.files) {
+        if (filtered && file.mtimeTicks < index.racyCutoff)
+            kept.emplace(rel, std::move(file));
+        else
+            changed = true;
+    }
+    if (position && changed)
+        writeFunctionIndex(position->root, startTicks, kept);
+    return result;
 }
 
 std::vector<IndexedFunction> extractFileFunctions(std::string_view relPath, std::string_view text)
@@ -4565,12 +4744,93 @@ std::vector<IndexedFunction> extractFileFunctions(std::string_view relPath, std:
     return out;
 }
 
-std::vector<SimilarFindHit> searchFunctionsByIntent(std::span<const IndexedFunction> functions, std::string_view query,
-                                                    std::size_t limit)
+namespace {
+
+// How many edits a misspelled word or name of length characters may hold and still match: none
+// below 4 characters, 1 for 4 to 7, 2 from 8. A convention (about one edit per four characters, the
+// "auto" fuzziness of common text search engines), not a derived constant: a knob to re-measure.
+std::size_t typoBound(std::size_t length)
 {
+    return length < 4 ? 0 : length < 8 ? 1
+                                       : 2;
+}
+
+// The optimal-string-alignment distance between a and b (insertions, deletions, substitutions and
+// swaps of adjacent characters, one edit each, no character edited twice), or bound + 1 when it is
+// more than bound. Strings whose lengths differ by more than bound are that far apart already; only
+// cells within bound of the diagonal are computed, since a path leaving that band costs more than
+// bound; and a row with no cell within bound ends the computation.
+std::size_t typoDistance(std::string_view a, std::string_view b, std::size_t bound)
+{
+    const std::size_t n = a.size(), m = b.size(), over = bound + 1;
+    if ((n > m ? n - m : m - n) > bound)
+        return over;
+    // Rows i - 2, i - 1 and i of the edit table; cells outside the band stay `over`.
+    std::vector<std::size_t> before(m + 1, over), previous(m + 1, over), current(m + 1, over);
+    for (std::size_t j = 0; j <= std::min(m, bound); ++j)
+        previous[j] = j;
+    for (std::size_t i = 1; i <= n; ++i) {
+        std::fill(current.begin(), current.end(), over);
+        current[0] = std::min(i, over);
+        std::size_t best = current[0];
+        for (std::size_t j = i > bound ? i - bound : 1; j <= std::min(m, i + bound); ++j) {
+            std::size_t edit = std::min({ previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1) });
+            if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1])
+                edit = std::min(edit, before[j - 2] + 1);
+            current[j] = std::min(edit, over);
+            best = std::min(best, current[j]);
+        }
+        if (best > bound)
+            return over;
+        std::swap(before, previous);
+        std::swap(previous, current);
+    }
+    return previous[m];
+}
+
+} // namespace
+
+std::vector<SimilarFindHit> searchFunctionsByIntent(std::span<const IndexedFunction> functions, std::string_view query,
+                                                    std::size_t limit, std::map<std::string, std::vector<std::string>>* corrected)
+{
+    if (corrected)
+        corrected->clear();
+    // The query without whitespace, matched against each name the way seek matches file names.
+    // Names are ASCII (`extractFuncNameFromHeader` keeps ASCII letters, digits, '_', '~' and '$'),
+    // so folding ASCII case suffices, and a query with any other byte names nothing.
+    std::string squashed;
+    for (char c : query)
+        if (!std::isspace(static_cast<unsigned char>(c)))
+            squashed.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    auto ascii = [](std::string_view text) {
+        return std::all_of(text.begin(), text.end(), [](char c) { return static_cast<unsigned char>(c) < 128; });
+    };
+    const bool nameable = !squashed.empty() && ascii(squashed);
+    const std::size_t firstWord = query.find_first_not_of(" \t\r\n\f\v");
+    const std::size_t lastWord = query.find_last_not_of(" \t\r\n\f\v");
+    const bool severalWords =
+        firstWord != query.npos && query.substr(firstWord, lastWord - firstWord + 1).find_first_of(" \t\r\n\f\v") != query.npos;
+    const std::u32string points(squashed.begin(), squashed.end());
+    const std::size_t nameBound = typoBound(squashed.size());
+    auto nameMatch = [&](const std::string& name) -> std::optional<TextScore> {
+        if (!nameable || !ascii(name))
+            return std::nullopt;
+        std::string lower = lowered(name);
+        auto match = scoreText(lower, squashed, points);
+        // A subsequence of one or two characters is in most names. So are the letters of several
+        // words in a long name: on this repository "slurp a file" matched, as a subsequence,
+        // `spellCommandReportsUnknownWordsAndPassesCleanFiles`. Only one word abbreviates a name.
+        if (match && match->tier == 3 && (squashed.size() < 3 || severalWords))
+            match.reset();
+        if (!match && nameBound != 0)
+            if (std::size_t distance = typoDistance(squashed, lower, nameBound); distance <= nameBound)
+                match = TextScore{ 4, distance, 0, name.size() };
+        return match;
+    };
+
     std::vector<std::string> qTerms;
     splitIdentifierTerms(query, qTerms);
-    if (qTerms.empty() || functions.empty() || limit == 0)
+    if ((qTerms.empty() && !nameable) || functions.empty() || limit == 0)
         return {};
     std::sort(qTerms.begin(), qTerms.end());
     qTerms.erase(std::unique(qTerms.begin(), qTerms.end()), qTerms.end());
@@ -4605,6 +4865,39 @@ std::vector<SimilarFindHit> searchFunctionsByIntent(std::span<const IndexedFunct
             ++df[term];
     }
 
+    // A query word no function has, nor begins (the prefix fallback below), is scored as the words
+    // at the fewest edits from it within `typoBound`; a word some function has is never replaced.
+    std::vector<std::string> scored;
+    for (const std::string& qt : qTerms) {
+        bool known = df.contains(qt) || (qt.size() >= 4 && std::any_of(df.begin(), df.end(), [&](const auto& entry) {
+                                             return entry.first.size() > qt.size() && entry.first.starts_with(qt);
+                                         }));
+        const std::size_t bound = typoBound(qt.size());
+        std::size_t fewest = bound + 1;
+        std::vector<std::string> nearest;
+        if (!known && bound != 0) {
+            for (const auto& [term, _] : df) {
+                std::size_t distance = typoDistance(qt, term, bound);
+                if (distance < fewest) {
+                    fewest = distance;
+                    nearest.clear();
+                }
+                if (distance == fewest && distance <= bound)
+                    nearest.push_back(term);
+            }
+        }
+        if (nearest.empty()) {
+            scored.push_back(qt);
+            continue;
+        }
+        std::sort(nearest.begin(), nearest.end());
+        scored.insert(scored.end(), nearest.begin(), nearest.end());
+        if (corrected)
+            (*corrected)[qt] = std::move(nearest);
+    }
+    std::sort(scored.begin(), scored.end());
+    scored.erase(std::unique(scored.begin(), scored.end()), scored.end());
+
     const double N = static_cast<double>(functions.size());
     const double avgLen = std::max(1.0, totalLen / N);
     constexpr double k1 = 1.5;
@@ -4614,7 +4907,7 @@ std::vector<SimilarFindHit> searchFunctionsByIntent(std::span<const IndexedFunct
     for (std::size_t i = 0; i < functions.size(); ++i) {
         const DocTerms& doc = docs[i];
         double score = 0.0;
-        for (const std::string& qt : qTerms) {
+        for (const std::string& qt : scored) {
             if (auto it = doc.tf.find(qt); it != doc.tf.end()) {
                 double n = static_cast<double>(df[qt]);
                 double idf = std::log((N - n + 0.5) / (n + 0.5) + 1.0);
@@ -4634,13 +4927,23 @@ std::vector<SimilarFindHit> searchFunctionsByIntent(std::span<const IndexedFunct
                 score += bestPrefix;
             }
         }
-        if (score > 0.0)
-            hits.push_back(SimilarFindHit{ score, functions[i] });
+        auto match = nameMatch(functions[i].name);
+        if (score > 0.0 || match)
+            hits.push_back(SimilarFindHit{ score, functions[i], match });
     }
 
+    // Every name match before every BM25-only hit, each by seek's order; no weight blends the two.
     std::sort(hits.begin(), hits.end(), [](const SimilarFindHit& a, const SimilarFindHit& b) {
-        if (std::fabs(a.score - b.score) > 1e-9)
+        if (a.nameMatch.has_value() != b.nameMatch.has_value())
+            return a.nameMatch.has_value();
+        if (a.nameMatch) {
+            const TextScore& x = *a.nameMatch;
+            const TextScore& y = *b.nameMatch;
+            if (std::tie(x.tier, x.gaps, x.start, x.length) != std::tie(y.tier, y.gaps, y.start, y.length))
+                return std::tie(x.tier, x.gaps, x.start, x.length) < std::tie(y.tier, y.gaps, y.start, y.length);
+        } else if (std::fabs(a.score - b.score) > 1e-9) {
             return a.score > b.score;
+        }
         return std::tie(a.fn.file, a.fn.first, a.fn.name) < std::tie(b.fn.file, b.fn.first, b.fn.name);
     });
     if (hits.size() > limit)
@@ -4783,8 +5086,12 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
         }
     }
 
-    if (triage.enabled() && (findQuery || likeMode)) {
+    if (triage.enabled() && likeMode) {
         say(err, name + "--top, --min-bits, --cross-file, and --text are only for exact clone queries\n");
+        return 2;
+    }
+    if ((triage.top || triage.minBits || triage.crossFile) && findQuery) {
+        say(err, name + "--top, --min-bits, and --cross-file are only for exact clone queries\n");
         return 2;
     }
     if (!exclusions.empty() && !findQuery) {
@@ -4799,14 +5106,41 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
             return 2;
         }
         auto started = std::chrono::steady_clock::now();
-        std::size_t indexedFiles = 0;
-        std::vector<IndexedFunction> allFunctions = indexRepoFunctions(exclusions, langFilter, indexedFiles);
-        auto hits = searchFunctionsByIntent(allFunctions, *findQuery, limit);
+        RepoFunctions repo = indexRepoFunctions(exclusions, langFilter);
+        const std::size_t indexedFiles = repo.files;
+        const std::vector<IndexedFunction>& allFunctions = repo.functions;
+        std::map<std::string, std::vector<std::string>> corrected;
+        auto hits = searchFunctionsByIntent(allFunctions, *findQuery, limit, &corrected);
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
         char elapsed[32];
         std::snprintf(elapsed, sizeof elapsed, "%.1f", ms);
-        say(err, name + "indexed " + std::to_string(indexedFiles) + " files, " + std::to_string(allFunctions.size()) +
+        say(err, name + "indexed " + std::to_string(indexedFiles) + " files (" + std::to_string(repo.reread) + " re-read, " +
+                     std::to_string(indexedFiles - repo.reread) + " from the index), " + std::to_string(allFunctions.size()) +
                      " functions, " + std::to_string(hits.size()) + " hits, " + elapsed + " ms\n");
+        // A rewritten word is said, so that a near match never reads as an exact one.
+        if (!corrected.empty()) {
+            std::string words;
+            for (const auto& [word, replacements] : corrected) {
+                words += (words.empty() ? "" : ", ") + word + " ->";
+                for (std::size_t r = 0; r < replacements.size(); ++r)
+                    words += (r ? " or " : " ") + replacements[r];
+            }
+            say(err, name + "corrected " + words + " (words no function has)\n");
+        }
+
+        constexpr std::string_view matchKinds[] = { "exact", "prefix", "substring", "subsequence", "typo" };
+        auto kind = [&](const SimilarFindHit& hit) { return hit.nameMatch ? matchKinds[hit.nameMatch->tier] : "bm25"; };
+        if (triage.text) {
+            std::string lines;
+            for (const SimilarFindHit& hit : hits) {
+                lines += hit.fn.file + ":" + std::to_string(hit.fn.first) + ": " + hit.fn.signature + "  [" + std::string(kind(hit));
+                if (hit.nameMatch && hit.nameMatch->tier == 4)
+                    lines += " " + std::to_string(hit.nameMatch->gaps);
+                lines += "]\n";
+            }
+            say(out, lines);
+            return 0;
+        }
 
         JsonWriter json;
         json.beginObject()
@@ -4816,13 +5150,20 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
             .integer(indexedFiles)
             .key("indexedFunctions")
             .integer(allFunctions.size())
-            .key("results")
-            .beginArray();
+            .key("corrected")
+            .beginObject();
+        for (const auto& [word, replacements] : corrected) {
+            json.key(word).beginArray();
+            for (const std::string& replacement : replacements)
+                json.string(replacement);
+            json.endArray();
+        }
+        json.endObject().key("results").beginArray();
         for (const SimilarFindHit& hit : hits) {
-            json.beginObject()
-                .key("score")
-                .number(hit.score, 2)
-                .key("file")
+            json.beginObject().key("score").number(hit.score, 2).key("match").string(kind(hit));
+            if (hit.nameMatch && hit.nameMatch->tier == 4)
+                json.key("distance").integer(hit.nameMatch->gaps);
+            json.key("file")
                 .string(hit.fn.file)
                 .key("first")
                 .integer(hit.fn.first)

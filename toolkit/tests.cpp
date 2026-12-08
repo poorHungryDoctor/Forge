@@ -3670,26 +3670,29 @@ void seekSnapshotsRankNamesPathsAndFuzzySubsequences()
     const std::vector<std::string> paths{
         "C:\\work\\forge.cpp", "C:\\work\\forge.cpp.bak", "C:\\work\\myforge.cpp",
         "C:\\work\\frameGraph.cpp", "C:\\forge.cpp\\unrelated.txt", "C:\\other\\forge.cpp",
-        "C:\\work\\quarterly report.pdf"
+        "C:\\work\\quarterly report.pdf", "C:\\work\\aforge.cpp.bak", "C:\\work\\xfrg.cpp"
     };
     auto snapshot = seekIndexOnC(paths, 123);
     CHECK(snapshot.has_value());
     if (!snapshot) return;
+    // A substring starting earlier ranks first even in a longer name (aforge.cpp.bak, myforge.cpp).
     auto matches = searchSeekIndex(*snapshot, "FORGE.CPP", 20, 1);
     CHECK(matches.has_value());
     if (matches)
         CHECK(*matches == std::vector<std::string>({ "C:\\other\\forge.cpp", "C:\\work\\forge.cpp", "C:\\work\\forge.cpp.bak",
-                                                     "C:\\work\\myforge.cpp", "C:\\forge.cpp\\unrelated.txt" }));
+                                                     "C:\\work\\aforge.cpp.bak", "C:\\work\\myforge.cpp",
+                                                     "C:\\forge.cpp\\unrelated.txt" }));
     auto fuzzy = searchSeekIndex(*snapshot, "frgcpp", 20, 3);
     CHECK(fuzzy.has_value());
+    // Fewer skipped characters rank first even when the match starts later (xfrg.cpp skips one).
     if (fuzzy) {
-        CHECK(fuzzy->size() == 6);
-        CHECK(fuzzy->front() == "C:\\other\\forge.cpp");
+        CHECK(fuzzy->size() == 8);
+        CHECK(fuzzy->size() >= 2 && (*fuzzy)[0] == "C:\\work\\xfrg.cpp" && (*fuzzy)[1] == "C:\\other\\forge.cpp");
     }
     auto context = searchSeekIndex(*snapshot, "work/forge.cpp", 20, 2);
     CHECK(context.has_value());
     if (context) {
-        CHECK(context->size() == 3);
+        CHECK(context->size() == 4);
         CHECK(context->front() == "C:\\work\\forge.cpp");
     }
     auto spaces = searchSeekIndex(*snapshot, "quarterly report", 20, 1);
@@ -9835,6 +9838,218 @@ export function formatDurationMs(ms) {
         CHECK(runForge({ "similar", "--find", "x", "--exclude", "--lang", "cpp" }).code == 2);
         CHECK(runForge({ "similar", "--all", "--exclude", "vendor/" }).code == 2);
     });
+    // Outside a repository there is no cache directory to keep an index in.
+    CHECK(!std::filesystem::exists(pathFromUtf8(dir + "build")));
+    removeAll(dir);
+}
+
+// `--find` ranks a function whose name the query (whitespace removed) matches, case-insensitively,
+// before every function matched only by BM25: exact, then prefix, then substring, then in-order
+// subsequence, each by fewest gaps, earliest start, shortest name, then a misspelling within the
+// edit bound, by fewest edits; a query under three characters matches no subsequence. A query that
+// names nothing ranks by BM25 alone, with each word in no function replaced by the nearest that is.
+void findRanksNameMatchesBeforeBm25()
+{
+    std::vector<IndexedFunction> functions;
+    for (auto [file, first, name, comment] : std::initializer_list<std::tuple<const char*, int, const char*, const char*>>{
+             { "c.cpp", 1, "readAll", "scan scan scan the whole input" },
+             { "b.cpp", 10, "searchCachedNames", "" },
+             { "b.cpp", 1, "rescan", "" },
+             { "a.cpp", 10, "scanLines", "" },
+             { "d.cpp", 1, "scoreAnything", "" },
+             { "a.cpp", 1, "scan", "" },
+             { "f.cpp", 1, "scam", "" },
+             { "d.cpp", 10, "quiz", "" },
+             { "e.cpp", 1, "parseUnsignedInt64", "Parses a decimal unsigned count." } }) {
+        IndexedFunction fn;
+        fn.file = file;
+        fn.first = first;
+        fn.last = first + 3;
+        fn.lang = "cpp";
+        fn.name = name;
+        fn.signature = std::string(name) + "(const char* text)";
+        fn.comment = comment;
+        functions.push_back(std::move(fn));
+    }
+    std::map<std::string, std::vector<std::string>> corrected;
+    auto ranked = [&](std::string_view query) {
+        std::vector<std::pair<std::string, int>> order; // name, tier (5 for BM25 alone)
+        for (const SimilarFindHit& hit : searchFunctionsByIntent(functions, query, 10, &corrected))
+            order.emplace_back(hit.fn.name, hit.nameMatch ? static_cast<int>(hit.nameMatch->tier) : 5);
+        return order;
+    };
+    using Order = std::vector<std::pair<std::string, int>>;
+    // scoreAnything skips 3 letters between s and n, searchCachedNames 9; scam is one edit away.
+    Order scan = { { "scan", 0 }, { "scanLines", 1 }, { "rescan", 2 }, { "scoreAnything", 3 }, { "searchCachedNames", 3 }, { "scam", 4 }, { "readAll", 5 } };
+    CHECK(ranked("scan") == scan);
+    CHECK(ranked("SCAN") == scan);
+    // Several words are a description, not an abbreviation: joined, they still name a function they
+    // spell out, but their letters scattered through a longer name are not a match.
+    // BM25 has no term "sc" or "an", so `readAll` goes too.
+    const Order spelled = { { "scan", 0 }, { "scanLines", 1 }, { "rescan", 2 }, { "scam", 4 } };
+    CHECK(ranked("sc an") == spelled);
+    auto first = [&](std::string_view query) {
+        Order order = ranked(query);
+        return order.empty() ? std::pair<std::string, int>() : order.front();
+    };
+    const Order abbreviated = { { "parseUnsignedInt64", 3 } };
+    CHECK(ranked("prsUInt64") == abbreviated);
+    CHECK(ranked("qz").empty());
+    const Order quiz = { { "quiz", 3 } };
+    CHECK(ranked("qiz") == quiz);
+    CHECK(first("re") == std::make_pair(std::string("rescan"), 1));
+    // Transposed letters are one edit (a dropped letter is a subsequence); four letters allow one,
+    // so qxyz is not quiz.
+    CHECK(first("scma") == std::make_pair(std::string("scam"), 4));
+    CHECK(ranked("qxyz").empty() && corrected.empty());
+    // Names nothing: BM25 alone, best first.
+    const Order whole = { { "readAll", 5 } };
+    CHECK(ranked("whole input") == whole);
+    // A word in no function is scored as the nearest word that is; a word that is stays itself.
+    const Order unsigned64 = { { "parseUnsignedInt64", 5 } };
+    CHECK(ranked("unsinged integer") == unsigned64);
+    const std::map<std::string, std::vector<std::string>> unsinged = { { "unsinged", { "unsigned" } } };
+    CHECK(corrected == unsinged);
+    CHECK(first("parses decimal") == std::make_pair(std::string("parseUnsignedInt64"), 5) && corrected.empty());
+    // `forge nudge` asks with a new function's name and comment: longer than any name, it names
+    // nothing and ranks by BM25. Without a comment the query is the name itself, which matches.
+    auto nudged = searchFunctionsByIntent(functions, "parseCount Parses a count.", 10);
+    CHECK(!nudged.empty() && nudged.front().fn.name == "parseUnsignedInt64");
+    CHECK(std::none_of(nudged.begin(), nudged.end(), [](const SimilarFindHit& hit) { return hit.nameMatch.has_value(); }));
+    for (std::size_t i = 1; i < nudged.size(); ++i)
+        CHECK(nudged[i - 1].score >= nudged[i].score);
+    CHECK(first("scanLines ") == std::make_pair(std::string("scanLines"), 0));
+
+    // Signatures are searched: types alone find a function whose name and comment share no word
+    // with them.
+    functions.clear();
+    for (auto [name, signature, comment] : std::initializer_list<std::tuple<const char*, const char*, const char*>>{
+             { "joinWords", "std::string joinWords(std::span<const std::string> words)", "Joins words." },
+             { "readCount", "std::optional<std::uint64_t> readCount(std::string_view text)", "Reads the count." },
+             { "writeIndent", "void writeIndent(int depth)", "Writes indentation." } }) {
+        IndexedFunction fn;
+        fn.file = "g.cpp";
+        fn.name = name;
+        fn.signature = signature;
+        fn.comment = comment;
+        functions.push_back(std::move(fn));
+    }
+    CHECK(first("std::optional<std::uint64_t> std::string_view") == std::make_pair(std::string("readCount"), 5));
+    CHECK(corrected.empty());
+}
+
+// `forge similar --find` keeps each file's functions in build/similar/functions.index and re-reads
+// only files new or changed in size or modification time, or modified too close to the index's
+// write for the time to tell (git's racily clean case) until a later run sees them older; it drops
+// files that are gone, ignores an index it cannot trust, and leaves `git status` clean.
+void findIndexReusesUnchangedFilesAndRereadsTheRest()
+{
+    std::string dir = makeTempDir();
+    auto age = [&](const std::string& name) { // an hour before any index write
+        std::filesystem::last_write_time(pathFromUtf8(dir + name), std::filesystem::file_time_type::clock::now() - std::chrono::hours(1));
+    };
+    writeFixture(dir + "alpha.cpp", "// Quotes a shell word.\nint alphaQuote(int x)\n{\n    return x;\n}\n");
+    writeFixture(dir + "beta.py", "def beta_count(text):\n    \"\"\"Counts words.\"\"\"\n    return 0\n");
+    writeFixture(dir + "gamma.cpp", "int gammaSum(int a, int b)\n{\n    return a + b;\n}\n");
+    makeRepository(dir, { "-A" }, "fixtures", __LINE__);
+    for (const char* name : { "alpha.cpp", "beta.py", "gamma.cpp" })
+        age(name);
+    const std::string index = dir + "build/similar/functions.index";
+    auto find = [](std::vector<std::string_view> extra = {}) {
+        std::vector<std::string_view> args = { "similar", "--find", "alpha quote beta count gamma sum delta" };
+        args.insert(args.end(), extra.begin(), extra.end());
+        Result result = runForge(args);
+        CHECK(result.code == 0);
+        return result;
+    };
+    auto counted = [](const Result& result, std::string_view counts) { return result.err.find(counts) != std::string::npos; };
+
+    withCurrentDirectory(dir, [&] {
+        Result cold = find();
+        CHECK(counted(cold, "indexed 3 files (3 re-read, 0 from the index)"));
+        CHECK(std::filesystem::exists(pathFromUtf8(index)));
+        CHECK(runGit(dir, { "status", "--porcelain", "--untracked-files=all" }, __LINE__).empty());
+        Result warm = find();
+        CHECK(counted(warm, "(0 re-read, 3 from the index)") && warm.out == cold.out);
+        // A filtered run lists fewer files but drops none of the others from the index.
+        CHECK(counted(find({ "--lang", "py" }), "indexed 1 files (0 re-read, 1 from the index)"));
+        CHECK(counted(find(), "(0 re-read, 3 from the index)"));
+
+        writeFixture(dir + "alpha.cpp", "// Quotes a shell word.\nint alphaQuoted(int x)\n{\n    return x;\n}\n");
+        age("alpha.cpp");
+        Result changed = find();
+        CHECK(counted(changed, "(1 re-read, 2 from the index)"));
+        CHECK(changed.out.find("\"alphaQuoted\"") != std::string::npos && changed.out.find("\"alphaQuote\"") == std::string::npos);
+
+        std::filesystem::remove(pathFromUtf8(dir + "gamma.cpp"));
+        CHECK(counted(find(), "indexed 2 files (0 re-read, 2 from the index)"));
+        CHECK(readFile(index).value_or("gammaSum").find("gammaSum") == std::string::npos);
+
+        // Same size, same modification time, new content: trusted only when the time is older than
+        // the index's write by more than the timestamp can blur.
+        writeFixture(dir + "delta.cpp", "int deltaOne(int x)\n{\n    return x;\n}\n");
+        CHECK(counted(find(), "(1 re-read, 2 from the index)"));
+        auto written = std::filesystem::last_write_time(pathFromUtf8(dir + "delta.cpp"));
+        writeFixture(dir + "delta.cpp", "int deltaTwo(int x)\n{\n    return x;\n}\n");
+        std::filesystem::last_write_time(pathFromUtf8(dir + "delta.cpp"), written);
+        Result racy = find();
+        CHECK(counted(racy, "(1 re-read, 2 from the index)") && racy.out.find("\"deltaTwo\"") != std::string::npos);
+        CHECK(counted(find(), "(1 re-read, 2 from the index)"));
+        std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+        CHECK(counted(find(), "(1 re-read, 2 from the index)"));
+        Result settled = find();
+        CHECK(counted(settled, "(0 re-read, 3 from the index)") && settled.out == racy.out);
+
+        // A truncated, altered or other-version index is rebuilt, never trusted.
+        std::string good = readFile(index).value_or("");
+        CHECK(good.size() > 32 && good.starts_with("FSF"));
+        std::string altered = good;
+        if (std::size_t at = altered.find("beta_count"); at != std::string::npos)
+            altered[at + 9] = 'u';
+        std::string body = good.substr(0, good.size() - 16);
+        body[3] = static_cast<char>(body[3] + 1);
+        Hasher hash;
+        hash.add(body);
+        for (const std::string& bad : { good.substr(0, good.size() / 2), altered, body + hash.hex() }) {
+            writeFixture(index, bad);
+            Result rebuilt = find();
+            CHECK(counted(rebuilt, "(3 re-read, 0 from the index)") && rebuilt.out == settled.out);
+            CHECK(counted(find(), "(0 re-read, 3 from the index)"));
+        }
+        Result exact = runForge({ "similar", "--find", "AlphaQuoted" });
+        JsonValue doc = parseOutput(exact);
+        const JsonValue* results = doc.get("results");
+        CHECK(results && results->isArray() && !results->arrVal.empty());
+        if (results && !results->arrVal.empty()) {
+            const JsonValue* match = results->arrVal[0].get("match");
+            CHECK(match && match->strOr() == "exact" && results->arrVal[0].get("name")->strOr() == "alphaQuoted");
+        }
+        // A misspelling: a typo match with its distance, and every word it rewrote, in JSON and on
+        // stderr; --text gives one line per hit.
+        Result typo = runForge({ "similar", "--find", "alphaQuotde" });
+        JsonValue typoDoc = parseOutput(typo);
+        const JsonValue* typoResults = typoDoc.get("results");
+        CHECK(typoResults && typoResults->isArray() && !typoResults->arrVal.empty());
+        if (typoResults && !typoResults->arrVal.empty()) {
+            const JsonValue& top = typoResults->arrVal[0];
+            CHECK(top.get("match") && top.get("match")->strOr() == "typo" && top.get("distance") &&
+                  top.get("distance")->intOr() == 1 && top.get("name")->strOr() == "alphaQuoted");
+        }
+        const JsonValue* rewritten = typoDoc.get("corrected");
+        CHECK(rewritten && rewritten->get("quotde") && rewritten->get("quotde")->isArray() &&
+              rewritten->get("quotde")->arrVal.size() == 1 && rewritten->get("quotde")->arrVal[0].strOr() == "quoted");
+        CHECK(typo.err.find("quotde -> quoted") != std::string::npos);
+        Result text = runForge({ "similar", "--find", "alphaQuotde", "--text" });
+        CHECK(text.code == 0 && text.out.starts_with("alpha.cpp:2: int alphaQuoted(int x)  [typo 1]\n"));
+        CHECK(text.err.find("quotde -> quoted") != std::string::npos);
+        CHECK(runForge({ "similar", "--find", "alpha", "--top", "3" }).code == 2);
+        JsonValue bm25 = parseOutput(settled);
+        const JsonValue* plain = bm25.get("results");
+        CHECK(plain && plain->isArray() && !plain->arrVal.empty());
+        if (plain)
+            for (const JsonValue& hit : plain->arrVal)
+                CHECK(hit.get("match") && hit.get("match")->strOr() == "bm25");
+    });
     removeAll(dir);
 }
 
@@ -10072,6 +10287,8 @@ int runSimilarTests()
     dropNestedGroupsMidpointBucketMatchesNaiveOracle();
     relativeIncludeDirectoryAndBinaryTokenCacheWork();
     proactiveIntentSearchExtractsPolyglotFunctionsAndRanksByBm25();
+    findRanksNameMatchesBeforeBm25();
+    findIndexReusesUnchangedFilesAndRereadsTheRest();
     likeModeRanksEditedAndReorderedFunctionsByIrShingles();
     persistentManifestAndShingleIndexHitRecoverAndInvalidate();
     std::fprintf(stderr, "similar: %d checks, %d failures\n", checks - before, failures - beforeFailed);
@@ -20195,6 +20412,8 @@ int runAllTests()
     dropNestedGroupsMidpointBucketMatchesNaiveOracle();
     relativeIncludeDirectoryAndBinaryTokenCacheWork();
     proactiveIntentSearchExtractsPolyglotFunctionsAndRanksByBm25();
+    findRanksNameMatchesBeforeBm25();
+    findIndexReusesUnchangedFilesAndRereadsTheRest();
     likeModeRanksEditedAndReorderedFunctionsByIrShingles();
     persistentManifestAndShingleIndexHitRecoverAndInvalidate();
     runKeysTests();
