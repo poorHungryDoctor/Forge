@@ -38,7 +38,11 @@ For a live background monitor that stays continuously updated as transcripts are
 written, run `forge retro --watch --project "<ABSOLUTE path>"`.
 
 For tool-call counts, script targets (`build.sh`, `git status`), and failure
-streaks without a full git report, run `forge retro --tools --summary`. For
+streaks without a full git report, run `forge retro --tools --summary`; it also
+lists word pairs agents searched as alternatives (`error|failed`), evidence to
+curate, not synonyms. Each `--tools` record's `patterns` holds what the call
+searched for (grep/rg/Select-String patterns, search-tool arguments), as
+sensitive as command text: `--no-commands` blanks both. For
 claims (`verified`/`refuted`/`unverified`), user corrections, failing targets,
 and cross-session repeated hypotheses with improvement hints, run
 `forge retro --episodes --summary`. For per-session totals across every

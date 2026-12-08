@@ -7158,6 +7158,27 @@ void retroToolsEmitsOneRecordPerCallWithCommandHeads()
     // A raw 0xFF byte and an unpaired surrogate escape: the record must still be valid UTF-8.
     cc += ccLine("assistant", "2026-10-15T10:00:10.000Z",
                  "[{\"type\":\"tool_use\",\"id\":\"t9\",\"name\":\"Bash\",\"input\":{\"command\":\"echo \xff\\ud800 done\"}}]");
+    // Search patterns: a search tool's argument (Glob's is a file name, not a search); value
+    // options (-A 3, -m 5, -t cpp, -g, --glob, -C 2) are not patterns; -e repeats; -f files and an
+    // expanded $PAT are not read; Select-String arrays, positional and ambiguous parameters;
+    // findstr /C:.
+    cc += ccLine("assistant", "2026-10-15T10:00:12.000Z", use("g1", "Grep", "{\"pattern\":\"alpha|beta\",\"path\":\"src\"}"));
+    cc += ccLine("assistant", "2026-10-15T10:00:13.000Z", use("g2", "Glob", "{\"pattern\":\"**/*.cpp\"}"));
+    const std::string grepOptions = "grep -n -A 3 -e error -e 'warn|fail' --include=*.cpp -m 5 src | rg -t cpp -g '*.h' TODO";
+    const std::string grepDialects = "grep -rnE \"class|struct\" toolkit && forge grep --glob '*.cpp' --top 5 -j 2 -C 2 \"omega\\|sigma\" && "
+                                     "grep \"gamma\\|delta\" f; egrep -f pats.txt x";
+    const std::string grepUnread = "grep \"$PAT\" f; grep -- -x f; grep -f pats.txt f; n=$(grep -n '^int main' a.c | cut -d: -f1); "
+                                   "(cd x && grep 'beta)' && rg iota)";
+    const std::string psSearch = "Get-ChildItem -Recurse | Select-String -Pattern 'alpha','beta' -Context 2 | sls -SimpleMatch gamma; "
+                                 "findstr /S /C:\"delta one\" /C:epsilon *.txt";
+    const std::string psSearch2 = "Select-String -Path x.txt 'zeta\\|eta'; Select-String -Pa foo x; rg '(red|green)' .; "
+                                  "$n = (Get-Content x | sls kappa); $m = @(Get-Content x | sls 'lambda')";
+    cc += ccLine("assistant", "2026-10-15T10:00:14.000Z", use("b1", "Bash", shell(grepOptions)));
+    cc += ccLine("assistant", "2026-10-15T10:00:15.000Z", use("b2", "Bash", shell(grepDialects)));
+    cc += ccLine("assistant", "2026-10-15T10:00:16.000Z", use("b3", "Bash", shell(grepUnread)));
+    cc += ccLine("assistant", "2026-10-15T10:00:17.000Z", use("b4", "Bash", shell("grep -f pats.txt f")));
+    cc += ccLine("assistant", "2026-10-15T10:00:18.000Z", use("ps1", "PowerShell", shell(psSearch)));
+    cc += ccLine("assistant", "2026-10-15T10:00:19.000Z", use("ps2", "PowerShell", shell(psSearch2)));
     writeFixture(claudeSession + ".jsonl", cc);
     writeFixture(claudeSession + "/subagents/agent-s1.meta.json", "{\"agentType\":\"Explore\"}\n");
     writeFixture(claudeSession + "/subagents/agent-s1.jsonl",
@@ -7185,7 +7206,13 @@ void retroToolsEmitsOneRecordPerCallWithCommandHeads()
                "\"error\":{\"code\":\"failure\",\"message\":\"m\"}}}\n"
                "{\"type\":\"tool.execution_start\",\"agentId\":\"sub1\",\"timestamp\":\"2026-10-15T12:00:06.000Z\",\"data\":{\"toolCallId\":\"p3\","
                "\"toolName\":\"powershell\",\"arguments\":{\"command\":\"Get-ChildItem\"}}}\n"
-               "{\"type\":\"assistant.message\",\"timestamp\":\"2026-10-15T12:00:07.000Z\",\"data\":{\"model\":\"m1\"}}\n");
+               "{\"type\":\"assistant.message\",\"timestamp\":\"2026-10-15T12:00:07.000Z\",\"data\":{\"model\":\"m1\"}}\n"
+               "{\"type\":\"tool.execution_start\",\"timestamp\":\"2026-10-15T12:00:08.000Z\",\"data\":{\"toolCallId\":\"p4\",\"toolName\":\"rg\","
+               "\"arguments\":{\"pattern\":\"error|failed|failure\",\"paths\":[\"src\"]}}}\n"
+               "{\"type\":\"tool.execution_start\",\"timestamp\":\"2026-10-15T12:00:09.000Z\",\"data\":{\"toolCallId\":\"p5\",\"toolName\":\"grep\","
+               "\"arguments\":{\"pattern\":\"alpha|beta\"}}}\n"
+               "{\"type\":\"tool.execution_start\",\"timestamp\":\"2026-10-15T12:00:10.000Z\",\"data\":{\"toolCallId\":\"p6\",\"toolName\":\"grep_search\","
+               "\"arguments\":{\"query\":\"^(begin)$|\\\\bend\\\\b|ab|x+y\",\"isRegexp\":true}}}\n");
     copSession("cop-elsewhere", tmp + "Elsewhere",
                "{\"type\":\"tool.execution_start\",\"timestamp\":\"2026-10-15T12:00:02.000Z\",\"data\":{\"toolCallId\":\"q1\",\"toolName\":\"view\",\"arguments\":{}}}\n");
 
@@ -7203,12 +7230,16 @@ void retroToolsEmitsOneRecordPerCallWithCommandHeads()
                 "\"toolId\":\"run_in_terminal\",\"toolSpecificData\":{\"kind\":\"terminal\",\"language\":\"pwsh\",\"commandLine\":{\"original\":" +
                 quote("npm test; Get-Content log | Select-Object -Last 2") +
                 "},\"terminalCommandState\":{\"exitCode\":1}}},"
-                "{\"kind\":\"toolInvocationSerialized\",\"toolCallId\":\"toolu_S\",\"toolId\":\"copilot_listDirectory\",\"subAgentInvocationId\":\"call_X\"}]}\n";
+                "{\"kind\":\"toolInvocationSerialized\",\"toolCallId\":\"toolu_S\",\"toolId\":\"copilot_listDirectory\",\"subAgentInvocationId\":\"call_X\"},"
+                "{\"kind\":\"toolInvocationSerialized\",\"toolCallId\":\"call_G\",\"toolId\":\"copilot_findTextInFiles\"},"
+                "{\"kind\":\"toolInvocationSerialized\",\"toolCallId\":\"call_H\",\"toolId\":\"copilot_findTextInFiles\"}]}\n";
         chat += "{\"kind\":1,\"k\":[\"requests\",0,\"result\"],\"v\":{\"metadata\":{\"toolCallRounds\":[{\"toolCalls\":["
                 "{\"id\":\"call_A__vscode-1\",\"name\":\"run_in_terminal\",\"arguments\":" +
                 quote("{\"command\":\"npm test\"}") + "},"
                                                       "{\"id\":\"call_B__vscode-2\",\"name\":\"read_file\",\"arguments\":" +
-                quote("{\"filePath\":\"a.cpp\"}") + "}]}]}}}\n";
+                quote("{\"filePath\":\"a.cpp\"}") + "},{\"id\":\"call_G__vscode-3\",\"name\":\"grep_search\",\"arguments\":" +
+                quote("{\"query\":\"Error|failed\",\"isRegexp\":true}") + "},{\"id\":\"call_I__vscode-4\",\"name\":\"github_text_search\",\"arguments\":" +
+                quote("{\"query\":\"efg|ab\",\"scope\":\"repo\"}") + "}]}]}}}\n";
         writeFixture(vscRoot + "/ws1/chatSessions/vsc-tools1.jsonl", chat);
     }
 
@@ -7256,9 +7287,9 @@ void retroToolsEmitsOneRecordPerCallWithCommandHeads()
     Result r = withArgs({});
     CHECK(r.code == 0);
     auto rs = records(r);
-    // 9 Claude main (t0 is before --since) + 1 subagent + 3 Copilot (cop-elsewhere is another
-    // project) + 3 VS Code.
-    CHECK(rs.size() == 16);
+    // 17 Claude main (t0 is before --since) + 1 subagent + 6 Copilot (cop-elsewhere is another
+    // project) + 6 VS Code.
+    CHECK(rs.size() == 30);
 
     // Claude: heads drop cd, assignments, sudo/env and here-document bodies; quoted pipes do not
     // split; targets resolve script/subcommand runners (git status, build.sh, s.py).
@@ -7331,24 +7362,65 @@ void retroToolsEmitsOneRecordPerCallWithCommandHeads()
     const JsonValue* listDir = find(rs, "tool", "copilot_listDirectory");
     CHECK(listDir && listDir->get("isSubagent")->boolOr(false));
 
-    // --all-projects adds the other project's session; --no-commands keeps heads, drops text.
-    CHECK(records(withArgs({ "--all-projects" })).size() == 17);
+    // patterns: null when the call searches nothing, [] when it searches but no pattern can be
+    // read.
+    using Patterns = std::optional<std::vector<std::string>>;
+    auto patterns = [](const JsonValue* r) -> Patterns {
+        const JsonValue* p = r ? r->get("patterns") : nullptr;
+        CHECK(p && (p->isNull() || p->isArray()));
+        if (!p || !p->isArray())
+            return std::nullopt;
+        std::vector<std::string> out;
+        for (const auto& e : p->arrVal)
+            out.push_back(e.strVal);
+        return out;
+    };
+    for (const auto& rec : rs)
+        CHECK(rec.get("patterns") != nullptr);
+    CHECK(patterns(find(rs, "tool", "Grep")) == Patterns(Heads({ "alpha|beta" })));
+    CHECK(patterns(find(rs, "tool", "Glob")) == std::nullopt);
+    CHECK(patterns(read) == std::nullopt);
+    CHECK(patterns(t1) == std::nullopt);
+    CHECK(patterns(t3) == Patterns(Heads({ "a|b" })));
+    CHECK(patterns(find(rs, "command", grepOptions)) == Patterns(Heads({ "error", "warn|fail", "TODO" })));
+    CHECK(patterns(find(rs, "command", grepDialects)) == Patterns(Heads({ "class|struct", "omega\\|sigma", "gamma\\|delta" })));
+    // A search inside $( ) counts; a subshell's closing ) is no part of the pattern, a quoted one
+    // is.
+    CHECK(patterns(find(rs, "command", grepUnread)) == Patterns(Heads({ "-x", "^int main", "beta)", "iota" })));
+    CHECK(patterns(find(rs, "command", "grep -f pats.txt f")) == Patterns(Heads{}));
+    CHECK(patterns(find(rs, "command", psSearch)) == Patterns(Heads({ "alpha", "beta", "gamma", "delta one", "epsilon" })));
+    CHECK(patterns(find(rs, "command", psSearch2)) == Patterns(Heads({ "zeta\\|eta", "(red|green)", "kappa", "lambda" })));
+    CHECK(patterns(find(rs, "tool", "rg")) == Patterns(Heads({ "error|failed|failure" })));
+    CHECK(patterns(find(rs, "tool", "grep")) == Patterns(Heads({ "alpha|beta" })));
+    CHECK(patterns(find(rs, "tool", "grep_search")) == Patterns(Heads({ "^(begin)$|\\bend\\b|ab|x+y" })));
+    CHECK(patterns(find(rs, "tool", "github_text_search")) == Patterns(Heads({ "efg|ab" })));
+    // VS Code names a call by its response part's toolId; the arguments are the round's.
+    std::vector<Patterns> findText;
+    for (const auto& rec : rs)
+        if (rec.get("tool")->strVal == "copilot_findTextInFiles")
+            findText.push_back(patterns(&rec));
+    CHECK(findText == std::vector<Patterns>({ Patterns(Heads({ "Error|failed" })), Patterns(Heads{}) }));
+
+    // --all-projects adds the other project's session; --no-commands keeps heads, drops text and
+    // patterns.
+    CHECK(records(withArgs({ "--all-projects" })).size() == 31);
     Result quiet = withArgs({ "--no-commands" });
     CHECK(quiet.code == 0 && quiet.out.find("cd a &&") == std::string::npos);
     auto quietRs = records(quiet);
-    CHECK(quietRs.size() == 16);
+    CHECK(quietRs.size() == 30);
     bool anyCommand = false;
     for (const auto& rec : quietRs)
-        anyCommand = anyCommand || !rec.get("command")->isNull();
+        anyCommand = anyCommand || !rec.get("command")->isNull() || patterns(&rec);
     CHECK(!anyCommand);
+    CHECK(quiet.out.find("alpha") == std::string::npos);
     CHECK(find(quietRs, "head", "npm") != nullptr);
     CHECK(find(quietRs, "target", "git status") != nullptr);
 
     // --summary: calls by host and tool, then heads over every pipeline segment.
     Result summary = withArgs({ "--summary" });
     CHECK(summary.code == 0);
-    auto hasRow = [&](std::vector<std::string_view> cells) {
-        for (std::string_view line : splitLines(summary.out)) {
+    auto rowIn = [](std::string_view text, std::vector<std::string_view> cells) {
+        for (std::string_view line : splitLines(text)) {
             std::vector<std::string_view> words;
             for (std::size_t i = 0; i < line.size();) {
                 std::size_t j = line.find(' ', i);
@@ -7363,20 +7435,44 @@ void retroToolsEmitsOneRecordPerCallWithCommandHeads()
         }
         return false;
     };
-    CHECK(hasRow({ "claude", "Bash", "6" }));
-    CHECK(hasRow({ "claude", "PowerShell", "3" }));
+    auto hasRow = [&](std::vector<std::string_view> cells) { return rowIn(summary.out, std::move(cells)); };
+    CHECK(hasRow({ "claude", "Bash", "10" }));
+    CHECK(hasRow({ "claude", "PowerShell", "5" }));
     CHECK(hasRow({ "copilot", "powershell", "2" }));
     CHECK(hasRow({ "vscode", "run_in_terminal", "1" }));
     CHECK(hasRow({ "Select-Object", "3" }));
     CHECK(hasRow({ "git", "2" }));
     CHECK(hasRow({ "build.sh", "1", "0", "0" }));
     CHECK(hasRow({ "git", "status", "1", "1", "1" }));
+    // Word pairs: words that are alternatives of one pattern, counted once per distinct pattern
+    // text (alpha|beta comes from Claude Grep and Copilot grep). \| separates only in a basic-regex
+    // grep or a PowerShell command (not in forge grep under Bash); nested (red|green), two-letter
+    // and non-word alternatives, and a pattern left with one word (efg|ab) give no pair.
+    CHECK(summary.out.find("25 distinct search patterns, 8 with two or more one-word alternatives\n") != std::string::npos);
+    CHECK(summary.out.find("top 9 alternative word pairs") != std::string::npos);
+    CHECK(hasRow({ "first", "second", "patterns" }));
+    CHECK(hasRow({ "error", "failed", "2" }));
+    CHECK(hasRow({ "error", "failure", "1" }));
+    CHECK(hasRow({ "failed", "failure", "1" }));
+    CHECK(hasRow({ "alpha", "beta", "1" }));
+    CHECK(hasRow({ "class", "struct", "1" }));
+    CHECK(hasRow({ "fail", "warn", "1" }));
+    CHECK(hasRow({ "delta", "gamma", "1" }));
+    CHECK(hasRow({ "eta", "zeta", "1" }));
+    CHECK(hasRow({ "begin", "end", "1" }));
+    for (std::string_view word : { "omega", "sigma", "red", "green", "efg", "ab" })
+        CHECK(summary.out.find(" " + std::string(word) + " ") == std::string::npos);
+    // --top limits the pairs as it does the heads: count first, then the pair.
+    Result top2 = withArgs({ "--summary", "--top", "2" });
+    CHECK(top2.out.find("top 2 alternative word pairs") != std::string::npos);
+    CHECK(rowIn(top2.out, { "error", "failed", "2" }) && rowIn(top2.out, { "alpha", "beta", "1" }));
+    CHECK(top2.out.find("begin") == std::string::npos);
 
     // Relative --since; flags that only apply to --tools/--episodes, and report flags, are named
     // errors.
     CHECK(records(runForge({ "retro", "--tools", "--all-projects", "--since", "10000d", "--claude-projects-dir", claudeRoot,
                              "--copilot-dir", copRoot, "--vscode-storage-dir", vscRoot }))
-              .size() == 18);
+              .size() == 32);
     CHECK(records(runForge({ "retro", "--tools", "--all-projects", "--since", "1d", "--claude-projects-dir", claudeRoot,
                              "--copilot-dir", copRoot, "--vscode-storage-dir", vscRoot }))
               .empty());

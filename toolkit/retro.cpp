@@ -85,12 +85,13 @@ std::string retroUsage()
            "                              --session/--source and the directory overrides\n"
            "                              select\n"
            "  --summary                   with --tools: calls by host/tool, command\n"
-           "                              heads, and targets;\n"
+           "                              heads, targets, and word pairs searched as\n"
+           "                              alternatives;\n"
            "                              with --episodes: counts, top failing targets,\n"
            "                              and cross-session repeated-hypothesis clusters\n"
            "                              (--top, default 15 / 10)\n"
            "  --no-commands               with --tools or --episodes: write command\n"
-           "                              text as null\n"
+           "                              text (and --tools patterns) as null\n"
            "  --all-projects              with --tools or --episodes: every project's\n"
            "                              sessions\n"
            "  --evidence-match <substr>   with --episodes: prefer lines matching\n"
@@ -99,14 +100,23 @@ std::string retroUsage()
            "  --evidence-chars <n>        with --episodes: max evidence snippet length\n"
            "                              in bytes (default 220)\n"
            "\n"
-           "  Records contain shell command text by default, which can include secrets; use\n"
-           "  --no-commands before sharing them. Nothing is sent anywhere. Keys for\n"
-           "  --tools, always present (null when not applicable): host (claude | copilot |\n"
-           "  vscode), sessionId, timestamp, project, projectPath, tool, isSubagent,\n"
-           "  isShell, command, head (first of heads), heads, target (first of targets,\n"
-           "  resolving script/subcommand targets such as build.sh or git status), targets,\n"
-           "  failStreak, exitCode, error (the host's own failure flag: Claude is_error,\n"
-           "  Copilot !success; VS Code has none).\n"
+           "  Records contain shell command text and search patterns by default, which can\n"
+           "  include secrets; use --no-commands before sharing them. Nothing is sent\n"
+           "  anywhere. Keys for --tools, always present (null when not applicable): host\n"
+           "  (claude | copilot | vscode), sessionId, timestamp, project, projectPath,\n"
+           "  tool, isSubagent, isShell, command, head (first of heads), heads, target\n"
+           "  (first of targets, resolving script/subcommand targets such as build.sh or\n"
+           "  git status), targets, patterns (the pattern argument of a text-search tool,\n"
+           "  or of each grep, egrep, fgrep, rg, forge grep, findstr and Select-String in\n"
+           "  the command; [] when it searches but none can be read, as from -f FILE or\n"
+           "  $PAT), failStreak, exitCode, error (the host's own failure flag: Claude\n"
+           "  is_error, Copilot !success; VS Code has none).\n"
+           "  Word pairs (--tools --summary): a pattern that is a top-level alternation\n"
+           "  (a|b, and a\\|b in a basic-regex grep or a PowerShell command) gives each\n"
+           "  alternative that is one word of 3+ ASCII letters once ^ $ \\b and enclosing\n"
+           "  parentheses are dropped; every two such words count once per distinct\n"
+           "  pattern. Words searched together (class, struct) are evidence for a person\n"
+           "  to curate, not synonyms.\n"
            "  Shell tools: Claude Bash and PowerShell, Copilot powershell and bash, VS Code\n"
            "  run_in_terminal. Heads are heuristic: a segment ends at an\n"
            "  unquoted | || && ; & or newline; each head is the segment's first word after\n"
@@ -242,6 +252,15 @@ struct SubagentRun {
     std::int64_t nanoAiu = 0;
 };
 
+// A search pattern as a call gave it (`--tools` patterns). barAlternates: `\|` also separates
+// alternatives, as in GNU grep's basic regex; set too for every pattern on a PowerShell command
+// line, where the owner counts `a\|b` as meant alternatives although rg and Select-String read a
+// literal bar there.
+struct SearchPattern {
+    std::string text;
+    bool barAlternates = false;
+};
+
 // One tool call as its host recorded it (`--tools`).
 struct ToolCall {
     std::string tool;
@@ -253,6 +272,9 @@ struct ToolCall {
     std::string command;     // shell tools only
     std::optional<std::int64_t> exitCode;
     std::optional<bool> error; // the host's own failure flag for the call
+    // Dedicated text-search tools only (searchToolPatterns): the pattern argument, empty when the
+    // call has none. A shell command's patterns come from extractHeadsAndTargets.
+    std::optional<std::vector<SearchPattern>> patterns;
 };
 
 // One chronological timeline item within a single agent stream, collected only for `--episodes`.
@@ -670,11 +692,265 @@ bool withinSpan(std::string_view commitTs, std::string_view started, std::string
 struct CommandSegments {
     std::vector<std::string> heads;
     std::vector<std::string> targets;
+    // Set when a segment runs a search command (searchPatternsOf): every such command's patterns in
+    // order, empty when none could be read.
+    std::optional<std::vector<SearchPattern>> patterns;
 };
 
+// What the word splitter's unquoting hides about a word. computed: the shell builds part of it
+// ($name, ${ }, $( ), `...`, PowerShell @( ), @{ }, @name, a ( ) expression or a here-string), so
+// its text is not what the program receives. redirect: it holds an unquoted < or >. commas: the
+// offsets of its unquoted commas (PowerShell array separators). closers: the offsets of its
+// unquoted ) and }, which close a subshell, expression or block rather than belong to the word.
+struct WordMarks {
+    bool computed = false;
+    bool redirect = false;
+    std::vector<std::size_t> commas;
+    std::vector<std::size_t> closers;
+};
+
+// How many words a redirection takes: 1 for one that carries its target (2>/dev/null, >out, 2>&1,
+// 2>$null), 2 for a bare operator (>, 2>>, &>, <<<) whose target is the next word, 0 for a word
+// that is no redirection.
+std::size_t redirectionWords(std::string_view word, const WordMarks& marks)
+{
+    if (!marks.redirect)
+        return 0;
+    std::size_t i = word.find_first_not_of("0123456789*&");
+    if (i == std::string_view::npos || (word[i] != '<' && word[i] != '>'))
+        return 0;
+    return word.find_first_not_of("<>", i) == std::string_view::npos ? 2 : 1;
+}
+
+// The patterns of the search command a pipeline segment runs, or nullopt when it runs none of grep,
+// egrep, fgrep, rg, forge grep, findstr, Select-String and its alias sls. Empty when the command
+// searches but no pattern can be read: patterns from a file (-f, --file, /G:), a word the shell
+// computes at or before the pattern, a Select-String parameter that is unknown or ambiguous, or no
+// pattern at all. head: the segment's program as extractHeadsAndTargets cleans it; words, marks:
+// the segment's words; first: the index of the first word after the head; powershell: PowerShell
+// syntax.
+std::optional<std::vector<SearchPattern>> searchPatternsOf(std::string_view head, const std::vector<std::string>& words,
+                                                           const std::vector<WordMarks>& marks, std::size_t first,
+                                                           bool powershell)
+{
+    std::string tool = lowered(head);
+    if (tool == "forge") {
+        if (first >= words.size() || words[first] != "grep")
+            return std::nullopt;
+        tool = "forge grep";
+        ++first;
+    }
+    // Options that take a value, so that value is never read as the pattern: from GNU grep 3.x
+    // `grep --help`, `rg --help` of `rg` 14.1 (its -E is --encoding) and `forge grep --help`. Long
+    // options are matched whole (abbreviations such as `--incl` are not), a value attached with =
+    // or after a short option in its cluster (-A3, -epat) included.
+    static const std::set<std::string, std::less<>> grepLong = {
+        "--regexp", "--file", "--max-count", "--label", "--binary-files", "--directories", "--devices", "--include",
+        "--exclude", "--exclude-from", "--exclude-dir", "--before-context", "--after-context", "--context",
+        "--group-separator"
+    };
+    static const std::set<std::string, std::less<>> rgLong = {
+        "--regexp", "--file", "--pre", "--pre-glob", "--dfa-size-limit", "--encoding", "--engine", "--max-count",
+        "--regex-size-limit", "--threads", "--glob", "--iglob", "--ignore-file", "--max-depth", "--max-filesize",
+        "--type", "--type-not", "--type-add", "--type-clear", "--after-context", "--before-context", "--color",
+        "--colors", "--context", "--context-separator", "--field-context-separator", "--field-match-separator",
+        "--hostname-bin", "--hyperlink-format", "--max-columns", "--path-separator", "--replace", "--sort", "--sortr",
+        "--generate"
+    };
+    // `--limit` and `--threads` are the names `--top` and `--jobs` had; transcripts hold both.
+    static const std::set<std::string, std::less<>> forgeLong = {
+        "--glob", "--type", "--context", "--top", "--limit", "--max-per-file", "--jobs", "--threads", "--replace",
+        "--when", "--unless", "--when-file", "--unless-file", "--lines"
+    };
+    std::vector<std::pair<std::size_t, std::string>> found; // (word index, pattern)
+    std::optional<std::size_t> positional;                   // the first word that is no option
+    std::optional<std::size_t> firstComputed;
+    bool fromFile = false;
+    bool basic = false; // GNU grep's basic regex, where \| is alternation
+    // Word k without the unquoted ) and } that end it, which close a subshell, expression or block
+    // around the command, as in (cd x && grep a) or (Get-Content f | sls a).
+    auto text = [&](std::size_t k) {
+        std::string_view w = words[k];
+        const auto& closers = marks[k].closers;
+        while (!w.empty() && std::find(closers.begin(), closers.end(), w.size() - 1) != closers.end())
+            w.remove_suffix(1);
+        return w;
+    };
+    auto positionalPattern = [&] {
+        if (found.empty() && !fromFile && positional)
+            found.emplace_back(*positional, text(*positional));
+    };
+
+    if (tool == "grep" || tool == "egrep" || tool == "fgrep" || tool == "rg" || tool == "forge grep") {
+        const bool rg = tool == "rg";
+        const bool forge = tool == "forge grep";
+        const std::string_view shortValues = rg ? "efEmjgdtTABCMr" : forge ? "eABCmj"
+                                                                           : "efmdDABC";
+        const auto& longValues = rg ? rgLong : forge ? forgeLong
+                                                     : grepLong;
+        basic = tool == "grep";
+        bool optionsDone = false;
+        for (std::size_t k = first; k < words.size(); ++k) {
+            std::string_view w = text(k);
+            if (std::size_t skip = redirectionWords(w, marks[k])) {
+                k += skip - 1;
+                continue;
+            }
+            if (marks[k].computed && !firstComputed)
+                firstComputed = k;
+            if (optionsDone || w.size() < 2 || w[0] != '-') {
+                if (!positional)
+                    positional = k;
+            } else if (w == "--") {
+                optionsDone = true;
+            } else if (w.starts_with("--")) {
+                std::size_t eq = w.find('=');
+                std::string_view name = w.substr(0, eq);
+                bool next = eq == std::string_view::npos && longValues.count(name) && k + 1 < words.size();
+                if (name == "--regexp" && (next || eq != std::string_view::npos))
+                    found.emplace_back(next ? k + 1 : k, next ? text(k + 1) : w.substr(eq + 1));
+                fromFile = fromFile || name == "--file";
+                basic = basic && name != "--extended-regexp" && name != "--perl-regexp" && name != "--fixed-strings";
+                k += next ? 1 : 0;
+            } else {
+                for (std::size_t j = 1; j < w.size(); ++j) {
+                    if (shortValues.find(w[j]) == std::string_view::npos) {
+                        basic = basic && w[j] != 'E' && w[j] != 'P' && w[j] != 'F';
+                        continue;
+                    }
+                    std::size_t at = j + 1 < w.size() ? k : k + 1;
+                    if (w[j] == 'e' && at < words.size())
+                        found.emplace_back(at, at == k ? w.substr(j + 1) : text(at));
+                    fromFile = fromFile || w[j] == 'f';
+                    k = at;
+                    break;
+                }
+            }
+        }
+        positionalPattern();
+    } else if (tool == "findstr") {
+        // Options start with / (or -) and carry their value after a colon: /C:string is a search
+        // string, /G:file reads them from a file, and without /C: the first other word is the
+        // pattern (its spaces separate alternatives).
+        for (std::size_t k = first; k < words.size(); ++k) {
+            std::string_view w = text(k);
+            if (std::size_t skip = redirectionWords(w, marks[k])) {
+                k += skip - 1;
+                continue;
+            }
+            if (marks[k].computed && !firstComputed)
+                firstComputed = k;
+            if (w.size() >= 2 && (w[0] == '/' || w[0] == '-')) {
+                std::string option = lowered(w.substr(1, 2));
+                if (option == "c:")
+                    found.emplace_back(k, w.substr(3));
+                fromFile = fromFile || option == "g:";
+            } else if (!positional) {
+                positional = k;
+            }
+        }
+        positionalPattern();
+    } else if (tool == "select-string" || tool == "sls") {
+        // Parameters of PowerShell 7.4's Select-String and the common parameters, with their
+        // aliases; a name may be any prefix that picks out one of them. Pattern is position 0.
+        struct Parameter {
+            std::string_view name;
+            bool takesValue;
+        };
+        static const Parameter parameters[] = {
+            { "pattern", true }, { "path", true }, { "literalpath", true }, { "pspath", true }, { "lp", true }, { "inputobject", true }, { "include", true }, { "exclude", true }, { "encoding", true }, { "context", true }, { "culture", true }, { "simplematch", false }, { "casesensitive", false }, { "quiet", false }, { "list", false }, { "noemphasis", false }, { "notmatch", false }, { "allmatches", false }, { "raw", false }, { "erroraction", true }, { "ea", true }, { "errorvariable", true }, { "ev", true }, { "informationaction", true }, { "infa", true }, { "informationvariable", true }, { "iv", true }, { "outvariable", true }, { "ov", true }, { "outbuffer", true }, { "ob", true }, { "pipelinevariable", true }, { "pv", true }, { "progressaction", true }, { "proga", true }, { "warningaction", true }, { "wa", true }, { "warningvariable", true }, { "wv", true }, { "verbose", false }, { "vb", false }, { "debug", false }, { "db", false }
+        };
+        auto resolve = [](std::string_view name) -> const Parameter* {
+            const Parameter* hit = nullptr;
+            int prefixed = 0;
+            for (const Parameter& p : parameters) {
+                if (p.name == name)
+                    return &p;
+                if (p.name.starts_with(name)) {
+                    hit = &p;
+                    ++prefixed;
+                }
+            }
+            return prefixed == 1 ? hit : nullptr;
+        };
+        // The elements of the array argument at word k from byte offset on: an unquoted comma
+        // separates them, and one that ends a word continues the array into the next word. k ends
+        // at the last word read.
+        auto elements = [&](std::size_t& k, std::size_t offset) {
+            std::vector<std::pair<std::size_t, std::string>> out;
+            for (;;) {
+                std::string_view w = text(k);
+                std::size_t start = offset;
+                for (std::size_t comma : marks[k].commas)
+                    if (comma >= offset && comma < w.size()) {
+                        out.emplace_back(k, w.substr(start, comma - start));
+                        start = comma + 1;
+                    }
+                if (start == w.size() && start > offset && k + 1 < words.size()) {
+                    ++k;
+                    offset = 0;
+                    continue;
+                }
+                out.emplace_back(k, w.substr(start));
+                return out;
+            }
+        };
+        bool named = false;
+        std::vector<std::pair<std::size_t, std::string>> firstPositional;
+        for (std::size_t k = first; k < words.size(); ++k) {
+            std::string_view w = text(k);
+            if (std::size_t skip = redirectionWords(w, marks[k])) {
+                k += skip - 1;
+                continue;
+            }
+            if (w.starts_with('@') && marks[k].computed)
+                return std::vector<SearchPattern>{}; // splatted parameters
+            bool parameter = w.size() >= 2 && w[0] == '-' && ((w[1] >= 'a' && w[1] <= 'z') || (w[1] >= 'A' && w[1] <= 'Z'));
+            if (!parameter) {
+                auto values = elements(k, 0);
+                if (!positional) {
+                    positional = values.front().first;
+                    firstPositional = std::move(values);
+                }
+                continue;
+            }
+            std::size_t colon = w.find(':');
+            const Parameter* p = resolve(lowered(w.substr(1, colon == std::string_view::npos ? std::string_view::npos : colon - 1)));
+            if (!p)
+                return std::vector<SearchPattern>{};
+            if (!p->takesValue)
+                continue;
+            if (colon == std::string_view::npos && ++k >= words.size())
+                return std::vector<SearchPattern>{};
+            auto values = elements(k, colon == std::string_view::npos ? 0 : colon + 1);
+            if (p->name == "pattern") {
+                named = true;
+                found.insert(found.end(), values.begin(), values.end());
+            }
+        }
+        if (!named)
+            found = std::move(firstPositional);
+        for (const auto& [k, text] : found)
+            if (marks[k].computed)
+                return std::vector<SearchPattern>{};
+    } else {
+        return std::nullopt;
+    }
+
+    std::size_t last = 0;
+    for (const auto& [k, text] : found)
+        last = std::max(last, k);
+    if (firstComputed && *firstComputed <= last)
+        return std::vector<SearchPattern>{};
+    std::vector<SearchPattern> out;
+    for (auto& [k, text] : found)
+        out.push_back({ std::move(text), powershell || basic });
+    return out;
+}
+
 // The program each segment of a shell command line starts, in order, together with its resolved
-// script or subcommand target: a heuristic word splitter, not a shell parser, so counts are
-// directional. Rules:
+// script or subcommand target and the patterns of its search commands: a heuristic word splitter,
+// not a shell parser, so counts are directional. Rules:
 // - Segments end at an unquoted |, ||, &&, ;, a newline, or a & that is not a redirection or
 //   PowerShell's leading call operator. Quotes ('...', "..."), escapes (\ in POSIX, ` in
 //   PowerShell), $( ... ), PowerShell @( ... ) and @{ ... }, and POSIX `...` keep their contents
@@ -693,26 +969,55 @@ struct CommandSegments {
 // - The target resolves script runners (bash/sh/pwsh/python/node/uv/...) to their script or
 //   module name (build.sh, pytest) and subcommand runners (git/forge/npm/cargo/...) to "<head>
 //   <sub>"; other commands use their head.
+// - A segment whose head is a search command adds its patterns (searchPatternsOf), read from the
+//   words as the program receives them, with WordMarks for what unquoting hides; so do the search
+//   commands inside its $( ), PowerShell @( ) and POSIX `...`, before it. Heads and targets do not
+//   look inside those.
 // command: the command line. powershell: PowerShell syntax rather than POSIX shell.
 CommandSegments extractHeadsAndTargets(std::string_view command, bool powershell)
 {
     std::vector<std::vector<std::string>> segments(1);
+    std::vector<std::vector<WordMarks>> marks(1); // the marks of each segment's words
+    // Each segment's patterns from search commands inside its $( ), @( ) and `...`.
+    std::vector<std::optional<std::vector<SearchPattern>>> inside(1);
     std::string word;
+    WordMarks mark;
     bool inWord = false; // true once a word has started, even an empty quoted one
     std::vector<std::string> heredocs;
     const std::size_t n = command.size();
     auto endWord = [&] {
-        if (inWord)
+        if (inWord) {
             segments.back().push_back(std::move(word));
+            marks.back().push_back(std::move(mark));
+        }
         word.clear();
+        mark = {};
         inWord = false;
     };
     auto endSegment = [&] {
         endWord();
-        if (!segments.back().empty())
+        if (!segments.back().empty()) {
             segments.emplace_back();
+            marks.emplace_back();
+            inside.emplace_back();
+        }
+    };
+    // Adds the patterns of the search commands in a substitution's body to the current segment.
+    auto searchInside = [&](std::string_view body) {
+        if (auto found = extractHeadsAndTargets(body, powershell).patterns) {
+            if (!inside.back())
+                inside.back().emplace();
+            std::move(found->begin(), found->end(), std::back_inserter(*inside.back()));
+        }
     };
     auto lineEnd = [&](std::size_t from) { return std::min(command.find('\n', from), n); };
+    // Whether the $ at i expands ($name, ${, $(, $1, $?, ...) rather than stand for itself, as the
+    // regex anchor in "a$|b" does.
+    auto expands = [&](std::size_t i) {
+        char next = i + 1 < n ? command[i + 1] : '\0';
+        return (next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z') || (next >= '0' && next <= '9') ||
+               (next != '\0' && std::string_view("_{(?!#*@$").find(next) != std::string_view::npos);
+    };
     const char escape = powershell ? '`' : '\\';
     std::size_t i = 0;
     while (i < n) {
@@ -756,6 +1061,8 @@ CommandSegments extractHeadsAndTargets(std::string_view command, bool powershell
                 if (command[i] == escape && i + 1 < n &&
                     (powershell || std::string_view("$`\"\\\n").find(command[i + 1]) != std::string_view::npos))
                     ++i;
+                else if (command[i] == '$' && expands(i))
+                    mark.computed = true;
                 word += command[i];
             }
             ++i;
@@ -772,17 +1079,24 @@ CommandSegments extractHeadsAndTargets(std::string_view command, bool powershell
             char open = command[i + 1];
             char close = open == '(' ? ')' : '}';
             inWord = true;
+            mark.computed = true;
             word += command.substr(i, 2);
             i += 2;
-            for (int depth = 1; i < n && depth > 0; ++i) {
+            const std::size_t body = i;
+            int depth = 1;
+            for (; i < n && depth > 0; ++i) {
                 depth += command[i] == open ? 1 : command[i] == close ? -1
                                                                       : 0;
                 word += command[i];
             }
+            if (open == '(')
+                searchInside(command.substr(body, (depth == 0 ? i - 1 : n) - body));
         } else if (c == '`') { // POSIX command substitution (PowerShell's ` is the escape above)
             std::size_t end = std::min(command.find('`', i + 1), n);
             word.append(command.substr(i, end + 1 - i));
             inWord = true;
+            mark.computed = true;
+            searchInside(command.substr(i + 1, end - i - 1));
             i = end + 1;
         } else if (powershell && c == '@' && !inWord && i + 1 < n && (command[i + 1] == '\'' || command[i + 1] == '"')) {
             std::string close = std::string("\n") + command[i + 1] + "@";
@@ -790,6 +1104,7 @@ CommandSegments extractHeadsAndTargets(std::string_view command, bool powershell
             i = end == std::string_view::npos ? n : end + close.size();
             word += '@';
             inWord = true;
+            mark.computed = true;
         } else if (c == '|') {
             endSegment();
             i += (i + 1 < n && (command[i + 1] == '|' || command[i + 1] == '&')) ? 2 : 1;
@@ -803,6 +1118,7 @@ CommandSegments extractHeadsAndTargets(std::string_view command, bool powershell
             } else if ((i + 1 < n && command[i + 1] == '>') || (!word.empty() && (word.back() == '>' || word.back() == '<'))) {
                 word += c; // &> and 2>&1 are redirections
                 inWord = true;
+                mark.redirect = true;
                 ++i;
             } else {
                 if (inWord || !segments.back().empty())
@@ -813,6 +1129,7 @@ CommandSegments extractHeadsAndTargets(std::string_view command, bool powershell
             if (i + 2 < n && command[i + 2] == '<') { // here-string: its word is an argument
                 word += "<<<";
                 inWord = true;
+                mark.redirect = true;
                 i += 3;
                 continue;
             }
@@ -829,6 +1146,16 @@ CommandSegments extractHeadsAndTargets(std::string_view command, bool powershell
             if (!delimiter.empty())
                 heredocs.push_back(std::move(delimiter));
         } else {
+            if (c == '<' || c == '>')
+                mark.redirect = true;
+            else if (c == '$' && expands(i))
+                mark.computed = true;
+            else if (powershell && (c == '(' || c == '@') && !inWord)
+                mark.computed = true; // an expression, or a splatted @name
+            else if (powershell && c == ',')
+                mark.commas.push_back(word.size());
+            else if (c == ')' || c == '}')
+                mark.closers.push_back(word.size());
             word += c;
             inWord = true;
             ++i;
@@ -972,7 +1299,15 @@ CommandSegments extractHeadsAndTargets(std::string_view command, bool powershell
     };
 
     CommandSegments out;
-    for (const auto& words : segments) {
+    auto addPatterns = [&](std::vector<SearchPattern>& found) {
+        if (!out.patterns)
+            out.patterns.emplace();
+        std::move(found.begin(), found.end(), std::back_inserter(*out.patterns));
+    };
+    for (std::size_t s = 0; s < segments.size(); ++s) {
+        if (inside[s])
+            addPatterns(*inside[s]);
+        const std::vector<std::string>& words = segments[s];
         std::string_view head;
         std::size_t headIdx = 0;
         for (std::size_t k = 0; k < words.size(); ++k) {
@@ -1014,8 +1349,50 @@ CommandSegments extractHeadsAndTargets(std::string_view command, bool powershell
         if (!head.empty() && !noHead.count(lower(head))) {
             out.targets.push_back(resolveTarget(head, words, headIdx));
             out.heads.emplace_back(head);
+            if (auto found = searchPatternsOf(head, words, marks[s], headIdx + 1, powershell))
+                addPatterns(*found);
         }
     }
+    return out;
+}
+
+// The argument that holds a dedicated text-search tool's pattern; empty for any other tool. tool:
+// the tool's name as the `--tools` record shows it.
+std::string_view searchToolArgument(std::string_view tool)
+{
+    // Names and argument keys as this machine's transcripts hold them (2026-12-08): Claude Code
+    // Grep; Copilot grep, rg, grep_search, lexical_code_search and GitHub code search; VS Code
+    // grep_search, recorded under its response part's toolId copilot_findTextInFiles, and
+    // github_text_search (copilot_githubTextSearch). Not text searches: Glob and file_search (file
+    // names), semantic_search and search_code_subagent (questions in prose), tool and web searches.
+    static const std::map<std::string, std::string_view, std::less<>> argument = {
+        { "Grep", "pattern" },
+        { "grep", "pattern" },
+        { "rg", "pattern" },
+        { "grep_search", "query" },
+        { "lexical_code_search", "query" },
+        { "github-mcp-server-search_code", "query" },
+        { "copilot_findTextInFiles", "query" },
+        { "github_text_search", "query" },
+        { "copilot_githubTextSearch", "query" }
+    };
+    auto it = argument.find(tool);
+    return it == argument.end() ? std::string_view() : it->second;
+}
+
+// The pattern of a dedicated text-search tool call, or nullopt for any other tool; empty when the
+// call has no pattern argument. tool: as for searchToolArgument; args: the call's arguments object
+// (a JsonRef or a JsonValue pointer), none when the host kept none.
+template <class Args>
+std::optional<std::vector<SearchPattern>> searchToolPatterns(std::string_view tool, const Args& args)
+{
+    std::string_view key = searchToolArgument(tool);
+    if (key.empty())
+        return std::nullopt;
+    std::vector<SearchPattern> out;
+    if (args)
+        if (auto value = args->get(key); value && value->isString())
+            out.push_back({ std::string(value->strOr()), false });
     return out;
 }
 
@@ -1566,6 +1943,7 @@ struct ClaudeEvent {
     TokenUsage usage;
     std::string ts;
     std::string command;                  // toolCall: input.command
+    std::optional<std::vector<SearchPattern>> patterns; // toolCall: searchToolPatterns
     std::optional<bool> isError;          // toolResult: is_error
     std::optional<std::int64_t> exitCode; // toolResult: the "Exit code N" an error result starts with
 };
@@ -1770,6 +2148,7 @@ ParsedClaudeStream parseClaudeJsonlFile(const fs::path& jsonlPath, const Evidenc
                     if (auto cmd = inp->get("command"); cmd && cmd->isString())
                         ev.command = cmd->str();
                 }
+                ev.patterns = searchToolPatterns(ev.name, block.get("input"));
                 out.events.push_back(std::move(ev));
             } else if (btype == "tool_result") {
                 ClaudeEvent ev{};
@@ -1874,6 +2253,7 @@ void appendClaudeToolCalls(const ParsedClaudeStream& stream, bool isSubagent, st
             call.powershell = ev.name == "PowerShell";
             if (call.isShell)
                 call.command = ev.command;
+            call.patterns = ev.patterns;
             if (!ev.id.empty())
                 byId[ev.id] = calls.size();
             calls.push_back(std::move(call));
@@ -2279,6 +2659,7 @@ std::pair<std::string, std::optional<SessionFacts>> parseCopilotSession(const fs
             if (call.isShell && args && args->isObject())
                 if (auto c = args->get("command"); c && c->isString())
                     call.command = c->str();
+            call.patterns = searchToolPatterns(tname, args);
             if (!call.id.empty())
                 callIdx[call.id] = sf.toolCalls.size();
             if (collectEpisodes) {
@@ -2881,6 +3262,12 @@ std::optional<SessionFacts> parseVscodeChatSession(const fs::path& jsonlPath, co
                             listed.insert(key);
                             applyPart(call, it->second);
                         }
+                        if (!searchToolArgument(call.tool).empty()) {
+                            std::optional<JsonValue> args;
+                            if (auto* a = tc.get("arguments"); a && a->isString())
+                                args = parseJson(a->strVal);
+                            call.patterns = searchToolPatterns(call.tool, args ? &*args : nullptr);
+                        }
                         if (collectEpisodes) {
                             TimelineEvent te;
                             te.kind = TimelineEvent::Kind::toolCall;
@@ -2911,6 +3298,7 @@ std::optional<SessionFacts> parseVscodeChatSession(const fs::path& jsonlPath, co
                     applyPart(call, parts[key]);
                     if (call.tool.empty())
                         call.tool = "?";
+                    call.patterns = searchToolPatterns(call.tool, static_cast<const JsonValue*>(nullptr)); // no arguments kept
                     if (collectEpisodes) {
                         TimelineEvent te;
                         te.kind = TimelineEvent::Kind::toolCall;
@@ -3326,7 +3714,7 @@ bool callInWindow(std::string_view ts, std::string_view since, std::string_view 
 
 // One JSON line per tool call, keys always present (null when not applicable) so the records group
 // and filter as flat rows. Invalid UTF-8 in transcripts becomes U+FFFD. withCommands: false writes
-// null instead of command text (heads and targets are kept).
+// null instead of command text and search patterns (heads and targets are kept).
 void writeToolRecords(Sink out, const std::vector<SessionFacts>& sessions, std::string_view since,
                       std::string_view until, bool withCommands)
 {
@@ -3389,6 +3777,15 @@ void writeToolRecords(Sink out, const std::vector<SessionFacts>& sessions, std::
             } else {
                 json.null();
             }
+            json.key("patterns");
+            if (const auto& patterns = call.isShell ? seg.patterns : call.patterns; patterns && withCommands) {
+                json.beginArray();
+                for (const auto& p : *patterns)
+                    json.string(p.text);
+                json.endArray();
+            } else {
+                json.null();
+            }
             json.key("failStreak");
             streak ? json.integer(*streak) : json.null();
             json.key("exitCode");
@@ -3407,8 +3804,70 @@ void writeToolRecords(Sink out, const std::vector<SessionFacts>& sessions, std::
     say(out, buffer);
 }
 
+// The distinct one-word alternatives of a pattern that is a top-level alternation, lowercased. The
+// pattern splits at each | outside [ ] and ( ), and also at \| when barAlternates (where \( \) then
+// group too, as in a basic regex); each alternative loses ^ and $ anchors, \b \< \> word boundaries
+// and one pair of enclosing parentheses, and counts when what is left is 3 or more ASCII letters.
+// Empty when the pattern has no top-level alternation.
+std::set<std::string> alternativeWords(std::string_view pattern, bool barAlternates)
+{
+    std::vector<std::string_view> alternatives;
+    int depth = 0;
+    std::size_t start = 0;
+    for (std::size_t i = 0; i < pattern.size(); ++i) {
+        char c = pattern[i];
+        if (c == '\\' && i + 1 < pattern.size()) {
+            char next = pattern[++i];
+            if (barAlternates && next == '|' && depth == 0) {
+                alternatives.push_back(pattern.substr(start, i - 1 - start));
+                start = i + 1;
+            } else if (barAlternates && (next == '(' || next == ')')) {
+                depth += next == '(' ? 1 : -1;
+            }
+        } else if (c == '[') { // a ] first in the class, after any ^, is literal
+            std::size_t j = i + 1 < pattern.size() && pattern[i + 1] == '^' ? i + 2 : i + 1;
+            i = std::min(pattern.find(']', j < pattern.size() && pattern[j] == ']' ? j + 1 : j), pattern.size());
+        } else if (c == '(' || c == ')') {
+            depth += c == '(' ? 1 : -1;
+        } else if (c == '|' && depth == 0) {
+            alternatives.push_back(pattern.substr(start, i - start));
+            start = i + 1;
+        }
+    }
+    std::set<std::string> words;
+    if (alternatives.empty())
+        return words;
+    alternatives.push_back(pattern.substr(start));
+    for (std::string_view a : alternatives) {
+        auto unanchor = [&] {
+            for (bool more = true; more;) {
+                std::size_t before = a.size();
+                if (a.starts_with('^'))
+                    a.remove_prefix(1);
+                if (a.ends_with('$'))
+                    a.remove_suffix(1);
+                if (a.starts_with("\\b") || a.starts_with("\\<"))
+                    a.remove_prefix(2);
+                if (a.ends_with("\\b") || a.ends_with("\\>"))
+                    a.remove_suffix(2);
+                more = a.size() < before;
+            }
+        };
+        unanchor();
+        if (a.size() >= 2 && a.front() == '(' && a.back() == ')') {
+            a = a.substr(1, a.size() - 2);
+            unanchor();
+        }
+        if (a.size() >= 3 && std::all_of(a.begin(), a.end(), [](char ch) { return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z'); }))
+            words.insert(lowered(a));
+    }
+    return words;
+}
+
 // Calls by host and tool (most first), then the top command heads and resolved targets over every
-// pipeline segment. top: how many heads/targets to list.
+// pipeline segment, then the top pairs of words that one search pattern lists as alternatives
+// (alternativeWords), each counted once per distinct pattern text. top: how many heads, targets and
+// pairs to list.
 void writeToolSummary(Sink out, const std::vector<SessionFacts>& sessions, std::string_view since,
                       std::string_view until, std::size_t top)
 {
@@ -3420,6 +3879,7 @@ void writeToolSummary(Sink out, const std::vector<SessionFacts>& sessions, std::
     std::map<std::pair<std::string, std::string>, std::int64_t> byTool;
     std::map<std::string, std::int64_t> byHead;
     std::map<std::string, TargetStats> byTarget;
+    std::map<std::string, bool> patternTexts; // distinct pattern -> \| separates where it was seen once
     std::int64_t calls = 0, shellCalls = 0, segments = 0;
     for (const auto& s : sessions) {
         std::unordered_map<std::string, std::int64_t> targetStreak;
@@ -3439,6 +3899,11 @@ void writeToolSummary(Sink out, const std::vector<SessionFacts>& sessions, std::
                 continue;
             ++calls;
             byTool[{ std::string(toolHost(s.source)), call.tool }]++;
+            if (const auto& patterns = call.isShell ? seg.patterns : call.patterns; patterns)
+                for (const auto& p : *patterns) {
+                    bool& bar = patternTexts[p.text];
+                    bar = bar || p.barAlternates;
+                }
             if (!call.isShell)
                 continue;
             ++shellCalls;
@@ -3503,6 +3968,37 @@ void writeToolSummary(Sink out, const std::vector<SessionFacts>& sessions, std::
         for (const auto& [tgt, st] : targetRows)
             text << "  " << std::setw(static_cast<int>(tgtWidth)) << tgt << "  "
                  << std::setw(5) << st.calls << "  " << std::setw(5) << st.fails << "  " << st.maxStreak << "\n";
+    }
+
+    std::map<std::pair<std::string, std::string>, std::int64_t> byPair;
+    std::size_t withWords = 0;
+    for (const auto& [pattern, bar] : patternTexts) {
+        std::set<std::string> words = alternativeWords(pattern, bar);
+        if (words.size() < 2)
+            continue;
+        ++withWords;
+        for (auto a = words.begin(); a != words.end(); ++a)
+            for (auto b = std::next(a); b != words.end(); ++b)
+                byPair[{ *a, *b }]++;
+    }
+    std::vector<std::pair<std::pair<std::string, std::string>, std::int64_t>> pairRows(byPair.begin(), byPair.end());
+    std::stable_sort(pairRows.begin(), pairRows.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+    if (pairRows.size() > top)
+        pairRows.resize(top);
+    text << "\n"
+         << patternTexts.size() << " distinct search patterns, " << withWords << " with two or more one-word alternatives\n";
+    if (!pairRows.empty()) {
+        std::size_t firstWidth = 5, secondWidth = 6;
+        for (const auto& [pair, count] : pairRows) {
+            firstWidth = std::max(firstWidth, pair.first.size());
+            secondWidth = std::max(secondWidth, pair.second.size());
+        }
+        text << "top " << pairRows.size() << " alternative word pairs (patterns listing both; evidence, not synonyms)\n";
+        text << "  " << std::setw(static_cast<int>(firstWidth)) << "first" << "  " << std::setw(static_cast<int>(secondWidth))
+             << "second" << "  patterns\n";
+        for (const auto& [pair, count] : pairRows)
+            text << "  " << std::setw(static_cast<int>(firstWidth)) << pair.first << "  "
+                 << std::setw(static_cast<int>(secondWidth)) << pair.second << "  " << count << "\n";
     }
     say(out, text.str());
 }

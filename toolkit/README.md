@@ -2317,12 +2317,14 @@ forge retro --tools --summary --all-projects --since 30d --top 20
 | `isShell`, `command` | shell tools: Claude `Bash` and `PowerShell`, Copilot `powershell` (and `bash`), VS Code `run_in_terminal` (the part's `commandLine.original`) |
 | `head`, `heads` | the program each pipeline segment starts, and the first of them |
 | `target`, `targets` | resolved script/subcommand target per segment (e.g. `bash toolkit/build.sh` -> `build.sh`, `python -m pytest` -> `pytest`, `git status` -> `git status`), and the first of them |
+| `patterns` | the search patterns of the call (below): a text-search tool's pattern argument, or the pattern of each `grep`, `egrep`, `fgrep`, `rg`, `forge grep`, `findstr`, `Select-String` and `sls` in the command; `[]` when the call searches but no pattern can be read; null when it searches nothing |
 | `failStreak` | consecutive failing calls (`error` or non-zero `exitCode`) for the primary `target` within the session (`0` on pass/unknown, `null` when non-shell) |
 | `exitCode` | Claude: the `Exit code N` an error result starts with (success states none); Copilot `shellExecution.exitCode`; VS Code `terminalCommandState.exitCode` |
 | `error` | the host's own failure flag: Claude `is_error`, Copilot `!success` (true only when the tool itself failed: a command exiting non-zero keeps `success`), VS Code none |
 
-**Records contain the command text by default, which can include secrets.** `--no-commands` writes
-it as null and keeps the heads and targets. Nothing is uploaded or sent anywhere. Invalid UTF-8 in
+**Records contain the command text and search patterns by default, which can include secrets**
+(a pattern is as revealing as the command it came from: names, addresses, paths). `--no-commands`
+writes both as null and keeps the heads and targets. Nothing is uploaded or sent anywhere. Invalid UTF-8 in
 a transcript (raw bytes, unpaired `\ud800` escapes) is written as U+FFFD, so every line is valid
 JSON.
 
@@ -2345,8 +2347,73 @@ top heads, which is why the glued-keyword, literal and operator rules exist.
 
 `--summary` prints the calls by host and tool, then the `--top` (default 15) command heads and
 resolved targets (with failure counts and max failure streak) counted over every pipeline segment
-(`forge table --group-by head` counts only each command's first head).
+(`forge table --group-by head` counts only each command's first head), then the word pairs
+below.
 VS Code `chatSessions/*.json` (the older whole-document form) is not read; this machine has none.
+
+#### Search patterns
+
+`patterns` is there to mine what agents search for. Text-search tools and the argument read, as
+this machine's transcripts name them (2026-12-08): Claude Code `Grep` (`pattern`); Copilot `grep`,
+`rg` (`pattern`), `grep_search`, `lexical_code_search`, `github-mcp-server-search_code`
+(`query`); VS Code `grep_search`, recorded as `copilot_findTextInFiles`, and
+`github_text_search` (`copilot_githubTextSearch`) (`query`). Not text searches, so `null`: `Glob`,
+`glob` and `file_search` (file names), `semantic_search` and `search_code_subagent` (questions in
+prose), tool and web searches. A VS Code call that only a response part records (a subagent's) has
+no arguments in the chat log, so `[]`: 319 of the 589 `copilot_findTextInFiles` calls on this
+machine. Their arguments are in `workspaceStorage/<hash>/GitHub.copilot-chat/transcripts/`, which
+retro does not read.
+
+Shell commands use the same word split as heads, so a pattern is the text the program receives
+(quotes removed, `"a\|b"` kept as `a\|b`). In each segment whose head is a search command, and in
+the search commands inside its `$( )`, PowerShell `@( )` and POSIX backticks:
+
+- `grep`, `egrep`, `fgrep`, `rg`, `forge grep`: options may come anywhere and cluster (`-rnE`);
+  every `-e PAT`, `-ePAT`, `--regexp PAT` and `--regexp=PAT` is a pattern, and without one the
+  first word that is no option (or follows `--`) is. Options that take a value, from each tool's
+  own help, never give the pattern: GNU grep `-e -f -m -d -D -A -B -C` and `--regexp --file
+  --max-count --label --binary-files --directories --devices --include --exclude --exclude-from
+  --exclude-dir --before-context --after-context --context --group-separator`; ripgrep 14.1
+  `-e -f -E -m -j -g -d -t -T -A -B -C -M -r` (its `-E` is `--encoding`) and every long option its
+  `--help` lists with a value; `forge grep` `-e -A -B -C -m -j` and `--glob --type --context --top
+  --max-per-file --jobs --replace --when --unless --when-file --unless-file --lines`, with `--limit`
+  and `--threads`, the names `--top` and `--jobs` had. Long
+  options are matched whole (getopt's abbreviations such as `--incl` are not).
+- `findstr`: each `/C:string` is a pattern; without one, the first word that is no `/` or `-`
+  option is (its spaces separate alternatives; the text is kept whole).
+- `Select-String`, `sls`: `-Pattern` (and any unambiguous prefix, `-Pattern:x` too), else the first
+  positional argument; an array (`'a','b'`, `'a', 'b'`) gives one pattern per element. Every
+  parameter of PowerShell 7.4's `Select-String` and the common parameters, with their aliases,
+  is known; an unknown or ambiguous one (`-Pa`) reads nothing.
+- Nothing is read, so the command adds `[]`, when the patterns come from a file (`-f`, `--file`,
+  `/G:`), or when a word the shell computes (`$PAT`, `$(...)`, backticks, PowerShell `@name`
+  splatting or a `( )` expression) stands at or before the pattern: its text is not what the
+  program receives. A redirection (`2>/dev/null`, `> out`) is never a pattern; the `)` or `}`
+  that closes a subshell or block around the command is no part of it, a quoted one is.
+- Not read: a search run through another program (`git grep`, `xargs grep`, `timeout 60 grep`,
+  `find -exec grep`) or inside a string another shell runs (`ssh host '...'`, `bash -c "..."`,
+  `pwsh -Command "..."`). In the measurement below a regular-expression count puts those at 51,
+  2, 5, 0 and 83 calls, against 3,678 shell calls with a pattern.
+
+`--summary` then counts word pairs, as evidence for a person curating synonyms (for `forge similar
+--find`), never as a synonym list: words searched together are often not synonyms (`class` and
+`struct`, `failed` and `passed`). A distinct pattern text counts when it is a top-level alternation:
+split at each `|` outside `[ ]` and `( )`, and also at `\|` when the pattern came from a
+basic-regex `grep` (no `-E`, `-P` or `-F`) or a PowerShell command line (`\(` `\)` then group too).
+Each alternative loses `^` and `$` anchors, `\b` `\<` `\>` word boundaries and one pair of
+enclosing parentheses, and is kept, lowercased, when what is left is 3 or more ASCII letters; a
+pattern with fewer than two distinct such words counts nothing, so an alternation wrapped whole,
+`\b(a|b)\b`, does not count (59 distinct patterns in the measurement below). Every two distinct
+words of one pattern add one to their pair. The summary prints how many
+distinct patterns there are and how many give a pair, then the `--top` pairs (`first`, `second`,
+`patterns`: the distinct patterns listing both), most patterns first, then by the words.
+
+Measured 2026-12-08 on this laptop, default roots, `--all-projects --since 2000-01-01 --until
+2026-12-08`, run outside any repository: 31,487 calls, 6,429 with a `patterns` array, 6,086 of
+them with a pattern; 5,859 distinct patterns (3,607 from shell commands, 2,296 from search tools),
+1,783 of them giving a word pair. The records equal the previous build's once `patterns` is
+removed. Records took 1.009 s against 0.973 s before, the summary 0.973 s against 0.945 s
+(minimum of six interleaved runs each).
 
 ### Session records (`--sessions`)
 
