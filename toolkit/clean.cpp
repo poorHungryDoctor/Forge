@@ -45,7 +45,7 @@ enum class DedupMode {
 
 struct CleanOptions {
     bool help = false;
-    bool dryRun = false;
+    bool apply = false; // write --out <file> and --quarantine; without it they are previewed
     bool quiet = false;
     bool report = false;
     bool fixUtf8 = false;
@@ -103,8 +103,10 @@ std::string_view cleanUsage()
            "  --eval-threshold <0..1>     Jaccard threshold for --eval (default: 0.85)\n"
            "  --out <path>                Write surviving records to path ('-' for stdout)\n"
            "  --quarantine <path>         Write dropped records as JSONL to path\n"
-           "  --dry-run                   Run full pipeline without writing --out or\n"
-           "                              --quarantine\n"
+           "  --apply                     Write --out and --quarantine files; without\n"
+           "                              it the full pipeline runs and the report\n"
+           "                              shows what they would hold (--out - always\n"
+           "                              streams)\n"
            "  --json                      Print compact JSON audit report\n"
            "  --quiet                     Suppress JSON audit report\n"
            "  -h, --help                  Show this help\n";
@@ -167,10 +169,10 @@ std::expected<CleanOptions, std::string> parseCleanArgs(std::span<const std::str
                 hasInline = true;
             }
 
-            if (flag == "--dry-run") {
+            if (flag == "--apply") {
                 if (hasInline)
-                    return std::unexpected("forge clean: --dry-run takes no value");
-                opts.dryRun = true;
+                    return std::unexpected("forge clean: --apply takes no value");
+                opts.apply = true;
             } else if (flag == "--quiet") {
                 if (hasInline)
                     return std::unexpected("forge clean: --quiet takes no value");
@@ -1241,9 +1243,13 @@ int cleanCommand(std::span<const std::string_view> args, Sink out, Sink err)
     }
     const EvalIndex& evalIdx = *evalIdxExp;
 
-    bool outToStdout = !opts.dryRun && opts.outPath && *opts.outPath == "-";
+    const bool outToStdout = opts.outPath && *opts.outPath == "-";
+    // Streaming to stdout changes nothing; a file is written only with --apply.
+    const bool writeOut = opts.outPath && (outToStdout || opts.apply);
+    const bool writeQuarantine = opts.quarantinePath && opts.apply;
+    const bool preview = (opts.outPath && !writeOut) || (opts.quarantinePath && !writeQuarantine);
     FileWriter outWriter;
-    if (!opts.dryRun && opts.outPath) {
+    if (writeOut) {
         if (outToStdout) {
             outWriter.sink = &out;
         } else {
@@ -1256,7 +1262,7 @@ int cleanCommand(std::span<const std::string_view> args, Sink out, Sink err)
     }
 
     FileWriter quarantineWriter;
-    if (!opts.dryRun && opts.quarantinePath) {
+    if (writeQuarantine) {
         auto res = quarantineWriter.open(*opts.quarantinePath);
         if (!res) {
             say(err, res.error() + "\n");
@@ -1272,7 +1278,7 @@ int cleanCommand(std::span<const std::string_view> args, Sink out, Sink err)
     auto dropRecord = [&](std::uint64_t line, std::string_view reason, std::string_view detail, std::string_view raw) {
         ++stats.droppedRecords;
         ++stats.reasons[std::string(reason)];
-        if (!opts.dryRun && opts.quarantinePath) {
+        if (writeQuarantine) {
             JsonWriter qw;
             qw.beginObject();
             qw.key("line").integer(line);
@@ -1390,7 +1396,7 @@ int cleanCommand(std::span<const std::string_view> args, Sink out, Sink err)
                             stats.keptBytes += workingLine.size();
                             stats.keptChars += workingLine.size();
                             stats.keptLengths.push_back(workingLine.size());
-                            if (!opts.dryRun && opts.outPath)
+                            if (writeOut)
                                 outWriter.writeLine(workingLine);
                             continue;
                         }
@@ -1542,7 +1548,7 @@ int cleanCommand(std::span<const std::string_view> args, Sink out, Sink err)
             stats.keptChars += text.size();
             stats.keptLengths.push_back(text.size());
 
-            if (!opts.dryRun && opts.outPath) {
+            if (writeOut) {
                 if (!outWriter.writeLine(outLine)) {
                     say(err, "forge clean: write error\n");
                     return 1;
@@ -1552,12 +1558,14 @@ int cleanCommand(std::span<const std::string_view> args, Sink out, Sink err)
     }
 
     if (!opts.quiet) {
-        std::string reportJson = buildReportJson(stats, opts.dryRun);
+        std::string reportJson = buildReportJson(stats, preview);
         if (outToStdout)
             say(err, reportJson);
         else
             say(out, reportJson);
     }
+    if (preview)
+        say(err, "forge clean: preview, no file written; --apply writes --out and --quarantine\n");
 
     return 0;
 }

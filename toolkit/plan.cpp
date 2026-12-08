@@ -119,7 +119,7 @@ std::string planUsage()
            "  whatif     Counterfactual replay: --trace, task/lock leverage ranking,\n"
            "             worker sweep, and scenario edits\n"
            "  run        Execute each task's \"run\" argv: -j N, locks, content-hash skips,\n"
-           "             timeouts, --dry-run, --trace\n"
+           "             timeouts, --trace; previews unless --apply\n"
            "\n"
            "shared options:\n"
            "  --reach <id>     Restrict to predecessor closure of <id> (repeatable;\n"
@@ -8154,7 +8154,7 @@ int cmdWhatif(std::span<const std::string_view> args, Sink out, Sink err, const 
 // --- run: execute each task's command in dependency order ---
 
 constexpr std::string_view kRunUsage =
-    "usage: forge plan run [-j|--jobs N] [--keep-going] [--dry-run] [--trace <file>]\n"
+    "usage: forge plan run [-j|--jobs N] [--keep-going] [--apply] [--trace <file>]\n"
     "                      [--json] [--state-dir <dir>] [--reach <id>...] [file|-]\n"
     "\n"
     "Run each task's \"run\" argv (no shell) in the plan file's directory, in\n"
@@ -8163,8 +8163,8 @@ constexpr std::string_view kRunUsage =
     "                     the logical CPU count)\n"
     "  --keep-going       after a failure, still run every task that does\n"
     "                     not depend on it\n"
-    "  --dry-run          print dispatch order, waves and skip decisions;\n"
-    "                     run and write nothing\n"
+    "  --apply            run the tasks; without it, print dispatch order, waves\n"
+    "                     and skip decisions, and run and write nothing\n"
     "  --trace <file>     write observed durations in ms as JSONL, read by\n"
     "                     'forge plan whatif --trace'\n"
     "  --json             JSON summary on stdout: status, exitCode,\n"
@@ -8462,9 +8462,10 @@ bool runSucceeded(const RunOutcome& o)
     return o.status == "ok" || o.status == "skipped" || o.status == "noop";
 }
 
-// --dry-run: the serial dispatch order (the exact start order at -j 1 when every task succeeds),
-// the waves, and each task's skip decision from the files as they are now: run, skip, noop, error,
-// or pending (it has a stored run but a predecessor will run first and may change its inputs).
+// Without --apply: the serial dispatch order (the exact start order at -j 1 when every task
+// succeeds), the waves, and each task's skip decision from the files as they are now: run, skip,
+// noop, error, or pending (it has a stored run but a predecessor will run first and may change its
+// inputs).
 int runPlanDry(const PlanGraph& g, const std::vector<std::size_t>& order, const std::string& base,
                const RunState& state, bool json, Sink out)
 {
@@ -8554,7 +8555,7 @@ int cmdRun(std::span<const std::string_view> args, Sink out, Sink err, const Jso
 {
     std::optional<std::int64_t> cliJobs;
     bool keepGoing = false;
-    bool dryRun = false;
+    bool apply = false;
     bool json = false;
     std::optional<std::string> tracePath;
     std::optional<std::string> stateDirArg;
@@ -8598,8 +8599,8 @@ int cmdRun(std::span<const std::string_view> args, Sink out, Sink err, const Jso
                 cliJobs = *j;
             } else if (a == "--keep-going") {
                 keepGoing = true;
-            } else if (a == "--dry-run") {
-                dryRun = true;
+            } else if (a == "--apply") {
+                apply = true;
             } else if (a == "--json") {
                 json = true;
             } else if (matchFlagValue(args, i, "--trace", val, ferr) ||
@@ -8690,7 +8691,7 @@ int cmdRun(std::span<const std::string_view> args, Sink out, Sink err, const Jso
         }
     };
 
-    if (dryRun) {
+    if (!apply) {
         resetReady();
         std::vector<std::size_t> order;
         while (!ready.empty()) {
@@ -8702,7 +8703,9 @@ int cmdRun(std::span<const std::string_view> args, Sink out, Sink err, const Jso
                     ready.insert(w);
             }
         }
-        return runPlanDry(g, order, base, *state, json, out);
+        int code = runPlanDry(g, order, base, *state, json, out);
+        say(err, "forge plan run: preview, nothing run; --apply runs the tasks\n");
+        return code;
     }
 
     fs::create_directories(pathFromUtf8(logDir), ec);

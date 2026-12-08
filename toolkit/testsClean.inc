@@ -104,7 +104,7 @@ void testCleanUtf8AndMalformedJson()
     writeBytes(inPath, data);
 
     // Default: drop invalid UTF-8 and malformed JSON
-    Result r = runForge({ "clean", inPath, "--out", outPath, "--quarantine", quarPath });
+    Result r = runForge({ "clean", inPath, "--out", outPath, "--quarantine", quarPath, "--apply" });
     CHECK(r.code == 0);
     CHECK(r.err.empty());
     auto rep = parseJson(r.out);
@@ -125,7 +125,7 @@ void testCleanUtf8AndMalformedJson()
 
     // With --fix-utf8: invalid UTF-8 is sanitized to U+FFFD and kept
     std::string outFixed = tmp.path("out_fixed.jsonl");
-    Result rFix = runForge({ "clean", inPath, "--fix-utf8", "--out", outFixed });
+    Result rFix = runForge({ "clean", inPath, "--fix-utf8", "--out", outFixed, "--apply" });
     CHECK(rFix.code == 0);
     auto repFix = parseJson(rFix.out);
     CHECK(repFix && repFix->get("keptRecords")->intOr() == 3);
@@ -150,7 +150,7 @@ void testCleanQualityFiltersAndRequireField()
     data += "{\"id\":\"7\",\"text\":\"contains forbidden_token inside\"}\n";                         // regex_match
     writeBytes(inPath, data);
 
-    Result r = runForge({ "clean", inPath, "--out", outPath, "--normalize-ws", "--min-chars", "5", "--min-words", "3",
+    Result r = runForge({ "clean", inPath, "--apply", "--out", outPath, "--normalize-ws", "--min-chars", "5", "--min-words", "3",
                           "--max-symbol-ratio", "0.4", "--max-rep-ratio", "0.3", "--require-field", "id",
                           "--drop-regex", "forbidden_token" });
     CHECK(r.code == 0);
@@ -187,14 +187,14 @@ void testCleanPiiDropAndRedact()
     data += "{\"id\":4,\"text\":\"Clean sentence with no secrets or pii.\"}\n";
     writeBytes(inPath, data);
 
-    Result rDrop = runForge({ "clean", inPath, "--pii", "drop", "--out", outDrop });
+    Result rDrop = runForge({ "clean", inPath, "--pii", "drop", "--out", outDrop, "--apply" });
     CHECK(rDrop.code == 0);
     auto repDrop = parseJson(rDrop.out);
     CHECK(repDrop && repDrop->get("keptRecords")->intOr() == 1);
     CHECK(repDrop && repDrop->get("droppedRecords")->intOr() == 3);
     CHECK(repDrop && repDrop->get("reasons")->get("pii_detected")->intOr() == 3);
 
-    Result rRedact = runForge({ "clean", inPath, "--pii", "redact", "--out", outRedact });
+    Result rRedact = runForge({ "clean", inPath, "--pii", "redact", "--out", outRedact, "--apply" });
     CHECK(rRedact.code == 0);
     auto repRedact = parseJson(rRedact.out);
     CHECK(repRedact && repRedact->get("keptRecords")->intOr() == 4);
@@ -227,14 +227,14 @@ void testCleanExactAndMinHashDedup()
     writeBytes(inPath, data);
 
     // Exact mode keeps near-duplicate
-    Result rExact = runForge({ "clean", inPath, "--dedup", "exact", "--dry-run" });
+    Result rExact = runForge({ "clean", inPath, "--dedup", "exact" });
     CHECK(rExact.code == 0);
     auto repExact = parseJson(rExact.out);
     CHECK(repExact && repExact->get("keptRecords")->intOr() == 3);
     CHECK(repExact && repExact->get("reasons")->get("exact_dup")->intOr() == 1);
 
     // MinHash mode catches both exact_dup and near_dup, keeps distinct
-    Result rMin = runForge({ "clean", inPath, "--near-dedup", "0.75", "--quarantine", quarPath });
+    Result rMin = runForge({ "clean", inPath, "--near-dedup", "0.75", "--quarantine", quarPath, "--apply" });
     CHECK(rMin.code == 0);
     auto repMin = parseJson(rMin.out);
     CHECK(repMin && repMin->get("keptRecords")->intOr() == 2);
@@ -245,7 +245,7 @@ void testCleanExactAndMinHashDedup()
     CHECK(quar.find("duplicateOfLine=1") != std::string::npos);
 
     // --dedup none keeps everything
-    Result rNone = runForge({ "clean", inPath, "--dedup", "none", "--dry-run" });
+    Result rNone = runForge({ "clean", inPath, "--dedup", "none" });
     CHECK(rNone.code == 0);
     auto repNone = parseJson(rNone.out);
     CHECK(repNone && repNone->get("keptRecords")->intOr() == 4);
@@ -267,7 +267,7 @@ void testCleanEvalContamination()
                    "{\"text\":\"" + nearEval + "\"}\n" +
                    "{\"text\":\"" + cleanDoc + "\"}\n");
 
-    Result r = runForge({ "clean", trainPath, "--eval", evalPath, "--eval-threshold", "0.75", "--dry-run" });
+    Result r = runForge({ "clean", trainPath, "--eval", evalPath, "--eval-threshold", "0.75" });
     CHECK(r.code == 0);
     auto rep = parseJson(r.out);
     CHECK(rep && rep->isObject());
@@ -289,9 +289,9 @@ void testCleanDryRunStdoutTextCsvAndReport()
 
     writeBytes(txtPath, "first line\nsecond line is longer\nfirst line\n");
 
-    // --dry-run must not create --out or --quarantine files
-    Result rDry = runForge({ "clean", txtPath, "--out", outPath, "--quarantine", quarPath, "--dry-run" });
-    CHECK(rDry.code == 0);
+    // Without --apply no --out or --quarantine file is created, and stderr says so
+    Result rDry = runForge({ "clean", txtPath, "--out", outPath, "--quarantine", quarPath });
+    CHECK(rDry.code == 0 && rDry.err.find("--apply") != std::string::npos);
     CHECK(!std::filesystem::exists(pathFromUtf8(outPath)));
     CHECK(!std::filesystem::exists(pathFromUtf8(quarPath)));
     auto repDry = parseJson(rDry.out);
@@ -305,18 +305,19 @@ void testCleanDryRunStdoutTextCsvAndReport()
     CHECK(ls && ls->get("p90")->intOr() == 21);
     CHECK(ls && ls->get("p99")->intOr() == 21);
 
-    // --out - writes cleaned records to out and JSON report to err
+    // --out - streams cleaned records to out (not a change: no --apply needed) and the JSON
+    // report to err
     Result rStdout = runForge({ "clean", txtPath, "--out", "-" });
     CHECK(rStdout.code == 0);
     CHECK(rStdout.out == "first line\nsecond line is longer\n");
     auto repErr = parseJson(rStdout.err);
-    CHECK(repErr && repErr->get("keptRecords")->intOr() == 2);
+    CHECK(repErr && repErr->get("keptRecords")->intOr() == 2 && repErr->get("dryRun")->boolOr(true) == false);
 
     // CSV auto-detection + --text-field
     std::string csvPath = tmp.path("data.csv");
     std::string csvOut = tmp.path("data_out.csv");
     writeBytes(csvPath, "id,prompt\n1,\"hello   world\"\n2,\"hello   world\"\n");
-    Result rCsv = runForge({ "clean", csvPath, "--text-field", "prompt", "--normalize-ws", "--out", csvOut });
+    Result rCsv = runForge({ "clean", csvPath, "--text-field", "prompt", "--normalize-ws", "--out", csvOut, "--apply" });
     CHECK(rCsv.code == 0);
     auto repCsv = parseJson(rCsv.out);
     CHECK(repCsv && repCsv->get("keptRecords")->intOr() == 2); // header + 1 unique row

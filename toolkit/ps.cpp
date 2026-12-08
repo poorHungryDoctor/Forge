@@ -57,13 +57,13 @@ std::string psUsage()
            "       forge ps wait <pid...> [--timeout-ms <ms>] [--create-time <ticks>]\n"
            "       forge ps kill <pid...> | --name <substr> | --port <port>\n"
            "                     [--tree] [--graceful] [--force] [--timeout-ms <ms>]\n"
-           "                     [--create-time <ticks>] [--dry-run] [--yes]\n"
+           "                     [--create-time <ticks>] [--apply]\n"
            "       forge ps suspend <pid...> | --name <substr> | --port <port>\n"
-           "                        [--tree] [--create-time <ticks>] [--dry-run] [--yes]\n"
+           "                        [--tree] [--create-time <ticks>] [--apply]\n"
            "       forge ps resume  <pid...> | --name <substr> | --port <port>\n"
-           "                        [--tree] [--create-time <ticks>] [--dry-run] [--yes]\n"
+           "                        [--tree] [--create-time <ticks>] [--apply]\n"
            "       forge ps priority <pid...> | --name <substr> | --port <port> <class>\n"
-           "                         [--tree] [--create-time <ticks>] [--dry-run] [--yes]\n"
+           "                         [--tree] [--create-time <ticks>] [--apply]\n"
            "       forge ps top [--interval-ms <ms>] [--sort <field>] [--asc|--desc]\n"
            "                    [--name <substr>] [--port <port>] [--tree] [--once]\n"
            "                    [--width <cols>] [--height <rows>]\n"
@@ -99,14 +99,13 @@ std::string psUsage()
            "cpuPercent: ((deltaKernelNs + deltaUserNs) / (deltaWallNs * logicalProcessors))\n"
            "    * 100\n"
            "safety: PID 0, PID 4, forge itself, and forge's ancestors are always refused.\n"
-           "        Bulk selectors (--name, --port) matching >1 process require --yes or\n"
-           "        --dry-run.\n"
+           "        kill, suspend, resume and priority only preview (JSON status\n"
+           "        would_act) unless --apply is given.\n"
            "        --create-time <ticks> verifies process creation time before acting\n"
            "        (prevents PID reuse).\n"
            "stdout: one compact JSON document (except `top`, which renders a terminal\n"
            "    frame).\n"
-           "Exit 0 on success, 1 on runtime/action error, 2 on invalid arguments or\n"
-           "confirmation required.\n";
+           "Exit 0 on success, 1 on runtime/action error, 2 on invalid arguments.\n";
 }
 
 std::string toLowerAscii(std::string_view s)
@@ -782,8 +781,7 @@ int runAction(std::string_view action, std::span<const std::string_view> args, S
     bool forceFlag = false;
     std::uint64_t timeoutMs = 3000;
     std::optional<std::uint64_t> expectedCreateTime;
-    bool dryRun = false;
-    bool yes = false;
+    bool apply = false;
 
     for (std::size_t i = 0; i < args.size(); ++i) {
         std::string_view a = args[i];
@@ -841,10 +839,8 @@ int runAction(std::string_view action, std::span<const std::string_view> args, S
                 return 2;
             }
             expectedCreateTime = *ct;
-        } else if (a == "--dry-run") {
-            dryRun = true;
-        } else if (a == "--yes") {
-            yes = true;
+        } else if (a == "--apply") {
+            apply = true;
         } else if (auto retired = retiredOption("ps " + std::string(action), a)) {
             say(err, "forge ps " + std::string(action) + ": " + *retired + "\n");
             return 2;
@@ -885,6 +881,7 @@ int runAction(std::string_view action, std::span<const std::string_view> args, S
 
     bool doGraceful = gracefulFlag || !forceFlag;
     bool doForce = forceFlag;
+    const bool dryRun = !apply; // a preview: report what --apply would do, change nothing
 
     auto snapExp = backend.snapshot(PsSnapshotRequest{ false, false });
     if (!snapExp) {
@@ -999,32 +996,6 @@ int runAction(std::string_view action, std::span<const std::string_view> args, S
         return 1;
     }
 
-    if (hasBulkSelector && preOrder.size() > 1 && !yes && !dryRun) {
-        std::vector<PsActionResult> preview;
-        for (const PlannedTarget& t : preOrder) {
-            PsActionResult r;
-            r.pid = t.pid;
-            if (t.proc) {
-                r.ppid = t.proc->ppid;
-                r.name = t.proc->name;
-                r.createTime = t.proc->createTime;
-            }
-            if (protectedPids.contains(t.pid)) {
-                r.status = "refused";
-                r.detail = protectedReason(t.pid);
-            } else {
-                r.status = "confirmation_required";
-                r.detail = "bulk selector matched " + std::to_string(preOrder.size()) +
-                           " processes; pass --yes to execute or --dry-run to preview";
-            }
-            preview.push_back(std::move(r));
-        }
-        say(err, "forge ps: " + std::string(action) + " matched " + std::to_string(preOrder.size()) +
-                     " processes; pass --yes to execute or --dry-run to preview\n");
-        writeActionJson(preview);
-        return 2;
-    }
-
     const std::vector<PlannedTarget>& execOrder = (action == "kill" || action == "resume") ? postOrder : preOrder;
 
     if (action == "kill" && tree && doForce && !dryRun && backend.suspend) {
@@ -1102,6 +1073,8 @@ int runAction(std::string_view action, std::span<const std::string_view> args, S
     }
 
     writeActionJson(results);
+    if (dryRun)
+        say(err, "forge ps: " + std::string(action) + ": preview, nothing done; --apply acts\n");
     return allOk ? 0 : 1;
 }
 
@@ -1714,7 +1687,9 @@ bool handlePsTopKey(PsTopState& state, const PsSnapshot& snapshot, std::string_v
         hasSel = true;
     }
 
+    // Called only after the user confirmed at the prompt, so the action is applied, not previewed.
     auto invokeGuardedAction = [&](std::vector<std::string> ownedArgs, std::string_view label) {
+        ownedArgs.emplace_back("--apply");
         std::vector<std::string_view> views(ownedArgs.begin(), ownedArgs.end());
         std::string capOut, capErr;
         auto append = [](void* ctx, std::string_view s) { static_cast<std::string*>(ctx)->append(s); };
@@ -2996,7 +2971,7 @@ namespace {
 std::string locksUsage()
 {
     return "usage: forge locks <path>... [--kill [--force] [--graceful] [--timeout-ms <ms>]\n"
-           "                             [--dry-run] [--yes]] [--text]\n"
+           "                             [--apply]] [--text]\n"
            "\n"
            "Find processes holding open handles, memory-mapped images, or working\n"
            "directories on <path> (files or directories). Unelevated on Windows (Restart\n"
@@ -3010,12 +2985,12 @@ std::string locksUsage()
            "  --graceful        try graceful close first (WM_CLOSE / SIGTERM;\n"
            "                    default without --force)\n"
            "  --timeout-ms <ms> graceful wait timeout (0..600000, default 3000)\n"
-           "  --dry-run         report which holders --kill would target without acting\n"
-           "  --yes             confirm killing >1 lock-holding process\n"
+           "  --apply           act: without it --kill only reports which holders it\n"
+           "                    would target (status would_act)\n"
            "  --text            human-readable summary instead of compact JSON\n"
            "\n"
            "Exit 0 on success (even when unlocked), 1 on missing path or kill failure,\n"
-           "2 on invalid arguments or multi-process --kill without --yes/--dry-run.\n";
+           "2 on invalid arguments.\n";
 }
 
 #ifndef _WIN32
@@ -3251,8 +3226,7 @@ int runLocksWithBackend(std::span<const std::string_view> args, Sink out, Sink e
     bool gracefulFlag = false;
     bool forceFlag = false;
     std::uint64_t timeoutMs = 3000;
-    bool dryRun = false;
-    bool yes = false;
+    bool apply = false;
     bool textMode = false;
     bool endOfFlags = false;
     std::vector<std::string_view> paths;
@@ -3274,10 +3248,8 @@ int runLocksWithBackend(std::span<const std::string_view> args, Sink out, Sink e
                 forceFlag = true;
             } else if (a == "--graceful") {
                 gracefulFlag = true;
-            } else if (a == "--dry-run") {
-                dryRun = true;
-            } else if (a == "--yes") {
-                yes = true;
+            } else if (a == "--apply") {
+                apply = true;
             } else if (a == "--text") {
                 textMode = true;
             } else if (a == "--timeout-ms") {
@@ -3303,10 +3275,11 @@ int runLocksWithBackend(std::span<const std::string_view> args, Sink out, Sink e
         paths.push_back(a);
     }
 
-    if (!wantKill && (forceFlag || gracefulFlag || dryRun || yes)) {
-        say(err, "forge locks: --force, --graceful, --dry-run, and --yes require --kill\n");
+    if (!wantKill && (forceFlag || gracefulFlag || apply)) {
+        say(err, "forge locks: --force, --graceful and --apply require --kill\n");
         return 2;
     }
+    const bool dryRun = !apply; // --kill without --apply previews
     if (paths.empty()) {
         say(err, "forge locks: give at least one file or directory path\n");
         return 2;
@@ -3405,12 +3378,8 @@ int runLocksWithBackend(std::span<const std::string_view> args, Sink out, Sink e
             return "refused: ancestor of current forge process";
         };
 
-        bool needsConfirm = holders.size() > 1 && !yes && !dryRun;
-        if (needsConfirm) {
-            say(err, "forge locks: --kill matched " + std::to_string(holders.size()) +
-                         " processes; pass --yes to confirm or --dry-run to preview\n");
-            exitCode = 2;
-        }
+        if (dryRun)
+            say(err, "forge locks: --kill preview, nothing done; --apply acts\n");
 
         for (const HolderEntry& h : holders) {
             if (protectedPids.contains(h.pid)) {
@@ -3418,11 +3387,6 @@ int runLocksWithBackend(std::span<const std::string_view> args, Sink out, Sink e
                     PsActionResult{ h.pid, h.ppid, h.name, h.createTime, "refused", protectedReason(h.pid) });
                 if (exitCode == 0)
                     exitCode = 1;
-                continue;
-            }
-            if (needsConfirm) {
-                killResults.push_back(PsActionResult{ h.pid, h.ppid, h.name, h.createTime, "confirmation_required",
-                                                      "pass --yes to act on multiple lock holders" });
                 continue;
             }
             if (dryRun) {
@@ -3680,7 +3644,7 @@ int psNativeTests(Sink err)
 
     // 4. Self-kill is refused natively
     {
-        auto [rc, out, e] = runNative({ "kill", selfPidStr, "--force" });
+        auto [rc, out, e] = runNative({ "kill", selfPidStr, "--force", "--apply" });
         auto doc = parseJson(out);
         check(rc == 1 && doc && doc->get("results")->arrVal.size() == 1 &&
                   doc->get("results")->arrVal[0].get("status")->strOr() == "refused",
@@ -3700,13 +3664,13 @@ int psNativeTests(Sink err)
 
             // priority
             {
-                auto [rc, out, e] = runNative({ "priority", cpid, "below_normal" });
+                auto [rc, out, e] = runNative({ "priority", cpid, "below_normal", "--apply" });
                 check(rc == 0 && GetPriorityClass(pi.hProcess) == BELOW_NORMAL_PRIORITY_CLASS,
                       "native priority set to below_normal");
             }
             // suspend & verify state (NtSuspendProcess queues a suspend APC; poll briefly under load)
             {
-                auto [rc, out, e] = runNative({ "suspend", cpid });
+                auto [rc, out, e] = runNative({ "suspend", cpid, "--apply" });
                 std::string seenState;
                 for (int tries = 0; tries < 50; ++tries) {
                     auto [rc2, out2, e2] = runNative({ "--pid", cpid });
@@ -3725,7 +3689,7 @@ int psNativeTests(Sink err)
             }
             // resume & verify state
             {
-                auto [rc, out, e] = runNative({ "resume", cpid });
+                auto [rc, out, e] = runNative({ "resume", cpid, "--apply" });
                 std::string seenState;
                 for (int tries = 0; tries < 50; ++tries) {
                     auto [rc2, out2, e2] = runNative({ "--pid", cpid });
@@ -3744,7 +3708,7 @@ int psNativeTests(Sink err)
             }
             // create-time mismatch refuses and leaves child alive
             {
-                auto [rc, out, e] = runNative({ "kill", cpid, "--force", "--create-time", "1" });
+                auto [rc, out, e] = runNative({ "kill", cpid, "--force", "--create-time", "1", "--apply" });
                 auto doc = parseJson(out);
                 check(rc == 1 && doc && doc->get("results")->arrVal[0].get("status")->strOr() == "pid_reused" &&
                           WaitForSingleObject(pi.hProcess, 0) == WAIT_TIMEOUT,
@@ -3752,7 +3716,7 @@ int psNativeTests(Sink err)
             }
             // graceful kill on headless ping.exe reports no_window and leaves child alive
             {
-                auto [rc, out, e] = runNative({ "kill", cpid });
+                auto [rc, out, e] = runNative({ "kill", cpid, "--apply" });
                 auto doc = parseJson(out);
                 check(rc == 1 && doc && doc->get("results")->arrVal[0].get("status")->strOr() == "no_window" &&
                           WaitForSingleObject(pi.hProcess, 0) == WAIT_TIMEOUT,
@@ -3761,7 +3725,7 @@ int psNativeTests(Sink err)
             // force kill with exact create-time terminates child
             {
                 std::string ctStr = std::to_string(ct.value_or(0));
-                auto [rc, out, e] = runNative({ "kill", cpid, "--force", "--create-time", ctStr });
+                auto [rc, out, e] = runNative({ "kill", cpid, "--force", "--create-time", ctStr, "--apply" });
                 check(rc == 0 && WaitForSingleObject(pi.hProcess, 2000) == WAIT_OBJECT_0,
                       "native force kill with create-time terminates child");
             }
@@ -3851,7 +3815,7 @@ int psNativeTests(Sink err)
             if (childPid != 0)
                 childHandle.reset(OpenProcess(SYNCHRONIZE, FALSE, childPid));
 
-            auto [rc, out, e] = runNative({ "kill", rootPid, "--tree", "--force" });
+            auto [rc, out, e] = runNative({ "kill", rootPid, "--tree", "--force", "--apply" });
             auto doc = parseJson(out);
             check(rc == 0 && doc && doc->get("results")->arrVal.size() >= 2, "tree kill terminated >=2 processes");
             check(WaitForSingleObject(pi.hProcess, 2000) == WAIT_OBJECT_0, "tree root exited");
@@ -3944,8 +3908,18 @@ int psNativeTests(Sink err)
                               static_cast<std::int64_t>(pi.dwProcessId),
                       "live forge locks detects child holding exclusive dwShareMode=0 file handle");
 
+                std::string oPreview, ePreview;
+                std::vector<std::string_view> aPreview{ lockDirUtf8, "--kill", "--force" };
+                int rcPreview = locksCommand(aPreview, Sink{ &oPreview, appendStr }, Sink{ &ePreview, appendStr });
+                auto docPreview = parseJson(oPreview);
+                check(rcPreview == 0 && docPreview && docPreview->get("killResults") &&
+                          !docPreview->get("killResults")->arrVal.empty() &&
+                          docPreview->get("killResults")->arrVal[0].get("status")->strOr() == "would_act" &&
+                          WaitForSingleObject(pi.hProcess, 500) == WAIT_TIMEOUT,
+                      "live forge locks --kill without --apply leaves the holder running");
+
                 std::string o2, e2;
-                std::vector<std::string_view> a2{ lockDirUtf8, "--kill", "--force" };
+                std::vector<std::string_view> a2{ lockDirUtf8, "--kill", "--force", "--apply" };
                 int rc2 = locksCommand(a2, Sink{ &o2, appendStr }, Sink{ &e2, appendStr });
                 auto doc2 = parseJson(o2);
                 check(rc2 == 0 && doc2 && doc2->get("locked")->boolOr() &&

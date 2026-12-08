@@ -12684,7 +12684,7 @@ void psActionsSafetyAndOrdering()
     // Protected PIDs: 0, 4, self (300), parent (200), grandparent (100)
     for (std::string_view pidStr : { "0", "4", "300", "200", "100" }) {
         log.clear();
-        auto r = runPs({ "kill", pidStr, "--force" }, b);
+        auto r = runPs({ "kill", pidStr, "--force", "--apply" }, b);
         auto d = parseJson(r.out);
         CHECK(r.code == 1 && log.empty());
         CHECK(d && d->get("results")->arrVal.size() == 1 &&
@@ -12693,73 +12693,79 @@ void psActionsSafetyAndOrdering()
 
     // Default kill is graceful, --force is force, --graceful --force escalates
     log.clear();
-    CHECK(runPs({ "kill", "400" }, b).code == 0);
+    CHECK(runPs({ "kill", "400", "--apply" }, b).code == 0);
     CHECK(log == std::vector<std::string>{ "kill:400:g=1:f=0:t=3000" });
 
     log.clear();
-    CHECK(runPs({ "kill", "400", "--force" }, b).code == 0);
+    CHECK(runPs({ "kill", "400", "--force", "--apply" }, b).code == 0);
     CHECK(log == std::vector<std::string>{ "kill:400:g=0:f=1:t=3000" });
 
     log.clear();
-    CHECK(runPs({ "kill", "400", "--graceful", "--force", "--timeout-ms", "500" }, b).code == 0);
+    CHECK(runPs({ "kill", "400", "--graceful", "--force", "--timeout-ms", "500", "--apply" }, b).code == 0);
     CHECK(log == std::vector<std::string>{ "kill:400:g=1:f=1:t=500" });
 
     // kill --tree --force: suspends parent-first then kills leaves-to-root (401 then 400; NOT
     // orphan 500!)
     log.clear();
-    CHECK(runPs({ "kill", "400", "--tree", "--force" }, b).code == 0);
+    CHECK(runPs({ "kill", "400", "--tree", "--force", "--apply" }, b).code == 0);
     CHECK((log == std::vector<std::string>{ "suspend:400", "suspend:401", "kill:401:g=0:f=1:t=3000",
                                             "kill:400:g=0:f=1:t=3000" }));
 
     // suspend --tree is root-to-leaves; resume --tree is leaves-to-root
     log.clear();
-    CHECK(runPs({ "suspend", "400", "--tree" }, b).code == 0);
+    CHECK(runPs({ "suspend", "400", "--tree", "--apply" }, b).code == 0);
     CHECK((log == std::vector<std::string>{ "suspend:400", "suspend:401" }));
 
     log.clear();
-    CHECK(runPs({ "resume", "400", "--tree" }, b).code == 0);
+    CHECK(runPs({ "resume", "400", "--tree", "--apply" }, b).code == 0);
     CHECK((log == std::vector<std::string>{ "resume:401", "resume:400" }));
 
     // priority
     log.clear();
-    CHECK(runPs({ "priority", "400", "below_normal" }, b).code == 0);
+    CHECK(runPs({ "priority", "400", "below_normal", "--apply" }, b).code == 0);
     CHECK(log == std::vector<std::string>{ "priority:400:below_normal" });
 
     // --create-time mismatch refuses without calling backend
     log.clear();
     {
-        auto r = runPs({ "kill", "400", "--force", "--create-time", "999" }, b);
+        auto r = runPs({ "kill", "400", "--force", "--create-time", "999", "--apply" }, b);
         auto d = parseJson(r.out);
         CHECK(r.code == 1 && log.empty());
         CHECK(d && d->get("results")->arrVal[0].get("status")->strOr() == "pid_reused");
     }
 
-    // --dry-run never executes
+    // Without --apply nothing is done, for one PID as for many: the result is what --apply would do
+    // (would_act), exit 0, and a note on stderr.
     log.clear();
     {
-        auto r = runPs({ "kill", "400", "--tree", "--force", "--dry-run" }, b);
+        auto one = runPs({ "kill", "400" }, b);
+        auto d1 = parseJson(one.out);
+        CHECK(one.code == 0 && log.empty() && one.err.find("--apply") != std::string::npos);
+        CHECK(d1 && d1->get("dryRun")->boolOr() == true && d1->get("results")->arrVal.size() == 1 &&
+              d1->get("results")->arrVal[0].get("status")->strOr() == "would_act");
+        CHECK(runPs({ "suspend", "400" }, b).code == 0 && runPs({ "resume", "400" }, b).code == 0 &&
+              runPs({ "priority", "400", "idle" }, b).code == 0 && log.empty());
+
+        auto r = runPs({ "kill", "400", "--tree", "--force" }, b);
         auto d = parseJson(r.out);
         CHECK(r.code == 0 && log.empty());
         CHECK(d && d->get("dryRun")->boolOr() == true && d->get("results")->arrVal.size() == 2 &&
               d->get("results")->arrVal[0].get("status")->strOr() == "would_act");
     }
 
-    // Bulk --name matching >1 requires --yes unless --dry-run
+    // A bulk --name previews every match; --apply acts on them all.
     log.clear();
     {
         auto r = runPs({ "kill", "--name", "serverdir", "--force" }, b);
         auto d = parseJson(r.out);
-        CHECK(r.code == 2 && log.empty());
+        CHECK(r.code == 0 && log.empty());
         CHECK(d && d->get("results")->arrVal.size() == 2 &&
-              d->get("results")->arrVal[0].get("status")->strOr() == "confirmation_required");
+              d->get("results")->arrVal[0].get("status")->strOr() == "would_act");
 
-        auto rDry = runPs({ "kill", "--name", "serverdir", "--force", "--dry-run" }, b);
-        CHECK(rDry.code == 0 && log.empty());
+        auto rApply = runPs({ "kill", "--name", "serverdir", "--force", "--apply" }, b);
+        CHECK(rApply.code == 0 && log.size() == 2);
 
-        auto rYes = runPs({ "kill", "--name", "serverdir", "--force", "--yes" }, b);
-        CHECK(rYes.code == 0 && log.size() == 2);
-
-        auto rNone = runPs({ "kill", "--name", "no_such_proc_xyz", "--force", "--yes" }, b);
+        auto rNone = runPs({ "kill", "--name", "no_such_proc_xyz", "--force", "--apply" }, b);
         CHECK(rNone.code == 1);
     }
 }
@@ -17505,8 +17511,8 @@ bool planProcessGone(unsigned long pid)
 void planRunTests()
 {
     // 1. Dispatch order at -j 1: least CPM latest start, then id (a, c, b, d; id order or the
-    //    waves order would be a, b, c, d), and --dry-run reports that order and the waves without
-    //    running anything.
+    //    waves order would be a, b, c, d), and run without --apply reports that order and the waves
+    //    without running anything.
     {
         const std::string dir = makeTempDir();
         const std::string planPath = dir + "plan.json";
@@ -17514,7 +17520,7 @@ void planRunTests()
                                         planStepJson(dir, "b", 0, 0, "\"duration\":1,\"after\":[\"a\"],"),
                                         planStepJson(dir, "c", 0, 0, "\"duration\":5,\"after\":[\"a\"],"),
                                         planStepJson(dir, "d", 0, 0, "\"duration\":1,") }));
-        auto dry = runPlanArgs({ "run", "--dry-run", "--json", planPath });
+        auto dry = runPlanArgs({ "run", "--json", planPath });
         auto dj = parseJson(dry.out);
         CHECK(dry.code == 0 && dj.has_value());
         if (dj) {
@@ -17528,7 +17534,7 @@ void planRunTests()
         }
         CHECK(!planStepTimes(dir, "a") && !std::filesystem::exists(pathFromUtf8(planPath + ".run")));
 
-        auto r = runPlanArgs({ "run", "-j", "1", planPath });
+        auto r = runPlanArgs({ "run", "--apply", "-j", "1", planPath });
         CHECK(r.code == 0);
         std::vector<std::pair<long long, std::string>> starts;
         for (const char* id : { "a", "b", "c", "d" }) {
@@ -17552,7 +17558,7 @@ void planRunTests()
         const std::string planPath = dir + "plan.json";
         writeFixture(planPath, planOf({ planStepJson(dir, "p1", 300, 0), planStepJson(dir, "p2", 300, 0),
                                         planStepJson(dir, "p3", 300, 0), planStepJson(dir, "p4", 300, 0) }));
-        auto r = runPlanArgs({ "run", "--jobs", "2", planPath });
+        auto r = runPlanArgs({ "run", "--apply", "--jobs", "2", planPath });
         CHECK(r.code == 0);
         std::vector<std::pair<long long, long long>> intervals;
         for (const char* id : { "p1", "p2", "p3", "p4" })
@@ -17570,7 +17576,7 @@ void planRunTests()
                                         planStepJson(dir, "l2", 150, 0, "\"locks\":[\"L\"],"),
                                         planStepJson(dir, "l3", 150, 0, "\"locks\":[\"L\"],"),
                                         planStepJson(dir, "free", 450, 0) }));
-        auto r = runPlanArgs({ "run", "-j", "4", planPath });
+        auto r = runPlanArgs({ "run", "--apply", "-j", "4", planPath });
         CHECK(r.code == 0);
         std::vector<std::pair<long long, long long>> locked;
         for (const char* id : { "l1", "l2", "l3" })
@@ -17590,7 +17596,7 @@ void planRunTests()
         writeFixture(planPath, planOf({ planStepJson(dir, "a", 0, 3, "\"duration\":10,"),
                                         planStepJson(dir, "b", 0, 0, "\"after\":[\"a\"],"),
                                         planStepJson(dir, "c", 0, 0, "\"duration\":1,") }));
-        auto r = runPlanArgs({ "run", "-j", "1", "--json", planPath });
+        auto r = runPlanArgs({ "run", "--apply", "-j", "1", "--json", planPath });
         auto j = parseJson(r.out);
         CHECK(r.code == 3);
         CHECK(planRunField(j, "a", "status") == "failed" && planRunField(j, "a", "exitCode") == "3");
@@ -17598,7 +17604,7 @@ void planRunTests()
         CHECK(!planStepTimes(dir, "b") && !planStepTimes(dir, "c"));
         CHECK(r.err.find("failed a (exit code 3") != std::string::npos && r.err.find("; log: ") != std::string::npos);
 
-        auto k = runPlanArgs({ "run", "-j", "1", "--keep-going", "--json", planPath });
+        auto k = runPlanArgs({ "run", "--apply", "-j", "1", "--keep-going", "--json", planPath });
         auto kj = parseJson(k.out);
         CHECK(k.code == 3);
         CHECK(planRunField(kj, "b", "status") == "blocked" && planRunField(kj, "c", "status") == "ok");
@@ -17617,7 +17623,7 @@ void planRunTests()
         writeFixture(planPath, "{\"tasks\":[{\"id\":\"t\",\"timeoutMs\":1500,\"run\":[" + planQuote(testExecutablePath()) +
                                    ",\"--child\",\"plan-tree\"," + planQuote(pidFile) + "]}]}");
         auto started = std::chrono::steady_clock::now();
-        auto r = runPlanArgs({ "run", "--json", planPath });
+        auto r = runPlanArgs({ "run", "--apply", "--json", planPath });
         auto elapsed = std::chrono::steady_clock::now() - started;
         auto j = parseJson(r.out);
         CHECK(r.code == 3 && planRunField(j, "t", "status") == "timeout");
@@ -17640,7 +17646,7 @@ void planRunTests()
                                    ",\"--child\",\"plan-tree\"," + planQuote(pidFile) + "]}]}");
         std::thread forge([&] {
             (void)runProcess(testExecutablePath(),
-                             std::vector<std::string>{ "--child", "plan-run", forgePidFile, "run", planPath }, "");
+                             std::vector<std::string>{ "--child", "plan-run", forgePidFile, "run", "--apply", planPath }, "");
         });
         auto waitFile = [](const std::string& path) {
             for (int i = 0; i < 1000 && readFile(path).value_or("").empty(); ++i)
@@ -17672,7 +17678,7 @@ void planRunTests()
         const std::string pidFile = dir + "grandchild.pid";
         writeFixture(planPath, "{\"tasks\":[{\"id\":\"t\",\"run\":[" + planQuote(testExecutablePath()) +
                                    ",\"--child\",\"plan-tree\"," + planQuote(pidFile) + ",\"leave\"]}]}");
-        auto r = runPlanArgs({ "run", "--json", planPath });
+        auto r = runPlanArgs({ "run", "--apply", "--json", planPath });
         CHECK(r.code == 0 && planRunField(parseJson(r.out), "t", "status") == "ok");
         auto pidText = readFile(pidFile);
         CHECK(pidText.has_value());
@@ -17695,12 +17701,12 @@ void planRunTests()
         writeFixture(dir + "in/a.txt", "one");
         auto runGen = [&] {
             planClearTimes(dir, { "gen" });
-            auto r = runPlanArgs({ "run", "--json", planPath });
+            auto r = runPlanArgs({ "run", "--apply", "--json", planPath });
             return planRunField(parseJson(r.out), "gen", "status") + (planStepTimes(dir, "gen") ? "+ran" : "");
         };
         CHECK(runGen() == "ok+ran");
         CHECK(runGen() == "skipped");
-        auto dry = runPlanArgs({ "run", "--dry-run", planPath });
+        auto dry = runPlanArgs({ "run", planPath });
         CHECK(dry.code == 0 && dry.out.find("gen  skip") != std::string::npos);
         writeFixture(dir + "in/a.txt", "two");
         CHECK(runGen() == "ok+ran");
@@ -17712,7 +17718,7 @@ void planRunTests()
 
         // An input pattern that matches nothing fails the task instead of hashing nothing.
         writeFixture(planPath, planOf({ planStepJson(dir, "gen", 0, 0, "\"inputs\":[\"in/*.c\"],\"outputs\":[],") }));
-        auto missing = runPlanArgs({ "run", "--json", planPath });
+        auto missing = runPlanArgs({ "run", "--apply", "--json", planPath });
         CHECK(missing.code == 3 && missing.out.find("matches no file") != std::string::npos);
         removeAll(dir);
     }
@@ -17724,7 +17730,7 @@ void planRunTests()
         const std::string planPath = dir + "plan.json";
         const std::string tracePath = dir + "trace.jsonl";
         writeFixture(planPath, planOf({ planStepJson(dir, "x", 50, 0), planStepJson(dir, "y", 100, 0, "\"after\":[\"x\"],") }));
-        auto r = runPlanArgs({ "run", "--trace", tracePath, planPath });
+        auto r = runPlanArgs({ "run", "--apply", "--trace", tracePath, planPath });
         CHECK(r.code == 0);
         std::int64_t sum = 0;
         const std::string traceText = readFile(tracePath).value_or("");
@@ -19701,7 +19707,7 @@ int runLocksTests()
     const int before = failures;
 
     // Pure cross-platform LocksBackend checks: self exclusion, reason/path dedup, ancestor
-    // protection, multi-holder confirmation gate, PID reuse guard, and --yes execution.
+    // protection, --kill previewing until --apply, PID reuse guard, and --apply execution.
     PsSnapshot snap;
     PsProcess parentP;
     parentP.pid = 100;
@@ -19770,7 +19776,7 @@ int runLocksTests()
     CHECK(runWith({ "missing" }).code == 1);
 
     // Self PID 200 is excluded, and ancestor PID 100 is refused under --kill!
-    auto prot = runWith({ "protected", "--kill", "--force" });
+    auto prot = runWith({ "protected", "--kill", "--force", "--apply" });
     CHECK(prot.code == 1 && killedPids.empty());
     if (auto j = parseJson(prot.out)) {
         CHECK(j->get("holderCount")->intOr() == 1);
@@ -19778,18 +19784,19 @@ int runLocksTests()
         CHECK(j->get("killResults")->arrVal[0].get("status")->strOr() == "refused");
     }
 
-    // Multiple holders merge reasons per PID, require --yes on --kill (exit 2), and succeed with
-    // --yes!
-    auto multiNoYes = runWith({ "multi", "--kill", "--force" });
-    CHECK(multiNoYes.code == 2 && killedPids.empty());
-    if (auto j = parseJson(multiNoYes.out)) {
+    // Multiple holders merge reasons per PID; --kill without --apply previews (exit 0, nothing
+    // killed), and with --apply kills them all.
+    auto multiPreview = runWith({ "multi", "--kill", "--force" });
+    CHECK(multiPreview.code == 0 && killedPids.empty() && multiPreview.err.find("--apply") != std::string::npos);
+    if (auto j = parseJson(multiPreview.out)) {
         CHECK(j->get("holderCount")->intOr() == 2);
         CHECK(j->get("holders")->arrVal[0].get("reasons")->arrVal.size() == 2);
-        CHECK(j->get("killResults")->arrVal[0].get("status")->strOr() == "confirmation_required");
+        CHECK(j->get("killResults")->arrVal[0].get("status")->strOr() == "would_act");
     }
+    CHECK(runWith({ "multi", "--apply" }).code == 2);
 
-    auto multiYes = runWith({ "multi", "--kill", "--force", "--yes" });
-    CHECK(multiYes.code == 0 && killedPids == (std::vector<std::uint32_t>{ 301, 302 }));
+    auto multiApply = runWith({ "multi", "--kill", "--force", "--apply" });
+    CHECK(multiApply.code == 0 && killedPids == (std::vector<std::uint32_t>{ 301, 302 }));
 
     return failures == before ? 0 : 1;
 }
@@ -20151,6 +20158,10 @@ void retiredOptionsNameTheirReplacement()
         { { "watch", "--once", "--stall-timeout", "5" },
           "forge watch: --stall-timeout is now --stall-timeout-ms, which takes milliseconds\n" },
         { { "clean", "--report" }, "forge clean: --report is now --json\n" },
+        { { "clean", "--dry-run" }, "forge clean: --dry-run is retired: previewing is now the default; --apply makes the change\n" },
+        { { "plan", "run", "--dry-run" }, "forge plan run: --dry-run is retired: previewing is now the default; --apply makes the change\n" },
+        { { "locks", "x", "--kill", "--yes" }, "forge locks: --yes is now --apply\n" },
+        { { "locks", "x", "--kill", "--dry-run" }, "forge locks: --dry-run is retired: previewing is now the default; --apply makes the change\n" },
 #ifdef _WIN32
         { { "seek", "--threads", "2", "x" }, "forge seek: --threads is now --jobs\n" },
         { { "seek", "--limit", "5", "x" }, "forge seek: --limit is now --top\n" },
@@ -20158,6 +20169,11 @@ void retiredOptionsNameTheirReplacement()
         { { "ps", "top", "--once", "--interval", "0" }, "forge ps top: --interval is now --interval-ms\n" },
         { { "ps", "kill", "4", "--timeout", "5" }, "forge ps kill: --timeout is now --timeout-ms\n" },
         { { "ps", "wait", "4", "--timeout", "5" }, "forge ps wait: --timeout is now --timeout-ms\n" },
+        { { "ps", "kill", "4", "--yes" }, "forge ps kill: --yes is now --apply\n" },
+        { { "ps", "kill", "4", "--dry-run" }, "forge ps kill: --dry-run is retired: previewing is now the default; --apply makes the change\n" },
+        { { "ps", "suspend", "4", "--yes" }, "forge ps suspend: --yes is now --apply\n" },
+        { { "ps", "resume", "4", "--dry-run" }, "forge ps resume: --dry-run is retired: previewing is now the default; --apply makes the change\n" },
+        { { "ps", "priority", "4", "idle", "--yes" }, "forge ps priority: --yes is now --apply\n" },
 #endif
     };
     // The first line of stderr: watch follows every argument error with its usage.

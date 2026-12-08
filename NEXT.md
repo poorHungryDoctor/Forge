@@ -561,7 +561,7 @@ diff `forge grep --replace` previews with.
 
 - **Mechanism:** Execute declarative `forge plan` JSON/YAML DAGs locally with parallel wave
   scheduling, resource `locks` mutual exclusion, content-hash input/output step skipping,
-  per-step timeouts and structured JSON logs, `--dry-run`, and `--trace` output that pipes
+  per-step timeouts and structured JSON logs, a preview unless `--apply`, and `--trace` output that pipes
   directly back into `forge plan whatif`.
 - **Why Forge:** Chained 3+ step shell commands appeared 5,290 times across sessions (plus
   80 Python `subprocess` orchestrators). Forge already has the entire planning half

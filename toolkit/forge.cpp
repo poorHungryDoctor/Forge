@@ -956,7 +956,7 @@ std::optional<std::string> retiredOption(std::string_view command, std::string_v
     struct Retired {
         std::string_view command;
         std::string_view name;
-        std::string_view message; // a bare option name reads "<name> is now <message>"
+        std::string_view message; // "<name> is now <message>" for an option, else "<name> is retired: <message>"
     };
     static constexpr Retired retired[] = {
         { "grep", "--threads", "--jobs" },
@@ -984,11 +984,24 @@ std::optional<std::string> retiredOption(std::string_view command, std::string_v
         { "watch", "--interval", "--interval-ms" },
         { "watch", "--stall-timeout", "--stall-timeout-ms, which takes milliseconds" },
         { "clean", "--report", "--json" },
+        { "ps kill", "--yes", "--apply" },
+        { "ps kill", "--dry-run", "previewing is now the default; --apply makes the change" },
+        { "ps suspend", "--yes", "--apply" },
+        { "ps suspend", "--dry-run", "previewing is now the default; --apply makes the change" },
+        { "ps resume", "--yes", "--apply" },
+        { "ps resume", "--dry-run", "previewing is now the default; --apply makes the change" },
+        { "ps priority", "--yes", "--apply" },
+        { "ps priority", "--dry-run", "previewing is now the default; --apply makes the change" },
+        { "locks", "--yes", "--apply" },
+        { "locks", "--dry-run", "previewing is now the default; --apply makes the change" },
+        { "clean", "--dry-run", "previewing is now the default; --apply makes the change" },
+        { "plan run", "--dry-run", "previewing is now the default; --apply makes the change" },
     };
     std::string_view name = arg.substr(0, arg.find('='));
     for (const Retired& r : retired)
         if (r.command == command && r.name == name)
-            return std::string(name) + " is now " + std::string(r.message);
+            return std::string(name) + (r.message.starts_with("--") ? " is now " : " is retired: ") +
+                   std::string(r.message);
     return std::nullopt;
 }
 

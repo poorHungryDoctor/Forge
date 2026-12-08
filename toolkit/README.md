@@ -96,16 +96,16 @@ error or unsupported platform, and 2 on invalid arguments.
 
 Fast Windows process list, inspection, process manager, wait, and interactive terminal view.
 Designed for both humans and AI agents: listing, wait, and actions write one compact JSON document
-to stdout via `JsonWriter`, with errors and confirmation prompts on stderr.
+to stdout via `JsonWriter`, with errors and preview notes on stderr.
 
 ```
 forge ps [list options]
 forge ps wait <pid...> [--timeout-ms <ms>] [--create-time <ticks>]
 forge ps kill <pid...> | --name <substr> | --port <port>
               [--tree] [--graceful] [--force] [--timeout-ms <ms>]
-              [--create-time <ticks>] [--dry-run] [--yes]
-forge ps suspend|resume <pid...> | --name <substr> | --port <port> [--tree] [--create-time <ticks>] [--dry-run] [--yes]
-forge ps priority <pid...> | --name <substr> | --port <port> <class> [--tree] [--create-time <ticks>] [--dry-run] [--yes]
+              [--create-time <ticks>] [--apply]
+forge ps suspend|resume <pid...> | --name <substr> | --port <port> [--tree] [--create-time <ticks>] [--apply]
+forge ps priority <pid...> | --name <substr> | --port <port> <class> [--tree] [--create-time <ticks>] [--apply]
 forge ps top [--interval-ms <ms>] [--sort <field>] [--asc|--desc] [--name <substr>] [--port <port>] [--tree]
              [--once] [--width <cols>] [--height <rows>]
 ```
@@ -131,8 +131,10 @@ List filters and options: `--pid <id[,id...]>`, `--name <substr>` (name or exe),
 100`; PID 0 idle ticks are excluded from `cpuPercent` and reported in `summary.systemCpuPercent`).
 
 Action safety: PID 0, PID 4, `forge` itself, and `forge`'s ancestors are always refused
-(`"status":"refused"`). Bulk selectors (`--name`, `--port`) matching more than one process require
-`--yes` or `--dry-run` (otherwise exit 2 with `"status":"confirmation_required"`). `--create-time
+(`"status":"refused"`). `kill`, `suspend`, `resume` and `priority` only preview unless `--apply` is
+given, for one PID as for a `--name`/`--port` match: each target is reported with
+`"status":"would_act"` (or why it would be refused), `"dryRun":true`, exit 0, and nothing is done.
+`--create-time
 <ticks>` verifies creation time right before acting and refuses recycled PIDs (`"pid_reused"`).
 Default `kill` posts `WM_CLOSE` to top-level windows and waits `--timeout-ms` (default 3000);
 headless processes report `"no_window"` unless `--force` is passed. `kill --tree --force` suspends
@@ -155,7 +157,7 @@ compiled and tested on both platforms (`bash toolkit/build.sh --ps`).
 Cross-platform unelevated file and build-directory lock inspector with guarded `--kill`:
 
 ```
-forge locks <path>... [--kill [--force] [--graceful] [--timeout-ms <ms>] [--dry-run] [--yes]] [--text]
+forge locks <path>... [--kill [--force] [--graceful] [--timeout-ms <ms>] [--apply]] [--text]
 ```
 
 Mechanism: on Windows, combines `PsSnapshot` (`exe` and `cwd` prefix matching),
@@ -167,12 +169,12 @@ scans `/proc/<pid>/{exe,cwd,fd,maps}` by `(st_dev, st_ino)` and directory prefix
 
 Holders are deduplicated by `(pid, createTime)` with merged `reasons` (`cwd`, `handle`, `image`,
 `mapped`) and `lockedPaths`. `--kill` shares `forge ps kill`'s exact safety invariants: PID 0, PID 4,
-`forge` itself, and `forge`'s ancestor chain are always refused (`"status":"refused"`); matching more
-than one holder requires `--yes` or `--dry-run` (exit 2 `"confirmation_required"`); and `createTime`
+`forge` itself, and `forge`'s ancestor chain are always refused (`"status":"refused"`); without
+`--apply`, `--kill` only reports the holders it would target (`"would_act"`, exit 0); and `createTime`
 is verified right before signaling to prevent PID-reuse kills.
 
 Exit 0 on success (including unlocked paths, which emit `"locked":false`), 1 on missing path or kill
-failure, and 2 on invalid arguments or unconfirmed multi-process `--kill`. Benchmark (i5-1035G4,
+failure, and 2 on invalid arguments. Benchmark (i5-1035G4,
 Windows 11 26200, unelevated, 5 cold-spawn rounds, minima, 2026-12-01): single file 142.9 ms;
 740-file `toolkit/build` directory 234.8 ms. Test selectors: `bash toolkit/build.sh --locks` and
 `--ps`.
@@ -243,7 +245,7 @@ forge plan cut      [--vertex|--edge] [--weight unit|duration|cost] [--from <id>
 forge plan schedule [-j|--jobs N] [--deadline T] [--pin <id>:<start>...] [--exact-limit N] [--max-nodes N] [--reach <id>...] [--group <name>] [--width N] [--text|--mermaid] [file|-]
 forge plan optimize (--deadline T | --budget B | --pareto [--deadline T] [--budget B] [--max-points N]) [--max-states N] [--max-nodes N] [--reach <id>...] [--emit-plan|--text] [file|-]
 forge plan whatif   [-j|--jobs N] [--pin <id>:<start>...] [--trace <file>] [--scale <id>:<pct>...] [--set <id>:<dur>...] [--drop-lock <name>...] [--drop-edge <u->v>...] [--workers-to <N|unbounded>] [--sweep-workers <list>] [--top N] [--reach <id>...] [--text] [file|-]
-forge plan run      [-j|--jobs N] [--keep-going] [--dry-run] [--trace <file>] [--json] [--state-dir <dir>] [--reach <id>...] [file|-]
+forge plan run      [-j|--jobs N] [--keep-going] [--apply] [--trace <file>] [--json] [--state-dir <dir>] [--reach <id>...] [file|-]
 ```
 
 Schema & arithmetic: strict 64-bit integer durations, costs, workers, capacities, and paired
@@ -287,7 +289,7 @@ report-only filter on full-graph results.
 - `run`: executes each task's `"run": [argv...]` (no shell) in the plan file's directory: at most
   `-j N` tasks at once (default `workers`, else the logical CPU count), `locks`/`uses`/`capacities`
   exactly as `schedule` models them, ready tasks started by least CPM latest start then id (so the
-  `--dry-run` order is the exact `-j 1` order). A failure blocks its dependants and stops new
+  order printed without `--apply` is the exact `-j 1` order). A failure blocks its dependants and stops new
   starts unless `--keep-going`. `"timeoutMs": N` kills the task's whole process tree (Job Object on
   Windows, process group on Linux) and reports `timeout`. With `"inputs"` and `"outputs"` (paths or
   globs, both or neither) a task is `skipped` when the FNV-1a hash of its argv, patterns and every
@@ -442,8 +444,8 @@ for stdout), dropped rows with reason codes to `--quarantine`, and a compact JSO
 (`inputRecords`, `keptRecords`, `droppedRecords`, `approxTokensKept`, `contaminationHits`,
 `reasons`, `lengthStats`). `--format <jsonl|text|csv>` sets the input format (default: auto-detect
 or jsonl), `--text-field <name>` the JSONL field or CSV column that holds the text, and
-`--eval-threshold <0..1>` the Jaccard threshold for `--eval` (default 0.85). `--dry-run` runs the
-whole pipeline without writing `--out` or `--quarantine`; `--json` prints the audit
+`--eval-threshold <0..1>` the Jaccard threshold for `--eval` (default 0.85). Without `--apply` the
+whole pipeline runs but no `--out` file or `--quarantine` is written (`--out -` still streams); `--json` prints the audit
 summary and `--quiet` suppresses it. Exit 0 ok, 1 runtime/IO error, 2 bad arguments. Test selector:
 `bash toolkit/build.sh --clean`.
 

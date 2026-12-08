@@ -2695,7 +2695,7 @@ struct PsActionResult {
     std::uint32_t ppid = 0;
     std::string name;
     std::uint64_t createTime = 0;
-    std::string status; // ok, would_act, confirmation_required, already_exited, not_found,
+    std::string status; // ok, would_act, already_exited, not_found,
                         // access_denied, pid_reused, timed_out, no_window, refused, error
     std::string detail;
 };
