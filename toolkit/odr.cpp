@@ -39,25 +39,30 @@ std::string odrHelp()
     return "usage: forge odr [--all | --changed | --base <rev> | <path>...]\n"
            "                 [--include-all] [--jobs <N>] [--text]\n"
            "\n"
-           "Detect cross-translation-unit ODR violations and ABI layout drift with libclang " +
+           "Detect cross-translation-unit ODR violations and ABI layout drift with\n"
+           "libclang " +
            std::string(clangFormatVersion) +
            ".\n"
            "\n"
            "  --all           Analyze all units in compile_commands.json (default).\n"
            "  --changed       Analyze units changed from HEAD plus untracked units.\n"
            "  --base <rev>    Analyze units changed between the merge base and HEAD.\n"
-           "  <path>...       Analyze specific source files relative to the working directory.\n"
+           "  <path>...       Analyze specific source files relative to the working\n"
+           "                  directory.\n"
            "  --include-all   Include definitions from all non-system headers.\n"
            "  --jobs <N>      Parse worker count (default: available hardware threads).\n"
-           "  --compile-commands <p> Explicit compile_commands.json path or build directory.\n"
+           "  --compile-commands <p>\n"
+           "                  Explicit compile_commands.json path or build directory.\n"
            "  --text          Show a human-readable mismatch report instead of compact JSON.\n"
            "  -h, --help      Show this help.\n"
            "\n"
-           "Needs compile_commands.json at the repository root (or working directory outside Git)\n"
-           "and libclang " +
+           "Needs compile_commands.json at the repository root (or working directory\n"
+           "outside Git) and libclang " +
            std::string(clangFormatVersion) +
-           " in the toolchain cache (bash toolkit/fetchLlvm.sh).\n"
-           "Exit 0 when no mismatch is found, 1 for ODR/ABI drift, and 2 for an incomplete check.\n";
+           " in the toolchain cache (bash\n"
+           "toolkit/fetchLlvm.sh).\n"
+           "Exit 0 when no mismatch is found, 1 for ODR/ABI drift, and 2 for an\n"
+           "incomplete check.\n";
 }
 
 std::expected<OdrOptions, std::string> parseOdrArgs(std::span<const std::string_view> args)

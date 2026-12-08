@@ -606,15 +606,18 @@ int claimsCommand(std::span<const std::string_view> args, Sink out, Sink err)
         "\n"
         "Inspect C/C++ comments or UTF-8 plain text without modifying it.\n"
         "Recognizes if, only if, if and only if, and unless with opaque clauses.\n"
-        "A leading condition requires a comma. Plain not after an auxiliary and common negative\n"
-        "contractions are supported; complex scope is ambiguous or unsupported.\n"
-        "Reports implications, contrapositives and converses/inverses not implied by a conditional alone.\n"
-        "Default mode interprets connectives, not grammatical correctness or code behavior.\n"
-        "--grammar instead runs an experimental local grammar stub: known noun phrases,\n"
-        "is/are/was/were, optional not, and a known adjective. Shows structure and possible\n"
-        "subject-verb number disagreements. No model downloads, rewrites or code verification.\n"
+        "A leading condition requires a comma. Plain not after an auxiliary and common\n"
+        "negative contractions are supported; complex scope is ambiguous or unsupported.\n"
+        "Reports implications, contrapositives and converses/inverses not implied by a\n"
+        "conditional alone. Default mode interprets connectives, not grammatical\n"
+        "correctness or code behavior.\n"
+        "--grammar instead runs an experimental local grammar\n"
+        "    stub: known noun phrases, is/are/was/were, optional not, and a known\n"
+        "    adjective. Shows structure and possible subject-verb number disagreements.\n"
+        "    No model downloads, rewrites or code verification.\n"
         "stdout: sentence locations and explanations. stderr: errors and a summary.\n"
-        "Exit 0 on completed analysis (including ambiguous/unsupported), 1 on input/usage errors.\n";
+        "Exit 0 on completed analysis (including ambiguous/unsupported), 1 on\n"
+        "input/usage errors.\n";
     bool grammarMode = !args.empty() && args[0] == "--grammar";
     if (grammarMode)
         args = args.subspan(1);

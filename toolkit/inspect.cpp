@@ -1628,37 +1628,44 @@ namespace {
 
 constexpr std::string_view inspectUsage =
     "usage: forge inspect <path>...\n"
-    "       forge inspect --resolve [--search-dir <dir>...] [--follow-system] [--text] <binary>...\n"
+    "       forge inspect --resolve [--search-dir <dir>...] [--follow-system]\n"
+    "                               [--text] <binary>...\n"
     "       forge inspect --path [--text] [<name>...]\n"
     "\n"
-    "Read PE and ELF files, or every one under a directory, and print their needed libraries,\n"
-    "exports and imports as JSON. `forge inspect --resolve --help` and `forge inspect --path --help`\n"
-    "describe those two modes.\n"
+    "Read PE and ELF files, or every one under a directory, and print their needed\n"
+    "libraries, exports and imports as JSON. `forge inspect --resolve --help` and\n"
+    "`forge inspect --path --help` describe those two modes.\n"
     "\n"
-    "PE32+ and little-endian ELF64 files (x86-64 and AArch64). A directory argument is\n"
-    "walked recursively in sorted report-path order; other files there are skipped and counted, not\n"
-    "errors. A PE needed library resolves to another file this run also read, beside the importer,\n"
-    "matched by name ignoring case; an API set (\"api-ms-\" or \"ext-ms-\") never resolves. An ELF\n"
-    "needed library resolves through the importer's DT_RUNPATH, or its DT_RPATH when there is no\n"
-    "DT_RUNPATH, with $ORIGIN expanded to the importer's own directory. Report paths use \"/\", even\n"
-    "on Windows.\n"
-    "stdout: one compact JSON document, {\"files\":[...]}. stderr: each error, then a summary.\n"
+    "PE32+ and little-endian ELF64 files (x86-64 and AArch64). A directory argument\n"
+    "is walked recursively in sorted report-path order; other files there are\n"
+    "skipped and counted, not errors. A PE needed library resolves to another file\n"
+    "this run also read, beside the importer, matched by name ignoring case; an API\n"
+    "set (\"api-ms-\" or \"ext-ms-\") never resolves. An ELF needed library resolves\n"
+    "through the importer's DT_RUNPATH, or its DT_RPATH when there is no\n"
+    "DT_RUNPATH, with $ORIGIN expanded to the importer's own directory. Report\n"
+    "paths use \"/\", even on Windows.\n"
+    "stdout: one compact JSON document, {\"files\":[...]}.\n"
+    "stderr: each error, then a summary.\n"
     "Exit 0 when every path was read, 2 when any could not be (there is no exit 1).\n";
 
 constexpr std::string_view inspectResolveUsage =
-    "usage: forge inspect --resolve [--search-dir <dir>...] [--follow-system] [--text] <binary>...\n"
+    "usage: forge inspect --resolve [--search-dir <dir>...] [--follow-system]\n"
+    "                               [--text] <binary>...\n"
     "\n"
-    "Trace live PE/ELF loader search order across transitive needed libraries, checking\n"
-    "missing libraries (0xC0000135), 32/64-bit architecture mismatches (0xC000007B),\n"
-    "missing imported symbols/ordinals (0xC0000139), ELF symbol versions, and shadowed DLLs.\n"
-    "System libraries are verified as leaf providers unless --follow-system is passed.\n"
-    "Exit 0 all eager dependencies and symbols resolved, 1 findings, 2 bad args/unreadable root.\n";
+    "Trace live PE/ELF loader search order across transitive needed libraries,\n"
+    "checking missing libraries (0xC0000135), 32/64-bit architecture mismatches\n"
+    "(0xC000007B), missing imported symbols/ordinals (0xC0000139), ELF symbol\n"
+    "versions, and shadowed DLLs. System libraries are verified as leaf providers\n"
+    "unless --follow-system is passed.\n"
+    "Exit 0 all eager dependencies and symbols resolved, 1 findings, 2 bad\n"
+    "args/unreadable root.\n";
 
 constexpr std::string_view inspectPathUsage =
     "usage: forge inspect --path [--text] [<name>...]\n"
     "\n"
-    "Audit PATH directories (missing, non-directory, duplicate entries, Windows 1024-char\n"
-    "setx truncation warning) and locate or find shadowed executables/libraries on PATH.\n"
+    "Audit PATH directories (missing, non-directory, duplicate entries, Windows\n"
+    "1024-char setx truncation warning) and locate or find shadowed\n"
+    "executables/libraries on PATH.\n"
     "Exit 0 ok (or all named targets found), 1 named target missing, 2 bad args.\n";
 
 } // namespace

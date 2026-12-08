@@ -860,33 +860,38 @@ std::string formatUsage()
 {
     std::string version(clangFormatVersion);
 #ifdef _WIN32
-    std::string needs = "It needs git, and clang-format " + version + " in %LOCALAPPDATA%\\toolchains\\llvm-" + version +
-                        "\\bin,\non PATH, in C:\\Program Files\\LLVM\\bin or under Visual Studio.\n";
+    std::string needs = "It needs git, and clang-format " + version + " in\n%LOCALAPPDATA%\\toolchains\\llvm-" + version +
+                        "\\bin, on PATH,\nin C:\\Program Files\\LLVM\\bin or under Visual Studio.\n";
 #else
-    std::string needs = "It needs git, and clang-format " + version + " in $XDG_CACHE_HOME/toolchains/llvm-" + version +
-                        "/bin\n(or ~/.cache/...), on PATH.\n";
+    std::string needs = "It needs git, and clang-format " + version + " in\n$XDG_CACHE_HOME/toolchains/llvm-" + version +
+                        "/bin (or ~/.cache/...), or on PATH.\n";
 #endif
     return "usage: forge format [--check]\n"
            "       forge format --all [--check]\n"
            "       forge format <path>... [--check]\n"
            "       forge format --changed [<path>...] [--check]\n"
            "\n"
-           "With no arguments, format the lines that differ from HEAD, and untracked C/C++ files whole.\n"
+           "With no arguments, format the lines that differ from HEAD, and untracked C/C++\n"
+           "files whole.\n"
            "\n"
            "options:\n"
            "  --all        format every tracked C/C++ file in the repository\n"
            "  <path>...    format the named files whole\n"
-           "  --changed    the default; with paths, format only their lines that differ from HEAD\n"
-           "               (untracked files whole)\n"
-           "  --check      list the files that would change without writing them; exit 1 if any\n"
+           "  --changed    the default; with paths, format only their lines that differ\n"
+           "               from HEAD (untracked files whole)\n"
+           "  --check      list the files that would change without writing them; exit 1\n"
+           "               if any\n"
            "\n"
            "clang-format " +
-           version + " with the .clang-format at the top of the file's repository, or forge's\n"
-                     "built-in style without one, then comment paragraphs reflowed to the style's column limit,\n"
-                     "until a pass changes nothing (at most 3), on .c .h .cc .cpp .hpp .cu files.\n" +
+           version + " with the .clang-format at the top of the file's repository,\n"
+                     "or forge's built-in style without one, then comment paragraphs reflowed to the\n"
+                     "style's column limit, until a pass changes nothing (at most 3), on\n"
+                     ".c .h .cc .cpp .hpp .cu files.\n" +
            needs +
-           "stdout: each file whose bytes changed. stderr: progress, errors and a summary.\n"
-           "Exit 0 on success, 1 on any error; an error names the file and leaves it untouched.\n";
+           "stdout: each file whose bytes changed.\n"
+           "stderr: progress, errors and a summary.\n"
+           "Exit 0 on success, 1 on any error; an error names the file and leaves it\n"
+           "untouched.\n";
 }
 
 // The help of `forge spell`: its forms, the word lists, what it needs, outputs, exit codes.
@@ -896,18 +901,21 @@ constexpr std::string_view spellUsage =
     "       forge spell <path>...\n"
     "       forge spell --changed [<path>...]\n"
     "\n"
-    "With no arguments, check comment spelling on the lines that differ from HEAD, and in\n"
-    "untracked C/C++ files whole.\n"
+    "With no arguments, check comment spelling on the lines that differ from HEAD,\n"
+    "and in untracked C/C++ files whole.\n"
     "\n"
     "options:\n"
     "  --all        check every tracked C/C++ file in the repository\n"
     "  <path>...    check the named files whole\n"
-    "  --changed    the default; with paths, check only their lines that differ from HEAD\n"
+    "  --changed    the default; with paths, check only their lines that differ\n"
+    "               from HEAD\n"
     "\n"
-    "The words in comments are checked against SCOWL's English list (US, GB, CA and AU\n"
-    "spellings), forge's own words and the code's identifiers, with English rules for possessives\n"
-    "and for the inflections of words the list lacks. It needs git for the bare form and --all.\n"
-    "stdout: <path>:<line>:<column>: <word> for each unknown word. stderr: errors and a summary.\n"
+    "The words in comments are checked against SCOWL's English list (US, GB, CA and\n"
+    "AU spellings), forge's own words and the code's identifiers, with English\n"
+    "rules for possessives and for the inflections of words the list lacks.\n"
+    "It needs git for the bare form and --all.\n"
+    "stdout: <path>:<line>:<column>: <word> for each unknown word.\n"
+    "stderr: errors and a summary.\n"
     "Exit 0 when every word is known, 1 on any unknown word or error.\n";
 } // namespace
 
@@ -961,6 +969,9 @@ void sayHelp(Sink sink, std::string_view text)
             end = line.find(": ");
             if (end == line.npos && line.ends_with(':'))
                 end = line.size() - 1;
+            // A label is a few words; a comma or a full stop before the colon means prose.
+            if (end != line.npos && line.substr(0, end).find_first_of(".,") != line.npos)
+                end = line.npos;
         } else if (begin != line.npos && begin < 4) {
             end = line.find("  ", begin);
         }

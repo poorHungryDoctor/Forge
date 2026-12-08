@@ -45,21 +45,28 @@ std::string optHelp()
            "Compile C/C++ units with Clang " +
            std::string(clangFormatVersion) + " and report optimization remarks.\n"
                                              "\n"
-                                             "  --changed        Select units changed from HEAD plus untracked units (default).\n"
-                                             "  --base <rev>     Select units changed between the merge base and HEAD; compile current files.\n"
+                                             "  --changed        Select units changed from HEAD plus untracked units\n"
+                                             "                   (default).\n"
+                                             "  --base <rev>     Select units changed between the merge base and HEAD;\n"
+                                             "                   compile current files.\n"
                                              "  --all            Select all units in compile_commands.json.\n"
-                                             "  <path>...        Select specific source files, relative to the working directory.\n"
+                                             "  <path>...        Select specific source files, relative to the working\n"
+                                             "                   directory.\n"
                                              "  --missed-only    List missed optimizations only (default).\n"
                                              "  --all-remarks    Also list successful optimizations and analysis remarks.\n"
-                                             "  --pass <name>    Filter by exact pass name, ignoring case (e.g. inline, loop-vectorize).\n"
-                                             "  --compile-commands <p> Explicit compile_commands.json path or build directory.\n"
+                                             "  --pass <name>    Filter by exact pass name, ignoring case (e.g. inline,\n"
+                                             "                   loop-vectorize).\n"
+                                             "  --compile-commands <p>\n"
+                                             "                   Explicit compile_commands.json path or build directory.\n"
                                              "  --text           Show remarks and summary as text instead of JSON.\n"
                                              "  -h, --help       Show this help.\n"
                                              "\n"
-                                             "Needs compile_commands.json at the repository root (or working directory outside Git).\n"
-                                             "Keeps explicit optimization levels; otherwise uses -O2. Counts include all matching kinds.\n"
+                                             "Needs compile_commands.json at the repository root (or working directory\n"
+                                             "outside Git). Keeps explicit optimization levels; otherwise uses -O2. Counts\n"
+                                             "include all matching kinds.\n"
                                              "Example: forge opt src/main.cpp --pass loop-vectorize --text\n"
-                                             "Exit 0 on success (including missed remarks), 2 on invalid input or compilation failure.\n";
+                                             "Exit 0 on success (including missed remarks), 2 on invalid input or\n"
+                                             "compilation failure.\n";
 }
 
 std::expected<OptOptions, std::string> parseOptArgs(std::span<const std::string_view> args)

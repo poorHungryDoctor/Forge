@@ -121,20 +121,25 @@ std::string buildtimeHelp()
            std::string(clangFormatVersion) +
            " -ftime-trace and aggregate build costs.\n"
            "\n"
-           "  --changed        Select units changed from HEAD plus untracked units (default).\n"
-           "  --base <rev>     Select units changed between the merge base and HEAD.\n"
-           "  --all            Select all units in compile_commands.json.\n"
-           "  <path>...        Select specific source files.\n"
-           "  --trace <path>... Parse existing trace JSON files/directories without compiling.\n"
-           "  --top <N>        Maximum rows per ranked category (default 20).\n"
-           "  --jobs <N>       Parallel compilation workers (default: available CPUs).\n"
-           "  --save <file>    Also save the compact JSON report.\n"
-           "  --diff <file>    Compare with a saved forge buildtime report.\n"
-           "  --compile-commands <p> Explicit compile_commands.json path or build directory.\n"
-           "  --text           Render aligned text tables instead of JSON.\n"
-           "  -h, --help       Show this help.\n"
+           "  --changed          Select units changed from HEAD plus untracked units\n"
+           "                     (default).\n"
+           "  --base <rev>       Select units changed between the merge base and HEAD.\n"
+           "  --all              Select all units in compile_commands.json.\n"
+           "  <path>...          Select specific source files.\n"
+           "  --trace <path>...  Parse existing trace JSON files/directories without\n"
+           "                     compiling.\n"
+           "  --top <N>          Maximum rows per ranked category (default 20).\n"
+           "  --jobs <N>         Parallel compilation workers (default: available\n"
+           "                     CPUs).\n"
+           "  --save <file>      Also save the compact JSON report.\n"
+           "  --diff <file>      Compare with a saved forge buildtime report.\n"
+           "  --compile-commands <p>\n"
+           "                     Explicit compile_commands.json path or build directory.\n"
+           "  --text             Render aligned text tables instead of JSON.\n"
+           "  -h, --help         Show this help.\n"
            "\n"
-           "Exit 0 on success, 2 on invalid input, trace/compile-database errors, or compilation failure.\n";
+           "Exit 0 on success, 2 on invalid input, trace/compile-database errors, or\n"
+           "compilation failure.\n";
 }
 
 std::optional<std::size_t> parsePositiveSize(std::string_view text)

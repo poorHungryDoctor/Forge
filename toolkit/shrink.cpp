@@ -17,23 +17,28 @@ namespace {
 
 constexpr std::string_view shrinkUsage =
     "usage: forge shrink [--mode auto|lines|jsonl|bytes] [--out FILE | --in-place]\n"
-    "                    [--exit-code N] [--grep SUBSTR] [--out-grep SUBSTR] [--err-grep SUBSTR]\n"
-    "                    [--max-runs N] [--text] <input-file> -- <cmd> [args...]\n"
+    "                    [--exit-code N] [--grep SUBSTR] [--out-grep SUBSTR]\n"
+    "                    [--err-grep SUBSTR] [--max-runs N] [--text]\n"
+    "                    <input-file> -- <cmd> [args...]\n"
     "\n"
     "  --mode MODE         chunking mode: auto (default), lines, jsonl, or bytes\n"
     "  --out FILE          write minimized input to FILE\n"
     "  --in-place          atomically replace <input-file> with minimized input\n"
-    "  --exit-code N       require exit code N (default: exact nonzero code of initial run)\n"
+    "  --exit-code N       require exit code N (default: exact nonzero code\n"
+    "                      of initial run)\n"
     "  --grep SUBSTR       require SUBSTR in stdout or stderr\n"
     "  --out-grep SUBSTR   require SUBSTR in stdout\n"
     "  --err-grep SUBSTR   require SUBSTR in stderr\n"
-    "  --max-runs N        stop after at most N command runs (keeps smallest failing input)\n"
+    "  --max-runs N        stop after at most N command runs (keeps\n"
+    "                      smallest failing input)\n"
     "  --text              human-readable summary instead of compact JSON\n"
     "\n"
-    "If any argument after -- contains '{}', forge writes each candidate to a temporary file\n"
-    "and substitutes its path for '{}'; otherwise candidate bytes are piped on stdin.\n"
+    "If any argument after -- contains '{}', forge writes each candidate to a\n"
+    "temporary file and substitutes its path for '{}'; otherwise candidate bytes are\n"
+    "piped on stdin.\n"
     "Outcomes are cached by content hash so duplicate candidates never rerun.\n"
-    "Exit 0 complete, 1 initial input did not match failure or process/IO error, 2 bad args.\n";
+    "Exit 0 complete, 1 initial input did not match failure or process/IO error,\n"
+    "2 bad args.\n";
 
 enum class ShrinkMode : std::uint8_t {
     autoDetect,

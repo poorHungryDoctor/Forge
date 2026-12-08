@@ -456,14 +456,16 @@ int boundsCommand(std::span<const std::string_view> args, Sink out, Sink err)
         "usage: forge bounds <file.ll> --function <name> --magnitudes <m0,m1,...>\n"
         "\n"
         "Bound roundoff relative to the supplied LLVM IR graph over the reals.\n"
-        "Magnitudes are finite nonnegative upper bounds on exact scalar arguments, in argument order.\n"
-        "Use --magnitudes \"\" for a function with no arguments.\n"
-        "Supports one basic block, float/double, fadd/fsub/fmul/fneg, fpext/fptrunc, llvm.fma and\n"
-        "llvm.fmuladd (Clang's `a*b + c`, bounded for both its fused and unfused evaluation).\n"
-        "Requires round-to-nearest, gradual underflow, and the pinned clang LLVM reader.\n"
-        "Unsupported instructions/flags/attributes and possible overflow are named errors.\n"
+        "Magnitudes are finite nonnegative upper bounds on exact scalar arguments, in\n"
+        "argument order. Use --magnitudes \"\" for a function with no arguments.\n"
+        "Supports one basic block, float/double, fadd/fsub/fmul/fneg, fpext/fptrunc,\n"
+        "llvm.fma and llvm.fmuladd (Clang's `a*b + c`, bounded for both its fused and\n"
+        "unfused evaluation). Requires round-to-nearest, gradual underflow, and the\n"
+        "pinned clang LLVM reader. Unsupported instructions/flags/attributes and\n"
+        "possible overflow are named errors.\n"
         "stdout: one JSON report with conservative magnitude and absolute-error bounds.\n"
-        "stderr: errors. Exit 0: bounded under the stated assumptions; exit 2: no bound.\n";
+        "stderr: errors. Exit 0: bounded under the stated assumptions; exit 2: no\n"
+        "bound.\n";
     auto fail = [&](std::string_view message) {
         say(err, "forge bounds: ");
         say(err, message);

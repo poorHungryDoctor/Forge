@@ -19,26 +19,35 @@
 namespace {
 
 constexpr std::string_view evalUsage =
-    "usage: forge eval [diff] [--id FIELD] [--score FIELD] [--group FIELD] [--slice FIELD]\n"
-    "                  [--higher-is-better | --lower-is-better] [--tie-eps EPS]\n"
-    "                  [--max-regression DELTA] [--max-drop-pct PERCENT] [--limit N] [--text]\n"
+    "usage: forge eval [diff] [--id FIELD] [--score FIELD] [--group FIELD]\n"
+    "                  [--slice FIELD] [--higher-is-better | --lower-is-better]\n"
+    "                  [--tie-eps EPS] [--max-regression DELTA]\n"
+    "                  [--max-drop-pct PERCENT] [--limit N] [--text]\n"
     "                  <baseline.jsonl|-> <candidate.jsonl|->\n"
     "\n"
-    "  --id FIELD                example ID field: nonempty string or int64 (default id)\n"
+    "  --id FIELD                example ID field: nonempty string or int64\n"
+    "                            (default id)\n"
     "  --score FIELD             finite numeric score field (default score)\n"
     "  --group FIELD             cluster-bootstrap whole groups (document/author ID)\n"
-    "  --slice FIELD             report per-slice breakdowns by string or int64 field\n"
+    "  --slice FIELD             report per-slice breakdowns by string or int64\n"
+    "                            field\n"
     "  --higher-is-better        candidate > baseline is a win (default)\n"
-    "  --lower-is-better         candidate < baseline is a win (loss, error, latency)\n"
-    "  --tie-eps EPS             treat |candidate - baseline| <= EPS as a tie (default 0)\n"
-    "  --max-regression DELTA    exit 3 if lower 95% CI bound of regression loss > DELTA\n"
-    "  --max-drop-pct PERCENT    exit 3 if lower 95% CI bound of relative drop % > PERCENT\n"
+    "  --lower-is-better         candidate < baseline is a win (loss, error,\n"
+    "                            latency)\n"
+    "  --tie-eps EPS             treat |candidate - baseline| <= EPS as a tie\n"
+    "                            (default 0)\n"
+    "  --max-regression DELTA    exit 3 if lower 95% CI bound of regression\n"
+    "                            loss > DELTA\n"
+    "  --max-drop-pct PERCENT    exit 3 if lower 95% CI bound of relative drop %\n"
+    "                            > PERCENT\n"
     "  --limit N                 max changed case IDs listed per side (default 20)\n"
     "  --text                    human-readable summary instead of compact JSON\n"
     "\n"
-    "Joins baseline and candidate JSONL runs by exact ID; duplicate or missing IDs fail\n"
-    "without partial output. Uses 2,000 fixed-seed paired or group-cluster bootstrap draws.\n"
-    "Exit 0 complete, 1 invalid/mismatched data, 2 bad arguments, 3 regression gate failed.\n";
+    "Joins baseline and candidate JSONL runs by exact ID; duplicate or missing IDs\n"
+    "fail without partial output. Uses 2,000 fixed-seed paired or group-cluster\n"
+    "bootstrap draws.\n"
+    "Exit 0 complete, 1 invalid/mismatched data, 2 bad arguments, 3 regression\n"
+    "gate failed.\n";
 
 struct EvalKey {
     bool isInt = false;

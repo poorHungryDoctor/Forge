@@ -53,22 +53,28 @@ std::string headersHelp()
            "  --all            Analyze all units in compile_commands.json (default).\n"
            "  --changed        Analyze units changed from HEAD plus untracked units.\n"
            "  --base <rev>     Analyze units changed between the merge base and HEAD.\n"
-           "  <path>...        Analyze specific source files relative to the working directory.\n"
+           "  <path>...        Analyze specific source files relative to the working\n"
+           "                   directory.\n"
            "  --top <N>        Max rows per section in --text output (1..1000, default 20).\n"
            "  --jobs <N>       Parse worker count (default: available hardware threads).\n"
-           "  --heavy <name>   Add a header name to the heavy blast-radius watchlist (repeatable).\n"
-           "  --compile-commands <p> Explicit compile_commands.json path or build directory.\n"
+           "  --heavy <name>   Add a header name to the heavy blast-radius watchlist\n"
+           "                   (repeatable).\n"
+           "  --compile-commands <p>\n"
+           "                   Explicit compile_commands.json path or build directory.\n"
            "  --text           Show a human-readable summary instead of compact JSON.\n"
            "  -h, --help       Show this help.\n"
            "\n"
-           "Add `// IWYU pragma: keep` or `// forge-headers: keep` on an #include line to suppress\n"
-           "an advisory unused-include report for that line.\n"
-           "Needs compile_commands.json at the repository root (or working directory outside Git)\n"
-           "and libclang " +
+           "To suppress an advisory unused-include report for an #include line, add\n"
+           "    `// IWYU pragma: keep` or `// forge-headers: keep` on that line.\n"
+           "Needs compile_commands.json at the repository root (or working directory\n"
+           "outside Git) and libclang " +
            std::string(clangFormatVersion) +
-           " in the toolchain cache (bash toolkit/fetchLlvm.sh).\n"
-           "A unit that fails to parse is named on stderr and in JSON `failed`; the rest still run.\n"
-           "Exit 0 on complete analysis, 2 on bad arguments or when any unit failed to parse.\n";
+           " in the toolchain cache (bash\n"
+           "toolkit/fetchLlvm.sh).\n"
+           "A unit that fails to parse is named on stderr and in JSON `failed`; the rest\n"
+           "still run.\n"
+           "Exit 0 on complete analysis, 2 on bad arguments or when any unit failed to\n"
+           "parse.\n";
 }
 
 std::expected<HeadersOptions, std::string> parseHeadersArgs(std::span<const std::string_view> args)

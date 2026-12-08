@@ -102,27 +102,40 @@ std::string planUsage()
     return "usage: forge plan <subcommand> [options] [file|-]\n"
            "\n"
            "subcommands:\n"
-           "  check      Validate graph, report SCCs/cycles and redundant edges; --reduce writes reduced plan JSON\n"
-           "  waves      Canonical topological order, parallel waves, and ready frontier (--done <id>...)\n"
-           "  critical   CPM (es/ef/ls/lf/slack, critical paths), dominator choke points, --slip, group rollups\n"
-           "  cut        Exact Dinic min s-t vertex/edge cut (--from <id>... --to <id>... --vertex|--edge)\n"
-           "  schedule   Worker/lock/resource-constrained schedule (-j N, --pin <id>:<start>, serial SGS + exact BnB)\n"
-           "  optimize   Precedence-only optimization: modes, unit-step crashing (mcf-crash), --pareto, --emit-plan\n"
-           "  diff       Compare two plans: structural diff, CPM impact, and optional scheduled diff (--schedule/-j/--pin)\n"
-           "  whatif     Counterfactual replay: --trace, task/lock leverage ranking, worker sweep, and scenario edits\n"
-           "  run        Execute each task's \"run\" argv: -j N, locks, content-hash skips, timeouts, --dry-run, --trace\n"
+           "  check      Validate graph, report SCCs/cycles and redundant edges;\n"
+           "             --reduce writes reduced plan JSON\n"
+           "  waves      Canonical topological order, parallel waves, and ready\n"
+           "             frontier (--done <id>...)\n"
+           "  critical   CPM (es/ef/ls/lf/slack, critical paths), dominator choke points,\n"
+           "             --slip, group rollups\n"
+           "  cut        Exact Dinic min s-t vertex/edge cut\n"
+           "             (--from <id>... --to <id>... --vertex|--edge)\n"
+           "  schedule   Worker/lock/resource-constrained schedule (-j N,\n"
+           "             --pin <id>:<start>, serial SGS + exact BnB)\n"
+           "  optimize   Precedence-only optimization: modes, unit-step crashing\n"
+           "             (mcf-crash), --pareto, --emit-plan\n"
+           "  diff       Compare two plans: structural diff, CPM impact, and optional\n"
+           "             scheduled diff (--schedule/-j/--pin)\n"
+           "  whatif     Counterfactual replay: --trace, task/lock leverage ranking,\n"
+           "             worker sweep, and scenario edits\n"
+           "  run        Execute each task's \"run\" argv: -j N, locks, content-hash skips,\n"
+           "             timeouts, --dry-run, --trace\n"
            "\n"
            "shared options:\n"
-           "  --reach <id>     Restrict to predecessor closure of <id> (repeatable; waves/critical/schedule/optimize/whatif)\n"
-           "  --group <name>   Report filter only on full-graph results (waves/critical/schedule)\n"
+           "  --reach <id>     Restrict to predecessor closure of <id> (repeatable;\n"
+           "                   waves/critical/schedule/optimize/whatif)\n"
+           "  --group <name>   Report filter only on full-graph results\n"
+           "                   (waves/critical/schedule)\n"
            "  --text           Human-readable tables / ASCII Gantt instead of compact JSON\n"
            "  --mermaid        Mermaid diagram output (waves/critical/cut/schedule)\n"
            "  --help, -h       Show help\n"
            "\n"
            "input: file path, '-' for stdin, or omitted file when stdin is piped/redirected.\n"
            "       Omitting the file on an interactive terminal exits 2 instead of blocking.\n"
-           "exit codes: 0 success, 1 invalid graph / infeasible / unseparable / budget exhausted / overflow / I/O error,\n"
-           "            2 invalid CLI arguments, TTY stdin with no file, malformed JSON, or schema validation error.\n";
+           "exit codes: 0 success, 1 invalid graph / infeasible / unseparable / budget\n"
+           "            exhausted / overflow / I/O error,\n"
+           "            2 invalid CLI arguments, TTY stdin with no file, malformed JSON, or\n"
+           "            schema validation error.\n";
 }
 
 // --- Input loading ---
@@ -1295,7 +1308,8 @@ int cmdCheck(std::span<const std::string_view> args, Sink out, Sink err, const J
                     "usage: forge plan check [--redundant] [--reduce] [--text] [file|-]\n"
                     "Validate a plan DAG, detect cycles/SCCs and redundant transitive edges.\n"
                     "  --redundant   Force redundant-edge detection even when V > 4096\n"
-                    "  --reduce      Emit reduced plan JSON on stdout (drops redundant/duplicate edges)\n"
+                    "  --reduce      Emit reduced plan JSON on stdout\n"
+                    "                (drops redundant/duplicate edges)\n"
                     "  --text        Human-readable summary\n");
             return 0;
         }
@@ -1471,7 +1485,8 @@ int cmdWaves(std::span<const std::string_view> args, Sink out, Sink err, const J
         std::string_view a = args[i];
         if (!endOfFlags && (a == "--help" || a == "-h")) {
             sayHelp(out,
-                    "usage: forge plan waves [--done <id>...] [--reach <id>...] [--group <name>] [--text|--mermaid] [file|-]\n"
+                    "usage: forge plan waves [--done <id>...] [--reach <id>...] [--group <name>]\n"
+                    "                        [--text|--mermaid] [file|-]\n"
                     "Compute canonical topological order, parallel waves, and ready frontier.\n");
             return 0;
         }
@@ -1902,8 +1917,11 @@ int cmdCritical(std::span<const std::string_view> args, Sink out, Sink err, cons
         std::string_view a = args[i];
         if (!endOfFlags && (a == "--help" || a == "-h")) {
             sayHelp(out,
-                    "usage: forge plan critical [--limit N] [--slip <id>:<+delta>...] [--blast-radius] [--reach <id>...] [--group <name>] [--text|--mermaid] [file|-]\n"
-                    "Compute CPM schedule (es/ef/ls/lf/slack), critical paths, dominator choke points, slip sensitivity, and group rollups.\n");
+                    "usage: forge plan critical [--limit N] [--slip <id>:<+delta>...]\n"
+                    "                           [--blast-radius] [--reach <id>...] [--group <name>]\n"
+                    "                           [--text|--mermaid] [file|-]\n"
+                    "Compute CPM schedule (es/ef/ls/lf/slack), critical paths, dominator choke\n"
+                    "points, slip sensitivity, and group rollups.\n");
             return 0;
         }
         if (!endOfFlags && a == "--") {
@@ -2532,7 +2550,9 @@ int cmdCut(std::span<const std::string_view> args, Sink out, Sink err, const Jso
         std::string_view a = args[i];
         if (!endOfFlags && (a == "--help" || a == "-h")) {
             sayHelp(out,
-                    "usage: forge plan cut [--vertex|--edge] [--weight unit|duration|cost] [--from <id>...] [--to <id>...] [--include-endpoints] [--text|--mermaid] [file|-]\n"
+                    "usage: forge plan cut [--vertex|--edge] [--weight unit|duration|cost]\n"
+                    "                      [--from <id>...] [--to <id>...] [--include-endpoints]\n"
+                    "                      [--text|--mermaid] [file|-]\n"
                     "Compute exact minimum s-t vertex or edge cut via Dinic max-flow.\n");
             return 0;
         }
@@ -3940,8 +3960,12 @@ int cmdSchedule(std::span<const std::string_view> args, Sink out, Sink err, cons
         std::string_view a = args[i];
         if (!endOfFlags && (a == "--help" || a == "-h")) {
             sayHelp(out,
-                    "usage: forge plan schedule [-j N] [--pin <id>:<start>...] [--deadline T] [--exact-limit N] [--max-nodes N] [--reach <id>...] [--group <name>] [--width N] [--text|--mermaid] [file|-]\n"
-                    "Schedule tasks subject to precedence, worker concurrency (-j), pinned starts (--pin), exclusive locks, and renewable capacities.\n");
+                    "usage: forge plan schedule [-j N] [--pin <id>:<start>...] [--deadline T]\n"
+                    "                           [--exact-limit N] [--max-nodes N] [--reach <id>...]\n"
+                    "                           [--group <name>] [--width N] [--text|--mermaid]\n"
+                    "                           [file|-]\n"
+                    "Schedule tasks subject to precedence, worker concurrency (-j), pinned starts\n"
+                    "(--pin), exclusive locks, and renewable capacities.\n");
             return 0;
         }
         if (!endOfFlags && a == "--") {
@@ -4265,8 +4289,11 @@ int cmdDiff(std::span<const std::string_view> args, Sink out, Sink err, const Js
         std::string_view a = args[i];
         if (!endOfFlags && (a == "--help" || a == "-h")) {
             sayHelp(out,
-                    "usage: forge plan diff [-j N] [--pin <id>:<start>...] [--schedule] [--exact-limit N] [--max-nodes N] [--text] <old-file|-> <new-file|->\n"
-                    "Compare two plan files: structural diff, CPM impact, and optional constrained schedule diff.\n");
+                    "usage: forge plan diff [-j N] [--pin <id>:<start>...] [--schedule]\n"
+                    "                       [--exact-limit N] [--max-nodes N] [--text]\n"
+                    "                       <old-file|-> <new-file|->\n"
+                    "Compare two plan files: structural diff, CPM impact, and optional constrained\n"
+                    "schedule diff.\n");
             return 0;
         }
         if (!endOfFlags && a == "--") {
@@ -6336,8 +6363,11 @@ int cmdOptimize(std::span<const std::string_view> args, Sink out, Sink err, cons
         std::string_view a = args[i];
         if (!endOfFlags && (a == "--help" || a == "-h")) {
             sayHelp(out,
-                    "usage: forge plan optimize (--deadline T | --budget B | --pareto) [--max-points N] [--max-states N] [--max-nodes N] [--reach <id>...] [--emit-plan|--text] [file|-]\n"
-                    "Precedence-only time-cost optimization: discrete modes (SP-poset DP + DTCTP BnB), exact unit-step crashing (mcf-crash), and --pareto frontier.\n");
+                    "usage: forge plan optimize (--deadline T | --budget B | --pareto)\n"
+                    "                           [--max-points N] [--max-states N] [--max-nodes N]\n"
+                    "                           [--reach <id>...] [--emit-plan|--text] [file|-]\n"
+                    "Precedence-only time-cost optimization: discrete modes (SP-poset DP + DTCTP\n"
+                    "BnB), exact unit-step crashing (mcf-crash), and --pareto frontier.\n");
             return 0;
         }
         if (!endOfFlags && a == "--") {
@@ -7354,20 +7384,23 @@ int cmdWhatif(std::span<const std::string_view> args, Sink out, Sink err, const 
                     "usage: forge plan whatif [-j N] [--pin <id>:<start>...] [--trace <file>]\n"
                     "                         [--scale <id>:<pct>...] [--set <id>:<dur>...]\n"
                     "                         [--drop-lock <name>...] [--drop-edge <pred>-><succ>...]\n"
-                    "                         [--workers-to <N|unbounded>] [--sweep-workers <w1,w2,...>]\n"
-                    "                         [--top N] [--exact-limit N] [--max-nodes N]\n"
-                    "                         [--reach <id>...] [--text] [file|-]\n"
+                    "                         [--workers-to <N|unbounded>]\n"
+                    "                         [--sweep-workers <w1,w2,...>] [--top N]\n"
+                    "                         [--exact-limit N] [--max-nodes N] [--reach <id>...]\n"
+                    "                         [--text] [file|-]\n"
                     "\n"
                     "Replay counterfactual changes on a plan DAG (with optional measured durations)\n"
                     "to rank tasks, locks, and worker counts by actual makespan saved.\n"
-                    "  --trace <file>             Overlay measured durations from JSON or JSONL\n"
-                    "  --scale <id>:<pct>         Scale task duration to floor(dur * pct / 100) (0..10000)\n"
-                    "  --set <id>:<dur>           Override task duration to exact integer >= 0\n"
-                    "  --drop-lock <name>         Remove lock/resource constraint in scenario\n"
-                    "  --drop-edge <pred>-><succ> Remove dependency edge in scenario\n"
-                    "  --workers-to <N|unbounded> Change worker limit in scenario\n"
-                    "  --sweep-workers <list>     Comma-separated worker counts or 'unbounded'\n"
-                    "  --top N                    Max ranked tasks in taskLeverage (default 20; 0 skips auto-ranking)\n");
+                    "  --trace <file>              Overlay measured durations from JSON or JSONL\n"
+                    "  --scale <id>:<pct>          Scale task duration to floor(dur * pct / 100)\n"
+                    "                              (0..10000)\n"
+                    "  --set <id>:<dur>            Override task duration to exact integer >= 0\n"
+                    "  --drop-lock <name>          Remove lock/resource constraint in scenario\n"
+                    "  --drop-edge <pred>-><succ>  Remove dependency edge in scenario\n"
+                    "  --workers-to <N|unbounded>  Change worker limit in scenario\n"
+                    "  --sweep-workers <list>      Comma-separated worker counts or 'unbounded'\n"
+                    "  --top N                     Max ranked tasks in taskLeverage (default 20;\n"
+                    "                              0 skips auto-ranking)\n");
             return 0;
         }
         if (!endOfFlags && a == "--") {
@@ -8109,33 +8142,45 @@ int cmdWhatif(std::span<const std::string_view> args, Sink out, Sink err, const 
 // --- run: execute each task's command in dependency order ---
 
 constexpr std::string_view kRunUsage =
-    "usage: forge plan run [-j N] [--keep-going] [--dry-run] [--trace <file>] [--json]\n"
-    "                      [--state-dir <dir>] [--reach <id>...] [file|-]\n"
+    "usage: forge plan run [-j N] [--keep-going] [--dry-run] [--trace <file>]\n"
+    "                      [--json] [--state-dir <dir>] [--reach <id>...] [file|-]\n"
     "\n"
-    "Run each task's \"run\" argv (no shell) in the plan file's directory, in dependency order.\n"
-    "  -j N               at most N tasks at once (default: plan.workers, else the logical CPU count)\n"
-    "  --keep-going       after a failure, still run every task that does not depend on it\n"
-    "  --dry-run          print dispatch order, waves and skip decisions; run and write nothing\n"
-    "  --trace <file>     write observed durations in ms as JSONL, read by 'forge plan whatif --trace'\n"
-    "  --json             JSON summary on stdout: status, exitCode, durationMs, log, reason per task\n"
-    "  --state-dir <dir>  skip state and logs (default: <plan file>.run; required for stdin)\n"
+    "Run each task's \"run\" argv (no shell) in the plan file's directory, in\n"
+    "dependency order.\n"
+    "  -j N               at most N tasks at once (default: plan.workers, else\n"
+    "                     the logical CPU count)\n"
+    "  --keep-going       after a failure, still run every task that does\n"
+    "                     not depend on it\n"
+    "  --dry-run          print dispatch order, waves and skip decisions;\n"
+    "                     run and write nothing\n"
+    "  --trace <file>     write observed durations in ms as JSONL, read by\n"
+    "                     'forge plan whatif --trace'\n"
+    "  --json             JSON summary on stdout: status, exitCode,\n"
+    "                     durationMs, log, reason per task\n"
+    "  --state-dir <dir>  skip state and logs (default: <plan file>.run;\n"
+    "                     required for stdin)\n"
     "  --reach <id>       run only <id> and its predecessors (repeatable)\n"
     "\n"
-    "Task processes die with forge: killing forge kills the running tasks and their descendants\n"
-    "(Windows Job Object; Linux process group and PDEATHSIG, see the README).\n"
+    "Task processes die with forge: killing forge kills the running tasks and\n"
+    "their descendants (Windows Job Object; Linux process group and PDEATHSIG, see\n"
+    "the README).\n"
     "\n"
-    "Task fields only run reads:\"run\": [argv...]; \"timeoutMs\": N kills the task's whole process\n"
-    "tree after N ms; \"inputs\" and \"outputs\": [path or glob...], both or neither, relative to the\n"
-    "plan's directory (* ? [set] within a segment, ** across segments, a directory means every file\n"
-    "below it). Such a task is skipped when a hash of its argv, its input and output patterns, and\n"
-    "each matched input file's path and bytes equals the hash stored after its last successful run,\n"
-    "and every output pattern matches a file. A task without \"run\" is a no-op. Locks, uses and\n"
-    "capacities bind as in schedule. Ready tasks start by least CPM latest start (declared\n"
-    "durations), then task id. One status line per task goes to stderr; a task's stdout and stderr\n"
-    "go to <state-dir>/logs/<id>-<hash>.log.\n"
-    "Statuses: ok, failed, timeout, skipped, noop, blocked (a predecessor failed), not-run (stopped).\n"
-    "exit codes: 0 every task ok, skipped or noop; 1 invalid graph or I/O error; 2 invalid arguments\n"
-    "            or schema; 3 a task failed, timed out, was blocked or was not run.\n";
+    "Task fields only run reads:\"run\": [argv...]; \"timeoutMs\": N kills the task's\n"
+    "    whole process tree after N ms; \"inputs\" and \"outputs\": [path or glob...],\n"
+    "    both or neither, relative to the plan's directory (* ? [set] within a\n"
+    "    segment, ** across segments, a directory means every file below it). Such a\n"
+    "    task is skipped when a hash of its argv, its input and output patterns, and\n"
+    "    each matched input file's path and bytes equals the hash stored after its\n"
+    "    last successful run, and every output pattern matches a file. A task\n"
+    "    without \"run\" is a no-op. Locks, uses and capacities bind as in schedule.\n"
+    "    Ready tasks start by least CPM latest start (declared durations), then task\n"
+    "    id. One status line per task goes to stderr; a task's stdout and stderr go\n"
+    "    to <state-dir>/logs/<id>-<hash>.log.\n"
+    "Statuses: ok, failed, timeout, skipped, noop, blocked (a predecessor failed),\n"
+    "          not-run (stopped).\n"
+    "exit codes: 0 every task ok, skipped or noop; 1 invalid graph or I/O error;\n"
+    "            2 invalid arguments or schema; 3 a task failed, timed out, was\n"
+    "            blocked or was not run.\n";
 
 // The stored result of a task's last successful run with inputs and outputs: its content key and
 // how long it took.

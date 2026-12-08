@@ -204,10 +204,13 @@ void helpStylingChangesOnlyPresentation()
         CHECK(styled == plain.out);
     }
     // A colon inside a path or URL does not make a heading: only "label: " or "label:" at a line's
-    // end does.
-    std::string prose;
-    sayHelp(Sink{ &prose, writeString, true }, "on PATH, in C:\\Program Files\\LLVM\\bin or at https://example.invalid\n");
-    CHECK(prose == "on PATH, in C:\\Program Files\\LLVM\\bin or at https://example.invalid\n");
+    // end does, and a label holds no comma or full stop.
+    for (std::string_view text : { "on PATH, in C:\\Program Files\\LLVM\\bin or at https://example.invalid\n",
+                                   "Use --group, --ctx, or both. Input: JSONL\n", "with libclang 23.1.1 for footguns:\n" }) {
+        std::string prose;
+        sayHelp(Sink{ &prose, writeString, true }, text);
+        CHECK(prose == text);
+    }
 }
 
 void versionReportsEmbeddedBuildWithoutHelpStyling()
@@ -4296,6 +4299,26 @@ void topHelpIsAnIndexAndCommandHelpsCarryTheContract()
     CHECK(top.out.find("toolkit/README.md") != std::string::npos);
     CHECK(top.out.find("Exit ") == std::string::npos);
     CHECK(top.out.find("; forge ") == std::string::npos);
+
+    // Every command the index lists has a help of its own, which starts with its usage and fits 80
+    // columns as well.
+    std::size_t listed = 0;
+    for (std::string_view row : splitLines(top.out)) {
+        if (!row.starts_with("  ") || row.size() < 3 || row[2] == ' ')
+            continue;
+        std::string name(row.substr(2, row.find(' ', 2) - 2));
+        ++listed;
+        Result help = runForge({ name, "--help" });
+        CHECK(help.code == 0);
+        CHECK(help.out.starts_with("usage: forge " + name));
+        for (std::string_view line : splitLines(help.out)) {
+            CHECK(line.size() <= 80);
+            if (line.size() > 80)
+                std::fprintf(stderr, "forge %s --help: %zu columns: %.*s\n", name.c_str(), line.size(),
+                             static_cast<int>(line.size()), line.data());
+        }
+    }
+    CHECK(listed >= 40);
 
     Result format = runForge({ "format", "--help" });
     CHECK(format.code == 0);

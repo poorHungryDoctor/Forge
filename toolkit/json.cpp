@@ -37,15 +37,18 @@ std::string jsonUsage()
            "\n"
            "subcommands:\n"
            "  shape   [file|-] [--depth N] [--max-keys N] [--pretty]\n"
-           "          Summarize document structure (types, keys, array length, merged element schema).\n"
+           "          Summarize document structure (types, keys, array length, merged\n"
+           "          element schema).\n"
            "  get     <path> [file|-] [--raw] [--pretty] [--limit N] [--count] [--first]\n"
-           "          Query values by path expression (.field, [\"key\"], [i], [-i], [], .*, [a:b], [?pred]).\n"
+           "          Query values by path expression (.field, [\"key\"], [i], [-i], [],\n"
+           "          .*, [a:b], [?pred]).\n"
            "  pretty  [file|-] [--indent N] [--sort-keys] [--in-place]\n"
            "          Format JSON with N-space indentation (default 2, range 1..8).\n"
            "  compact [file|-] [--sort-keys] [--in-place]\n"
            "          Minify JSON to one compact line.\n"
            "  check   [file...]\n"
-           "          Validate JSON file(s) or stdin with <source>:<line>:<col> errors on stderr.\n"
+           "          Validate JSON file(s) or stdin with <source>:<line>:<col> errors on\n"
+           "          stderr.\n"
            "  diff    <fileA> <fileB> [--limit N] [--pretty]\n"
            "          Semantic structural diff ignoring formatting and object key order.\n"
            "  set     <path> <value> [file|-] [--raw] [--pretty] [--in-place]\n"
@@ -53,10 +56,12 @@ std::string jsonUsage()
            "  del     <path> [file|-] [--pretty] [--in-place]\n"
            "          Delete an object key or array element at a concrete path.\n"
            "\n"
-           "input: file path, '-' for stdin, or omitted file when stdin is piped/redirected.\n"
-           "       Omitting the file on an interactive terminal exits 2 instead of blocking.\n"
-           "exit codes: 0 success (or equal for diff), 1 runtime/parse error (or mismatch for check/diff),\n"
-           "            2 invalid arguments, missing concrete target path, or diff error.\n";
+           "input: file path, '-' for stdin, or omitted file when stdin is piped or\n"
+           "       redirected. Omitting the file on an interactive terminal exits 2\n"
+           "       instead of blocking.\n"
+           "exit codes: 0 success (or equal for diff), 1 runtime/parse error (or\n"
+           "            mismatch for check/diff), 2 invalid arguments, missing concrete\n"
+           "            target path, or diff error.\n";
 }
 
 void appendNumber(std::string& out, const JsonValue& v)
