@@ -440,7 +440,11 @@ with exact 5-char shingle Jaccard verification (`--dedup minhash` / `--near-dedu
 checks train/eval contamination against `--eval <path>`. Writes surviving rows to `--out` (`-`
 for stdout), dropped rows with reason codes to `--quarantine`, and a compact JSON audit summary
 (`inputRecords`, `keptRecords`, `droppedRecords`, `approxTokensKept`, `contaminationHits`,
-`reasons`, `lengthStats`). Exit 0 ok, 1 runtime/IO error, 2 bad arguments. Test selector:
+`reasons`, `lengthStats`). `--format <jsonl|text|csv>` sets the input format (default: auto-detect
+or jsonl), `--text-field <name>` the JSONL field or CSV column that holds the text, and
+`--eval-threshold <0..1>` the Jaccard threshold for `--eval` (default 0.85). `--dry-run` runs the
+whole pipeline without writing `--out` or `--quarantine`; `--report` (or `--json`) prints the audit
+summary and `--quiet` suppresses it. Exit 0 ok, 1 runtime/IO error, 2 bad arguments. Test selector:
 `bash toolkit/build.sh --clean`.
 
 ## forge pack
@@ -641,9 +645,10 @@ workers; output is sorted by path then line and never depends on the thread coun
 forge grep [options] PATTERN [PATH...]        command | forge grep [options] PATTERN
 ```
 
-`-F` literal, `-i` ASCII/Latin-1/Greek/Cyrillic case folding, `-w`, `-v`, `-l`, `-c`, `-A/-B/-C N`,
-`--limit N` (default 1000; `total` stays exact and `truncated` says so), `-m N`, `--glob`, `--type`,
-`--no-ignore`, `-a` (search binary files). Backreferences, lookaround, named groups and inline flags are
+`-F` literal, `-i` ASCII/Latin-1/Greek/Cyrillic case folding, `-w`, `-v`, `-e PATTERN` (for a pattern
+that starts with `-`), `-l`/`--files`, `-c`/`--count`, `-A/-B/-C N` (`--context N`),
+`--limit N` (default 1000; `total` stays exact and `truncated` says so), `-m N`/`--max-per-file N`,
+`--glob`, `--type`, `--no-ignore`, `-a`/`--binary` (search binary files). Backreferences, lookaround, named groups and inline flags are
 rejected with exit 2, never approximated. No path on an interactive terminal fails with exit 2 instead
 of blocking. Exit 0 a match, 1 none, 2 bad arguments or pattern. `.git/info/exclude` and global excludes
 are not read; symlinks and junctions are skipped and counted.
@@ -1385,8 +1390,9 @@ forge similar --find <query> [--limit N] [--lang L] [--exclude PAT ...]  proacti
 
 It finds code that does the same work under other names (a helper written twice, a loop copied and
 edited) and lets agents search existing helpers *before* writing new code. For IR modes, each
-translation unit in `compile_commands.json` (both `"arguments"` arrays and quote-aware `"command"`
-strings) is compiled to LLVM IR with the pinned clang (`-O2 -gline-tables-only -S -emit-llvm`) in
+translation unit in `compile_commands.json` (found at the repository root, the working directory or
+`build/`, or named as a file or directory by `--compile-commands P`; both `"arguments"` arrays and
+quote-aware `"command"` strings) is compiled to LLVM IR with the pinned clang (`-O2 -gline-tables-only -S -emit-llvm`) in
 the database entry's `directory` (so relative `-I` flags resolve), twice: as built, and with
 `-fno-inline`. Vectorisation and unrolling are off (`-fno-vectorize -fno-slp-vectorize
 -fno-unroll-loops`). The IR is read as canonical tokens: names, integer/float/hex constants, and
@@ -2121,7 +2127,8 @@ true for every header read after it. The rules:
 - Exit 0 when no key is outside its set and there are no errors; 1 otherwise, which includes an
   argument, a path the database lacks, a missing libclang and a run in which no parameter carries
   `forge.keys` (the codebase's macro is not reaching forge). Unchecked places do not fail the run.
-- Needs `git`, `compile_commands.json` at the top level of the working directory's repository (the
+- Needs `git`, `compile_commands.json` at the top level of the working directory's repository or the
+  file or build directory `--compile-commands <p>` names (the
   `"arguments"` form, as for `forge similar`), and the pinned LLVM's libclang in the toolchain cache,
   which `bash toolkit/fetchLlvm.sh` puts there.
 
@@ -2139,6 +2146,8 @@ Correlates a repository's git history with AI session transcripts across **Claud
 (`~/.claude/projects/<encoded-cwd>/*.jsonl` plus `<session>/subagents/agent-*.jsonl`),
 **Copilot CLI / VS Code Agent Host** (`~/.copilot/session-state/<uuid>/events.jsonl`), and
 **VS Code Native Chat** (`workspaceStorage/<hash>/chatSessions/*.jsonl`).
+`--claude-projects-dir <p>`, `--copilot-dir <p>` and `--vscode-storage-dir <p>` override those three
+roots; `--threshold <k=v>` overrides a signal threshold (for example `hotspot_pct=0.5`) and repeats.
 
 - Reports **Highlights / Watch-outs / Stats**, Commits and Sessions tables, **Cost & Subagent
   breakdown** (input, cached input, and output tokens separated between the main agent and
