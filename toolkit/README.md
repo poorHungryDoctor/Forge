@@ -1455,7 +1455,8 @@ and limits: [`docs/similar.md`](../docs/similar.md).
   `.gitignore`, needs no `compile_commands.json` or LLVM. Repeat `--exclude PAT` to skip files or
   whole directories, e.g. `--exclude "vendor/" --exclude "deps/**"`. Patterns use `.gitignore`
   syntax, without negation, relative to the search root. JSON by default; `--text` prints one
-  `<file>:<line>: <signature>  [<match>]` line per hit.
+  `<file>:<line>: <signature>  [<match> <coverage> missing <words>]` line per hit
+  (`[bm25 0.52 missing send]`; no `missing` part when every concept matched).
 
   Ranking, lexicographic, with no weight blending its parts:
   1. Functions whose name the query matches, case-insensitively, with whitespace removed
@@ -1527,9 +1528,29 @@ and limits: [`docs/similar.md`](../docs/similar.md).
   within the bound of the diagonal.
 
   Each JSON result has `match`: `exact`, `prefix`, `substring`, `subsequence`, `typo` (with
-  `distance`) or `bm25`, and `test`, and a C/C++ definition with an attached declaration has
-  `declared` (below; its comment is searched too); the document has `corrected` and `expanded` (`{}` when empty) and `dropped`
-  (`[]` when empty).
+  `distance`) or `bm25`, `coverage`, `matched`, `missing` and `test`, and a C/C++ definition with
+  an attached declaration has `declared` (below; its comment is searched too); the document has
+  `corrected` and `expanded` (`{}` when empty), `dropped` and `unmatched` (`[]` when empty).
+
+  **Signal.** Every query returns a full list, so each result says how much of the query it
+  answers, as facts with no judgment in them. `matched` and `missing` are the query's concepts BM25
+  did and did not find in the function, by the scorer's own test (a member in the name, comment,
+  declared comment, signature or calls, or a literal word's prefix); each is named by its query
+  word, a misspelled word by the word it was scored as (`unsigned` for `unsinged`), and two words
+  of one concept joined by `/` (`load/read`). Filler words are not concepts. `coverage` is the
+  matched concepts' share of the query's weight, each concept weighing its BM25 inverse document
+  frequency $\log((N - n + 0.5)/(n + 0.5) + 1)$ ($N$ functions, $n$ of them having a member), so
+  missing a rare word costs more than missing a common one: 1 when every concept matched, 0 when
+  none did or the query has no concept (a one-letter query). `unmatched` lists the concepts no
+  function has, which stderr also says. A camelCase word is also scored whole
+  (`parseUnsignedNumber` as `parseunsignednumber` beside `parse`, `unsigned`, `number`), so a name
+  no function has is `unmatched`, or `corrected` when a name is within the bound. Name and typo results carry the same facts, but their
+  evidence is the name the query spells, so read them by `match`: `prsUInt64` names `parseUint64`
+  as a subsequence at coverage 0.53, missing `prs`. No result is labelled weak: no rule without a
+  tuned cutoff tells a right answer from the best guess for a request with no answer
+  ("Measured: weak results" below). For an agent: if the best result misses a word the request
+  turns on (`send` in `send an email`, answered by e-mail address scanners), the helper is
+  probably not here.
 
   **Declarations.** In C and C++ a shared helper's doc comment is usually on its declaration in a
   header, and its definition in a source file has none. So for C/C++ files `extractFileFunctions`
@@ -1694,9 +1715,9 @@ and limits: [`docs/similar.md`](../docs/similar.md).
   reading the code before the ranking changed; after the first run, 17 queries' lists were
   extended with answers the results showed had been missed (four wide-to-UTF-8 converters, number
   parsers, `writeAtomicIndexFile`, process starters), and both columns are scored with the final
-  lists. Two queries have no answer in the repository and should come back weak; they do (e-mail
-  address scanners, `readImage`). The thesaurus was written with these queries in view, so this is
-  a development measure, not a held-out one.
+  lists. Two queries have no answer in the repository; their best results are e-mail address
+  scanners and `readImage` ("Measured: weak results" asks whether that can be told). The thesaurus
+  was written with these queries in view, so this is a development measure, not a held-out one.
 
   | Query | Before | After |
   | --- | ---: | ---: |
@@ -1795,6 +1816,51 @@ and limits: [`docs/similar.md`](../docs/similar.md).
   Cost (i5-1035G4, Windows 11, warm index, interleaved, minimum of 9): 114, 116 and 119 ms for
   three queries (a request, a name, a phrase) against 112, 112 and 116 ms before; `forge.exe` grew
   from 14,169,088 to 14,200,320 bytes (31,232: the thesaurus and its code).
+
+  **Measured: weak results.** Whether a rule can tell a weak best result, measured before adding
+  any label (2026-12-08, this repository at the commit before the change: 136 files, 3,025
+  functions; `--top 10`). Right answers: the first right answer of each query of the two sets
+  above that has one in its top 10, 52 (39 of the 41 queries, 13 of the 14). No answer: the best
+  result of 31 requests for things this repository does not do, the two above and 29 written for
+  this: `open a database connection`, `render a 3D mesh`, `play a sound`, `I need a function to
+  encrypt a file with a password`, `draw a button on the screen`, `send an http post request`,
+  `parse an xml document`, `I need a routine to invert a matrix`, `train a neural network`,
+  `connect to a websocket server`, `generate a random password`, `validate a credit card number`,
+  `translate text to french`, `I need a routine to play a video file`, `distance between two gps
+  coordinates`, `authenticate a user with oauth`, `upload a file to s3`, `I need a routine to
+  rotate a pdf page`, `post a message to slack`, `detect faces in a photo`, `solve a sudoku
+  puzzle`, `decode a qr code`, `geocode a street address`, `compute a fast fourier transform`,
+  `img resize`, `db conn`, `smtp send mail`, `mix two audio tracks`, `I need a routine to merge
+  two pdf files`. Each one's top 10 was read: none holds an answer. A thirtieth, `convert a color
+  from rgb to hsv`, was dropped: the bundled d3 in `memoryProfile.js` converts to HSL, a near
+  answer. Every no-answer best result is a BM25 hit; 3 right answers are name or typo hits.
+
+  | Rule: weak when the result ... | Right answers called weak (of 52) | No-answer best results called fine (of 31) |
+  | --- | ---: | ---: |
+  | misses any concept (`coverage` below 1) | 31 | 0 |
+  | misses the query's rarest concept | 13 | 7 |
+  | misses a concept some function has | 31 | 8 |
+  | is for a query with an `unmatched` concept | 1 | 13 |
+  | is for a query with an `unmatched` or `corrected` word | 5 | 6 |
+  | has `coverage` below 0.5 (a cutoff, not a rule) | 9 | 7 |
+
+  `coverage` of right answers: minimum 0.18, quartiles 0.62, 0.80, 1.00, 21 of 52 at 1; of
+  no-answer best results: minimum 0.10, quartiles 0.25, 0.31, 0.46, maximum 0.63. They overlap
+  from 0.18 to 0.63. A cutoff $t$ (weak below $t$) trades one error for the other: 0.31 calls 1
+  right answer weak and 16 no-answer results fine, 0.45 5 and 9, 0.50 9 and 7, 0.59 10 and 2 (the
+  fewest errors, 12), 0.66 16 and 0. Each value is read off these 83 results, so it is tuned to
+  them, not a rule; no label is shipped on it. Useful would have meant at most about 1 right
+  answer in 10 called weak while catching most no-answer results (a criterion set after seeing
+  these numbers). Of the threshold-free rules, "misses any concept" catches every no-answer result
+  but calls 31 of 52 right answers weak: requests carry words no right answer has (`check` and
+  `git` in `check whether a path is ignored by git`, `two` in `edit distance between two
+  strings`). The query-level rule, a word in `unmatched` or `corrected`, meets the criterion here
+  (5 and 6) but was found by reading these results, and fails by construction elsewhere: a
+  correctly fixed misspelling (`atomicaly`, `valdiate`, `sanitise` are 3 of its 5 errors) reads
+  as weak, a camelCase word no function names (every new name `forge nudge` asks about) is
+  `unmatched` or `corrected`, and a request made of common words (`send an http post request`, `parse an xml
+  document`) is never caught. The facts are shipped instead, and the agent judges which missing
+  word matters.
 
 Measured on the development machine (8 threads, 7.6 GB, about 1.0 to 1.6 GB free), 2026-10-21, this
 repository's 13 units (the toolkit and its tests, 26 compiles): 143,661 tokens as built, 86,075 with
@@ -2842,6 +2908,35 @@ indexed and their comments searched (`forge similar`, "Declarations"), the advic
 `parseUnsignedInt64` (its comment, "Parses an unsigned base-10 integer ...", is on its declaration
 in `forge.h`), `parseSize`, `parseCountArg`, and the edit took 124 ms against 110 ms before (same
 machine, interleaved, minimum of 9, 2026-12-08).
+
+The functions listed are not filtered by `forge similar --find`'s `coverage` or `missing`: no rule
+without a tuned cutoff tells a weak result ("Measured: weak results" under `forge similar`), and
+nudge's query, the new function's name and comment, does not meet the threshold-free ones: no
+listed function below has every word of the comment, and the new name scored whole is in no
+function unless the name exists already (`unmatched` in nine of the ten edits below). Ten synthetic edits, each adding one
+function to this repository at the commit before the signal was added (2026-12-08), with the
+`coverage` of each function listed for nudge's own query:
+
+| New function (comment) | Repeats one here | Listed (coverage) |
+| --- | --- | --- |
+| `parseUnsignedNumber` (Parses an unsigned decimal integer.) | yes | `parseUnsignedInt64` 0.46, `parseSize` 0.46, `parseCountArg` 0.46 |
+| `readWholeFile` (Reads the whole contents of the file at path into a string.) | yes | `readFile` 0.55, `replaceFileContentsIfUnchanged` 0.40, `hashFile` 0.40 |
+| `toLowerAscii` (Returns text with its ASCII capital letters made lower case.) | yes | `toLowerAscii` (`ps.cpp`) 0.34, `toLowerAscii` (`watch.cpp`) 0.34, `lowered` 0.47 |
+| `splitIntoLines` (Splits text into lines at each newline.) | yes | `splitLines` 0.42, `splitShellCommand` 0.31, `splitPath` 0.31 |
+| `joinDirectoryAndName` (Joins a directory and a file name with one separator.) | yes | `joinPath` 0.48, `joinPath` 0.54, `hashDirectoriesOf` 0.27 |
+| `sendEmail` (Sends an email message through an SMTP server.) | no | `isEmailLocalChar`, `isEmailDomainChar`, `matchEmailAt`, 0.12 each |
+| `resizeImage` (Scales an image to the given width and height.) | no | `renderPsTopFrame` 0.31, `computeHeight` 0.18, `readImage` 0.18 |
+| `playSound` (Plays a WAV file on the default audio device.) | no | three d3 rounding functions, 0.11 each |
+| `renderMesh` (Draws a triangle mesh with OpenGL.) | no | `writeCloneTriage` 0.14, `methods` 0.12, `calls` 0.12 |
+| a new test of `--find` (says of each result which of the query's concepts it matches) | no | `searchFunctionsByIntent` 0.24, `jsonQuery` 0.22, `resolveNeeded` 0.19 |
+
+The advice is the same before and after the signal was added. On these ten, the right helper is
+listed first for every edit that repeats one, and every listing for an edit that repeats nothing
+is noise. Only a cutoff above 0.31 and at most 0.34 keeps every right helper (the two existing
+`toLowerAscii`, same name, are at 0.34: the new comment's words are not theirs) and silences the five
+noisy listings; it is read off ten synthetic edits. What a filter would need: a labelled set
+of real edits from sessions (new functions that did and did not repeat a helper), a cutoff
+measured on part of it and checked on the rest.
 
 Exit 0 with or without advice, 1 when stdin is not a JSON object (Claude Code then runs the call
 anyway), 2 on bad arguments. Copilot CLI's `preToolUse` hook has no documented way to add context

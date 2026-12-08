@@ -10224,6 +10224,56 @@ void findScoresAQueryWordAndItsSynonymsAsOneConcept()
     CHECK(notes.expanded == writeExpanded);
 }
 
+// `--find` says of each result which of the query's concepts it matches and which it does not, by
+// the scorer's own test: a member in any field, the declaration's comment included, or a literal
+// word's prefix. Filler words are not concepts. `coverage` is the matched concepts' share of the
+// query's inverse document frequencies, so missing a rare word costs more than missing a common
+// one. The concepts no function matches are listed once, whatever the limit.
+void findReportsTheConceptsEachResultMatchesAndMisses()
+{
+    auto functions = findFixture({ { "src/mail.cpp", "scanAddresses", "" },
+                                   { "src/net.cpp", "sendPacket", "" },
+                                   { "src/net.cpp", "sendReply", "" },
+                                   { "src/net.cpp", "sendFrame", "" },
+                                   { "src/io.cpp", "readBytes", "" },
+                                   { "src/io.cpp", "escapeJson", "" } });
+    // email is only in the declaration's comment.
+    functions[0].declared = FunctionDeclaration{ "src/mail.h", 3, "Finds email addresses." };
+    FindNotes notes;
+    using Facts = std::pair<std::vector<std::string>, std::vector<std::string>>; // matched, missing
+    auto facts = [&](std::string_view query, std::size_t limit = 10) {
+        std::map<std::string, Facts> byName;
+        for (const SimilarFindHit& hit : searchFunctionsByIntent(functions, query, limit, &notes))
+            byName[hit.fn.name] = { hit.matched, hit.missing };
+        return byName;
+    };
+    auto coverage = [&](std::string_view query, std::string_view name) {
+        for (const SimilarFindHit& hit : searchFunctionsByIntent(functions, query, 10, &notes))
+            if (hit.fn.name == name)
+                return hit.coverage;
+        return -1.0;
+    };
+    const std::string request = "I need a routine to send an email";
+    auto email = facts(request);
+    CHECK(email["scanAddresses"] == Facts({ "email" }, { "send" }));
+    CHECK(email["sendPacket"] == Facts({ "send" }, { "email" }));
+    CHECK(notes.unmatched.empty());
+    // BM25's inverse document frequency of a concept n of the 6 functions have.
+    auto idf = [](double n) { return std::log((6.0 - n + 0.5) / (n + 0.5) + 1.0); };
+    CHECK(std::fabs(coverage(request, "scanAddresses") - idf(1) / (idf(1) + idf(3))) < 1e-9);
+    CHECK(std::fabs(coverage(request, "sendPacket") - idf(3) / (idf(1) + idf(3))) < 1e-9);
+    // Matched through a synonym (read for load); image is in no function.
+    CHECK(facts("load an image")["readBytes"] == Facts({ "load" }, { "image" }));
+    CHECK(notes.unmatched == std::vector<std::string>{ "image" });
+    CHECK(coverage("load an image", "readBytes") > 0.0 && coverage("load an image", "readBytes") < 0.5);
+    // One result shown, but each concept is in some function.
+    CHECK(facts("send an email", 1).size() == 1 && notes.unmatched.empty());
+    // A prefix, a corrected word (by the word scored), and one concept named twice.
+    CHECK(facts("escap")["escapeJson"] == Facts({ "escap" }, {}) && coverage("escap", "escapeJson") == 1.0);
+    CHECK(facts("sned")["sendFrame"] == Facts({ "send" }, {}));
+    CHECK(facts("read load")["readBytes"] == Facts({ "load/read" }, {}));
+}
+
 // `--find` leaves a request's filler words (toolkit/synonyms.txt's filler: line) out of BM25 while
 // another word remains, never from the name tiers, and ranks BM25 hits in test code (`isTestPath`)
 // after the others; a name match keeps its place even in test code.
@@ -10590,8 +10640,27 @@ void findIndexReusesUnchangedFilesAndRereadsTheRest()
               rewritten->get("quotde")->arrVal.size() == 1 && rewritten->get("quotde")->arrVal[0].strOr() == "quoted");
         CHECK(typo.err.find("quotde -> quoted") != std::string::npos);
         Result text = runForge({ "similar", "--find", "alphaQuotde", "--text" });
-        CHECK(text.code == 0 && text.out.starts_with("alpha.cpp:2: int alphaQuoted(int x)  [typo 1]\n"));
+        CHECK(text.code == 0 && text.out.starts_with("alpha.cpp:2: int alphaQuoted(int x)  [typo 1 1.00]\n"));
         CHECK(text.err.find("quotde -> quoted") != std::string::npos);
+        // A word no function has: missing from each result, unmatched for the query, on stderr too.
+        Result zebra = runForge({ "similar", "--find", "alpha zebra" });
+        JsonValue zebraDoc = parseOutput(zebra);
+        const JsonValue* unmatched = zebraDoc.get("unmatched");
+        CHECK(unmatched && unmatched->isArray() && unmatched->arrVal.size() == 1 && unmatched->arrVal[0].strOr() == "zebra");
+        const JsonValue* zebraResults = zebraDoc.get("results");
+        CHECK(zebraResults && zebraResults->isArray() && !zebraResults->arrVal.empty());
+        if (zebraResults && !zebraResults->arrVal.empty()) {
+            const JsonValue& top = zebraResults->arrVal[0];
+            const JsonValue* matched = top.get("matched");
+            const JsonValue* missing = top.get("missing");
+            CHECK(matched && matched->isArray() && matched->arrVal.size() == 1 && matched->arrVal[0].strOr() == "alpha");
+            CHECK(missing && missing->isArray() && missing->arrVal.size() == 1 && missing->arrVal[0].strOr() == "zebra");
+            CHECK(top.get("coverage") && top.get("coverage")->doubleOr() > 0.0 && top.get("coverage")->doubleOr() < 0.5);
+        }
+        CHECK(zebra.err.find("unmatched zebra (no function has them)") != std::string::npos);
+        Result zebraText = runForge({ "similar", "--find", "alpha zebra", "--text" });
+        CHECK(zebraText.out.starts_with("alpha.cpp:2: int alphaQuoted(int x)  [bm25 0.") &&
+              zebraText.out.find(" missing zebra]\n") != std::string::npos);
         // --top caps --find's results (1..10000); clone-triage filters stay refused with --find.
         Result one = runForge({ "similar", "--find", "alpha", "--top", "1" });
         JsonValue oneDoc = parseOutput(one);
@@ -10847,6 +10916,7 @@ int runSimilarTests()
     proactiveIntentSearchExtractsPolyglotFunctionsAndRanksByBm25();
     findRanksNameMatchesBeforeBm25();
     findScoresAQueryWordAndItsSynonymsAsOneConcept();
+    findReportsTheConceptsEachResultMatchesAndMisses();
     findDropsFillerWordsAndRanksTestCodeAfterHelpers();
     thesaurusParsesAndRejectsMalformedGroups();
     findExtractsDeclarationsOutsideFunctionBodies();
@@ -21193,6 +21263,7 @@ int runAllTests()
     proactiveIntentSearchExtractsPolyglotFunctionsAndRanksByBm25();
     findRanksNameMatchesBeforeBm25();
     findScoresAQueryWordAndItsSynonymsAsOneConcept();
+    findReportsTheConceptsEachResultMatchesAndMisses();
     findDropsFillerWordsAndRanksTestCodeAfterHelpers();
     thesaurusParsesAndRejectsMalformedGroups();
     findExtractsDeclarationsOutsideFunctionBodies();

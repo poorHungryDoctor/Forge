@@ -2349,6 +2349,15 @@ std::string similarHelp()
            "                         function has nor the thesaurus lists is scored\n"
            "                         as its nearest misspelling. stderr and the JSON\n"
            "                         (\"dropped\", \"expanded\", \"corrected\") say each.\n"
+           "                         Each result lists the query's concepts (a word\n"
+           "                         and its synonyms) BM25 found in it, \"matched\",\n"
+           "                         and those it did not, \"missing\"; \"coverage\" is\n"
+           "                         the matched concepts' share of the query's BM25\n"
+           "                         inverse document frequencies, 0 to 1, so a rare\n"
+           "                         word counts most. \"unmatched\" (and stderr) lists\n"
+           "                         the concepts no function has. A best result that\n"
+           "                         misses a word the request turns on is weak: no\n"
+           "                         rule or cutoff decides it (README, --find).\n"
            "                         A C/C++ definition gets \"declared\" (file, line,\n"
            "                         comment): the one declaration that fits its name,\n"
            "                         class and parameter types; its comment is searched\n"
@@ -2362,8 +2371,8 @@ std::string similarHelp()
            "  --lang cpp|js|py       restrict --find to one language family.\n"
            "  --exclude PAT          skip files/directories matching a gitignore glob\n"
            "                         in --find; repeatable.\n"
-           "  --text                 with --find: one line per function,\n"
-           "                         <file>:<line>: <signature>  [<match>].\n"
+           "  --text                 with --find: one line per function, <file>:<line>:\n"
+           "                         <signature>  [<match> <coverage> missing <words>].\n"
            "  --compile-commands P   explicit compile_commands.json path or directory\n"
            "                         (otherwise checks repo root, cwd, and build/).\n"
            "\n"
@@ -2380,7 +2389,9 @@ std::string similarHelp()
            ".\n"
            "stdout: one line of compact JSON unless --text is used. Each --find result\n"
            "has \"match\": exact, prefix, substring, subsequence, typo (with \"distance\")\n"
-           "or bm25, and \"test\": whether its file is test code.\n"
+           "or bm25, \"coverage\", \"matched\", \"missing\", and \"test\": whether its file\n"
+           "is test code. Name and typo results carry the same concept facts, but their\n"
+           "evidence is the name.\n"
            "stderr: progress and errors.\n"
            "Exit 0 when the query ran; 2 for an argument, a missing or unreadable\n"
            "database, or a unit that did not compile (it is named with clang's first\n"
@@ -5343,9 +5354,9 @@ std::vector<SimilarFindHit> searchFunctionsByIntent(std::span<const IndexedFunct
     constexpr double k1 = 1.5;
     constexpr double b = 0.75;
     // n: how many functions have the term.
+    auto bm25Idf = [&](double n) { return std::log((N - n + 0.5) / (n + 0.5) + 1.0); };
     auto bm25 = [&](double n, double tf, const DocTerms& doc) {
-        double idf = std::log((N - n + 0.5) / (n + 0.5) + 1.0);
-        return idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * (doc.length / avgLen)));
+        return bm25Idf(n) * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * (doc.length / avgLen)));
     };
     // A concept is one term to BM25: its document frequency is the number of functions having any
     // member, so a rare spelling (del) weighs no more than the common word (delete) it stands for.
@@ -5354,6 +5365,22 @@ std::vector<SimilarFindHit> searchFunctionsByIntent(std::span<const IndexedFunct
         conceptDf.push_back(static_cast<double>(std::count_if(docs.begin(), docs.end(), [&](const DocTerms& doc) {
             return std::any_of(idea.members.begin(), idea.members.end(), [&](const std::string& m) { return doc.tf.contains(m); });
         })));
+    // How a result reports a concept: its literal words (the query's, or a misspelled word's
+    // replacement), joined by '/' when the query named two members of one concept. weights: each
+    // concept's inverse document frequency, BM25's own, so that coverage weighs a rare word as the
+    // score does; total: their sum.
+    std::vector<std::string> conceptNames;
+    std::vector<double> weights;
+    double total = 0.0;
+    for (std::size_t c = 0; c < concepts.size(); ++c) {
+        std::string joined;
+        for (const std::string& word : concepts[c].literal)
+            joined += (joined.empty() ? "" : "/") + word;
+        conceptNames.push_back(std::move(joined));
+        weights.push_back(bm25Idf(conceptDf[c]));
+        total += weights.back();
+    }
+    std::vector<bool> matchedSomewhere(concepts.size(), false);
 
     // literal: a literal word scored, not only synonyms.
     struct Ranked {
@@ -5365,6 +5392,8 @@ std::vector<SimilarFindHit> searchFunctionsByIntent(std::span<const IndexedFunct
         const DocTerms& doc = docs[i];
         double score = 0.0;
         bool literal = false;
+        std::vector<std::string> matched, missing;
+        double covered = 0.0;
         for (std::size_t c = 0; c < concepts.size(); ++c) {
             const Concept& idea = concepts[c];
             double best = 0.0;
@@ -5383,11 +5412,23 @@ std::vector<SimilarFindHit> searchFunctionsByIntent(std::span<const IndexedFunct
                 literal = literal || (s > 0.0 && idea.literal.contains(member));
             }
             score += best;
+            // Matched exactly when the concept added to the score: what the ranking used.
+            (best > 0.0 ? matched : missing).push_back(conceptNames[c]);
+            if (best > 0.0) {
+                covered += weights[c];
+                matchedSomewhere[c] = true;
+            }
         }
         auto match = nameMatch(functions[i].name);
         if (score > 0.0 || match)
-            hits.push_back(Ranked{ SimilarFindHit{ score, functions[i], match, isTestPath(functions[i].file, {}) }, literal });
+            hits.push_back(Ranked{ SimilarFindHit{ score, functions[i], match, isTestPath(functions[i].file, {}), std::move(matched),
+                                                   std::move(missing), total > 0.0 ? covered / total : 0.0 },
+                                   literal });
     }
+    if (notes)
+        for (std::size_t c = 0; c < concepts.size(); ++c)
+            if (!matchedSomewhere[c])
+                notes->unmatched.push_back(conceptNames[c]);
 
     // Every name match before every BM25-only hit, each by seek's order; no weight blends the two.
     // Among BM25 hits, those outside test code first (a test calls the helper it tests and repeats
@@ -5607,12 +5648,16 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
         };
         sayRewritten("corrected", notes.corrected, "words no function has");
         sayRewritten("expanded", notes.expanded, "synonyms searched too");
-        if (!notes.dropped.empty()) {
-            std::string words;
-            for (const std::string& word : notes.dropped)
-                words += (words.empty() ? "" : ", ") + word;
-            say(err, name + "dropped " + words + " (filler words)\n");
-        }
+        auto joinWords = [](const std::vector<std::string>& words, std::string_view separator) {
+            std::string joined;
+            for (const std::string& word : words)
+                joined += (joined.empty() ? "" : std::string(separator)) + word;
+            return joined;
+        };
+        if (!notes.dropped.empty())
+            say(err, name + "dropped " + joinWords(notes.dropped, ", ") + " (filler words)\n");
+        if (!notes.unmatched.empty())
+            say(err, name + "unmatched " + joinWords(notes.unmatched, ", ") + " (no function has them)\n");
 
         constexpr std::string_view matchKinds[] = { "exact", "prefix", "substring", "subsequence", "typo" };
         auto kind = [&](const SimilarFindHit& hit) { return hit.nameMatch ? matchKinds[hit.nameMatch->tier] : "bm25"; };
@@ -5622,6 +5667,11 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
                 lines += hit.fn.file + ":" + std::to_string(hit.fn.first) + ": " + hit.fn.signature + "  [" + std::string(kind(hit));
                 if (hit.nameMatch && hit.nameMatch->tier == 4)
                     lines += " " + std::to_string(hit.nameMatch->gaps);
+                char coverage[16];
+                std::snprintf(coverage, sizeof coverage, " %.2f", hit.coverage);
+                lines += coverage;
+                if (!hit.missing.empty())
+                    lines += " missing " + joinWords(hit.missing, ",");
                 lines += "]\n";
             }
             say(out, lines);
@@ -5646,14 +5696,22 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
             }
             json.endObject();
         }
-        json.key("dropped").beginArray();
-        for (const std::string& word : notes.dropped)
-            json.string(word);
-        json.endArray().key("results").beginArray();
+        auto words = [&](std::string_view key, const std::vector<std::string>& list) {
+            json.key(key).beginArray();
+            for (const std::string& word : list)
+                json.string(word);
+            json.endArray();
+        };
+        words("dropped", notes.dropped);
+        words("unmatched", notes.unmatched);
+        json.key("results").beginArray();
         for (const SimilarFindHit& hit : hits) {
             json.beginObject().key("score").number(hit.score, 2).key("match").string(kind(hit));
             if (hit.nameMatch && hit.nameMatch->tier == 4)
                 json.key("distance").integer(hit.nameMatch->gaps);
+            json.key("coverage").number(hit.coverage, 2);
+            words("matched", hit.matched);
+            words("missing", hit.missing);
             json.key("test").boolean(hit.test).key("file").string(hit.fn.file).key("first").integer(hit.fn.first).key("last").integer(hit.fn.last).key("lang").string(hit.fn.lang).key("name").string(hit.fn.name).key("signature").string(hit.fn.signature).key("comment").string(hit.fn.comment).key("calls").beginArray();
             for (const std::string& c : hit.fn.calls)
                 json.string(c);

@@ -2325,12 +2325,19 @@ struct IndexedFunction {
 // One ranked result from proactive intent search (--find). score: BM25 relevance, 0 when only the
 // name matches. nameMatch: how the query, whitespace removed, matches the name: `scoreText`'s tiers
 // 0 to 3, or tier 4 for a misspelling within `typoBound`, with gaps holding its edit distance.
-// test: the function's file is test code by `isTestPath`.
+// test: the function's file is test code by `isTestPath`. matched, missing: the query's concepts (a
+// query word with its synonyms; a misspelled word as the word it was scored as; words of one
+// concept joined by '/') that BM25 scored in the function, and those it did not, each in the order
+// of the query's words sorted. coverage: the matched concepts' share of the sum of every concept's
+// BM25 inverse document frequency, 0 to 1; 0 when the query has no concept.
 struct SimilarFindHit {
     double score = 0.0;
     IndexedFunction fn;
     std::optional<TextScore> nameMatch;
     bool test = false;
+    std::vector<std::string> matched;
+    std::vector<std::string> missing;
+    double coverage = 0.0;
 };
 
 // `forge similar --find`'s thesaurus. synonyms: each word of a group, mapped to the other words of
@@ -2354,11 +2361,13 @@ bool isTestPath(std::string_view relPath, std::span<const GrepIgnoreRule> extraT
 // What `searchFunctionsByIntent` did to the query's words, so that the caller can say it.
 // corrected: each word no function has, nor begins, and the nearest words it was scored as, sorted.
 // expanded: each word and those of its synonyms that some function has, sorted. dropped: the filler
-// words left out of BM25, sorted.
+// words left out of BM25, sorted. unmatched: the concepts no function matches, as
+// `SimilarFindHit::missing` names them.
 struct FindNotes {
     std::map<std::string, std::vector<std::string>> corrected;
     std::map<std::string, std::vector<std::string>> expanded;
     std::vector<std::string> dropped;
+    std::vector<std::string> unmatched;
 };
 
 // Extracts function/method definitions with adjacent doc comments and called identifiers from one
@@ -2416,7 +2425,8 @@ int nudgeCommand(std::span<const std::string_view> args, Sink out, Sink err);
 // those only its synonyms did. In BM25 the query's filler words are dropped while another word
 // remains; a word and its synonyms are one concept, one term whose document frequency counts the
 // functions having any member, scored by its best member; and a word no function has, nor begins,
-// nor the thesaurus lists, is scored as the vocabulary words nearest to it within `typoBound`.
+// nor the thesaurus lists, is scored as the vocabulary words nearest to it within `typoBound`. Each
+// hit carries the concepts it matched and missed and its coverage; ranking does not use them.
 // limit: most results. notes: when given, set to what was done to the query's words.
 std::vector<SimilarFindHit> searchFunctionsByIntent(std::span<const IndexedFunction> functions, std::string_view query,
                                                     std::size_t limit = 10, FindNotes* notes = nullptr);

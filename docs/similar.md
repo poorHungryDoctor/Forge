@@ -15,6 +15,16 @@ shown in `declared` with its file, line and comment: the header to include.
 That comment is searched too, but left out of the function's length; the README
 has the measurement. It is not
 semantic clone detection and does not need a compilation database.
+
+Every query returns a full list, so each result says how much of the query it
+answers: `matched` and `missing`, the query's concepts BM25 found in it or not,
+and `coverage`, the matched concepts' share of the query weighted by BM25's
+inverse document frequency (a rare word counts most), 0 to 1. `unmatched` lists
+the concepts no function has. Read the best result's `missing`: a request with
+no answer here (`send an email`) still returns functions matching part of it
+(e-mail address scanners, missing `send`). Nothing labels a result weak: on 52
+right answers and 31 requests with no answer, no rule without a tuned cutoff
+separated them (`toolkit/README.md`, "Measured: weak results").
 Use repeatable `--exclude` patterns to skip vendored sources before indexing, for
 example `forge similar --find "parse duration" --exclude "vendor/" --exclude "deps/**"`.
 The patterns use `.gitignore` syntax without negation and are evaluated relative
