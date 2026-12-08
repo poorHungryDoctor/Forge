@@ -1,14 +1,18 @@
 ---
 name: forge-tools
 description: >-
-  Use Forge CLI tools for C/C++ formatting and comment spelling, PE/ELF binary
-  dependencies, Windows hardware topology, fast Windows process listing and
-  management (`forge ps`), indexed fuzzy filename search, sampled CPU profiling,
-  process memory profiling, and AI workflow/session cost retrospectives
-  (`forge retro`), and interleaved command benchmarks (`forge bench`); for AI
-  training data (`forge clean` UTF-8, PII, exact and near-duplicate and eval
-  contamination audits; `forge pack` splits; `forge eval` comparisons), JSONL/CSV
-  queries (`forge table`), and monitoring long runs (`forge watch`). Also use for
+  Use the Forge CLI (`forge`) instead of shell pipelines and ad-hoc scripts:
+  text search and safe multi-file replace (`forge grep`, `--replace`), line
+  ranges, head, tail and diff (`forge lines`), JSON and JSONL/CSV queries
+  (`forge json`, `forge table`), C/C++ review checks (`tidy`, `traps`,
+  `traits`, `odr`, `layout`, `headers`, `similar` clone and helper search),
+  source dependency and change-impact graphs (`deps`, `impact`), formatting and
+  comment spelling, build-time, binary-size, CPU and memory profiling,
+  benchmarks (`bench`), process, lock, disk, hardware and binary inspection
+  (`ps`, `locks`, `du`, `hardware`, `inspect`), filename search (`seek`), AI
+  training data (`clean` UTF-8, PII, exact and near-duplicate and eval
+  contamination audits; `pack` splits; `eval` comparisons), monitoring long
+  runs (`watch`), and AI session retrospectives (`retro`). Also use for
   building Forge from source, Forge Process Metrics, and Forge Branch Review in
   VS Code. `forge help` lists every command.
 ---
