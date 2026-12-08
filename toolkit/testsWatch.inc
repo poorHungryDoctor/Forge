@@ -63,7 +63,7 @@ void testWatchHelpAndInvalidArgs()
     Result bothPidAndCmd = runForge({ "watch", "--pid", "123", "--", "echo", "hi" });
     CHECK(bothPidAndCmd.code == 2);
 
-    Result badInterval = runForge({ "watch", "--interval", "10", "--log", "dummy.log" });
+    Result badInterval = runForge({ "watch", "--interval-ms", "10", "--log", "dummy.log" });
     CHECK(badInterval.code == 2);
 
     Result badMetric = runForge({ "watch", "--metric", "missing_eq", "--log", "dummy.log" });
@@ -231,9 +231,9 @@ void testWatchReportsCurrentProcessAlive()
 void testWatchChildCommandWrapping()
 {
 #ifdef _WIN32
-    Result ok = runForge({ "watch", "--json", "--interval", "50", "--", "cmd.exe", "/c", "echo", "step=5", "loss=0.25" });
+    Result ok = runForge({ "watch", "--json", "--interval-ms", "50", "--", "cmd.exe", "/c", "echo", "step=5", "loss=0.25" });
 #else
-    Result ok = runForge({ "watch", "--json", "--interval", "50", "--", "/bin/sh", "-c", "echo step=5 loss=0.25" });
+    Result ok = runForge({ "watch", "--json", "--interval-ms", "50", "--", "/bin/sh", "-c", "echo step=5 loss=0.25" });
 #endif
     CHECK(ok.code == 0);
     auto lines = splitLines(trim(ok.out));
@@ -251,9 +251,9 @@ void testWatchChildCommandWrapping()
     }
 
 #ifdef _WIN32
-    Result fail = runForge({ "watch", "--json", "--interval", "50", "--", "cmd.exe", "/c", "exit", "7" });
+    Result fail = runForge({ "watch", "--json", "--interval-ms", "50", "--", "cmd.exe", "/c", "exit", "7" });
 #else
-    Result fail = runForge({ "watch", "--json", "--interval", "50", "--", "/bin/sh", "-c", "exit 7" });
+    Result fail = runForge({ "watch", "--json", "--interval-ms", "50", "--", "/bin/sh", "-c", "exit 7" });
 #endif
     CHECK(fail.code == 7);
     auto failLines = splitLines(trim(fail.out));
@@ -264,6 +264,31 @@ void testWatchChildCommandWrapping()
         if (summary)
             CHECK(summary->get("exitCode") && summary->get("exitCode")->intOr(-1) == 7);
     }
+}
+
+// --stall-timeout-ms is milliseconds: a child silent for about a second stalls past 300 (it would
+// not past 300 seconds) and not past 5000 (it would past 5000 microseconds or a truncation to 5).
+void testWatchStallTimeoutIsMilliseconds()
+{
+    auto stalled = [](std::string_view timeoutMs) {
+#ifdef _WIN32
+        Result r = runForge({ "watch", "--json", "--interval-ms", "50", "--stall-timeout-ms", timeoutMs, "--", "cmd.exe",
+                              "/c", "ping", "-n", "2", "127.0.0.1", ">nul" });
+#else
+        Result r = runForge({ "watch", "--json", "--interval-ms", "50", "--stall-timeout-ms", timeoutMs, "--", "/bin/sh",
+                              "-c", "sleep 1" });
+#endif
+        CHECK(r.code == 0);
+        auto lines = splitLines(trim(r.out));
+        CHECK(!lines.empty());
+        if (lines.empty())
+            return false;
+        auto summary = parseJsonDetailed(lines.back());
+        CHECK(summary.has_value());
+        return summary.has_value() && watchAlertsContainKind(*summary, "stall_detected");
+    };
+    CHECK(stalled("300"));
+    CHECK(!stalled("5000"));
 }
 
 void testWatchUpdatePeak()
@@ -310,9 +335,9 @@ void testWatchSummaryReportsPeaks()
 
     // CPU percent needs two samples, so watch a child that outlives a few of them.
 #ifdef _WIN32
-    Result slow = runForge({ "watch", "--json", "--interval", "100", "--", "ping", "-n", "3", "127.0.0.1" });
+    Result slow = runForge({ "watch", "--json", "--interval-ms", "100", "--", "ping", "-n", "3", "127.0.0.1" });
 #else
-    Result slow = runForge({ "watch", "--json", "--interval", "100", "--", "/bin/sh", "-c", "sleep 1" });
+    Result slow = runForge({ "watch", "--json", "--interval-ms", "100", "--", "/bin/sh", "-c", "sleep 1" });
 #endif
     auto slowLines = splitLines(trim(slow.out));
     CHECK(!slowLines.empty());
@@ -358,6 +383,7 @@ void runWatchTestSuite()
     testWatchMemoryLeakRegressionSlope();
     testWatchReportsCurrentProcessAlive();
     testWatchChildCommandWrapping();
+    testWatchStallTimeoutIsMilliseconds();
     testWatchUpdatePeak();
     testWatchSummaryReportsPeaks();
 }

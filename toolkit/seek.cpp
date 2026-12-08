@@ -368,9 +368,9 @@ constexpr std::string_view seekHelp =
     "                   it has no snapshot it can use.\n"
     "  --database PATH  Snapshot file; parent must exist. Default:\n"
     "                   %LOCALAPPDATA%\\Forge\\seek\\index.bin.\n"
-    "  --threads N      Bounded workers, 1..64; default up to 4 CPUs. Small\n"
+    "  -j, --jobs N     Bounded workers, 1..64; default up to 4 CPUs. Small\n"
     "                   searches stay serial.\n"
-    "  --limit N        Maximum ranked results, 1..10000; default 20 (search only).\n"
+    "  --top N          Maximum ranked results, 1..10000; default 20 (search only).\n"
     "  --as-indexed     Search the snapshot as it was indexed, without bringing it\n"
     "                   up to date from the journal (search only).\n"
     "  --               Treat remaining arguments as query/volumes, not options.\n"
@@ -399,7 +399,7 @@ constexpr std::string_view seekHelp =
     "up to date, progress, exclusions and errors.\n"
     "Exit 0: matches, or the snapshot built; 1: no matches; 2: error/unsupported OS.\n\n"
     "Examples: forge seek --index\n"
-    "          forge seek \"frgcpp\" --limit 10\n";
+    "          forge seek \"frgcpp\" --top 10\n";
 } // namespace
 
 std::expected<std::string, std::string> makeSeekIndex(std::span<const SeekName> names, std::span<const SeekVolume> volumes,
@@ -775,29 +775,31 @@ std::expected<Options, std::string> parseOptions(std::span<const std::string_vie
             continue;
         }
         if (!literal && arg.starts_with('-')) {
-            if (!seen.insert(arg).second) return std::unexpected("duplicate option " + std::string(arg));
-            if (arg == "--index") options.index = true;
-            else if (arg == "--as-indexed") options.asIndexed = true;
-            else if (arg == "--database" || arg == "--threads" || arg == "--limit") {
+            std::string_view option = arg == "-j" ? "--jobs" : arg; // -j and --jobs are one option
+            if (!seen.insert(option).second) return std::unexpected("duplicate option " + std::string(arg));
+            if (option == "--index") options.index = true;
+            else if (option == "--as-indexed") options.asIndexed = true;
+            else if (option == "--database" || option == "--jobs" || option == "--top") {
                 if (++i == args.size() || args[i].empty()) return std::unexpected("missing value for " + std::string(arg));
-                if (arg == "--database") options.database = args[i];
+                if (option == "--database") options.database = args[i];
                 else {
                     unsigned value = 0;
                     auto [end, error] = std::from_chars(args[i].data(), args[i].data() + args[i].size(), value);
-                    unsigned maximum = arg == "--threads" ? maxWorkers : 10000;
+                    unsigned maximum = option == "--jobs" ? maxWorkers : 10000;
                     if (error != std::errc() || end != args[i].data() + args[i].size() || value == 0 || value > maximum)
                         return std::unexpected(std::string(arg) + " must be 1.." + std::to_string(maximum));
-                    if (arg == "--threads") options.workers = value;
+                    if (option == "--jobs") options.workers = value;
                     else {
                         options.limit = value;
                         options.limitSet = true;
                     }
                 }
-            } else return std::unexpected("unknown option " + std::string(arg));
+            } else if (auto retired = retiredOption("seek", arg)) return std::unexpected(*retired);
+            else return std::unexpected("unknown option " + std::string(arg));
         } else options.operands.emplace_back(arg);
     }
     if (options.index) {
-        if (options.limitSet) return std::unexpected("--limit is only valid for searches");
+        if (options.limitSet) return std::unexpected("--top is only valid for searches");
         if (options.asIndexed) return std::unexpected("--as-indexed is only valid for searches");
         for (auto& drive : options.operands) {
             if ((drive.size() != 2 && drive.size() != 3) || !absolutePath(drive.substr(0, 2) + "\\") ||

@@ -100,13 +100,13 @@ to stdout via `JsonWriter`, with errors and confirmation prompts on stderr.
 
 ```
 forge ps [list options]
-forge ps wait <pid...> [--timeout <ms>] [--create-time <ticks>]
+forge ps wait <pid...> [--timeout-ms <ms>] [--create-time <ticks>]
 forge ps kill <pid...> | --name <substr> | --port <port>
-              [--tree] [--graceful] [--force] [--timeout <ms>]
+              [--tree] [--graceful] [--force] [--timeout-ms <ms>]
               [--create-time <ticks>] [--dry-run] [--yes]
 forge ps suspend|resume <pid...> | --name <substr> | --port <port> [--tree] [--create-time <ticks>] [--dry-run] [--yes]
 forge ps priority <pid...> | --name <substr> | --port <port> <class> [--tree] [--create-time <ticks>] [--dry-run] [--yes]
-forge ps top [--interval <ms>] [--sort <field>] [--asc|--desc] [--name <substr>] [--port <port>] [--tree]
+forge ps top [--interval-ms <ms>] [--sort <field>] [--asc|--desc] [--name <substr>] [--port <port>] [--tree]
              [--once] [--width <cols>] [--height <rows>]
 ```
 
@@ -126,7 +126,7 @@ List filters and options: `--pid <id[,id...]>`, `--name <substr>` (name or exe),
 `--port <1..65535>`, `--listening`, `--user <substr>`, `--parent <pid>`, `--descendants <pid>`,
 `--ancestors <pid>`, `--state <running|suspended>`, `--tree` (DFS forest with `treeDepth` and
 `children[]`, guarding parent links with `parent.createTime <= child.createTime`), `--sort
-<cpu|mem|commit|io|threads|handles|pid|name|start>`, `--asc`/`--desc`, `--top <N>`, and `--sample
+<cpu|mem|commit|io|threads|handles|pid|name|start>`, `--asc`/`--desc`, `--top <N>`, and `--sample-ms
 <10..60000>` (`cpuPercent = ((deltaKernelNs + deltaUserNs) / (deltaWallNs * logicalProcessors)) *
 100`; PID 0 idle ticks are excluded from `cpuPercent` and reported in `summary.systemCpuPercent`).
 
@@ -134,7 +134,7 @@ Action safety: PID 0, PID 4, `forge` itself, and `forge`'s ancestors are always 
 (`"status":"refused"`). Bulk selectors (`--name`, `--port`) matching more than one process require
 `--yes` or `--dry-run` (otherwise exit 2 with `"status":"confirmation_required"`). `--create-time
 <ticks>` verifies creation time right before acting and refuses recycled PIDs (`"pid_reused"`).
-Default `kill` posts `WM_CLOSE` to top-level windows and waits `--timeout` (default 3000 ms);
+Default `kill` posts `WM_CLOSE` to top-level windows and waits `--timeout-ms` (default 3000);
 headless processes report `"no_window"` unless `--force` is passed. `kill --tree --force` suspends
 the subtree root-to-leaves (best effort) before terminating leaves-to-root.
 
@@ -155,7 +155,7 @@ compiled and tested on both platforms (`bash toolkit/build.sh --ps`).
 Cross-platform unelevated file and build-directory lock inspector with guarded `--kill`:
 
 ```
-forge locks <path>... [--kill [--force] [--graceful] [--timeout <ms>] [--dry-run] [--yes]] [--text]
+forge locks <path>... [--kill [--force] [--graceful] [--timeout-ms <ms>] [--dry-run] [--yes]] [--text]
 ```
 
 Mechanism: on Windows, combines `PsSnapshot` (`exe` and `cwd` prefix matching),
@@ -186,11 +186,11 @@ atomic `replaceFileContents`.
 
 ```
 forge json shape   [file|-] [--depth N] [--max-keys N] [--pretty]
-forge json get     <path> [file|-] [--raw] [--pretty] [--limit N] [--count] [--first]
+forge json get     <path> [file|-] [--raw] [--pretty] [--top N] [--count] [--first]
 forge json pretty  [file|-] [--indent N] [--sort-keys] [--in-place]
 forge json compact [file|-] [--sort-keys] [--in-place]
 forge json check   [file...]
-forge json diff    <fileA> <fileB> [--limit N] [--pretty]
+forge json diff    <fileA> <fileB> [--top N] [--pretty]
 forge json set     <path> <value> [file|-] [--raw] [--pretty] [--in-place]
 forge json del     <path> [file|-] [--pretty] [--in-place]
 ```
@@ -207,7 +207,7 @@ bare string token). Duplicate object keys use last-write semantics.
 
 - `shape` summarizes nested objects and arrays (default `--depth 4`, `--max-keys 32`, adding
   `"omittedKeys"` when truncated and merging array element schemas into unions such as `"string|null"`).
-- `get` emits one value for concrete paths or a JSON array for multi-match paths (`--limit N` wraps
+- `get` emits one value for concrete paths or a JSON array for multi-match paths (`--top N` wraps
   multi-match JSON output in `{"totalMatches":M,"truncated":bool,"matches":[...]}` so capped lists
   never look complete; `--raw` prints strings unquoted, one per line).
 - `pretty` / `compact` preserve exact numeric lexemes (`1.5`, `1.0`, `1e20`, `18446744073709551615`),
@@ -237,13 +237,13 @@ indentation is desired), with `--text` tables/ASCII Gantt and `--mermaid` diagra
 ```
 forge plan check    [--redundant] [--reduce] [--text] [file|-]
 forge plan waves    [--done <id>...] [--reach <id>...] [--group <name>] [--text|--mermaid] [file|-]
-forge plan critical [--limit N] [--slip <id>:<+delta>...] [--blast-radius] [--reach <id>...] [--group <name>] [--text|--mermaid] [file|-]
-forge plan diff     [--schedule] [-j N] [--pin <id>:<start>...] [--text] <old-file|-> <new-file|->
+forge plan critical [--top N] [--slip <id>:<+delta>...] [--blast-radius] [--reach <id>...] [--group <name>] [--text|--mermaid] [file|-]
+forge plan diff     [--schedule] [-j|--jobs N] [--pin <id>:<start>...] [--text] <old-file|-> <new-file|->
 forge plan cut      [--vertex|--edge] [--weight unit|duration|cost] [--from <id>...] [--to <id>...] [--include-endpoints] [--text|--mermaid] [file|-]
-forge plan schedule [-j N] [--deadline T] [--pin <id>:<start>...] [--exact-limit N] [--max-nodes N] [--reach <id>...] [--group <name>] [--width N] [--text|--mermaid] [file|-]
+forge plan schedule [-j|--jobs N] [--deadline T] [--pin <id>:<start>...] [--exact-limit N] [--max-nodes N] [--reach <id>...] [--group <name>] [--width N] [--text|--mermaid] [file|-]
 forge plan optimize (--deadline T | --budget B | --pareto [--deadline T] [--budget B] [--max-points N]) [--max-states N] [--max-nodes N] [--reach <id>...] [--emit-plan|--text] [file|-]
-forge plan whatif   [-j N] [--pin <id>:<start>...] [--trace <file>] [--scale <id>:<pct>...] [--set <id>:<dur>...] [--drop-lock <name>...] [--drop-edge <u->v>...] [--workers-to <N|unbounded>] [--sweep-workers <list>] [--top N] [--reach <id>...] [--text] [file|-]
-forge plan run      [-j N] [--keep-going] [--dry-run] [--trace <file>] [--json] [--state-dir <dir>] [--reach <id>...] [file|-]
+forge plan whatif   [-j|--jobs N] [--pin <id>:<start>...] [--trace <file>] [--scale <id>:<pct>...] [--set <id>:<dur>...] [--drop-lock <name>...] [--drop-edge <u->v>...] [--workers-to <N|unbounded>] [--sweep-workers <list>] [--top N] [--reach <id>...] [--text] [file|-]
+forge plan run      [-j|--jobs N] [--keep-going] [--dry-run] [--trace <file>] [--json] [--state-dir <dir>] [--reach <id>...] [file|-]
 ```
 
 Schema & arithmetic: strict 64-bit integer durations, costs, workers, capacities, and paired
@@ -328,8 +328,8 @@ import`, relative package imports, `src/` and `--python-path`). Emits compact JS
 default, with `--text`, `--mermaid`, and strict `forge plan`-compatible `--emit-plan`.
 
 ```
-forge deps   [--root DIR] [--lang cpp|js|ts|python]... [--of PATH]... [--rdeps-of PATH]... [--depth N] [-I DIR]... [--python-path DIR]... [--compile-commands FILE|--no-compile-commands] [--tsconfig FILE] [--exclude GLOB]... [--test-glob GLOB]... [--no-ignore] [--cycles] [--fail-on-cycle] [--locks] [--emit-plan] [--group-by file|dir] [--direction bottom-up|top-down] [--lock-shared] [--strict-acyclic] [--threads N] [--text|--mermaid] [root]
-forge impact [--root DIR] [--diff | --base REV | --stdin | PATH...] [--depth N] [--limit N] [--lang ...] [-I DIR]... [--python-path DIR]... [--compile-commands FILE|--no-compile-commands] [--tsconfig FILE] [--exclude GLOB]... [--test-glob GLOB]... [--target-glob GLOB]... [--no-ignore] [--emit-plan] [--group-by file|dir] [--direction bottom-up|top-down] [--lock-shared] [--strict-acyclic] [--threads N] [--text|--mermaid]
+forge deps   [--root DIR] [--lang cpp|js|ts|python]... [--of PATH]... [--rdeps-of PATH]... [--depth N] [-I DIR]... [--python-path DIR]... [--compile-commands FILE|--no-compile-commands] [--tsconfig FILE] [--exclude GLOB]... [--test-glob GLOB]... [--no-ignore] [--cycles] [--fail-on-cycle] [--locks] [--emit-plan] [--group-by file|dir] [--direction bottom-up|top-down] [--lock-shared] [--strict-acyclic] [-j|--jobs N] [--text|--mermaid] [root]
+forge impact [--root DIR] [--diff | --base REV | --stdin | PATH...] [--depth N] [--top N] [--lang ...] [-I DIR]... [--python-path DIR]... [--compile-commands FILE|--no-compile-commands] [--tsconfig FILE] [--exclude GLOB]... [--test-glob GLOB]... [--target-glob GLOB]... [--no-ignore] [--emit-plan] [--group-by file|dir] [--direction bottom-up|top-down] [--lock-shared] [--strict-acyclic] [-j|--jobs N] [--text|--mermaid]
 ```
 
 - Respects nested `.gitignore` files (`.git` always skipped; `--no-ignore` disables `.gitignore`)
@@ -443,7 +443,7 @@ for stdout), dropped rows with reason codes to `--quarantine`, and a compact JSO
 `reasons`, `lengthStats`). `--format <jsonl|text|csv>` sets the input format (default: auto-detect
 or jsonl), `--text-field <name>` the JSONL field or CSV column that holds the text, and
 `--eval-threshold <0..1>` the Jaccard threshold for `--eval` (default 0.85). `--dry-run` runs the
-whole pipeline without writing `--out` or `--quarantine`; `--report` (or `--json`) prints the audit
+whole pipeline without writing `--out` or `--quarantine`; `--json` prints the audit
 summary and `--quiet` suppresses it. Exit 0 ok, 1 runtime/IO error, 2 bad arguments. Test selector:
 `bash toolkit/build.sh --clean`.
 
@@ -502,7 +502,7 @@ child command (`-- <cmd...>`). Polls CPU and RSS/working-set (Win32 `GetProcessT
 training metrics (`step`, `epoch`, `loss`, `lr`, `grad_norm`, `tok/s`, `val_loss`) and custom
 `--metric <name>=<pattern>` values; computes ETA (`--total-steps`); and raises structured alerts
 for `NaN`/`Inf` (`nan_inf`), rolling-median metric spikes (`--spike-factor`), log/step stalls
-(`--stall-timeout`), RSS linear-regression leak slopes or thresholds (`--mem-leak-window`,
+(`--stall-timeout-ms`), RSS linear-regression leak slopes or thresholds (`--mem-leak-window`,
 `--mem-warn-mb`), and fatal/OOM log patterns (`--detect-oom`, `--fail-pattern`). Writes JSONL
 events to `--out` and/or stdout (`--json`), supports `--once` and `--on-alert <cmd>`, and exits
 3 under `--strict` if any critical alert fired (0 ok, 1 runtime/IO error, 2 bad arguments). Test
@@ -516,7 +516,7 @@ samples), and with `--gpu` `gpuUtilizationPct`, `gpuMemoryUsedMb`, `gpuTemperatu
 Each entry has `source`. `os` is the exact peak the OS keeps for the watched process, so it also
 catches spikes between samples: Windows `PeakWorkingSetSize` (`rssMb`) and `PeakPagefileUsage`
 (`privateMb`), Linux `VmHWM` (`rssMb`; no `privateMb` peak, it is sampled). `sampled` is the maximum
-over samples, so it can miss a spike shorter than `--interval`; `--tree` sums are always sampled.
+over samples, so it can miss a spike shorter than `--interval-ms`; `--tree` sums are always sampled.
 For `os` peaks `atSec` is the first sample that saw the value, an upper bound on when it happened.
 A process that exits before the first sample gives `samples` 0 and a `note` instead of peaks;
 `rssMb`, `privateMb`, `cpuSeconds` in the summary remain the last sample (0 once exited).
@@ -562,7 +562,7 @@ regression gate on Windows or Linux:
 ```text
 forge eval [diff] [--id FIELD] [--score FIELD] [--group FIELD] [--slice FIELD]
                   [--higher-is-better | --lower-is-better] [--tie-eps EPS]
-                  [--max-regression DELTA] [--max-drop-pct PERCENT] [--limit N] [--text]
+                  [--max-regression DELTA] [--max-drop-pct PERCENT] [--top N] [--text]
                   <baseline.jsonl|-> <candidate.jsonl|->
 ```
 
@@ -638,7 +638,7 @@ not that every object was rebuilt. Stderr is never compared.
 
 Cross-platform fast recursive text search: a linear-time regex engine (no backtracking) or `-F`
 literals, `.gitignore` aware (nested files, `!`, `**`, ancestors up to the repository top), binary files
-skipped and counted, context lines, `--json`. The directory walk and the search both run on `--threads`
+skipped and counted, context lines, `--json`. The directory walk and the search both run on `-j`/`--jobs`
 workers; output is sorted by path then line and never depends on the thread count.
 
 ```
@@ -647,7 +647,7 @@ forge grep [options] PATTERN [PATH...]        command | forge grep [options] PAT
 
 `-F` literal, `-i` ASCII/Latin-1/Greek/Cyrillic case folding, `-w`, `-v`, `-e PATTERN` (for a pattern
 that starts with `-`), `-l`/`--files`, `-c`/`--count`, `-A/-B/-C N` (`--context N`),
-`--limit N` (default 1000; `total` stays exact and `truncated` says so), `-m N`/`--max-per-file N`,
+`--top N` (default 1000; `total` stays exact and `truncated` says so), `-m N`/`--max-per-file N`,
 `--glob`, `--type`, `--no-ignore`, `-a`/`--binary` (search binary files). Backreferences, lookaround, named groups and inline flags are
 rejected with exit 2, never approximated. No path on an interactive terminal fails with exit 2 instead
 of blocking. Exit 0 a match, 1 none, 2 bad arguments or pattern. `.git/info/exclude` and global excludes
@@ -686,7 +686,7 @@ select files by whether any line matches, `--lines A:B` limits the line range; g
 same `-F -i -w`. `--json` prints `applied`, `filesScanned`, `filesChanged`, `replacements`,
 `files[] {path, replacements}`, `skipped[] {path, reason}` and the walk's skip counters. Exit 0 something
 to replace (or replaced), 1 nothing, 2 bad arguments or any file refused or not written. Not with stdin,
-`-v -l -c -a -A -B -C -m --limit`. The diff routine (`unifiedDiff` in `format.cpp`) uses the Myers diff
+`-v -l -c -a -A -B -C -m --top`. The diff routine (`unifiedDiff` in `format.cpp`) uses the Myers diff
 of `forge format`; it compares line endings too, so a CRLF-to-LF change shows as a change.
 
 ## forge file
@@ -762,7 +762,7 @@ cross-platform and runs on a synthetic `DuSource` in the tests; only the scanner
 
 ```
 forge du [path...] [--depth N] [--top N] [--largest-files N] [--by-ext] [--ext a,b]
-         [--older-than 30d|12h|2024-01-31] [--sort logical|allocated] [--threads N] [--text|--pretty]
+         [--older-than 30d|12h|2024-01-31] [--sort logical|allocated] [-j|--jobs N] [--text|--pretty]
 ```
 
 - stdout is one compact JSON document: per-root tree (logical and allocated bytes, files, `newestModified`,
@@ -948,7 +948,7 @@ it up to date from the NTFS change journal before searching.
 
 ```powershell
 .\toolkit\build\forge.exe seek "frgcpp"
-.\toolkit\build\forge.exe seek "toolkit/forge.cpp" --limit 10
+.\toolkit\build\forge.exe seek "toolkit/forge.cpp" --top 10
 .\toolkit\build\forge.exe seek --index          # build or rebuild the snapshot on request
 ```
 
@@ -1016,8 +1016,8 @@ Matching uses invariant Unicode lowercase, not accent removal or Unicode normali
 | Option | Meaning |
 | --- | --- |
 | `--database PATH` | Override the snapshot file for either indexing or queries. Its parent must already exist; index writes reject reparse-point parents. |
-| `--limit N` | Return at most 1..10,000 results; default 20. Search only. |
-| `--threads N` | Use at most 1..64 workers; default up to four logical processors. Volumes are independent jobs. Searches use at least 25,000 entries per worker, keeping small indexes serial. |
+| `--top N` | Return at most 1..10,000 results; default 20. Search only. |
+| `-j N`, `--jobs N` | Use at most 1..64 workers; default up to four logical processors. Volumes are independent jobs. Searches use at least 25,000 entries per worker, keeping small indexes serial. |
 | `--as-indexed` | Search only: use the snapshot as it was indexed, without bringing it up to date from the journal. |
 | `--` | End option parsing, for a query starting with `-` or named `--help`. |
 | `--help`, `-h` | Print the full command contract and examples. |
@@ -1061,8 +1061,8 @@ the following minimum complete process times (startup, mapping/validation, searc
 
 | Invocation | Minimum |
 | --- | ---: |
-| `forge seek seek.cpp --threads 1 --limit 10000` | 1,046.226 ms |
-| `forge seek seek.cpp --threads 4 --limit 10000` | 426.200 ms |
+| `forge seek seek.cpp --jobs 1 --top 10000` | 1,046.226 ms |
+| `forge seek seek.cpp --jobs 4 --top 10000` | 426.200 ms |
 | GNU findutils 4.7.0: `find -P 'C:\' -xdev -iname seek.cpp` | 41,669.664 ms |
 
 This is **warm indexed lookup versus a directory traversal**, not a comparison of initial scans.
@@ -1390,7 +1390,7 @@ forge similar --all                                  audit: every group in the r
 forge similar --changed --cross-file --min-bits 50 --top 10 --text
 forge similar --like <file>:<first>-<last> ...       function-level IDF-weighted IR shingle similarity
 forge similar --explain <left>:<a>-<b> <right>:<a>-<b>  align one clone pair for review
-forge similar --find <query> [--limit N] [--lang L] [--exclude PAT ...] [--text]  existing helpers by name, misspelling, intent or types
+forge similar --find <query> [--top N] [--lang L] [--exclude PAT ...] [--text]  existing helpers by name, misspelling, intent or types
 ```
 
 It finds code that does the same work under other names (a helper written twice, a loop copied and
@@ -1434,7 +1434,7 @@ and limits: [`docs/similar.md`](../docs/similar.md).
   rows across the entire report (`0` for counts only). With triage options, the report includes
   `total` after filters, `returned`, and `truncated` to show whether the cap hid rows. Use
   `--text` for a compact ranked report.
-- `--like <file>:<first>-<last> ... [--limit N]`: compares functions via IDF-weighted 4-token
+- `--like <file>:<first>-<last> ... [--top N]`: compares functions via IDF-weighted 4-token
   shingles over IR-BPE-compressed tokens across both passes, catching edited/reordered clones and
   shared loop skeletons even when exact contiguous runs break.
 - `--explain <left-range> <right-range>`: aligns the selected source lines and no-inline canonical
@@ -1443,7 +1443,7 @@ and limits: [`docs/similar.md`](../docs/similar.md).
   reported savings are duplicated lines and pair-local information bits before any helper or
   call overhead. It only compiles the selected units. Ranges are capped at 512 lines and 2,048
   line-attributed tokens each; no files are rewritten.
-- `--find <query> [--limit N] [--lang cpp|js|py] [--text]`: searches the functions of the
+- `--find <query> [--top N] [--lang cpp|js|py] [--text]`: searches the functions of the
   repository (C/C++ sources **and headers**, JS/TS, Python) for an existing helper. Respects
   `.gitignore`, needs no `compile_commands.json` or LLVM. Repeat `--exclude PAT` to skip files or
   whole directories, e.g. `--exclude "vendor/" --exclude "deps/**"`. Patterns use `.gitignore`
@@ -1546,7 +1546,7 @@ not as one function (design, "Open problems").
 ## forge tidy
 
 ```bash
-forge tidy [--changed|--base <rev>|--all|<path>...] [--checks <list>] [--only-targets] [--system-headers] [--fix] [--jobs <N>] [--text]
+forge tidy [--changed|--base <rev>|--all|<path>...] [--checks <list>] [--only-targets] [--system-headers] [--fix] [-j|--jobs <N>] [--text]
 forge tidy --changed --only-targets --text
 forge tidy src/main.cpp --checks 'modernize-use-nullptr' --fix
 ```
@@ -1562,7 +1562,7 @@ System header findings are hidden unless you pass `--system-headers` and are sti
 to `--only-targets` if both are set. With `--only-targets --fix`, a unit's fixes are skipped if
 any proposed replacement would write outside the selected scope.
 It runs one `clang-tidy` per available hardware thread (never more than the selected units);
-`--jobs <N>` sets the number instead. `--fix` runs one unit at a time, since fixes from two units
+`-j`/`--jobs <N>` sets the number instead. `--fix` runs one unit at a time, since fixes from two units
 can edit the same header, so `--fix` with `--jobs` above 1 is an error.
 
 Stdout is compact JSON (`checked`: units attempted, `diagnostics`: unique findings, `counts`:
@@ -1676,8 +1676,8 @@ Stdout is compact JSON by default or aligned tables with `--text`. Read-only. Ex
 ## forge buildtime
 
 ```bash
-forge buildtime [--changed|--base <rev>|--all|<path>...] [--trace <path>...] [--top <N>] [--jobs <N>] [--save <file>] [--diff <baseline.json>] [--text]
-forge buildtime --all --save baseline.json --text
+forge buildtime [--changed|--base <rev>|--all|<path>...] [--trace <path>...] [--top <N>] [-j|--jobs <N>] [--out <file>] [--diff <baseline.json>] [--text]
+forge buildtime --all --out baseline.json --text
 forge buildtime --trace path/to/traces/ --diff baseline.json --text
 ```
 
@@ -1688,7 +1688,7 @@ Clang 23.1.1 with `-ftime-trace`, or parses existing Chrome-trace `.json` files/
 - **Headers**: both transitive (`inclusiveMs`) and exclusive (`selfMs`, computed via nested `"Source"` span subtraction without double-counting `Total *` summaries), include count, and distinct TUs
 - **Templates**: `InstantiateClass`, `InstantiateFunction`, and `PerformPendingInstantiations` costs
 - **Backend functions & passes**: `OptFunction` and `CodeGen Function` costs
-- **Baseline save & diff**: `--save <file>` persists a compact JSON report; `--diff <baseline.json>` computes signed `deltaMs` and `deltaPct` across summaries, units, headers, templates, and functions
+- **Baseline save & diff**: `--out <file>` persists a compact JSON report; `--diff <baseline.json>` computes signed `deltaMs` and `deltaPct` across summaries, units, headers, templates, and functions
 
 Stdout is compact JSON by default or aligned tables with `--text`; progress and errors go to
 stderr. On Windows, text reports demangle MSVC function and pass names when possible. Text table
@@ -1698,7 +1698,7 @@ Exit 0 on success, 2 on invalid arguments, trace/database errors, or compilation
 ## forge odr
 
 ```bash
-forge odr [--all|--changed|--base <rev>|<path>...] [--include-all] [--jobs <N>] [--text]
+forge odr [--all|--changed|--base <rev>|<path>...] [--include-all] [-j|--jobs <N>] [--text]
 forge odr --all --text
 forge odr src/a.cpp src/b.cpp
 ```
@@ -1719,7 +1719,7 @@ ODR/ABI drift is detected, and 2 for invalid arguments or an incomplete check.
 ## forge traits
 
 ```bash
-forge traits [--changed|--base <rev>|--all|<path>...] [--class NAME]... [--all-records] [--include-all] [--jobs <N>] [--text]
+forge traits [--changed|--base <rev>|--all|<path>...] [--class NAME]... [--all-records] [--include-all] [-j|--jobs <N>] [--text]
 forge traits --all --text
 forge traits src/widget.cpp --class app::Widget
 ```
@@ -1770,7 +1770,7 @@ own traits say the operation is well-formed.
 ## forge headers
 
 ```bash
-forge headers [--all|--changed|--base <rev>|<path>...] [--top <N>] [--jobs <N>] [--heavy <name>...] [--text]
+forge headers [--all|--changed|--base <rev>|<path>...] [--top <N>] [-j|--jobs <N>] [--heavy <name>...] [--text]
 forge headers --all --text
 forge headers --changed --heavy boost/asio.hpp --text
 ```
@@ -1797,7 +1797,7 @@ every unit parsed, 2 on invalid arguments or when any unit failed to parse.
 ## forge traps
 
 ```bash
-forge traps [--changed|--base <rev>|--all|<path>...] [--check <kind>]... [--include-all] [--jobs <N>] [--text]
+forge traps [--changed|--base <rev>|--all|<path>...] [--check <kind>]... [--include-all] [-j|--jobs <N>] [--text]
 forge traps --all --text
 forge traps src/parser.cpp --check dangling-view --check boundary-narrowing
 ```

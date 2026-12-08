@@ -17,7 +17,7 @@ std::string tidyHelp()
 {
     return "usage: forge tidy [--changed | --base <rev> | --all | <path>...]\n"
            "                  [--checks <list>] [--only-targets] [--system-headers] [--fix]\n"
-           "                  [--jobs <N>] [--text]\n"
+           "                  [-j|--jobs <N>] [--text]\n"
            "\n"
            "Run clang-tidy " +
            std::string(clangFormatVersion) + " on C/C++ translation units.\n"
@@ -36,7 +36,7 @@ std::string tidyHelp()
                                              "  --system-headers  Include system header findings (excluded by default).\n"
                                              "  --fix             Apply available fixes (read-only by default); runs\n"
                                              "                    one unit at a time.\n"
-                                             "  --jobs <N>        clang-tidy processes at once (default: available\n"
+                                             "  -j, --jobs <N>    clang-tidy processes at once (default: available\n"
                                              "                    hardware threads).\n"
                                              "  --compile-commands <p>\n"
                                              "                    Explicit compile_commands.json path or build directory.\n"
@@ -108,12 +108,10 @@ std::expected<TidyOptions, std::string> parseTidyArgs(std::span<const std::strin
             if (val.empty())
                 return std::unexpected("--checks= requires a non-empty check list");
             opts.checks = std::string(val);
-        } else if (arg == "--jobs" || arg.starts_with("--jobs=")) {
-            std::string_view raw = arg == "--jobs" ? (i + 1 < args.size() ? args[++i] : "") : arg.substr(7);
-            auto jobs = parsePositiveJobs(raw);
-            if (!jobs)
-                return std::unexpected("--jobs requires a positive integer");
-            opts.jobs = *jobs;
+        } else if (auto jobs = parseJobsOption(args, i)) {
+            if (!*jobs)
+                return std::unexpected(jobs->error());
+            opts.jobs = **jobs;
         } else if (auto cc = parseCompileCommandsFlag(args, i, opts.targets.compileCommands); !cc) {
             return std::unexpected(cc.error());
         } else if (*cc) {
@@ -751,7 +749,7 @@ void testTidyJobs()
         return opts ? std::optional<std::size_t>(opts->jobs) : std::nullopt;
     };
     CHECK(jobsOf({}) == 0u);
-    CHECK(jobsOf({ "--jobs", "3" }) == 3u);
+    CHECK(jobsOf({ "-j", "3" }) == 3u);
     CHECK(jobsOf({ "--jobs=12" }) == 12u);
     CHECK(jobsOf({ "--fix", "--jobs", "1" }) == 1u);
     CHECK(!jobsOf({ "--jobs", "0" }));

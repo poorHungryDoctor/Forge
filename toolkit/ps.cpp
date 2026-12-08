@@ -54,9 +54,9 @@ namespace {
 std::string psUsage()
 {
     return "usage: forge ps [list options]\n"
-           "       forge ps wait <pid...> [--timeout <ms>] [--create-time <ticks>]\n"
+           "       forge ps wait <pid...> [--timeout-ms <ms>] [--create-time <ticks>]\n"
            "       forge ps kill <pid...> | --name <substr> | --port <port>\n"
-           "                     [--tree] [--graceful] [--force] [--timeout <ms>]\n"
+           "                     [--tree] [--graceful] [--force] [--timeout-ms <ms>]\n"
            "                     [--create-time <ticks>] [--dry-run] [--yes]\n"
            "       forge ps suspend <pid...> | --name <substr> | --port <port>\n"
            "                        [--tree] [--create-time <ticks>] [--dry-run] [--yes]\n"
@@ -64,7 +64,7 @@ std::string psUsage()
            "                        [--tree] [--create-time <ticks>] [--dry-run] [--yes]\n"
            "       forge ps priority <pid...> | --name <substr> | --port <port> <class>\n"
            "                         [--tree] [--create-time <ticks>] [--dry-run] [--yes]\n"
-           "       forge ps top [--interval <ms>] [--sort <field>] [--asc|--desc]\n"
+           "       forge ps top [--interval-ms <ms>] [--sort <field>] [--asc|--desc]\n"
            "                    [--name <substr>] [--port <port>] [--tree] [--once]\n"
            "                    [--width <cols>] [--height <rows>]\n"
            "\n"
@@ -88,7 +88,7 @@ std::string psUsage()
            "  --asc | --desc           sort direction (default: asc for pid/name,\n"
            "                           desc for metrics)\n"
            "  --top <N>                limit output processes to first N after sorting\n"
-           "  --sample <ms>            measure cpuPercent and I/O rates over <ms>\n"
+           "  --sample-ms <ms>         measure cpuPercent and I/O rates over <ms>\n"
            "                           (10..60000)\n"
            "  --cwd                    also read current working directory via\n"
            "                           VM_READ (native x64 only)\n"
@@ -652,12 +652,12 @@ int runList(std::span<const std::string_view> args, Sink out, Sink err, const Ps
                 return 2;
             }
             opts.top = static_cast<std::size_t>(*n);
-        } else if (a == "--sample") {
+        } else if (a == "--sample-ms") {
             auto v = needVal(a);
             if (!v) return 2;
             auto ms = parseUint64(*v);
             if (!ms || *ms < 10 || *ms > 60000) {
-                say(err, "forge ps: invalid --sample (expected 10..60000 ms): " + std::string(*v) + "\n");
+                say(err, "forge ps: invalid --sample-ms (expected 10..60000): " + std::string(*v) + "\n");
                 return 2;
             }
             opts.sampleMs = *ms;
@@ -665,6 +665,9 @@ int runList(std::span<const std::string_view> args, Sink out, Sink err, const Ps
             opts.includeCwd = true;
         } else if (a == "--fast") {
             opts.fast = true;
+        } else if (auto retired = retiredOption("ps", a)) {
+            say(err, "forge ps: " + *retired + "\n");
+            return 2;
         } else {
             say(err, "forge ps: unknown option '" + std::string(a) + "'\n");
             return 2;
@@ -820,12 +823,12 @@ int runAction(std::string_view action, std::span<const std::string_view> args, S
             gracefulFlag = true;
         } else if (a == "--force" && action == "kill") {
             forceFlag = true;
-        } else if (a == "--timeout" && action == "kill") {
+        } else if (a == "--timeout-ms" && action == "kill") {
             auto v = needVal(a);
             if (!v) return 2;
             auto ms = parseUint64(*v);
             if (!ms || *ms > 600000) {
-                say(err, "forge ps: invalid --timeout (expected 0..600000 ms): " + std::string(*v) + "\n");
+                say(err, "forge ps: invalid --timeout-ms (expected 0..600000): " + std::string(*v) + "\n");
                 return 2;
             }
             timeoutMs = *ms;
@@ -842,6 +845,9 @@ int runAction(std::string_view action, std::span<const std::string_view> args, S
             dryRun = true;
         } else if (a == "--yes") {
             yes = true;
+        } else if (auto retired = retiredOption("ps " + std::string(action), a)) {
+            say(err, "forge ps " + std::string(action) + ": " + *retired + "\n");
+            return 2;
         } else if (a.starts_with("--")) {
             say(err, "forge ps: unknown option '" + std::string(a) + "' for " + std::string(action) + "\n");
             return 2;
@@ -1124,12 +1130,12 @@ int runWait(std::span<const std::string_view> args, Sink out, Sink err, const Ps
                 say(err, "forge ps: invalid --pid value: " + std::string(*v) + "\n");
                 return 2;
             }
-        } else if (a == "--timeout") {
+        } else if (a == "--timeout-ms") {
             auto v = needVal(a);
             if (!v) return 2;
             auto ms = parseUint64(*v);
             if (!ms) {
-                say(err, "forge ps: invalid --timeout: " + std::string(*v) + "\n");
+                say(err, "forge ps: invalid --timeout-ms: " + std::string(*v) + "\n");
                 return 2;
             }
             timeoutMs = *ms;
@@ -1142,6 +1148,9 @@ int runWait(std::span<const std::string_view> args, Sink out, Sink err, const Ps
                 return 2;
             }
             expectedCreateTime = *ct;
+        } else if (auto retired = retiredOption("ps wait", a)) {
+            say(err, "forge ps wait: " + *retired + "\n");
+            return 2;
         } else if (a.starts_with("--")) {
             say(err, "forge ps: unknown option '" + std::string(a) + "' for wait\n");
             return 2;
@@ -1344,12 +1353,12 @@ int runTop(std::span<const std::string_view> args, Sink out, Sink err, const PsB
             return 0;
         } else if (a == "--once") {
             once = true;
-        } else if (a == "--interval") {
+        } else if (a == "--interval-ms") {
             auto v = needVal(a);
             if (!v) return 2;
             auto ms = parseUint64(*v);
             if (!ms || (*ms != 0 && (*ms < 100 || *ms > 60000))) {
-                say(err, "forge ps: invalid --interval (expected 0 or 100..60000 ms): " + std::string(*v) + "\n");
+                say(err, "forge ps: invalid --interval-ms (expected 0 or 100..60000): " + std::string(*v) + "\n");
                 return 2;
             }
             state.intervalMs = *ms;
@@ -1406,6 +1415,9 @@ int runTop(std::span<const std::string_view> args, Sink out, Sink err, const PsB
                 return 2;
             }
             height = static_cast<int>(*h);
+        } else if (auto retired = retiredOption("ps top", a)) {
+            say(err, "forge ps top: " + *retired + "\n");
+            return 2;
         } else {
             say(err, "forge ps: unknown option '" + std::string(a) + "' for top\n");
             return 2;
@@ -2983,7 +2995,7 @@ namespace {
 
 std::string locksUsage()
 {
-    return "usage: forge locks <path>... [--kill [--force] [--graceful] [--timeout <ms>]\n"
+    return "usage: forge locks <path>... [--kill [--force] [--graceful] [--timeout-ms <ms>]\n"
            "                             [--dry-run] [--yes]] [--text]\n"
            "\n"
            "Find processes holding open handles, memory-mapped images, or working\n"
@@ -2997,7 +3009,7 @@ std::string locksUsage()
            "  --force           terminate forcefully (TerminateProcess / SIGKILL)\n"
            "  --graceful        try graceful close first (WM_CLOSE / SIGTERM;\n"
            "                    default without --force)\n"
-           "  --timeout <ms>    graceful wait timeout in ms (0..600000, default 3000)\n"
+           "  --timeout-ms <ms> graceful wait timeout (0..600000, default 3000)\n"
            "  --dry-run         report which holders --kill would target without acting\n"
            "  --yes             confirm killing >1 lock-holding process\n"
            "  --text            human-readable summary instead of compact JSON\n"
@@ -3268,17 +3280,20 @@ int runLocksWithBackend(std::span<const std::string_view> args, Sink out, Sink e
                 yes = true;
             } else if (a == "--text") {
                 textMode = true;
-            } else if (a == "--timeout") {
+            } else if (a == "--timeout-ms") {
                 if (i + 1 >= args.size()) {
-                    say(err, "forge locks: --timeout requires a value\n");
+                    say(err, "forge locks: --timeout-ms requires a value\n");
                     return 2;
                 }
                 auto ms = parseUint64(args[++i]);
                 if (!ms || *ms > 600000) {
-                    say(err, "forge locks: invalid --timeout (expected 0..600000 ms)\n");
+                    say(err, "forge locks: invalid --timeout-ms (expected 0..600000)\n");
                     return 2;
                 }
                 timeoutMs = *ms;
+            } else if (auto retired = retiredOption("locks", a)) {
+                say(err, "forge locks: " + *retired + "\n");
+                return 2;
             } else {
                 say(err, "forge locks: unknown option '" + std::string(a) + "'\n");
                 return 2;
@@ -3622,11 +3637,11 @@ int psNativeTests(Sink err)
         }
     }
 
-    // 2. Live --sample 40 computes systemCpuPercent and self cpuPercent
+    // 2. Live --sample-ms 40 computes systemCpuPercent and self cpuPercent
     {
-        auto [rc, out, e] = runNative({ "--pid", selfPidStr, "--sample", "40" });
+        auto [rc, out, e] = runNative({ "--pid", selfPidStr, "--sample-ms", "40" });
         auto doc = parseJson(out);
-        check(rc == 0 && e.empty() && doc.has_value(), "live --sample 40 succeeds");
+        check(rc == 0 && e.empty() && doc.has_value(), "live --sample-ms 40 succeeds");
         if (doc) {
             const auto* sum = doc->get("summary");
             const auto* procs = doc->get("processes");
@@ -3856,7 +3871,7 @@ int psNativeTests(Sink err)
         PROCESS_INFORMATION pi{};
         wchar_t cmd[] = L"cmd.exe /c exit 7";
         if (CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-            auto [rc, out, e] = runNative({ "wait", std::to_string(pi.dwProcessId), "--timeout", "5000" });
+            auto [rc, out, e] = runNative({ "wait", std::to_string(pi.dwProcessId), "--timeout-ms", "5000" });
             auto doc = parseJson(out);
             bool ok = rc == 0 && doc && doc->get("results")->arrVal.size() == 1 &&
                       (doc->get("results")->arrVal[0].get("status")->strOr() == "exited" ||
@@ -3874,7 +3889,7 @@ int psNativeTests(Sink err)
         PROCESS_INFORMATION pi2{};
         wchar_t cmd2[] = L"ping.exe -n 30 127.0.0.1";
         if (CreateProcessW(nullptr, cmd2, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si2, &pi2)) {
-            auto [rc, out, e] = runNative({ "wait", std::to_string(pi2.dwProcessId), "--timeout", "40" });
+            auto [rc, out, e] = runNative({ "wait", std::to_string(pi2.dwProcessId), "--timeout-ms", "40" });
             auto doc = parseJson(out);
             check(rc == 1 && doc && doc->get("results")->arrVal[0].get("status")->strOr() == "timed_out",
                   "native wait times out cleanly");
@@ -3887,7 +3902,7 @@ int psNativeTests(Sink err)
 
     // 8. Live `top --once` renders cleanly on live snapshot
     {
-        auto [rc, out, e] = runNative({ "top", "--once", "--interval", "0", "--width", "100", "--height", "12" });
+        auto [rc, out, e] = runNative({ "top", "--once", "--interval-ms", "0", "--width", "100", "--height", "12" });
         check(rc == 0 && e.empty() && out.find("forge ps top") != std::string::npos &&
                   out.find("System") != std::string::npos,
               "live top --once renders system header and processes");

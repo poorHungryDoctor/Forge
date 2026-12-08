@@ -1917,7 +1917,7 @@ int cmdCritical(std::span<const std::string_view> args, Sink out, Sink err, cons
         std::string_view a = args[i];
         if (!endOfFlags && (a == "--help" || a == "-h")) {
             sayHelp(out,
-                    "usage: forge plan critical [--limit N] [--slip <id>:<+delta>...]\n"
+                    "usage: forge plan critical [--top N] [--slip <id>:<+delta>...]\n"
                     "                           [--blast-radius] [--reach <id>...] [--group <name>]\n"
                     "                           [--text|--mermaid] [file|-]\n"
                     "Compute CPM schedule (es/ef/ls/lf/slack), critical paths, dominator choke\n"
@@ -1931,12 +1931,12 @@ int cmdCritical(std::span<const std::string_view> args, Sink out, Sink err, cons
         if (!endOfFlags && a.starts_with("-") && a != "-") {
             std::string_view val;
             std::string ferr;
-            if (matchFlagValue(args, i, "--limit", val, ferr)) {
+            if (matchFlagValue(args, i, "--top", val, ferr)) {
                 if (!ferr.empty()) {
                     say(err, "forge plan critical: " + ferr + "\n");
                     return 2;
                 }
-                auto lim = parseCliInt64(val, "--limit", 0);
+                auto lim = parseCliInt64(val, "--top", 0);
                 if (!lim) {
                     say(err, "forge plan critical: " + lim.error() + "\n");
                     return 2;
@@ -1981,6 +1981,9 @@ int cmdCritical(std::span<const std::string_view> args, Sink out, Sink err, cons
                 flagText = true;
             } else if (a == "--mermaid") {
                 flagMermaid = true;
+            } else if (auto retired = retiredOption("plan critical", a)) {
+                say(err, "forge plan critical: " + *retired + "\n");
+                return 2;
             } else {
                 say(err, "forge plan critical: unknown option '" + std::string(a) + "'\n");
                 return 2;
@@ -3960,7 +3963,7 @@ int cmdSchedule(std::span<const std::string_view> args, Sink out, Sink err, cons
         std::string_view a = args[i];
         if (!endOfFlags && (a == "--help" || a == "-h")) {
             sayHelp(out,
-                    "usage: forge plan schedule [-j N] [--pin <id>:<start>...] [--deadline T]\n"
+                    "usage: forge plan schedule [-j|--jobs N] [--pin <id>:<start>...] [--deadline T]\n"
                     "                           [--exact-limit N] [--max-nodes N] [--reach <id>...]\n"
                     "                           [--group <name>] [--width N] [--text|--mermaid]\n"
                     "                           [file|-]\n"
@@ -3993,12 +3996,12 @@ int cmdSchedule(std::span<const std::string_view> args, Sink out, Sink err, cons
                     return 2;
                 }
                 cliWorkers = *w;
-            } else if (matchFlagValue(args, i, "--workers", val, ferr)) {
+            } else if (matchFlagValue(args, i, "--jobs", val, ferr)) {
                 if (!ferr.empty()) {
                     say(err, "forge plan schedule: " + ferr + "\n");
                     return 2;
                 }
-                auto w = parseCliInt64(val, "--workers", 1);
+                auto w = parseCliInt64(val, "--jobs", 1);
                 if (!w) {
                     say(err, "forge plan schedule: " + w.error() + "\n");
                     return 2;
@@ -4060,6 +4063,9 @@ int cmdSchedule(std::span<const std::string_view> args, Sink out, Sink err, cons
                 flagText = true;
             } else if (a == "--mermaid") {
                 flagMermaid = true;
+            } else if (auto retired = retiredOption("plan schedule", a)) {
+                say(err, "forge plan schedule: " + *retired + "\n");
+                return 2;
             } else {
                 say(err, "forge plan schedule: unknown option '" + std::string(a) + "'\n");
                 return 2;
@@ -4289,7 +4295,7 @@ int cmdDiff(std::span<const std::string_view> args, Sink out, Sink err, const Js
         std::string_view a = args[i];
         if (!endOfFlags && (a == "--help" || a == "-h")) {
             sayHelp(out,
-                    "usage: forge plan diff [-j N] [--pin <id>:<start>...] [--schedule]\n"
+                    "usage: forge plan diff [-j|--jobs N] [--pin <id>:<start>...] [--schedule]\n"
                     "                       [--exact-limit N] [--max-nodes N] [--text]\n"
                     "                       <old-file|-> <new-file|->\n"
                     "Compare two plan files: structural diff, CPM impact, and optional constrained\n"
@@ -4321,12 +4327,12 @@ int cmdDiff(std::span<const std::string_view> args, Sink out, Sink err, const Js
                     return 2;
                 }
                 cliWorkers = *w;
-            } else if (matchFlagValue(args, i, "--workers", val, ferr)) {
+            } else if (matchFlagValue(args, i, "--jobs", val, ferr)) {
                 if (!ferr.empty()) {
                     say(err, "forge plan diff: " + ferr + "\n");
                     return 2;
                 }
-                auto w = parseCliInt64(val, "--workers", 1);
+                auto w = parseCliInt64(val, "--jobs", 1);
                 if (!w) {
                     say(err, "forge plan diff: " + w.error() + "\n");
                     return 2;
@@ -4369,6 +4375,9 @@ int cmdDiff(std::span<const std::string_view> args, Sink out, Sink err, const Js
                 maxNodes = *lim;
             } else if (a == "--text") {
                 flagText = true;
+            } else if (auto retired = retiredOption("plan diff", a)) {
+                say(err, "forge plan diff: " + *retired + "\n");
+                return 2;
             } else {
                 say(err, "forge plan diff: unknown option '" + std::string(a) + "'\n");
                 return 2;
@@ -7381,7 +7390,7 @@ int cmdWhatif(std::span<const std::string_view> args, Sink out, Sink err, const 
         std::string_view a = args[i];
         if (!endOfFlags && (a == "--help" || a == "-h")) {
             sayHelp(out,
-                    "usage: forge plan whatif [-j N] [--pin <id>:<start>...] [--trace <file>]\n"
+                    "usage: forge plan whatif [-j|--jobs N] [--pin <id>:<start>...] [--trace <file>]\n"
                     "                         [--scale <id>:<pct>...] [--set <id>:<dur>...]\n"
                     "                         [--drop-lock <name>...] [--drop-edge <pred>-><succ>...]\n"
                     "                         [--workers-to <N|unbounded>]\n"
@@ -7428,12 +7437,12 @@ int cmdWhatif(std::span<const std::string_view> args, Sink out, Sink err, const 
                     return 2;
                 }
                 cliWorkers = *w;
-            } else if (matchFlagValue(args, i, "--workers", val, ferr)) {
+            } else if (matchFlagValue(args, i, "--jobs", val, ferr)) {
                 if (!ferr.empty()) {
                     say(err, "forge plan whatif: " + ferr + "\n");
                     return 2;
                 }
-                auto w = parseCliInt64(val, "--workers", 1);
+                auto w = parseCliInt64(val, "--jobs", 1);
                 if (!w) {
                     say(err, "forge plan whatif: " + w.error() + "\n");
                     return 2;
@@ -7571,6 +7580,9 @@ int cmdWhatif(std::span<const std::string_view> args, Sink out, Sink err, const 
                 reachIds.emplace_back(val);
             } else if (a == "--text") {
                 flagText = true;
+            } else if (auto retired = retiredOption("plan whatif", a)) {
+                say(err, "forge plan whatif: " + *retired + "\n");
+                return 2;
             } else {
                 say(err, "forge plan whatif: unknown option '" + std::string(a) + "'\n");
                 return 2;
@@ -8142,12 +8154,12 @@ int cmdWhatif(std::span<const std::string_view> args, Sink out, Sink err, const 
 // --- run: execute each task's command in dependency order ---
 
 constexpr std::string_view kRunUsage =
-    "usage: forge plan run [-j N] [--keep-going] [--dry-run] [--trace <file>]\n"
+    "usage: forge plan run [-j|--jobs N] [--keep-going] [--dry-run] [--trace <file>]\n"
     "                      [--json] [--state-dir <dir>] [--reach <id>...] [file|-]\n"
     "\n"
     "Run each task's \"run\" argv (no shell) in the plan file's directory, in\n"
     "dependency order.\n"
-    "  -j N               at most N tasks at once (default: plan.workers, else\n"
+    "  -j, --jobs N       at most N tasks at once (default: plan.workers, else\n"
     "                     the logical CPU count)\n"
     "  --keep-going       after a failure, still run every task that does\n"
     "                     not depend on it\n"
@@ -8573,6 +8585,17 @@ int cmdRun(std::span<const std::string_view> args, Sink out, Sink err, const Jso
                     return 2;
                 }
                 cliJobs = *j;
+            } else if (matchFlagValue(args, i, "--jobs", val, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan run: " + ferr + "\n");
+                    return 2;
+                }
+                auto j = parseCliInt64(val, "--jobs", 1);
+                if (!j) {
+                    say(err, "forge plan run: " + j.error() + "\n");
+                    return 2;
+                }
+                cliJobs = *j;
             } else if (a == "--keep-going") {
                 keepGoing = true;
             } else if (a == "--dry-run") {
@@ -8595,6 +8618,9 @@ int cmdRun(std::span<const std::string_view> args, Sink out, Sink err, const Jso
                     stateDirArg = std::string(val);
                 else
                     reachIds.emplace_back(val);
+            } else if (auto retired = retiredOption("plan run", a)) {
+                say(err, "forge plan run: " + *retired + "\n");
+                return 2;
             } else {
                 say(err, "forge plan run: unknown option '" + std::string(a) + "'\n");
                 return 2;

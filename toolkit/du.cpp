@@ -65,7 +65,7 @@ std::string duUsage()
            "  --sort logical|allocated\n"
            "                     what orders children, --largest-files, and --by-ext\n"
            "                     rows (default allocated)\n"
-           "  --threads N        directory-listing threads, 1..64 (default: the smaller\n"
+           "  -j, --jobs N       directory-listing threads, 1..64 (default: the smaller\n"
            "                     of 4 and the hardware threads)\n"
            "  --text             plain text with human-readable sizes instead of JSON\n"
            "  --pretty           indented JSON\n"
@@ -243,9 +243,12 @@ std::expected<Options, std::string> parseOptions(std::span<const std::string_vie
             continue;
         }
         bool takesValue = arg == "--depth" || arg == "--top" || arg == "--largest-files" || arg == "--ext" ||
-                          arg == "--older-than" || arg == "--sort" || arg == "--threads";
-        if (!takesValue)
+                          arg == "--older-than" || arg == "--sort" || arg == "-j" || arg == "--jobs";
+        if (!takesValue) {
+            if (auto retired = retiredOption("du", arg))
+                return std::unexpected("forge du: " + *retired);
             return std::unexpected("forge du: unknown option '" + std::string(arg) + "'");
+        }
         if (i + 1 >= args.size())
             return std::unexpected("forge du: " + std::string(arg) + " needs a value");
         std::string_view value = args[++i];
@@ -287,7 +290,7 @@ std::expected<Options, std::string> parseOptions(std::span<const std::string_vie
                 options.largestFiles = *number;
             } else {
                 if (*number == 0 || *number > 64)
-                    return std::unexpected("forge du: --threads must be 1..64");
+                    return std::unexpected("forge du: " + std::string(arg) + " must be 1..64");
                 options.threads = static_cast<unsigned>(*number);
             }
         }

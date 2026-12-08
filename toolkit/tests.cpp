@@ -3792,9 +3792,10 @@ void seekCommandHelpErrorsAndSnapshotQueries()
     for (auto args : { std::vector<std::string_view>{ "seek" },
                        { "seek", "--unknown" },
                        { "seek", "--index", "--watch" },
-                       { "seek", "--threads", "0", "x" },
-                       { "seek", "--limit", "-1", "x" },
-                       { "seek", "--threads", "x", "x" },
+                       { "seek", "--jobs", "0", "x" },
+                       { "seek", "--top", "-1", "x" },
+                       { "seek", "-j", "x", "x" },
+                       { "seek", "-j", "2", "--jobs", "2", "x" },
                        { "seek", "--database" },
                        { "seek", "x", "y" },
                        { "seek", "--index", "relative" } }) {
@@ -9813,7 +9814,7 @@ export function formatDurationMs(ms) {
     writeFixture(dir + "include/win.hpp", cppHeader);
     writeFixture(dir + "num.py", pyFile);
     withCurrentDirectory(dir, [&] {
-        Result found = runForge({ "similar", "--find", "escape windows argv", "--limit", "3" });
+        Result found = runForge({ "similar", "--find", "escape windows argv", "--top", "3" });
         CHECK(found.code == 0);
         JsonValue doc = parseOutput(found);
         const JsonValue* results = doc.get("results");
@@ -10060,7 +10061,13 @@ void findIndexReusesUnchangedFilesAndRereadsTheRest()
         Result text = runForge({ "similar", "--find", "alphaQuotde", "--text" });
         CHECK(text.code == 0 && text.out.starts_with("alpha.cpp:2: int alphaQuoted(int x)  [typo 1]\n"));
         CHECK(text.err.find("quotde -> quoted") != std::string::npos);
-        CHECK(runForge({ "similar", "--find", "alpha", "--top", "3" }).code == 2);
+        // --top caps --find's results (1..10000); clone-triage filters stay refused with --find.
+        Result one = runForge({ "similar", "--find", "alpha", "--top", "1" });
+        JsonValue oneDoc = parseOutput(one);
+        const JsonValue* oneResults = one.code == 0 ? oneDoc.get("results") : nullptr;
+        CHECK(oneResults && oneResults->isArray() && oneResults->arrVal.size() == 1);
+        CHECK(runForge({ "similar", "--find", "alpha", "--top", "0" }).code == 2);
+        CHECK(runForge({ "similar", "--find", "alpha", "--min-bits", "3" }).code == 2);
         JsonValue bm25 = parseOutput(settled);
         const JsonValue* plain = bm25.get("results");
         CHECK(plain && plain->isArray() && !plain->arrVal.empty());
@@ -10093,7 +10100,7 @@ void likeModeRanksEditedAndReorderedFunctionsByIrShingles()
     Region scoreReg = regionOf(repo.dir, "scoreText.cpp", "scoreText(");
     withCurrentDirectory(repo.dir, [&] {
         std::string arg = scoreReg.file + ":" + std::to_string(scoreReg.first) + "-" + std::to_string(scoreReg.last);
-        Result likeRun = runForge({ "similar", "--like", arg, "--limit", "5" });
+        Result likeRun = runForge({ "similar", "--like", arg, "--top", "5" });
         CHECK(likeRun.code == 0);
         JsonValue doc = parseOutput(likeRun);
         const JsonValue* ranges = doc.get("ranges");
@@ -10238,16 +10245,16 @@ void persistentManifestAndShingleIndexHitRecoverAndInvalidate()
         CHECK(allRecovered.err.find("clone index hit") == std::string::npos);
 
         // 3. Cold --like populates shingles.index; warm --like hits manifest + shingles.index with identical JSON.
-        Result likeCold = runForge({ "similar", "--like", likeArg, "--limit", "5" });
+        Result likeCold = runForge({ "similar", "--like", likeArg, "--top", "5" });
         CHECK(likeCold.code == 0);
         CHECK(std::filesystem::exists(repo.dir + "build/similar/shingles.index"));
-        Result likeWarm = runForge({ "similar", "--like", likeArg, "--limit", "5" });
+        Result likeWarm = runForge({ "similar", "--like", likeArg, "--top", "5" });
         CHECK(likeWarm.code == 0 && likeWarm.out == likeCold.out);
         CHECK(likeWarm.err.find("shingle index hit") != std::string::npos);
 
         // 4. Corrupted shingles.index recovers cleanly with identical JSON.
         writeFixture(repo.dir + "build/similar/shingles.index", "corrupt shingles");
-        Result likeRecovered = runForge({ "similar", "--like", likeArg, "--limit", "5" });
+        Result likeRecovered = runForge({ "similar", "--like", likeArg, "--top", "5" });
         CHECK(likeRecovered.code == 0 && likeRecovered.out == likeCold.out);
         CHECK(likeRecovered.err.find("shingle index hit") == std::string::npos);
 
@@ -12451,8 +12458,8 @@ void psHelpAndArgValidation()
         { "--port", "0" },
         { "--port", "70000" },
         { "--top", "0" },
-        { "--sample", "5" },
-        { "--sample", "70000" },
+        { "--sample-ms", "5" },
+        { "--sample-ms", "70000" },
         { "--sort", "bogus" },
         { "--asc", "--desc" },
         { "--state", "zombie" },
@@ -12462,7 +12469,7 @@ void psHelpAndArgValidation()
         { "priority", "400" },
         { "priority", "400", "super_high" },
         { "wait" },
-        { "top", "--interval", "5" },
+        { "top", "--interval-ms", "5" },
     };
     for (const auto& args : badArgs) {
         auto r = runPs(args, b);
@@ -12694,7 +12701,7 @@ void psActionsSafetyAndOrdering()
     CHECK(log == std::vector<std::string>{ "kill:400:g=0:f=1:t=3000" });
 
     log.clear();
-    CHECK(runPs({ "kill", "400", "--graceful", "--force", "--timeout", "500" }, b).code == 0);
+    CHECK(runPs({ "kill", "400", "--graceful", "--force", "--timeout-ms", "500" }, b).code == 0);
     CHECK(log == std::vector<std::string>{ "kill:400:g=1:f=1:t=500" });
 
     // kill --tree --force: suspends parent-first then kills leaves-to-root (401 then 400; NOT
@@ -12761,19 +12768,19 @@ void psWaitAndTopOnce()
 {
     PsBackend b = makeFakePsBackend(makePsTestSnapshot());
     {
-        auto r = runPs({ "wait", "400", "--timeout", "2000" }, b);
+        auto r = runPs({ "wait", "400", "--timeout-ms", "2000" }, b);
         auto d = parseJson(r.out);
         CHECK(r.code == 0 && d && d->get("results")->arrVal.size() == 1);
         CHECK(d && d->get("results")->arrVal[0].get("status")->strOr() == "exited");
         CHECK(d && d->get("results")->arrVal[0].get("exitCode")->intOr(-1) == 0);
     }
     {
-        auto r = runPs({ "wait", "401", "--timeout", "50" }, b);
+        auto r = runPs({ "wait", "401", "--timeout-ms", "50" }, b);
         auto d = parseJson(r.out);
         CHECK(r.code == 1 && d && d->get("results")->arrVal[0].get("status")->strOr() == "timed_out");
     }
     {
-        auto r = runPs({ "top", "--once", "--interval", "0", "--width", "100", "--height", "12", "--sort", "mem" }, b);
+        auto r = runPs({ "top", "--once", "--interval-ms", "0", "--width", "100", "--height", "12", "--sort", "mem" }, b);
         CHECK(r.code == 0 && r.err.empty());
         CHECK(r.out.find("\x1b[") == std::string::npos); // plain text on non-color sink
         CHECK(r.out.find("forge ps top") != std::string::npos);
@@ -13013,8 +13020,8 @@ void duCliValidation()
              { { "--depth", "33" }, "forge du: --depth must be at most 32" },
              { { "--top", "0" }, "forge du: --top must be at least 1" },
              { { "--largest-files", "1.5" }, "forge du: invalid --largest-files value '1.5'" },
-             { { "--threads", "0" }, "forge du: --threads must be 1..64" },
-             { { "--threads", "65" }, "forge du: --threads must be 1..64" },
+             { { "--jobs", "0" }, "forge du: --jobs must be 1..64" },
+             { { "-j", "65" }, "forge du: -j must be 1..64" },
              { { "--ext", "a/b" }, "forge du: invalid --ext entry" },
              { { "--ext", "c,,h" }, "forge du: invalid --ext entry" },
              { { "--ext", "." }, "forge du: invalid --ext entry" },
@@ -13415,7 +13422,7 @@ void duOutputIsIndependentOfThreadCount()
     DuSource source = duFakeSource(dirs);
     std::string reference;
     for (std::string_view threads : { "1", "2", "4", "4", "3" }) {
-        Result r = runDu({ "r", "--threads", threads, "--depth", "3", "--top", "5", "--largest-files", "12", "--by-ext" }, source);
+        Result r = runDu({ "r", "--jobs", threads, "--depth", "3", "--top", "5", "--largest-files", "12", "--by-ext" }, source);
         CHECK(r.code == 0 && r.err.empty());
         if (reference.empty())
             reference = r.out;
@@ -13508,7 +13515,7 @@ void duLiveWindowsTree()
     if (probeHandle != INVALID_HANDLE_VALUE)
         FindClose(probeHandle);
 
-    Result r = runRealDu({ root, "--depth", "1", "--largest-files", "3", "--threads", "4" });
+    Result r = runRealDu({ root, "--depth", "1", "--largest-files", "3", "-j", "4" });
     CHECK(r.code == 0);
     auto doc = parseJson(r.out);
     CHECK(doc.has_value());
@@ -13534,7 +13541,7 @@ void duLiveWindowsTree()
         else
             CHECK(duInt(doc.operator->(), "accessDeniedCount") == 0);
     }
-    Result again = runRealDu({ root, "--depth", "1", "--largest-files", "3", "--threads", "1" });
+    Result again = runRealDu({ root, "--depth", "1", "--largest-files", "3", "--jobs", "1" });
     CHECK(again.out == r.out);
     // The files were written just now: a far-future cutoff keeps all five, "1d ago" none (the
     // FILETIME-to-Unix conversion).
@@ -14150,8 +14157,8 @@ void grepCommandOnATree()
     }
 
     // Thread count never changes the output
-    auto one = runGrep({ "--json", "--threads", "1", "needle", dir });
-    auto four = runGrep({ "--json", "--threads", "4", "needle", dir });
+    auto one = runGrep({ "--json", "--jobs", "1", "needle", dir });
+    auto four = runGrep({ "--json", "-j4", "needle", dir });
     CHECK(one.out == four.out && one.out == json.out);
 
     // A wider tree (many directories, nested rules): the walk's output order and counters do not
@@ -14163,32 +14170,32 @@ void grepCommandOnATree()
             grepWriteFile(dir, leaf + "f.txt", "needle " + std::to_string(d * 3 + e) + "\n");
             grepWriteFile(dir, leaf + "skip.txt", "needle\n");
         }
-    auto wide1 = runGrep({ "--json", "--threads", "1", "needle", dir });
-    auto wide2 = runGrep({ "--json", "--threads", "2", "needle", dir });
-    auto wide8 = runGrep({ "--json", "--threads", "8", "needle", dir });
-    auto wideText = runGrep({ "--threads", "8", "needle", dir + "wide" });
+    auto wide1 = runGrep({ "--json", "--jobs", "1", "needle", dir });
+    auto wide2 = runGrep({ "--json", "-j", "2", "needle", dir });
+    auto wide8 = runGrep({ "--json", "--jobs=8", "needle", dir });
+    auto wideText = runGrep({ "-j", "8", "needle", dir + "wide" });
     CHECK(wide1.out == wide2.out && wide1.out == wide8.out && wide1.out != json.out);
     CHECK(std::count(wideText.out.begin(), wideText.out.end(), '\n') == 36 && wideText.out.find("skip.txt") == std::string::npos);
     std::filesystem::remove_all(pathFromUtf8(dir + "wide"));
 
-    // --no-ignore, --binary, --limit, --count, --files, --max-per-file, --glob, --type
+    // --no-ignore, --binary, --top, --count, --files, --max-per-file, --glob, --type
     auto noIgnore = parseJson(runGrep({ "--json", "--no-ignore", "needle", dir }).out);
     CHECK(noIgnore && noIgnore->get("total")->intOr() == 10 && noIgnore->get("skippedIgnored")->intOr() == 0 && !noIgnore->get("ignoreEnabled")->boolOr());
     auto binary = parseJson(runGrep({ "--json", "--binary", "needle", dir }).out);
     CHECK(binary && binary->get("total")->intOr() == 7 && binary->get("skippedBinary")->intOr() == 0);
-    auto limited = runGrep({ "--json", "--limit", "2", "needle", dir });
+    auto limited = runGrep({ "--json", "--top", "2", "needle", dir });
     auto limitedDoc = parseJson(limited.out);
     CHECK(limitedDoc && limitedDoc->get("total")->intOr() == 6 && limitedDoc->get("returned")->intOr() == 2 && limitedDoc->get("truncated")->boolOr() &&
           limitedDoc->get("matches")->arrVal.size() == 2);
-    auto limitedPlain = runGrep({ "--limit", "2", "needle", dir });
+    auto limitedPlain = runGrep({ "--top", "2", "needle", dir });
     CHECK(limitedPlain.code == 0 && limitedPlain.err.find("showing 2 of 6") != std::string::npos);
     auto counts = parseJson(runGrep({ "--json", "-c", "needle", dir }).out);
     CHECK(counts && counts->get("counts")->arrVal.size() == 4 && counts->get("counts")->arrVal[0].get("count")->intOr() == 2 &&
           counts->get("total")->intOr() == 6 && counts->get("returned")->intOr() == 4 && !counts->get("truncated")->boolOr());
-    auto countsLimited = parseJson(runGrep({ "--json", "-c", "--limit", "2", "needle", dir }).out);
+    auto countsLimited = parseJson(runGrep({ "--json", "-c", "--top", "2", "needle", dir }).out);
     CHECK(countsLimited && countsLimited->get("counts")->arrVal.size() == 2 && countsLimited->get("total")->intOr() == 6 &&
           countsLimited->get("returned")->intOr() == 2 && countsLimited->get("truncated")->boolOr());
-    auto countsLimitedText = runGrep({ "-c", "--limit", "2", "needle", dir });
+    auto countsLimitedText = runGrep({ "-c", "--top", "2", "needle", dir });
     CHECK(countsLimitedText.code == 0 && countsLimitedText.err.find("showing 2 of 4 files") != std::string::npos);
     auto files = parseJson(runGrep({ "--json", "-l", "needle", dir }).out);
     CHECK(files && files->get("files")->arrVal.size() == 4 && files->get("total")->intOr() == 4);
@@ -14215,9 +14222,9 @@ void grepCommandOnATree()
     // Searching a subdirectory with a trailing slash loads ancestor and local .gitignore once each.
     auto subTrailing = parseJson(runGrep({ "--json", "needle", dir + "sub/" }).out);
     CHECK(subTrailing && subTrailing->get("total")->intOr() == 3 && subTrailing->get("ignoreFilesUsed")->intOr() == 2);
-    // Multi-file --limit with -A preserves after-context on the boundary file even when the next
-    // line also matches.
-    auto multiAfter = runGrep({ "-A1", "--limit", "4", "needle", dir + "a.txt", dir + "keep.log", dir + "sub/c.txt" });
+    // Multi-file --top with -A preserves after-context on the boundary file even when the next line
+    // also matches.
+    auto multiAfter = runGrep({ "-A1", "--top", "4", "needle", dir + "a.txt", dir + "keep.log", dir + "sub/c.txt" });
     CHECK(multiAfter.out.find("sub/c.txt:1:needle one\n" + shown + "sub/c.txt-2-needle two\n") != std::string::npos);
 
     // Plain output and context
@@ -14245,8 +14252,8 @@ void grepStdinAndArguments()
     CHECK(runGrep({ "-e", "-x" }, "a -x\n").out == "(stdin):1:a -x\n");
     CHECK(runGrep({ "--", "-x" }, "a -x\n").code == 0);
     CHECK(runGrep({ "-A1", "a" }, "a\nb\nc\n").out == "(stdin):1:a\n(stdin)-2-b\n");
-    // -A with --limit keeps after-context even when the immediately following line also matches.
-    CHECK(runGrep({ "-A1", "--limit", "1", "a" }, "a1\na2\nb\n").out == "(stdin):1:a1\n(stdin)-2-a2\n");
+    // -A with --top keeps after-context even when the immediately following line also matches.
+    CHECK(runGrep({ "-A1", "--top", "1", "a" }, "a1\na2\nb\n").out == "(stdin):1:a1\n(stdin)-2-a2\n");
     // --json sanitizes invalid UTF-8 bytes in file content to U+FFFD so output is valid UTF-8 JSON.
     auto badUtf8Line = runGrep({ "--json", "caf" }, "caf\xE9\n");
     CHECK(badUtf8Line.code == 0 && validateUtf8(badUtf8Line.out));
@@ -14268,7 +14275,7 @@ void grepStdinAndArguments()
     CHECK(runGrep({ "-h" }).code == 0);
 
     // Every bad argument is a named error on stderr, exit 2, nothing on stdout
-    for (std::initializer_list<std::string_view> bad : { std::initializer_list<std::string_view>{}, { "--bogus", "x" }, { "-z", "x" }, { "--limit", "x", "p" }, { "--limit" }, { "--threads", "0", "p" }, { "-m", "0", "p" }, { "--files", "--count", "p" }, { "--type", "nope", "p" }, { "(a)\\1" }, { "p", "no-such-path-for-forge-grep" }, { "--json=1", "p" } }) {
+    for (std::initializer_list<std::string_view> bad : { std::initializer_list<std::string_view>{}, { "--bogus", "x" }, { "-z", "x" }, { "--top", "x", "p" }, { "--top" }, { "--jobs", "0", "p" }, { "-m", "0", "p" }, { "--files", "--count", "p" }, { "--type", "nope", "p" }, { "(a)\\1" }, { "p", "no-such-path-for-forge-grep" }, { "--json=1", "p" } }) {
         auto r = runGrep(bad, "x\n");
         CHECK(r.code == 2 && r.out.empty() && r.err.find("forge grep:") == 0);
     }
@@ -14509,7 +14516,7 @@ void grepReplaceCommand()
     auto preview = runGrep({ "--replace", "bar", "foo", dir });
     CHECK(preview.code == 0 && preview.out == expected && preview.err.find("4 replacements in 2 files (preview") != std::string::npos);
     CHECK(content("a.txt") == "one foo\ntwo\nthree foo\n" && content("sub/b.cpp") == bomCrlf);
-    CHECK(runGrep({ "--replace", "bar", "--threads", "1", "foo", dir }).out == runGrep({ "--replace", "bar", "--threads", "4", "foo", dir }).out);
+    CHECK(runGrep({ "--replace", "bar", "--jobs", "1", "foo", dir }).out == runGrep({ "--replace", "bar", "-j", "4", "foo", dir }).out);
     auto json = parseJson(runGrep({ "--json", "--replace", "bar", "foo", dir }).out);
     CHECK(json && !json->get("applied")->boolOr() && json->get("filesScanned")->intOr() == 3 && json->get("filesChanged")->intOr() == 2 &&
           json->get("replacements")->intOr() == 4 && json->get("skippedBinary")->intOr() == 1 && json->get("skipped")->arrVal.empty());
@@ -15045,7 +15052,7 @@ void jsonDiffSemanticAndLimit()
               d.changes[1].op == "replace" && d.changes[1].path == ".u");
     }
 
-    // Add, remove, replace across objects, canonical bracket keys, and arrays + --limit
+    // Add, remove, replace across objects, canonical bracket keys, and arrays + --top
     auto x = parseJsonDetailed("{\"keep\":1,\"gone\":2,\"a.b\":{\"x\":10},\"arr\":[1,2,3]}");
     auto y = parseJsonDetailed("{\"keep\":1,\"added\":9,\"a.b\":{\"x\":20},\"arr\":[1,20]}");
     CHECK(x && y);
@@ -15152,13 +15159,13 @@ void jsonCliAndEndToEndTests()
         auto r3 = runJson({ "get", ".items[].k", "--first", "--raw" }, payload, false);
         CHECK(r3.code == 0 && r3.out == "a\n");
 
-        auto r4 = runJson({ "get", ".items[].k", "--limit", "2" }, payload, false);
+        auto r4 = runJson({ "get", ".items[].k", "--top", "2" }, payload, false);
         CHECK(r4.code == 0);
         auto d4 = parseJson(r4.out);
         CHECK(d4 && d4->get("totalMatches")->intOr() == 3 && d4->get("truncated")->boolOr() == true &&
               d4->get("matches")->arrVal.size() == 2);
 
-        auto r4Raw = runJson({ "get", ".items[].k", "--limit", "2", "--raw" }, payload, false);
+        auto r4Raw = runJson({ "get", ".items[].k", "--top", "2", "--raw" }, payload, false);
         CHECK(r4Raw.code == 0 && r4Raw.out == "a\nb\n" && r4Raw.err.find("truncated") != std::string::npos);
     }
 
@@ -15172,7 +15179,7 @@ void jsonCliAndEndToEndTests()
         { "compact", "--in-place" },
         { "get" },
         { "get", ".a", "--count", "--first" },
-        { "get", ".a", "--limit", "0" },
+        { "get", ".a", "--top", "0" },
         { "diff", "onlyOne.json" },
         { "diff", "-", "-" },
         { "set", ".a" },
@@ -15724,7 +15731,7 @@ void planCheckWavesAndCriticalOracles()
             json += ",{\"id\":\"" + nxt + "\",\"after\":[\"" + a + "\",\"" + b + "\"],\"duration\":0}";
         }
         json += "]}";
-        auto r = runPlan({ "critical", "--limit", "5" }, json);
+        auto r = runPlan({ "critical", "--top", "5" }, json);
         auto j = parseJson(r.out);
         CHECK(r.code == 0 && j && j->get("criticalPathsSaturated")->boolOr() && j->get("truncated")->boolOr() &&
               j->get("criticalPaths")->arrVal.size() == 5 && j->get("makespan")->intOr() == 65);
@@ -16415,7 +16422,7 @@ void planOptimizeOracleAndWorkflow()
             chain += ",\"modes\":[{\"name\":\"s\",\"duration\":2,\"cost\":0},{\"name\":\"f\",\"duration\":1,\"cost\":1}]}";
         }
         chain += "]}";
-        auto rc = runPlan({ "critical", "--limit", "1" }, chain);
+        auto rc = runPlan({ "critical", "--top", "1" }, chain);
         auto jc = parseJson(rc.out);
         CHECK(rc.code == 0 && jc && jc->get("makespan")->intOr(-1) == 20000 &&
               jc->get("criticalPaths")->arrVal.size() == 1);
@@ -16757,7 +16764,7 @@ void planDiffTests()
 
     // 3. Scheduled diff with -j 2 and --pin on <new>
     {
-        auto r = runPlan({ "diff", "-j", "2", "--pin", "c:4", oldPath, newPath });
+        auto r = runPlan({ "diff", "--jobs", "2", "--pin", "c:4", oldPath, newPath });
         auto j = parseJson(r.out);
         CHECK(r.code == 0 && j && j->get("scheduleDiff"));
         const JsonValue* sd = j->get("scheduleDiff");
@@ -17330,7 +17337,7 @@ void planWhatifTests()
         }
         // With -j 3 workers, removing the gpu lock lets trainA and trainB run in parallel -> saves
         // 10 (60 -> 50)!
-        auto r3 = runPlan({ "whatif", "-j", "3" }, plan);
+        auto r3 = runPlan({ "whatif", "--jobs=3" }, plan);
         auto j3 = parseJson(r3.out);
         CHECK(r3.code == 0 && j3 && j3->get("lockLeverage")->arrVal.size() == 1 &&
               j3->get("lockLeverage")->arrVal[0].get("makespanSaved")->intOr() == 10);
@@ -17545,7 +17552,7 @@ void planRunTests()
         const std::string planPath = dir + "plan.json";
         writeFixture(planPath, planOf({ planStepJson(dir, "p1", 300, 0), planStepJson(dir, "p2", 300, 0),
                                         planStepJson(dir, "p3", 300, 0), planStepJson(dir, "p4", 300, 0) }));
-        auto r = runPlanArgs({ "run", "-j", "2", planPath });
+        auto r = runPlanArgs({ "run", "--jobs", "2", planPath });
         CHECK(r.code == 0);
         std::vector<std::pair<long long, long long>> intervals;
         for (const char* id : { "p1", "p2", "p3", "p4" })
@@ -18231,9 +18238,9 @@ void depsCyclesIgnoreFocusAndDeterminism()
           depsFindNode(*rdepsDoc, "b.h") != nullptr && depsFindNode(*rdepsDoc, "c.h") != nullptr &&
           depsFindNode(*rdepsDoc, "self.h") == nullptr);
 
-    // 5. Thread-count determinism (--threads 1 == --threads 4)
-    auto t1 = runDepsCmd({ "--root", root, "--threads", "1" });
-    auto t4 = runDepsCmd({ "--root", root, "--threads", "4" });
+    // 5. Thread-count determinism (--jobs 1 == -j 4)
+    auto t1 = runDepsCmd({ "--root", root, "--jobs", "1" });
+    auto t4 = runDepsCmd({ "--root", root, "-j", "4" });
     CHECK(t1.code == 0 && t4.code == 0 && t1.out == t4.out);
 
     removeAll(dir);
@@ -18330,14 +18337,14 @@ void impactBlastRadiusGitAndEmitPlan()
         }
     }
 
-    // 2. --depth 1 stops at direct dependents; --limit 1 truncates display while keeping summary exact
+    // 2. --depth 1 stops at direct dependents; --top 1 truncates display while keeping summary exact
     {
         auto d1 = runImpactCmd({ "--root", root, "--depth", "1", "src/core.h" });
         auto d1Doc = parseJson(d1.out);
         CHECK(d1.code == 0 && d1Doc && d1Doc->get("directlyAffected")->arrVal.size() == 2 &&
               d1Doc->get("transitivelyAffected")->arrVal.empty());
 
-        auto lim = runImpactCmd({ "--root", root, "--limit", "1", "src/core.h" });
+        auto lim = runImpactCmd({ "--root", root, "--top", "1", "src/core.h" });
         auto limDoc = parseJson(lim.out);
         CHECK(lim.code == 0 && limDoc && limDoc->get("truncated")->boolOr() &&
               limDoc->get("directlyAffected")->arrVal.size() == 1 &&
@@ -18408,7 +18415,7 @@ void impactBlastRadiusGitAndEmitPlan()
         if (wavDoc)
             CHECK(depsArrayHas(wavDoc->get("ready"), "src/core.h"));
 
-        auto sch = runPlanForDeps({ "schedule", "-j", "2" }, impPlan.out);
+        auto sch = runPlanForDeps({ "schedule", "--jobs", "2" }, impPlan.out);
         auto schDoc = parseJson(sch.out);
         CHECK(sch.code == 0 && schDoc && schDoc->get("status")->strOr() == "optimal");
 
@@ -20112,6 +20119,103 @@ int runCpuTests()
     return failures == beforeFailures ? 0 : 1;
 }
 
+// Every retired option name, in the command that had it, is refused with exit 2 and one line that
+// names its replacement (one name per idea: --jobs, --top, --out, -ms durations, --apply). The
+// table is written out per command, not read from retiredOption's own, so a parser that never asks
+// it fails here. A retired name as an option's value, or after `--`, is an ordinary argument.
+void retiredOptionsNameTheirReplacement()
+{
+    struct Case {
+        std::vector<std::string_view> args;
+        std::string_view message;
+    };
+    const std::vector<Case> cases = {
+        { { "grep", "--threads", "2", "x" }, "forge grep: --threads is now --jobs\n" },
+        { { "grep", "--threads=2", "x" }, "forge grep: --threads is now --jobs\n" },
+        { { "grep", "--limit", "5", "x" }, "forge grep: --limit is now --top\n" },
+        { { "du", "--threads", "2" }, "forge du: --threads is now --jobs\n" },
+        { { "deps", "--threads", "2" }, "forge deps: --threads is now --jobs\n" },
+        { { "impact", "--threads", "2" }, "forge impact: --threads is now --jobs\n" },
+        { { "impact", "--limit", "5" }, "forge impact: --limit is now --top\n" },
+        { { "plan", "schedule", "--workers", "2" }, "forge plan schedule: --workers is now --jobs\n" },
+        { { "plan", "diff", "--workers", "2" }, "forge plan diff: --workers is now --jobs\n" },
+        { { "plan", "whatif", "--workers", "2" }, "forge plan whatif: --workers is now --jobs\n" },
+        { { "plan", "critical", "--limit", "5" }, "forge plan critical: --limit is now --top\n" },
+        { { "similar", "--find", "x", "--limit", "5" }, "forge similar: --limit is now --top\n" },
+        { { "json", "get", ".a", "--limit", "5" }, "forge json: --limit is now --top\n" },
+        { { "json", "diff", "a", "b", "--limit", "5" }, "forge json: --limit is now --top\n" },
+        { { "eval", "a", "b", "--limit", "5" }, "forge eval: --limit is now --top\n" },
+        { { "buildtime", "--save", "x.json" }, "forge buildtime: --save is now --out\n" },
+        { { "locks", "x", "--kill", "--timeout", "5" }, "forge locks: --timeout is now --timeout-ms\n" },
+        { { "watch", "--once", "--interval", "100" }, "forge watch: --interval is now --interval-ms\n" },
+        { { "watch", "--once", "--stall-timeout", "5" },
+          "forge watch: --stall-timeout is now --stall-timeout-ms, which takes milliseconds\n" },
+        { { "clean", "--report" }, "forge clean: --report is now --json\n" },
+#ifdef _WIN32
+        { { "seek", "--threads", "2", "x" }, "forge seek: --threads is now --jobs\n" },
+        { { "seek", "--limit", "5", "x" }, "forge seek: --limit is now --top\n" },
+        { { "ps", "--sample", "100" }, "forge ps: --sample is now --sample-ms\n" },
+        { { "ps", "top", "--once", "--interval", "0" }, "forge ps top: --interval is now --interval-ms\n" },
+        { { "ps", "kill", "4", "--timeout", "5" }, "forge ps kill: --timeout is now --timeout-ms\n" },
+        { { "ps", "wait", "4", "--timeout", "5" }, "forge ps wait: --timeout is now --timeout-ms\n" },
+#endif
+    };
+    // The first line of stderr: watch follows every argument error with its usage.
+    for (const Case& c : cases) {
+        Result r = runForge(c.args);
+        std::string first = r.err.substr(0, r.err.find('\n') + 1);
+        CHECK(r.code == 2);
+        CHECK(r.out.empty());
+        CHECK(first == c.message);
+        if (first != c.message)
+            std::fprintf(stderr, "retired option: %s\n  wanted: %s", r.err.c_str(), std::string(c.message).c_str());
+    }
+
+    // Every command with a worker count takes it as -j N and --jobs N: a count of 0 is that
+    // option's own error, named as typed, not an unknown option.
+    const std::vector<std::vector<std::string_view>> jobCommands = {
+        { "grep" },
+        { "du" },
+        { "deps" },
+        { "impact" },
+        { "plan", "schedule" },
+        { "plan", "diff" },
+        { "plan", "whatif" },
+        { "plan", "run" },
+        { "tidy" },
+        { "odr" },
+        { "traits" },
+        { "headers" },
+        { "traps" },
+        { "buildtime" },
+#ifdef _WIN32
+        { "seek" },
+#endif
+    };
+    for (const auto& command : jobCommands) {
+        for (std::string_view flag : { "-j", "--jobs" }) {
+            std::vector<std::string_view> args = command;
+            args.insert(args.end(), { flag, "0" });
+            Result r = runForge(args);
+            bool named = r.code == 2 && r.err.find(" " + std::string(flag)) != std::string::npos &&
+                         (flag == "--jobs" || r.err.find("--jobs") == std::string::npos) &&
+                         r.err.find("unknown") == std::string::npos;
+            CHECK(named);
+            if (!named)
+                std::fprintf(stderr, "%s %s 0: exit %d, %s", std::string(command[0]).c_str(), std::string(flag).c_str(), r.code,
+                             r.err.c_str());
+        }
+    }
+
+    std::string dir = makeTempDir();
+    writeFixture(dir + "a.txt", "--threads\n");
+    Result value = runForge({ "grep", "-F", "-e", "--threads", dir + "a.txt" });
+    CHECK(value.code == 0 && value.out.find("--threads") != std::string::npos);
+    Result literal = runForge({ "grep", "-F", "--", "--limit", dir + "a.txt" });
+    CHECK(literal.code == 1 && literal.err.empty());
+    removeAll(dir);
+}
+
 int runAllTests()
 {
     isolateFromCallersRepository();
@@ -20121,6 +20225,7 @@ int runAllTests()
     versionReportsEmbeddedBuildWithoutHelpStyling();
     noArgumentsPrintsUsageToStderrAndFails();
     unknownCommandIsNamedAndFails();
+    retiredOptionsNameTheirReplacement();
     runHardwareTests();
     runCpuTests();
     memoryHelpValidationAndNativeBoundaryHonorSinks();

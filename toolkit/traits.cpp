@@ -37,7 +37,7 @@ std::string traitsHelp()
 {
     return "usage: forge traits [--changed | --base <rev> | --all | <path>...]\n"
            "                    [--class NAME]... [--all-records] [--include-all]\n"
-           "                    [--jobs <N>] [--text]\n"
+           "                    [-j|--jobs <N>] [--text]\n"
            "\n"
            "Report what the compiler generates for each C++ class's special members, read\n"
            "from its own type-trait builtins and overload selection with libclang " +
@@ -55,7 +55,7 @@ std::string traitsHelp()
            "  --all-records    List the trait matrix of every analyzed record.\n"
            "  --include-all    Include records in all non-system headers (default: only\n"
            "                   files under the repository root).\n"
-           "  --jobs <N>       Parse worker count (default: available hardware threads).\n"
+           "  -j, --jobs <N>   Parse worker count (default: available hardware threads).\n"
            "  --compile-commands <p>\n"
            "                   Explicit compile_commands.json path or build directory.\n"
            "  --text           Show a human-readable report instead of compact JSON.\n"
@@ -89,13 +89,6 @@ std::expected<TraitsOptions, std::string> parseTraitsArgs(std::span<const std::s
             return opts;
         }
     }
-    auto parseJobs = [&](std::string_view value) -> bool {
-        auto parsed = parseUnsignedInt64(value);
-        if (!parsed || *parsed == 0 || *parsed > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
-            return false;
-        opts.jobs = static_cast<std::size_t>(*parsed);
-        return true;
-    };
     for (std::size_t i = 0; i < args.size(); ++i) {
         std::string_view arg = args[i];
         if (arg == "--changed") {
@@ -116,14 +109,10 @@ std::expected<TraitsOptions, std::string> parseTraitsArgs(std::span<const std::s
             if (i + 1 >= args.size() || args[i + 1].empty() || args[i + 1].starts_with('-'))
                 return std::unexpected("--class requires a qualified record name");
             opts.classes.emplace_back(args[++i]);
-        } else if (arg == "--jobs") {
-            if (i + 1 >= args.size())
-                return std::unexpected("--jobs requires a positive integer");
-            if (!parseJobs(args[++i]))
-                return std::unexpected("--jobs requires a positive integer");
-        } else if (arg.starts_with("--jobs=")) {
-            if (!parseJobs(arg.substr(7)))
-                return std::unexpected("--jobs requires a positive integer");
+        } else if (auto jobs = parseJobsOption(args, i)) {
+            if (!*jobs)
+                return std::unexpected(jobs->error());
+            opts.jobs = **jobs;
         } else if (auto cc = parseCompileCommandsFlag(args, i, opts.targets.compileCommands); !cc) {
             return std::unexpected(cc.error());
         } else if (*cc) {

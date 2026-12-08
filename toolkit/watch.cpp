@@ -60,14 +60,14 @@ std::string watchUsage()
            "  --tree                      aggregate CPU/memory across child processes\n"
            "                              (with --pid or --)\n"
            "  --once                      single-shot snapshot/parse and exit\n"
-           "  --interval <ms>             polling interval in ms (default: 2000, min: 50)\n"
+           "  --interval-ms <ms>          polling interval (default: 2000, min: 50)\n"
            "  --gpu                       probe NVIDIA GPUs via nvidia-smi if available\n"
            "  --slurm <jobid>             probe Slurm job state via squeue if available\n"
            "  --metric <name>=<pattern>   extract custom numeric metric (repeatable)\n"
            "  --total-steps <N>           total expected steps for progress rate and ETA\n"
            "  --spike-factor <f>          alert if metric > f * rolling_median after 5\n"
            "                              samples (default: 5.0, 0=off)\n"
-           "  --stall-timeout <sec>       alert if log bytes and step stall for <sec>\n"
+           "  --stall-timeout-ms <ms>     alert if log bytes and step stall for <ms>\n"
            "                              while alive (default: 0=off)\n"
            "  --mem-warn-mb <mb>          alert if RSS exceeds <mb> (default: 0=off)\n"
            "  --mem-leak-window <n>       sliding window size for RSS slope leak\n"
@@ -178,7 +178,7 @@ struct WatchOptions {
     std::optional<std::uint64_t> totalSteps;
     std::uint64_t intervalMs = 2000;
     double spikeFactor = 5.0;
-    double stallTimeoutSec = 0.0;
+    std::uint64_t stallTimeoutMs = 0;
     double memWarnMb = 0.0;
     std::size_t memLeakWindow = 0;
     bool help = false;
@@ -230,13 +230,13 @@ std::expected<WatchOptions, std::string> parseWatchArgs(std::span<const std::str
             opts.tree = true;
         } else if (arg == "--once") {
             opts.once = true;
-        } else if (arg == "--interval") {
+        } else if (arg == "--interval-ms") {
             auto v = needValue(arg);
             if (!v)
                 return std::unexpected(v.error());
             auto parsed = parseUint64Arg(*v);
             if (!parsed || *parsed < 50)
-                return std::unexpected(std::string("invalid --interval (must be integer >= 50): ") + std::string(*v));
+                return std::unexpected(std::string("invalid --interval-ms (must be integer >= 50): ") + std::string(*v));
             opts.intervalMs = *parsed;
         } else if (arg == "--gpu") {
             opts.gpu = true;
@@ -282,14 +282,14 @@ std::expected<WatchOptions, std::string> parseWatchArgs(std::span<const std::str
             if (!parsed || *parsed < 0.0)
                 return std::unexpected(std::string("invalid --spike-factor value: ") + std::string(*v));
             opts.spikeFactor = *parsed;
-        } else if (arg == "--stall-timeout") {
+        } else if (arg == "--stall-timeout-ms") {
             auto v = needValue(arg);
             if (!v)
                 return std::unexpected(v.error());
-            auto parsed = parseFiniteDoubleArg(*v);
-            if (!parsed || *parsed < 0.0)
-                return std::unexpected(std::string("invalid --stall-timeout value: ") + std::string(*v));
-            opts.stallTimeoutSec = *parsed;
+            auto parsed = parseUint64Arg(*v);
+            if (!parsed)
+                return std::unexpected(std::string("invalid --stall-timeout-ms (must be integer >= 0): ") + std::string(*v));
+            opts.stallTimeoutMs = *parsed;
         } else if (arg == "--mem-warn-mb") {
             auto v = needValue(arg);
             if (!v)
@@ -343,6 +343,8 @@ std::expected<WatchOptions, std::string> parseWatchArgs(std::span<const std::str
             if (v->empty())
                 return std::unexpected(std::string("--on-alert command cannot be empty"));
             opts.onAlertCmd = std::string(*v);
+        } else if (auto retired = retiredOption("watch", arg)) {
+            return std::unexpected(*retired);
         } else {
             return std::unexpected(std::string("unknown option: ") + std::string(arg));
         }
@@ -1798,10 +1800,10 @@ int watchCommand(std::span<const std::string_view> args, Sink out, Sink err)
                         }
                     }
                 }
-                if (opts.stallTimeoutSec > 0.0 && !state.stallAlerted) {
+                if (opts.stallTimeoutMs > 0 && !state.stallAlerted) {
                     double idleSec =
                         std::chrono::duration<double>(std::chrono::steady_clock::now() - state.lastProgressWall).count();
-                    if (idleSec >= opts.stallTimeoutSec) {
+                    if (idleSec * 1000.0 >= static_cast<double>(opts.stallTimeoutMs)) {
                         state.stallAlerted = true;
                         raiseAlert("critical", "stall_detected",
                                    "no log bytes or step progress for " + std::to_string(idleSec) + "s");

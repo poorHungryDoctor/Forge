@@ -105,7 +105,7 @@ std::string_view cleanUsage()
            "  --quarantine <path>         Write dropped records as JSONL to path\n"
            "  --dry-run                   Run full pipeline without writing --out or\n"
            "                              --quarantine\n"
-           "  --report, --json            Print compact JSON audit report\n"
+           "  --json                      Print compact JSON audit report\n"
            "  --quiet                     Suppress JSON audit report\n"
            "  -h, --help                  Show this help\n";
 }
@@ -175,9 +175,9 @@ std::expected<CleanOptions, std::string> parseCleanArgs(std::span<const std::str
                 if (hasInline)
                     return std::unexpected("forge clean: --quiet takes no value");
                 opts.quiet = true;
-            } else if (flag == "--report" || flag == "--json") {
+            } else if (flag == "--json") {
                 if (hasInline)
-                    return std::unexpected("forge clean: " + std::string(flag) + " takes no value");
+                    return std::unexpected("forge clean: --json takes no value");
                 opts.report = true;
             } else if (flag == "--fix-utf8") {
                 if (hasInline)
@@ -318,6 +318,8 @@ std::expected<CleanOptions, std::string> parseCleanArgs(std::span<const std::str
                 if (val->empty())
                     return std::unexpected("forge clean: --quarantine path must not be empty");
                 opts.quarantinePath = std::string(*val);
+            } else if (auto retired = retiredOption("clean", flag)) {
+                return std::unexpected("forge clean: " + *retired);
             } else {
                 return std::unexpected("forge clean: unknown option '" + std::string(arg) + "'");
             }

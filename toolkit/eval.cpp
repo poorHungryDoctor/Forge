@@ -22,7 +22,7 @@ constexpr std::string_view evalUsage =
     "usage: forge eval [diff] [--id FIELD] [--score FIELD] [--group FIELD]\n"
     "                  [--slice FIELD] [--higher-is-better | --lower-is-better]\n"
     "                  [--tie-eps EPS] [--max-regression DELTA]\n"
-    "                  [--max-drop-pct PERCENT] [--limit N] [--text]\n"
+    "                  [--max-drop-pct PERCENT] [--top N] [--text]\n"
     "                  <baseline.jsonl|-> <candidate.jsonl|->\n"
     "\n"
     "  --id FIELD                example ID field: nonempty string or int64\n"
@@ -40,7 +40,7 @@ constexpr std::string_view evalUsage =
     "                            loss > DELTA\n"
     "  --max-drop-pct PERCENT    exit 3 if lower 95% CI bound of relative drop %\n"
     "                            > PERCENT\n"
-    "  --limit N                 max changed case IDs listed per side (default 20)\n"
+    "  --top N                   max changed case IDs listed per side (default 20)\n"
     "  --text                    human-readable summary instead of compact JSON\n"
     "\n"
     "Joins baseline and candidate JSONL runs by exact ID; duplicate or missing IDs\n"
@@ -163,7 +163,9 @@ std::expected<EvalOptions, std::string> parseEvalOptions(std::span<const std::st
                 continue;
             }
             if (a != "--id" && a != "--score" && a != "--group" && a != "--slice" && a != "--tie-eps" &&
-                a != "--max-regression" && a != "--max-drop-pct" && a != "--limit") {
+                a != "--max-regression" && a != "--max-drop-pct" && a != "--top") {
+                if (auto retired = retiredOption("eval", a))
+                    return std::unexpected(*retired);
                 return std::unexpected("unknown option '" + std::string(a) + "'");
             }
             ++i;
@@ -193,10 +195,10 @@ std::expected<EvalOptions, std::string> parseEvalOptions(std::span<const std::st
                 if (!parsed)
                     return std::unexpected("--max-drop-pct must be a finite nonnegative percentage");
                 opts.maxDropPct = *parsed;
-            } else if (a == "--limit") {
+            } else if (a == "--top") {
                 auto n = parseUnsignedInt64(val);
                 if (!n || *n > 1000000)
-                    return std::unexpected("--limit must be an integer from 0 to 1000000");
+                    return std::unexpected("--top must be an integer from 0 to 1000000");
                 opts.limit = static_cast<std::size_t>(*n);
             }
         } else {

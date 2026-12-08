@@ -74,7 +74,7 @@ struct TrapsOptions {
 std::string trapsHelp()
 {
     return "usage: forge traps [--changed | --base <rev> | --all | <path>...]\n"
-           "                   [--check <kind>]... [--include-all] [--jobs <N>] [--text]\n"
+           "                   [--check <kind>]... [--include-all] [-j|--jobs <N>] [--text]\n"
            "\n"
            "Audit C++ translation units with libclang " +
            std::string(clangFormatVersion) +
@@ -112,7 +112,7 @@ std::string trapsHelp()
            "  --check <kind>      Enable only the named check kind (repeatable).\n"
            "  --include-all       Include findings in all non-system headers (default:\n"
            "                      repo root only).\n"
-           "  --jobs <N>          Parse worker count (default: available hardware threads).\n"
+           "  -j, --jobs <N>      Parse worker count (default: available hardware threads).\n"
            "  --compile-commands <p>\n"
            "                      Explicit compile_commands.json path or build directory.\n"
            "  --text              Show a human-readable report instead of compact JSON.\n"
@@ -138,12 +138,6 @@ std::expected<TrapsOptions, std::string> parseTrapsArgs(std::span<const std::str
             return opts;
         }
     }
-    auto parseJobs = [](std::string_view raw) -> std::expected<std::size_t, std::string> {
-        auto parsed = parsePositiveJobs(raw);
-        if (!parsed)
-            return std::unexpected("--jobs requires a positive integer");
-        return *parsed;
-    };
     auto enableCheck = [&](std::string_view name) -> std::expected<void, std::string> {
         auto kind = parseTrapKind(name);
         if (!kind) {
@@ -181,18 +175,10 @@ std::expected<TrapsOptions, std::string> parseTrapsArgs(std::span<const std::str
         } else if (arg.starts_with("--check=")) {
             if (auto ok = enableCheck(arg.substr(8)); !ok)
                 return std::unexpected(ok.error());
-        } else if (arg == "--jobs") {
-            if (i + 1 >= args.size())
-                return std::unexpected("--jobs requires a positive integer");
-            auto j = parseJobs(args[++i]);
-            if (!j)
-                return std::unexpected(j.error());
-            opts.jobs = *j;
-        } else if (arg.starts_with("--jobs=")) {
-            auto j = parseJobs(arg.substr(7));
-            if (!j)
-                return std::unexpected(j.error());
-            opts.jobs = *j;
+        } else if (auto jobs = parseJobsOption(args, i)) {
+            if (!*jobs)
+                return std::unexpected(jobs->error());
+            opts.jobs = **jobs;
         } else if (auto cc = parseCompileCommandsFlag(args, i, opts.targets.compileCommands); !cc) {
             return std::unexpected(cc.error());
         } else if (*cc) {
@@ -2219,7 +2205,7 @@ void trapsEndToEndAllFourChecksAndCleanGate()
         TRAP_CHECK(cleanJson && cleanJson->get("findings") && cleanJson->get("findings")->arrVal.empty());
 
         TrapsResult full1 = runTraps({ "traps.cpp", "--jobs", "1" });
-        TrapsResult full2 = runTraps({ "traps.cpp", "--jobs", "2" });
+        TrapsResult full2 = runTraps({ "traps.cpp", "-j", "2" });
         TRAP_CHECK(full1.code == 1);
         TRAP_CHECK(full1.out == full2.out);
 

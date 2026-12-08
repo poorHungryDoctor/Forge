@@ -37,7 +37,7 @@ struct OdrOptions {
 std::string odrHelp()
 {
     return "usage: forge odr [--all | --changed | --base <rev> | <path>...]\n"
-           "                 [--include-all] [--jobs <N>] [--text]\n"
+           "                 [--include-all] [-j|--jobs <N>] [--text]\n"
            "\n"
            "Detect cross-translation-unit ODR violations and ABI layout drift with\n"
            "libclang " +
@@ -50,7 +50,7 @@ std::string odrHelp()
            "  <path>...       Analyze specific source files relative to the working\n"
            "                  directory.\n"
            "  --include-all   Include definitions from all non-system headers.\n"
-           "  --jobs <N>      Parse worker count (default: available hardware threads).\n"
+           "  -j, --jobs <N>  Parse worker count (default: available hardware threads).\n"
            "  --compile-commands <p>\n"
            "                  Explicit compile_commands.json path or build directory.\n"
            "  --text          Show a human-readable mismatch report instead of compact JSON.\n"
@@ -89,18 +89,10 @@ std::expected<OdrOptions, std::string> parseOdrArgs(std::span<const std::string_
             opts.includeAll = true;
         } else if (arg == "--text") {
             opts.text = true;
-        } else if (arg == "--jobs") {
-            if (i + 1 >= args.size() || args[i + 1].empty())
-                return std::unexpected("--jobs requires a positive integer");
-            auto value = parseUnsignedInt64(args[++i]);
-            if (!value || *value == 0 || *value > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
-                return std::unexpected("--jobs requires a positive integer");
-            opts.jobs = static_cast<std::size_t>(*value);
-        } else if (arg.starts_with("--jobs=")) {
-            auto value = parseUnsignedInt64(arg.substr(7));
-            if (!value || *value == 0 || *value > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
-                return std::unexpected("--jobs requires a positive integer");
-            opts.jobs = static_cast<std::size_t>(*value);
+        } else if (auto jobs = parseJobsOption(args, i)) {
+            if (!*jobs)
+                return std::unexpected(jobs->error());
+            opts.jobs = **jobs;
         } else if (auto cc = parseCompileCommandsFlag(args, i, opts.targets.compileCommands); !cc) {
             return std::unexpected(cc.error());
         } else if (*cc) {
@@ -1093,7 +1085,7 @@ int runOdrScenario(const std::filesystem::path& directory, std::string& output)
     if (ec)
         return 2;
     std::string progress;
-    constexpr std::string_view all[] = { "--all", "--jobs", "1" };
+    constexpr std::string_view all[] = { "--all", "-j", "1" };
     return odrCommand(all, odrSink(output), odrSink(progress));
 }
 

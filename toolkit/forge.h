@@ -46,6 +46,20 @@ void sayHelp(Sink sink, std::string_view text);
 // args: the arguments after the program name. out: normal output. err: progress and errors.
 int run(std::span<const std::string_view> args, Sink out, Sink err);
 
+// What to say about an option name a command no longer takes (one name per idea: --jobs, --top,
+// --out, -ms durations, --apply): "--threads is now --jobs", or nullopt when it is not one. command:
+// the command as its parser names itself ("grep", "ps top", "plan critical"). arg: an argument the
+// parser did not recognise as an option, any "=value" included. Called only from a parser's
+// unknown-option path, so option values and arguments after `--` are never read as retired names;
+// the caller prints the message with its usual prefix and exits 2.
+std::optional<std::string> retiredOption(std::string_view command, std::string_view arg);
+
+// Reads a worker count at args[index]: "-j N", "--jobs N" or "--jobs=N", leaving index on the last
+// argument read. nullopt when args[index] is none of those; otherwise the count (at least 1) or a
+// named error such as "-j requires a positive integer".
+std::optional<std::expected<std::size_t, std::string>> parseJobsOption(std::span<const std::string_view> args,
+                                                                       std::size_t& index);
+
 // --- forge hardware: fast unelevated Windows hardware investigation ---
 
 enum HardwareSection : std::uint32_t {
@@ -487,15 +501,6 @@ std::string sanitizeUtf8(std::string_view bytes);
 
 // Parses an unsigned base-10 integer (ASCII digits only, no sign or whitespace).
 std::optional<std::uint64_t> parseUnsignedInt64(std::string_view text);
-
-// Parses a positive worker count for --jobs / --jobs=<N>, or nullopt when invalid.
-inline std::optional<std::size_t> parsePositiveJobs(std::string_view raw)
-{
-    auto parsed = parseUnsignedInt64(raw);
-    if (!parsed || *parsed == 0 || *parsed > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
-        return std::nullopt;
-    return static_cast<std::size_t>(*parsed);
-}
 
 // SplitMix64 mixing step, also used to distribute the FNV-1a hash across buckets.
 inline std::uint64_t splitmix64(std::uint64_t x)

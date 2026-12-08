@@ -951,6 +951,65 @@ bool terminalHelpColor(FILE* stream)
 #endif
 }
 
+std::optional<std::string> retiredOption(std::string_view command, std::string_view arg)
+{
+    struct Retired {
+        std::string_view command;
+        std::string_view name;
+        std::string_view message; // a bare option name reads "<name> is now <message>"
+    };
+    static constexpr Retired retired[] = {
+        { "grep", "--threads", "--jobs" },
+        { "grep", "--limit", "--top" },
+        { "seek", "--threads", "--jobs" },
+        { "seek", "--limit", "--top" },
+        { "du", "--threads", "--jobs" },
+        { "deps", "--threads", "--jobs" },
+        { "impact", "--threads", "--jobs" },
+        { "impact", "--limit", "--top" },
+        { "plan schedule", "--workers", "--jobs" },
+        { "plan diff", "--workers", "--jobs" },
+        { "plan whatif", "--workers", "--jobs" },
+        { "plan critical", "--limit", "--top" },
+        { "similar", "--limit", "--top" },
+        { "json get", "--limit", "--top" },
+        { "json diff", "--limit", "--top" },
+        { "eval", "--limit", "--top" },
+        { "buildtime", "--save", "--out" },
+        { "ps", "--sample", "--sample-ms" },
+        { "ps top", "--interval", "--interval-ms" },
+        { "ps kill", "--timeout", "--timeout-ms" },
+        { "ps wait", "--timeout", "--timeout-ms" },
+        { "locks", "--timeout", "--timeout-ms" },
+        { "watch", "--interval", "--interval-ms" },
+        { "watch", "--stall-timeout", "--stall-timeout-ms, which takes milliseconds" },
+        { "clean", "--report", "--json" },
+    };
+    std::string_view name = arg.substr(0, arg.find('='));
+    for (const Retired& r : retired)
+        if (r.command == command && r.name == name)
+            return std::string(name) + " is now " + std::string(r.message);
+    return std::nullopt;
+}
+
+std::optional<std::expected<std::size_t, std::string>> parseJobsOption(std::span<const std::string_view> args,
+                                                                       std::size_t& index)
+{
+    std::string_view arg = args[index];
+    std::string_view name = arg.substr(0, arg.find('='));
+    if (name != "-j" && name != "--jobs")
+        return std::nullopt;
+    std::optional<std::string_view> raw;
+    if (name == "--jobs" && name.size() < arg.size())
+        raw = arg.substr(name.size() + 1);
+    else if (arg == name && index + 1 < args.size())
+        raw = args[++index];
+    std::optional<std::uint64_t> jobs = raw ? parseUnsignedInt64(*raw) : std::nullopt;
+    if (!jobs || *jobs == 0 || *jobs > std::numeric_limits<std::size_t>::max())
+        return std::unexpected(std::string(name) + " requires a positive integer");
+    return static_cast<std::size_t>(*jobs);
+}
+
 void sayHelp(Sink sink, std::string_view text)
 {
     if (!sink.colorHelp) {

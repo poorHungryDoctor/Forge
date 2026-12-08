@@ -39,7 +39,7 @@ std::string jsonUsage()
            "  shape   [file|-] [--depth N] [--max-keys N] [--pretty]\n"
            "          Summarize document structure (types, keys, array length, merged\n"
            "          element schema).\n"
-           "  get     <path> [file|-] [--raw] [--pretty] [--limit N] [--count] [--first]\n"
+           "  get     <path> [file|-] [--raw] [--pretty] [--top N] [--count] [--first]\n"
            "          Query values by path expression (.field, [\"key\"], [i], [-i], [],\n"
            "          .*, [a:b], [?pred]).\n"
            "  pretty  [file|-] [--indent N] [--sort-keys] [--in-place]\n"
@@ -49,7 +49,7 @@ std::string jsonUsage()
            "  check   [file...]\n"
            "          Validate JSON file(s) or stdin with <source>:<line>:<col> errors on\n"
            "          stderr.\n"
-           "  diff    <fileA> <fileB> [--limit N] [--pretty]\n"
+           "  diff    <fileA> <fileB> [--top N] [--pretty]\n"
            "          Semantic structural diff ignoring formatting and object key order.\n"
            "  set     <path> <value> [file|-] [--raw] [--pretty] [--in-place]\n"
            "          Set an object key or replace/append ([-]) an array element.\n"
@@ -1135,17 +1135,20 @@ int cmdGet(std::span<const std::string_view> args, Sink out, Sink err, const Jso
             countOnly = true;
         } else if (a == "--first") {
             firstOnly = true;
-        } else if (a == "--limit") {
+        } else if (a == "--top") {
             if (i + 1 >= args.size()) {
-                say(err, "forge json: --limit requires a value\n");
+                say(err, "forge json: --top requires a value\n");
                 return 2;
             }
             auto v = parseUnsignedInt64(args[++i]);
             if (!v || *v == 0) {
-                say(err, "forge json: invalid --limit (expected positive integer): " + std::string(args[i]) + "\n");
+                say(err, "forge json: invalid --top (expected positive integer): " + std::string(args[i]) + "\n");
                 return 2;
             }
             limit = static_cast<std::size_t>(*v);
+        } else if (auto retired = retiredOption("json get", a)) {
+            say(err, "forge json: " + *retired + "\n");
+            return 2;
         } else if (a.starts_with("-") && a != "-") {
             say(err, "forge json: unknown option '" + std::string(a) + "' for get\n");
             return 2;
@@ -1164,11 +1167,11 @@ int cmdGet(std::span<const std::string_view> args, Sink out, Sink err, const Jso
         return 2;
     }
     if (countOnly && (firstOnly || raw || limit.has_value())) {
-        say(err, "forge json: --count cannot be combined with --first, --raw, or --limit\n");
+        say(err, "forge json: --count cannot be combined with --first, --raw, or --top\n");
         return 2;
     }
     if (firstOnly && limit.has_value()) {
-        say(err, "forge json: --first cannot be combined with --limit\n");
+        say(err, "forge json: --first cannot be combined with --top\n");
         return 2;
     }
 
@@ -1459,19 +1462,22 @@ int cmdDiff(std::span<const std::string_view> args, Sink out, Sink err, const Js
         if (a == "--help" || a == "-h") {
             sayHelp(out, jsonUsage());
             return 0;
-        } else if (a == "--limit") {
+        } else if (a == "--top") {
             if (i + 1 >= args.size()) {
-                say(err, "forge json: --limit requires a value\n");
+                say(err, "forge json: --top requires a value\n");
                 return 2;
             }
             auto v = parseUnsignedInt64(args[++i]);
             if (!v || *v == 0) {
-                say(err, "forge json: invalid --limit (expected positive integer): " + std::string(args[i]) + "\n");
+                say(err, "forge json: invalid --top (expected positive integer): " + std::string(args[i]) + "\n");
                 return 2;
             }
             limit = static_cast<std::size_t>(*v);
         } else if (a == "--pretty") {
             pretty = true;
+        } else if (auto retired = retiredOption("json diff", a)) {
+            say(err, "forge json: " + *retired + "\n");
+            return 2;
         } else if (a.starts_with("-") && a != "-") {
             say(err, "forge json: unknown option '" + std::string(a) + "' for diff\n");
             return 2;

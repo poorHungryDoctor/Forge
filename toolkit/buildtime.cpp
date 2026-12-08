@@ -114,8 +114,8 @@ struct BaselineReport {
 std::string buildtimeHelp()
 {
     return "usage: forge buildtime [--changed | --base <rev> | --all | <path>...]\n"
-           "                       [--trace <path>...] [--top <N>] [--jobs <N>]\n"
-           "                       [--save <file>] [--diff <baseline.json>] [--text]\n"
+           "                       [--trace <path>...] [--top <N>] [-j|--jobs <N>]\n"
+           "                       [--out <file>] [--diff <baseline.json>] [--text]\n"
            "\n"
            "Compile with pinned Clang " +
            std::string(clangFormatVersion) +
@@ -129,9 +129,9 @@ std::string buildtimeHelp()
            "  --trace <path>...  Parse existing trace JSON files/directories without\n"
            "                     compiling.\n"
            "  --top <N>          Maximum rows per ranked category (default 20).\n"
-           "  --jobs <N>         Parallel compilation workers (default: available\n"
+           "  -j, --jobs <N>     Parallel compilation workers (default: available\n"
            "                     CPUs).\n"
-           "  --save <file>      Also save the compact JSON report.\n"
+           "  --out <file>       Also write the compact JSON report to <file>.\n"
            "  --diff <file>      Compare with a saved forge buildtime report.\n"
            "  --compile-commands <p>\n"
            "                     Explicit compile_commands.json path or build directory.\n"
@@ -175,22 +175,23 @@ std::expected<BuildtimeOptions, std::string> parseBuildtimeArgs(std::span<const 
                 opts.traces.emplace_back(args[++i]);
             if (opts.traces.size() == begin)
                 return std::unexpected("--trace requires at least one path");
-        } else if (arg == "--top" || arg == "--jobs") {
+        } else if (auto jobs = parseJobsOption(args, i)) {
+            if (!*jobs)
+                return std::unexpected(jobs->error());
+            opts.jobs = **jobs;
+        } else if (arg == "--top") {
             if (i + 1 >= args.size() || args[i + 1].empty() || args[i + 1].starts_with('-'))
                 return std::unexpected(std::string(arg) + " requires a positive integer");
             auto value = parsePositiveSize(args[++i]);
             if (!value)
                 return std::unexpected(std::string(arg) + " requires an integer >= 1");
-            if (arg == "--top")
-                opts.top = *value;
-            else
-                opts.jobs = *value;
-        } else if (arg == "--save" || arg == "--diff") {
+            opts.top = *value;
+        } else if (arg == "--out" || arg == "--diff") {
             if (i + 1 >= args.size() || args[i + 1].empty() || args[i + 1].starts_with('-'))
                 return std::unexpected(std::string(arg) + " requires a path");
-            if (arg == "--save") {
+            if (arg == "--out") {
                 if (opts.save)
-                    return std::unexpected("--save may be given only once");
+                    return std::unexpected("--out may be given only once");
                 opts.save = std::string(args[++i]);
             } else {
                 if (opts.diff)
@@ -203,6 +204,8 @@ std::expected<BuildtimeOptions, std::string> parseBuildtimeArgs(std::span<const 
             return std::unexpected(cc.error());
         } else if (*cc) {
             continue;
+        } else if (auto retired = retiredOption("buildtime", arg)) {
+            return std::unexpected(*retired);
         } else if (arg.starts_with('-')) {
             return std::unexpected("unknown option " + std::string(arg));
         } else {
@@ -1452,7 +1455,7 @@ void testBuildtimeParsing()
     BUILDTIME_CHECK(shortHelp && shortHelp->help);
     BUILDTIME_CHECK(!parseBuildtimeArgs(std::vector<std::string_view>{ "--trace", "a.json", "--all" }));
     BUILDTIME_CHECK(!parseBuildtimeArgs(std::vector<std::string_view>{ "--top", "0" }));
-    BUILDTIME_CHECK(!parseBuildtimeArgs(std::vector<std::string_view>{ "--jobs", "0" }));
+    BUILDTIME_CHECK(!parseBuildtimeArgs(std::vector<std::string_view>{ "-j", "0" }));
     BUILDTIME_CHECK(!parseBuildtimeArgs(std::vector<std::string_view>{ "--unknown" }));
     std::string out, err;
     int code = 0;
@@ -1635,7 +1638,8 @@ void testSaveAndDiff()
     std::string err;
     int code = 0;
     std::string output = captureBuildtime(std::vector<std::string_view>{ "--trace", baselineArg,
-                                                                         "--save", reportArg }, err, code);
+                                                                         "--out", reportArg },
+                                          err, code);
     BUILDTIME_CHECK(code == 0 && std::filesystem::exists(baselineReport));
     output = captureBuildtime(std::vector<std::string_view>{ "--trace", currentArg,
                                                               "--diff", reportArg }, err, code);

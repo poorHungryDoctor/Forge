@@ -2858,7 +2858,7 @@ constexpr std::string_view depsHelpText =
     "                              (repeatable)\n"
     "  --python-path <dir>         Additional Python module search root (repeatable)\n"
     "  --test-glob <glob>          Additional test-file glob pattern (repeatable)\n"
-    "  --threads <N>               Worker threads for parsing (1..64;\n"
+    "  -j, --jobs <N>              Worker threads for parsing (1..64;\n"
     "                              deterministic output)\n"
     "\n"
     "filtering & checks:\n"
@@ -3001,12 +3001,12 @@ std::expected<DepsArgs, std::string> parseDepsArgs(std::span<const std::string_v
                 auto n = parseNonNegNumber("forge deps", name, *v);
                 if (!n) return std::unexpected(n.error());
                 a.depth = *n;
-            } else if (name == "--threads") {
+            } else if (name == "-j" || name == "--jobs") {
                 auto v = needVal(i, name, attached, hasAttached);
                 if (!v) return std::unexpected(v.error());
                 auto n = parseNonNegNumber("forge deps", name, *v);
                 if (!n || *n == 0 || *n > 64)
-                    return std::unexpected("forge deps: --threads expects 1..64");
+                    return std::unexpected("forge deps: " + std::string(name) + " expects 1..64");
                 a.scan.threads = static_cast<unsigned>(*n);
             } else if (name == "--direction") {
                 auto v = needVal(i, name, attached, hasAttached);
@@ -3050,6 +3050,8 @@ std::expected<DepsArgs, std::string> parseDepsArgs(std::span<const std::string_v
             } else if (name == "--strict-acyclic") {
                 if (auto e = rejectAttached()) return std::unexpected(*e);
                 a.planOpts.strictAcyclic = true;
+            } else if (auto retired = retiredOption("deps", name)) {
+                return std::unexpected("forge deps: " + *retired);
             } else {
                 return std::unexpected("forge deps: unknown option '" + std::string(name) + "'");
             }
@@ -3233,7 +3235,7 @@ constexpr std::string_view impactHelpText =
     "blast radius & filtering:\n"
     "  --root <dir>                Workspace root directory (default: .)\n"
     "  --depth <N>                 Max reverse-dependency hops (default: unlimited)\n"
-    "  --limit <N>                 Cap affected entries returned (0 = unlimited;\n"
+    "  --top <N>                   Cap affected entries returned (0 = unlimited;\n"
     "                              summary stays exact)\n"
     "  --target-glob <glob>        Additional build/entry target glob pattern\n"
     "                              (repeatable)\n"
@@ -3248,7 +3250,7 @@ constexpr std::string_view impactHelpText =
     "                              (repeatable)\n"
     "  --python-path <dir>         Additional Python module search root (repeatable)\n"
     "  --test-glob <glob>          Additional test-file glob pattern (repeatable)\n"
-    "  --threads <N>               Worker threads for parsing (1..64;\n"
+    "  -j, --jobs <N>              Worker threads for parsing (1..64;\n"
     "                              deterministic output)\n"
     "\n"
     "output & plan interoperability:\n"
@@ -3363,7 +3365,7 @@ std::expected<ImpactArgs, std::string> parseImpactArgs(std::span<const std::stri
                 auto n = parseNonNegNumber("forge impact", name, *v);
                 if (!n) return std::unexpected(n.error());
                 a.depth = *n;
-            } else if (name == "--limit") {
+            } else if (name == "--top") {
                 auto v = needVal(i, name, attached, hasAttached);
                 if (!v) return std::unexpected(v.error());
                 auto n = parseNonNegNumber("forge impact", name, *v);
@@ -3403,12 +3405,12 @@ std::expected<ImpactArgs, std::string> parseImpactArgs(std::span<const std::stri
                 auto v = needVal(i, name, attached, hasAttached);
                 if (!v) return std::unexpected(v.error());
                 a.scan.extraPythonPaths.emplace_back(*v);
-            } else if (name == "--threads") {
+            } else if (name == "-j" || name == "--jobs") {
                 auto v = needVal(i, name, attached, hasAttached);
                 if (!v) return std::unexpected(v.error());
                 auto n = parseNonNegNumber("forge impact", name, *v);
                 if (!n || *n == 0 || *n > 64)
-                    return std::unexpected("forge impact: --threads expects 1..64");
+                    return std::unexpected("forge impact: " + std::string(name) + " expects 1..64");
                 a.scan.threads = static_cast<unsigned>(*n);
             } else if (name == "--direction") {
                 auto v = needVal(i, name, attached, hasAttached);
@@ -3449,6 +3451,8 @@ std::expected<ImpactArgs, std::string> parseImpactArgs(std::span<const std::stri
             } else if (name == "--strict-acyclic") {
                 if (auto e = rejectAttached()) return std::unexpected(*e);
                 a.planOpts.strictAcyclic = true;
+            } else if (auto retired = retiredOption("impact", name)) {
+                return std::unexpected("forge impact: " + *retired);
             } else {
                 return std::unexpected("forge impact: unknown option '" + std::string(name) + "'");
             }
@@ -4116,7 +4120,7 @@ int runImpactWithIo(std::span<const std::string_view> args, Sink out, Sink err, 
         return g.nodes[static_cast<std::size_t>(a.node)].file < g.nodes[static_cast<std::size_t>(b.node)].file;
     });
 
-    // Affected tests & build/entry targets (computed over full exact impacted set before --limit).
+    // Affected tests & build/entry targets (computed over full exact impacted set before --top).
     std::vector<int> affectedTests;
     std::vector<int> affectedTargets;
     for (int u : impactedNodes) {
@@ -4158,7 +4162,7 @@ int runImpactWithIo(std::span<const std::string_view> args, Sink out, Sink err, 
         return 0;
     }
 
-    // Apply --limit to displayed affected lists while preserving exact summary counts.
+    // Apply --top to displayed affected lists while preserving exact summary counts.
     const std::size_t totalDirect = directAll.size();
     const std::size_t totalTransitive = transitiveAll.size();
     const std::size_t totalAffected = totalDirect + totalTransitive;

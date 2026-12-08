@@ -2256,9 +2256,9 @@ std::string similarHelp()
            "       forge similar --changed [triage options]\n"
            "       forge similar --base <rev> [triage options]\n"
            "       forge similar --all [triage options]\n"
-           "       forge similar --like <file>:<first>-<last> ... [--limit N]\n"
+           "       forge similar --like <file>:<first>-<last> ... [--top N]\n"
            "       forge similar --explain <file>:<first>-<last> <file>:<first>-<last>\n"
-           "       forge similar --find <query> [--limit N] [--lang cpp|js|py]\n"
+           "       forge similar --find <query> [--top N] [--lang cpp|js|py]\n"
            "                     [--exclude PAT ...] [--text]\n"
            "       forge similar --help | -h\n"
            "\n"
@@ -2310,7 +2310,8 @@ std::string similarHelp()
            "                         in build/similar/functions.index and re-read\n"
            "                         when its size or time changes, or when it was\n"
            "                         modified within 2 s of the index being written.\n"
-           "  --limit N              cap results for --find or --like (default 10).\n"
+           "  --top N                cap results for --find or --like (1..10000,\n"
+           "                         default 10).\n"
            "  --lang cpp|js|py       restrict --find to one language family.\n"
            "  --exclude PAT          skip files/directories matching a gitignore glob\n"
            "                         in --find; repeatable.\n"
@@ -4974,6 +4975,7 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
     std::string compileCommands;
     std::vector<GrepIgnoreRule> exclusions;
     std::size_t limit = 10;
+    std::optional<std::uint64_t> top; // --top: rows for exact clone queries, results for --find and --like
     std::vector<SimilarQuery> queries;
     for (std::string_view argument : args) {
         if (argument == "--help" || argument == "-h") {
@@ -5002,12 +5004,11 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
             std::string_view value = equal != std::string_view::npos ? argument.substr(equal + 1)
                                      : i + 1 < args.size() ? args[++i] : std::string_view{};
             if (flag == "--top") {
-                auto n = parseUnsignedInt64(value);
-                if (!n || *n > SIZE_MAX) {
+                top = parseUnsignedInt64(value);
+                if (!top || *top > SIZE_MAX) {
                     say(err, name + "--top expects a nonnegative integer\n");
                     return 2;
                 }
-                triage.top = static_cast<std::size_t>(*n);
             } else {
                 double bits = 0;
                 if (value.empty()) {
@@ -5035,17 +5036,6 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
                 return 2;
             }
             findQuery = std::string(args[++i]);
-        } else if (argument == "--limit") {
-            if (i + 1 >= args.size()) {
-                say(err, name + "missing number after --limit\n");
-                return 2;
-            }
-            auto n = parseUnsignedInt64(args[++i]);
-            if (!n || *n == 0 || *n > 10000) {
-                say(err, name + "--limit expects an integer in 1..10000\n");
-                return 2;
-            }
-            limit = static_cast<std::size_t>(*n);
         } else if (argument == "--lang") {
             if (i + 1 >= args.size()) {
                 say(err, name + "missing language after --lang (cpp, js, py)\n");
@@ -5073,6 +5063,9 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
             return 2;
         } else if (*cc) {
             continue;
+        } else if (auto retired = retiredOption("similar", argument)) {
+            say(err, name + *retired + "\n");
+            return 2;
         } else if (argument.starts_with("-")) {
             say(err, name + "unknown option " + std::string(argument) + "\n");
             return 2;
@@ -5086,12 +5079,22 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
         }
     }
 
+    // One --top: the rows of an exact clone query, or the results of --find and --like.
+    if (top && (findQuery || likeMode)) {
+        if (*top == 0 || *top > 10000) {
+            say(err, name + "--top expects an integer in 1..10000 with --find or --like\n");
+            return 2;
+        }
+        limit = static_cast<std::size_t>(*top);
+    } else if (top) {
+        triage.top = static_cast<std::size_t>(*top);
+    }
     if (triage.enabled() && likeMode) {
-        say(err, name + "--top, --min-bits, --cross-file, and --text are only for exact clone queries\n");
+        say(err, name + "--min-bits, --cross-file, and --text are only for exact clone queries\n");
         return 2;
     }
     if ((triage.top || triage.minBits || triage.crossFile) && findQuery) {
-        say(err, name + "--top, --min-bits, and --cross-file are only for exact clone queries\n");
+        say(err, name + "--min-bits and --cross-file are only for exact clone queries\n");
         return 2;
     }
     if (!exclusions.empty() && !findQuery) {

@@ -1838,7 +1838,7 @@ constexpr std::string_view grepHelpText =
     "                skip counters; no diff.\n"
     "  exit          0: something to replace (or replaced), 1: nothing, 2: bad\n"
     "                arguments or a file refused or not written. Not with stdin,\n"
-    "                -v, -l, -c, -a, -A, -B, -C, -m or --limit.\n"
+    "                -v, -l, -c, -a, -A, -B, -C, -m or --top.\n"
     "\n"
     "output (default path:line:text):\n"
     "  exit          0 for a match, 1 for none, 2 for bad arguments\n"
@@ -1848,7 +1848,7 @@ constexpr std::string_view grepHelpText =
     "  -c, --count   per-file match counts\n"
     "  -A N -B N -C N, --context N\n"
     "                context lines (shown as path-line-text, groups split by --)\n"
-    "  --limit N     show at most N matches (default 1000, 0 = all); the total\n"
+    "  --top N       show at most N matches (default 1000, 0 = all); the total\n"
     "                stays exact\n"
     "  -m, --max-per-file N\n"
     "                stop each file after N matching lines (the total is then a\n"
@@ -1863,7 +1863,7 @@ constexpr std::string_view grepHelpText =
     "  --no-ignore   do not read .gitignore files (.git is always skipped)\n"
     "  -a, --binary  search files with a NUL in their first 8 KiB instead of\n"
     "                skipping them\n"
-    "  --threads N   worker threads (default: hardware threads, at most 16; the\n"
+    "  -j, --jobs N  worker threads (default: hardware threads, at most 16; the\n"
     "                output does not depend on it)\n"
     "  -h, --help    this text\n";
 
@@ -1942,21 +1942,21 @@ std::expected<GrepArgs, std::string> parseGrepArgs(std::span<const std::string_v
             a.before = n;
         else if (name == "-C" || name == "--context")
             a.before = a.after = n;
-        else if (name == "--limit")
+        else if (name == "--top")
             a.limit = n == 0 ? SIZE_MAX : n;
         else if (name == "-m" || name == "--max-per-file") {
             if (n == 0)
                 return "forge grep: " + std::string(name) + " needs at least 1";
             a.maxPerFile = n;
-        } else if (name == "--threads") {
+        } else if (name == "-j" || name == "--jobs") {
             if (n == 0 || n > 64)
-                return "forge grep: --threads needs a number from 1 to 64";
+                return "forge grep: " + std::string(name) + " needs a number from 1 to 64";
             a.threads = static_cast<unsigned>(n);
         }
         return std::nullopt;
     };
     auto isValueOption = [](std::string_view name) {
-        return name == "-e" || name == "--glob" || name == "--type" || name == "-A" || name == "-B" || name == "-C" || name == "--context" || name == "--limit" || name == "-m" || name == "--max-per-file" || name == "--threads" || name == "--replace" || name == "--when" || name == "--unless" || name == "--when-file" || name == "--unless-file" || name == "--lines";
+        return name == "-e" || name == "--glob" || name == "--type" || name == "-A" || name == "-B" || name == "-C" || name == "--context" || name == "--top" || name == "-m" || name == "--max-per-file" || name == "-j" || name == "--jobs" || name == "--replace" || name == "--when" || name == "--unless" || name == "--when-file" || name == "--unless-file" || name == "--lines";
     };
     for (std::size_t i = 0; i < args.size(); ++i) {
         std::string_view arg = args[i];
@@ -1992,6 +1992,8 @@ std::expected<GrepArgs, std::string> parseGrepArgs(std::span<const std::string_v
                     return std::unexpected(*e);
                 continue;
             }
+            if (auto retired = retiredOption("grep", name))
+                return std::unexpected("forge grep: " + *retired);
             if (hasAttached)
                 return std::unexpected("forge grep: " + std::string(name) + " takes no value");
             if (name == "--help")
@@ -2059,7 +2061,7 @@ std::expected<GrepArgs, std::string> parseGrepArgs(std::span<const std::string_v
         return std::unexpected("forge grep: --apply, --when, --unless, --when-file, --unless-file and --lines need --replace");
     if (a.replace) {
         if (a.invert || a.filesOnly || a.count || a.binary || a.before != 0 || a.after != 0 || a.limit != defaultLimit || a.maxPerFile != SIZE_MAX)
-            return std::unexpected("forge grep: --replace cannot be combined with -v, -l, -c, -a, -A, -B, -C, -m or --limit");
+            return std::unexpected("forge grep: --replace cannot be combined with -v, -l, -c, -a, -A, -B, -C, -m or --top");
         if (a.paths.empty() || std::find(a.paths.begin(), a.paths.end(), "-") != a.paths.end())
             return std::unexpected("forge grep: --replace needs file or directory paths (it does not read stdin)");
     }
@@ -2759,7 +2761,7 @@ int runGrepWithIo(std::span<const std::string_view> args, Sink out, Sink err, co
         results.push_back(searchBytes(*stdinData, *matcher, a, options));
     }
 
-    // Totals and what survives --limit, in path order.
+    // Totals and what survives --top, in path order.
     std::uint64_t total = 0;
     std::uint64_t returned = 0;
     std::uint64_t filesSearched = 0;
@@ -2797,7 +2799,7 @@ int runGrepWithIo(std::span<const std::string_view> args, Sink out, Sink err, co
                                                                     [](const GrepLine& l) { return !l.context; }));
             std::size_t take = std::min<std::size_t>(remaining, storedInFile);
             if (take > 0) {
-                // Re-search the single file split by --limit when -A is set so lines after the
+                // Re-search the single file split by --top when -A is set so lines after the
                 // last taken match still appear as after-context even if they were later matches.
                 if (take < storedInFile && a.after > 0) {
                     GrepSearchOptions boundary = options;
@@ -2901,7 +2903,7 @@ int runGrepWithIo(std::span<const std::string_view> args, Sink out, Sink err, co
             say(out, buffer);
         if (truncated)
             say(err, "forge grep: showing " + std::to_string(returned) + " of " + std::to_string(a.count ? filesMatched : total) +
-                         (a.count ? " files" : "") + " (use --limit to see more)\n");
+                         (a.count ? " files" : "") + " (use --top to see more)\n");
         if (accessDenied > 0)
             say(err, "forge grep: " + std::to_string(accessDenied) + " paths could not be read\n");
         if (skippedBinary > 0)

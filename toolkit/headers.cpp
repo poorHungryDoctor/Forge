@@ -43,7 +43,7 @@ struct HeadersOptions {
 std::string headersHelp()
 {
     return "usage: forge headers [--all | --changed | --base <rev> | <path>...]\n"
-           "                     [--top <N>] [--jobs <N>] [--heavy <name>...] [--text]\n"
+           "                     [--top <N>] [-j|--jobs <N>] [--heavy <name>...] [--text]\n"
            "\n"
            "Audit C/C++ header weight, heavy-header blast radius, and possibly unused direct\n"
            "#include directives using libclang " +
@@ -56,7 +56,7 @@ std::string headersHelp()
            "  <path>...        Analyze specific source files relative to the working\n"
            "                   directory.\n"
            "  --top <N>        Max rows per section in --text output (1..1000, default 20).\n"
-           "  --jobs <N>       Parse worker count (default: available hardware threads).\n"
+           "  -j, --jobs <N>   Parse worker count (default: available hardware threads).\n"
            "  --heavy <name>   Add a header name to the heavy blast-radius watchlist\n"
            "                   (repeatable).\n"
            "  --compile-commands <p>\n"
@@ -120,18 +120,10 @@ std::expected<HeadersOptions, std::string> parseHeadersArgs(std::span<const std:
             if (!v)
                 return std::unexpected(v.error());
             opts.top = *v;
-        } else if (arg == "--jobs") {
-            if (i + 1 >= args.size())
-                return std::unexpected("--jobs requires a positive integer");
-            auto v = parseBounded("--jobs", args[++i], 1, 1024);
-            if (!v)
-                return std::unexpected(v.error());
-            opts.jobs = *v;
-        } else if (arg.starts_with("--jobs=")) {
-            auto v = parseBounded("--jobs", arg.substr(7), 1, 1024);
-            if (!v)
-                return std::unexpected(v.error());
-            opts.jobs = *v;
+        } else if (auto jobs = parseJobsOption(args, i)) {
+            if (!*jobs || **jobs > 1024)
+                return std::unexpected(std::string(arg.substr(0, arg.find('='))) + " requires an integer in 1..1024");
+            opts.jobs = **jobs;
         } else if (arg == "--heavy") {
             if (i + 1 >= args.size() || args[i + 1].empty() || args[i + 1].starts_with('-'))
                 return std::unexpected("--heavy requires a header name");
@@ -1245,7 +1237,7 @@ int runHeadersTests()
         CHECK_HEADERS(help && help->help);
 
         auto parsed = parseHeadersArgs(std::array<std::string_view, 8>{
-            "--changed", "--top", "15", "--jobs", "2", "--heavy", "custom/heavy.h", "--text" });
+            "--changed", "--top", "15", "-j", "2", "--heavy", "custom/heavy.h", "--text" });
         CHECK_HEADERS(parsed && parsed->targets.changed && parsed->top == 15 && parsed->jobs == 2 &&
                       parsed->text && parsed->extraHeavy.size() == 1 && parsed->extraHeavy[0] == "custom/heavy.h");
 
