@@ -2079,10 +2079,13 @@ void hashIncludeDirectories(Hasher& hasher, const CompileCommand& command, std::
 // changes the key though the command names no new directory. hasher: the key being built. files: UTF-8 paths.
 void hashDirectoriesOf(Hasher& hasher, const std::vector<std::string>& files);
 
-// Entries of a compile database (similar design, "Input"). Supports both the "arguments" array
-// form and quote-aware splitting of the "command" string form. Missing required fields or empty
-// commands return a named error. json: the whole file.
-std::expected<std::vector<CompileCommand>, std::string> parseCompileCommands(std::string_view json);
+// Entries of a compile database (similar design, "Input"). Supports both the "arguments" array form
+// and quote-aware splitting of the "command" string form. Missing required fields or empty commands
+// return a named error. A relative "directory" is resolved against databaseDirectory, so every
+// entry's directory is absolute when databaseDirectory is. json: the whole file. databaseDirectory:
+// the directory holding the database file, absolute, UTF-8.
+std::expected<std::vector<CompileCommand>, std::string> parseCompileCommands(std::string_view json,
+                                                                             std::string_view databaseDirectory);
 
 // Splits a shell-style compile command string into arguments, handling single/double quotes and
 // backslash escapes.

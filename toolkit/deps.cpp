@@ -367,7 +367,13 @@ std::expected<CompileDbInfo, std::string> loadCompileDb(std::string_view rootAbs
     if (!text)
         return std::unexpected(text.error());
 
-    auto commands = parseCompileCommands(*text);
+    // An entry's relative "directory" is relative to the database file's directory, which with
+    // --root or --compile-commands need not be the working directory.
+    std::error_code absoluteError;
+    std::filesystem::path absoluteDb = std::filesystem::absolute(pathFromUtf8(dbPath), absoluteError);
+    if (absoluteError)
+        return std::unexpected(dbPath + ": cannot make the path absolute: " + absoluteError.message());
+    auto commands = parseCompileCommands(*text, pathToUtf8(absoluteDb.parent_path()));
     if (!commands)
         return std::unexpected(dbPath + ": " + commands.error());
 

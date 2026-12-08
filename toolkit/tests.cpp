@@ -7979,46 +7979,54 @@ void retroEpisodesExtractsClaimsFailuresCorrectionsAndClusters()
 
 void compileCommandsAreReadFromTheArgumentsForm()
 {
+    // A relative "directory" is taken relative to the database file's directory (C:/db here):
+    // clang-tidy 23.1.1 matches no file against one and skips the unit.
     auto commands = parseCompileCommands(
         R"([{"directory": "/b", "file": "a.cpp", "arguments": ["clang++", "-c", "a.cpp"]},)"
-        R"( {"directory": "C:/b", "file": "d.cpp", "arguments": ["cl.exe", "/c", "d.cpp"], "output": "d.obj"}])");
+        R"( {"directory": "C:/b", "file": "d.cpp", "arguments": ["cl.exe", "/c", "d.cpp"], "output": "d.obj"},)"
+        R"( {"directory": ".", "file": "m.c", "arguments": ["clang", "-c", "m.c"]},)"
+        R"( {"directory": "obj/../build", "file": "../m.c", "arguments": ["clang", "-c", "../m.c"]}])",
+        "C:/db");
     CHECK(commands.has_value());
     if (!commands)
         return;
-    CHECK(commands->size() == 2);
-    if (commands->size() != 2)
+    CHECK(commands->size() == 4);
+    if (commands->size() != 4)
         return;
     CHECK((*commands)[0].directory == "/b");
     CHECK((*commands)[0].file == "a.cpp");
     CHECK((*commands)[0].arguments == std::vector<std::string>({ "clang++", "-c", "a.cpp" }));
     CHECK((*commands)[1].directory == "C:/b");
     CHECK((*commands)[1].arguments == std::vector<std::string>({ "cl.exe", "/c", "d.cpp" }));
+    CHECK((*commands)[2].directory == "C:/db");
+    CHECK((*commands)[3].directory == "C:/db/build");
+    CHECK((*commands)[3].file == "../m.c");
 }
 
 void compileCommandsRejectWhatTheyCannotRead()
 {
     auto shellForm = parseCompileCommands(
-        R"([{"directory": "/b", "file": "a.cpp", "command": "clang++ -std=c++23 \"-DFOO=a b\" -c a.cpp"}])");
+        R"([{"directory": "/b", "file": "a.cpp", "command": "clang++ -std=c++23 \"-DFOO=a b\" -c a.cpp"}])", "/db");
     CHECK(shellForm.has_value());
     if (shellForm && shellForm->size() == 1)
         CHECK((*shellForm)[0].arguments == std::vector<std::string>({ "clang++", "-std=c++23", "-DFOO=a b", "-c", "a.cpp" }));
-    auto emptyCmd = parseCompileCommands(R"([{"directory": "/b", "file": "a.cpp", "command": "   "}])");
+    auto emptyCmd = parseCompileCommands(R"([{"directory": "/b", "file": "a.cpp", "command": "   "}])", "/db");
     CHECK(!emptyCmd.has_value());
     if (!emptyCmd) {
         CHECK(emptyCmd.error().find("\"command\"") != std::string::npos);
         CHECK(emptyCmd.error().find("a.cpp") != std::string::npos);
     }
-    auto noCmdOrArgs = parseCompileCommands(R"([{"directory": "/b", "file": "a.cpp"}])");
+    auto noCmdOrArgs = parseCompileCommands(R"([{"directory": "/b", "file": "a.cpp"}])", "/db");
     CHECK(!noCmdOrArgs.has_value());
-    auto noFile = parseCompileCommands(R"([{"directory": "/b", "arguments": ["clang++"]}])");
+    auto noFile = parseCompileCommands(R"([{"directory": "/b", "arguments": ["clang++"]}])", "/db");
     CHECK(!noFile.has_value());
     if (!noFile)
         CHECK(noFile.error().find("\"file\"") != std::string::npos);
-    auto notArray = parseCompileCommands(R"({"directory": "/b"})");
+    auto notArray = parseCompileCommands(R"({"directory": "/b"})", "/db");
     CHECK(!notArray.has_value());
     if (!notArray)
         CHECK(notArray.error().find("array") != std::string::npos);
-    auto notJson = parseCompileCommands("[{");
+    auto notJson = parseCompileCommands("[{", "/db");
     CHECK(!notJson.has_value());
     if (!notJson)
         CHECK(notJson.error().find("JSON") != std::string::npos);
@@ -18584,6 +18592,20 @@ void depsCppParserAndCompileCommands()
         CHECK(mainNode != nullptr && depsArrayHas(mainNode->get("deps"), "quote_inc/local_q.h"));
     }
 
+    // A relative "directory" is relative to the database file's directory (here build/), not the
+    // working directory.
+    depsWriteFile(dir, "build/relative.json",
+                  R"([{"directory": "..", "file": "src/cl_unit.cpp", "arguments": ["clang++", "-Iinclude", "-c", "src/cl_unit.cpp"]}])"
+                  "\n");
+    auto relative = runDepsCmd({ "--root", root, "--compile-commands", "build/relative.json" });
+    auto relativeDoc = parseJson(relative.out);
+    CHECK(relative.code == 0 && relativeDoc);
+    if (relativeDoc) {
+        const JsonValue* clNode = depsFindNode(*relativeDoc, "src/cl_unit.cpp");
+        CHECK(clNode != nullptr && clNode->get("compileUnit")->boolOr());
+        CHECK(clNode != nullptr && depsArrayHas(clNode->get("deps"), "include/api.h"));
+    }
+
     removeAll(dir);
 }
 
@@ -19078,6 +19100,38 @@ void tidyKeepsClangClOpenMp()
 } // namespace
 #endif
 
+namespace {
+
+// forge tidy checks a unit whose database entry has a relative "directory", taken relative to the
+// database file's directory, run from another directory. clang-tidy 23.1.1, given such an entry,
+// prints "Skipping ... Compile command not found." and exits 0.
+void tidyResolvesARelativeDatabaseDirectory()
+{
+    const std::string dir = makeTempDir();
+    std::filesystem::create_directory(pathFromUtf8(dir + "inc"));
+    std::filesystem::create_directory(pathFromUtf8(dir + "sub"));
+    writeFixture(dir + "m.c", "#include \"a.h\"\nint main(void) { return ANSWER; }\n");
+    writeFixture(dir + "inc/a.h", "#define ANSWER 0\n");
+    writeFixture(dir + "sub/.keep", "");
+    makeRepository(dir, { "m.c", "inc", "sub" }, "initial", __LINE__);
+    auto database = [&](std::string_view include) {
+        writeFixture(dir + "compile_commands.json", R"([{"directory": ".", "file": "m.c", "arguments": ["clang", ")" +
+                                                        std::string(include) + R"(", "-c", "m.c"]}])");
+    };
+    withCurrentDirectory(dir + "sub", [&] {
+        database("-Inope");
+        auto wrong = runForge({ "tidy", "../m.c", "--checks", "bugprone-branch-clone" });
+        CHECK(wrong.code == 2 && (wrong.out + wrong.err).find("'a.h' file not found") != std::string::npos);
+        database("-Iinc");
+        auto right = runForge({ "tidy", "../m.c", "--checks", "bugprone-branch-clone" });
+        auto doc = parseJson(right.out);
+        CHECK(right.code == 0 && doc && doc->get("checked") && doc->get("checked")->intOr(-1) == 1);
+    });
+    removeAll(dir);
+}
+
+} // namespace
+
 int runLlvmCommandTests(std::string_view command)
 {
     const int before = failures;
@@ -19086,6 +19140,8 @@ int runLlvmCommandTests(std::string_view command)
     if (command == "tidy")
         tidyKeepsClangClOpenMp();
 #endif
+    if (command == "tidy")
+        tidyResolvesARelativeDatabaseDirectory();
     const std::string dir = makeTempDir();
     std::filesystem::create_directory(pathFromUtf8(dir + "src"));
     std::filesystem::create_directory(pathFromUtf8(dir + "objects"));

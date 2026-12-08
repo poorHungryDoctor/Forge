@@ -1034,6 +1034,13 @@ std::expected<std::vector<IrToken>, std::string> canonicalTokens(const UnitMetad
     return tokens;
 }
 
+// path with "." and ".." resolved, '/' separators.
+std::string lexicallyNormal(std::string_view path)
+{
+    std::u8string text = pathFromUtf8(path).lexically_normal().generic_u8string();
+    return std::string(reinterpret_cast<const char*>(text.data()), text.size());
+}
+
 } // namespace
 
 std::vector<std::string> splitShellCommand(std::string_view cmd)
@@ -1088,7 +1095,7 @@ std::vector<std::string> splitShellCommand(std::string_view cmd)
     return out;
 }
 
-std::expected<std::vector<CompileCommand>, std::string> parseCompileCommands(std::string_view json)
+std::expected<std::vector<CompileCommand>, std::string> parseCompileCommands(std::string_view json, std::string_view databaseDirectory)
 {
     auto root = parseJson(json);
     if (!root)
@@ -1108,7 +1115,17 @@ std::expected<std::vector<CompileCommand>, std::string> parseCompileCommands(std
         const JsonValue* directory = entry.get("directory");
         if (directory == nullptr || !directory->isString())
             return std::unexpected(where + " has no \"directory\" string");
-        CompileCommand command{ directory->strVal, file->strVal, {} };
+        // The JSON compilation database format does not say what a relative "directory" is relative
+        // to; the database file's directory is the one place the file itself fixes. clang-tidy
+        // 23.1.1 matched no file to such an entry, run from that directory or below it with -p
+        // relative or absolute, and skipped the unit (2026-12-08).
+        std::string workingDirectory = directory->strVal;
+        if (!isAbsolutePath(workingDirectory)) {
+            workingDirectory = lexicallyNormal(joinPath(databaseDirectory, workingDirectory));
+            if (workingDirectory.size() > 1 && workingDirectory.ends_with('/') && !workingDirectory.ends_with(":/"))
+                workingDirectory.pop_back(); // "." normalizes to a trailing separator
+        }
+        CompileCommand command{ std::move(workingDirectory), file->strVal, {} };
         const JsonValue* arguments = entry.get("arguments");
         if (arguments != nullptr) {
             if (!arguments->isArray() || arguments->arrVal.empty())
@@ -2401,13 +2418,6 @@ std::expected<SimilarQuery, std::string> parseQuery(std::string_view argument)
 
 namespace {
 
-// path with "." and ".." resolved, '/' separators.
-std::string lexicallyNormal(std::string_view path)
-{
-    std::u8string text = pathFromUtf8(path).lexically_normal().generic_u8string();
-    return std::string(reinterpret_cast<const char*>(text.data()), text.size());
-}
-
 // What compiling one unit in one pass gave.
 struct PassResult {
     std::vector<IrFunction> functions;
@@ -3511,7 +3521,7 @@ std::expected<std::vector<DatabaseUnit>, std::string> readDatabaseUnits(std::str
                                " (checked repository root, cwd, and build/; pass --compile-commands <path>): " +
                                database.error());
     }
-    auto commands = parseCompileCommands(*database);
+    auto commands = parseCompileCommands(*database, pathToUtf8(pathFromUtf8(databasePath).parent_path()));
     if (!commands)
         return std::unexpected(commands.error());
     std::vector<DatabaseUnit> units;

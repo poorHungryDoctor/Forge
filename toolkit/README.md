@@ -1908,6 +1908,9 @@ directory, `build/compile_commands.json`, or a single `build/*/compile_commands.
 explicit file or build directory when multiple exist). For a CMake project using Ninja
 or Makefiles, configure with `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON` and point `--compile-commands`
 at your build directory if you keep multiple configurations (`build/debug`, `build/release`).
+Every command that reads a compile database (these eight, `similar`, `keys`, `deps` and `impact`)
+takes an entry's relative `directory` as relative to the directory holding the database file;
+`clang-tidy` 23.1.1 on its own matches no file to such an entry and skips it.
 Outside Git, run `--all` or pass source
 paths from the directory containing the database. Inside Git, explicit paths are relative to your
 current directory. `--changed` (the default for `tidy`, `opt`, `layout`, `buildtime`, and `traits`) selects
