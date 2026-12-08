@@ -2265,12 +2265,17 @@ std::optional<KeysSlot> parseSlot(std::string_view text)
     return slot;
 }
 
-// Where a unit's result is kept: one file per unit under root, named by a hash of the unit.
+// Where a unit's result is kept: one file per unit under root, named by a hash of the unit. The
+// arguments give each database entry of one source its own slot: keyed by the source alone, each
+// entry's result replaced the other's, and a second run over a 27-entry database took only its 11
+// sources listed once from the cache, not all 27 entries (2026-12-08).
 std::string slotPath(std::string_view root, const CompileCommand& command)
 {
     Hasher hasher;
     hasher.add(command.directory);
     hasher.add(command.file);
+    for (const std::string& argument : command.arguments)
+        hasher.add(argument);
     return joinPath(joinPath(root, "build/keys"), hasher.hex() + ".json");
 }
 

@@ -1211,9 +1211,14 @@ std::string cacheSlotPrefix(const CompileCommand& command, bool inlined, std::st
     std::filesystem::path dir = pathFromUtf8(joinPath(cacheRoot, "build/similar"));
     std::filesystem::path absDir = std::filesystem::absolute(dir, ec);
     std::string base = ec ? pathToUtf8(dir) : pathToUtf8(absDir);
+    // The arguments give each database entry of one source its own files: keyed by the source
+    // alone, two entries compiled at once wrote the same .ll and .d (a database listing sources
+    // twice, 2026-12-08: "clang wrote no IR", "permission denied").
     Hasher hasher;
     hasher.add(command.directory);
     hasher.add(command.file);
+    for (const std::string& argument : command.arguments)
+        hasher.add(argument);
     hasher.add(std::string_view(inlined ? "inlined" : "separate"));
     return joinPath(base, hasher.hex());
 }
@@ -2283,7 +2288,8 @@ std::string similarHelp()
            "the code is one token. Canonical tokens are cached in compact binary form under\n"
            "build/similar/*.tok. Corpus-wide IR-BPE idiom compression discounts ubiquitous\n"
            "boilerplate (e.g. fluent serializer chains and error returns) while keeping\n"
-           "rare clones at full weight.\n"
+           "rare clones at full weight. Every entry of a source listed more than once in\n"
+           "the database is compiled; a place several entries compile is one occurrence.\n"
            "\n"
            "  <file>:<first>-<last>  query: for each range, the groups with an occurrence\n"
            "                         on one of its lines, best first, each with the\n"

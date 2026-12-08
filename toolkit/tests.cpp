@@ -9868,6 +9868,88 @@ int compute(int x) { return x * SCALE + 3; }
     removeAll(dir);
 }
 
+// The compile flags of a unit for forge similar's end-to-end tests, without the source.
+Strings similarFlags()
+{
+#ifdef _WIN32
+    return { "clang-cl.exe", "/nologo", "/clang:-std=c++23", "/c" };
+#else
+    return { "clang++", "-std=c++23", "-c" };
+#endif
+}
+
+// Two database entries of one source have a cache slot each. Keyed by the source alone, two entries
+// compiled at once wrote the same files ("clang wrote no IR", 2026-12-08), and compiling one entry
+// evicted the other.
+void entriesOfOneSourceHaveACacheSlotEach()
+{
+    std::string dir = makeTempDir();
+    writeFixture(dir + "u.cpp", "int compute(int x) { return x * 7 + 3; }\n");
+    CompileCommand first{ dir, "u.cpp", similarFlags() };
+    first.arguments.push_back("u.cpp");
+    CompileCommand second = first;
+    second.arguments.insert(second.arguments.begin() + 1, "-DSECOND");
+    auto clang = findPinnedClang(first);
+    CHECK(clang.has_value());
+    if (clang) {
+        CHECK(compileUnitTokens(*clang, first, true, dir, dir + "u.cpp").has_value());
+        CHECK(compileUnitTokens(*clang, second, true, dir, dir + "u.cpp").has_value());
+        auto again = compileUnitTokens(*clang, first, true, dir, dir + "u.cpp");
+        CHECK(again.has_value() && again->fromCache);
+    }
+    removeAll(dir);
+}
+
+// Every entry of a source the database lists twice is analyzed: code only the second entry's -D
+// compiles finds its clone, and code both entries compile is one occurrence, not one per entry.
+void everyEntryOfASourceListedTwiceIsAnalyzed()
+{
+    std::string dir = makeTempDir();
+    const std::string loopA = "{ int s = 0; for (int i = 0; i < n; ++i) s += (v[i] * 3) ^ (s >> 2); return s; }\n";
+    const std::string loopB = "{ long t = 1; for (int j = n - 1; j >= 0; --j) t = t * 31 + v[j] / 7; return static_cast<int>(t); }\n";
+    writeFixture(dir + "twice.cpp", "#ifdef SECOND\nint scaledSum(const int* v, int n) " + loopA + "#endif\nint mixedSum(const int* v, int n) " + loopB);
+    writeFixture(dir + "other.cpp", "int weightedTotal(const int* v, int n) " + loopA + "int blendedTotal(const int* v, int n) " + loopB);
+    makeRepository(dir, { "twice.cpp", "other.cpp" }, "twice", __LINE__);
+    std::string root(trim(runGit(dir, { "rev-parse", "--show-toplevel" }, __LINE__)));
+    JsonWriter db;
+    db.beginArray();
+    for (auto [file, define] : { std::pair{ "twice.cpp", "-DFIRST" }, std::pair{ "twice.cpp", "-DSECOND" }, std::pair{ "other.cpp", "-DFIRST" } }) {
+        db.beginObject().key("directory").string(root).key("file").string(file).key("arguments").beginArray();
+        for (const std::string& flag : similarFlags())
+            db.string(flag);
+        db.string(define).string(file).endArray().endObject();
+    }
+    db.endArray();
+    writeFixture(dir + "compile_commands.json", db.text());
+    withCurrentDirectory(dir, [&] {
+        Result all = runForge({ "similar", "--all" });
+        CHECK(all.code == 0 && all.err.find("forge similar: 3 units, 6 IR compiles") != std::string::npos);
+        JsonValue document = parseOutput(all);
+        const JsonValue* groups = document.get("groups");
+        CHECK(groups != nullptr && groups->isArray());
+        if (groups == nullptr || !groups->isArray())
+            return;
+        bool secondOnly = false;
+        bool bothOnce = false;
+        for (const JsonValue& group : groups->arrVal) {
+            std::set<std::tuple<std::string, std::int64_t, std::int64_t>> places;
+            std::size_t twiceAtLine4 = 0;
+            for (const JsonValue& occurrence : group.get("occurrences")->arrVal) {
+                const std::string& file = occurrence.get("file")->strVal;
+                const std::int64_t first = occurrence.get("first")->intOr(0);
+                places.emplace(file, first, occurrence.get("last")->intOr(0));
+                secondOnly = secondOnly || (file == "twice.cpp" && first == 2);
+                twiceAtLine4 += file == "twice.cpp" && first == 4 ? 1 : 0;
+            }
+            CHECK(places.size() == group.get("occurrences")->arrVal.size());
+            bothOnce = bothOnce || twiceAtLine4 == 1;
+        }
+        CHECK(secondOnly);
+        CHECK(bothOnce);
+    });
+    removeAll(dir);
+}
+
 void proactiveIntentSearchExtractsPolyglotFunctionsAndRanksByBm25()
 {
     std::string cppHeader = R"(// Escapes Windows command line arguments per MSVC argv rules.
@@ -10752,6 +10834,8 @@ int runSimilarTests()
     dropNestedGroupsCollapsesOffByOneJitterOverlaps();
     dropNestedGroupsMidpointBucketMatchesNaiveOracle();
     relativeIncludeDirectoryAndBinaryTokenCacheWork();
+    entriesOfOneSourceHaveACacheSlotEach();
+    everyEntryOfASourceListedTwiceIsAnalyzed();
     proactiveIntentSearchExtractsPolyglotFunctionsAndRanksByBm25();
     findRanksNameMatchesBeforeBm25();
     findScoresAQueryWordAndItsSynonymsAsOneConcept();
@@ -12011,6 +12095,20 @@ void aChangedCompileCommandRechecksOnlyItsUnit()
     removeAll(repo.dir);
 }
 
+// Two database entries of one source are two units with a cache slot each. Keyed by the source
+// alone, each entry's result replaced the other's and a second run took neither from the cache.
+void entriesOfOneSourceAreCachedApart()
+{
+    if (pinnedLibClang() == nullptr)
+        return;
+    KeysRepo repo = makeKeysRepo(keysSupport, { { "a.c", keysPrelude + "void f(void)\n{\n    setMode(0, KEY);\n}\n" } }, {});
+    writeKeysDatabase(repo, { { "a.c", { "-DKEY=\"fast\"" } }, { "a.c", { "-DKEY=\"slow\"" } } });
+    Result first = runKeys(repo, {});
+    CHECK(first.code == 0 && first.out.empty());
+    CHECK_AGAINST_FRESH(repo, 2, 2);
+    removeAll(repo.dir);
+}
+
 void aShadowingHeaderInAnEarlierIncludeDirectoryRechecksTheUnitsThatNameIt()
 {
     if (pinnedLibClang() == nullptr)
@@ -12235,6 +12333,7 @@ int runKeysTests()
     aChangedClassKeySetRechecksTheUnitsThatDeclareTheClass();
     aSchemaFileThatWasMissingAndNowExistsRechecksItsUnit();
     aChangedCompileCommandRechecksOnlyItsUnit();
+    entriesOfOneSourceAreCachedApart();
     aShadowingHeaderInAnEarlierIncludeDirectoryRechecksTheUnitsThatNameIt();
     aHeaderBesideTheIncludingFileThatShadowsAQuotedIncludeRechecksTheUnit();
     everyIncludeDirectoryOptionTheDesignListsKeysTheDirectorysFileNames();
@@ -21033,6 +21132,8 @@ int runAllTests()
     dropNestedGroupsCollapsesOffByOneJitterOverlaps();
     dropNestedGroupsMidpointBucketMatchesNaiveOracle();
     relativeIncludeDirectoryAndBinaryTokenCacheWork();
+    entriesOfOneSourceHaveACacheSlotEach();
+    everyEntryOfASourceListedTwiceIsAnalyzed();
     proactiveIntentSearchExtractsPolyglotFunctionsAndRanksByBm25();
     findRanksNameMatchesBeforeBm25();
     findScoresAQueryWordAndItsSynonymsAsOneConcept();

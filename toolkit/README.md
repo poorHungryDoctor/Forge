@@ -1402,7 +1402,12 @@ translation unit in `compile_commands.json` (found at the repository root, the w
 quote-aware `"command"` strings) is compiled to LLVM IR with the pinned clang (`-O2 -gline-tables-only -S -emit-llvm`) in
 the database entry's `directory` (so relative `-I` flags resolve), twice: as built, and with
 `-fno-inline`. Vectorisation and unrolling are off (`-fno-vectorize -fno-slp-vectorize
--fno-unroll-loops`). The IR is read as canonical tokens: names, integer/float/hex constants, and
+-fno-unroll-loops`). Every entry of a source the database lists more than once (built with
+different `-D`, say) is compiled, so code only one configuration builds is compared too; a place
+several entries compile is one occurrence, as any two occurrences with the same file and lines are.
+Each entry's cache files are named by its arguments as well as its source, so entries compiled at
+once never write the same file. `--explain` compiles a source's first entry.
+The IR is read as canonical tokens: names, integer/float/hex constants, and
 block order are gone, a foreign library call inlined into the code is one token, unwind-only
 cleanup pads are skipped, and only the unit's own functions are read. Parsed canonical tokens are
 cached in compact binary form under `build/similar/*.tok` (intermediate `.ll` files are removed).
@@ -2463,7 +2468,9 @@ true for every header read after it. The rules:
   unit is one error whatever the number of diagnostics printed for it. Arguments that make warnings
   errors (`/WX`, `-Werror`) are dropped before libclang parses: it adds flags clang-cl warns about, and
   `/WX` turned each of those into an error (every unit of this repository's own database, 2026-10-27).
-- Every run checks every unit; a unit's result is kept in `build/keys/` under the root and reused only
+- Every run checks every unit, every entry of a source the database lists more than once among them;
+  a unit's result is kept in `build/keys/` under the root, in a file named by its directory, source
+  and arguments, and reused only
   while its key is unchanged: the libclang version, the unit's arguments as passed to libclang, the path
   and contents of every file the parse read and of every schema file its annotations reached (a missing
   one included, so one that appears changes the key), and the sorted file names in every include
