@@ -41,7 +41,11 @@ For tool-call counts, script targets (`build.sh`, `git status`), and failure
 streaks without a full git report, run `forge retro --tools --summary`. For
 claims (`verified`/`refuted`/`unverified`), user corrections, failing targets,
 and cross-session repeated hypotheses with improvement hints, run
-`forge retro --episodes --summary`.
+`forge retro --episodes --summary`. For per-session totals across every
+project, with no git repository (tokens with cache read and write, tokens by
+day and model, typed skill commands, calls and errors per tool), run
+`forge retro --sessions [--since 30d]`: one JSON line per session, all history
+by default.
 
 **Recommended workflow for semantic cross-session review (prompts, comments, hooks):**
 instead of reading raw transcripts, export compact secret-redacted episodes and

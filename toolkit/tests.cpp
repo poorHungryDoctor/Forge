@@ -6534,6 +6534,7 @@ void mapFileGivesTheBytesAndEmptyAndMissingFiles()
 void retroAggregatesMultiHostCostsSkillsAndSubagents();
 void retroCountsEachModelCallAndTokenOnce();
 void retroToolsEmitsOneRecordPerCallWithCommandHeads();
+void retroSessionsEmitsOneRecordPerSessionFromNestedRoots();
 void retroEpisodesExtractsClaimsFailuresCorrectionsAndClusters();
 
 // `forge nudge` advises on a pending shell call that uses a tool forge replaces, and on an edit
@@ -6626,6 +6627,7 @@ int runSeekTests()
     retroAggregatesMultiHostCostsSkillsAndSubagents();
     retroCountsEachModelCallAndTokenOnce();
     retroToolsEmitsOneRecordPerCallWithCommandHeads();
+    retroSessionsEmitsOneRecordPerSessionFromNestedRoots();
     retroEpisodesExtractsClaimsFailuresCorrectionsAndClusters();
     nudgeAdvisesShellIncumbentsAndNewFunctionsOnly();
     std::fprintf(stderr, "seek: %d checks, %d total failures\n", checks - before, failures);
@@ -7061,7 +7063,7 @@ void retroCountsEachModelCallAndTokenOnce()
     CHECK(field(c, "turns") == 3);
     CHECK(field(c, "inputTokens") == 3000);
     CHECK(field(c, "cacheReadTokens") == 2100);
-    CHECK(field(c, "outputTokens") == 330);
+    CHECK(field(c, "outputTokens") == 300); // main agent only, as inputTokens; the subagent's 30 apart
     CHECK(field(c, "subagentInputTokens") == 300);
     CHECK(field(c, "subagentOutputTokens") == 30);
     CHECK(field(c, "premiumRequests") == 2);
@@ -7361,7 +7363,7 @@ void retroToolsEmitsOneRecordPerCallWithCommandHeads()
     Result mixed = runForge({ "retro", "--tools", "--json" });
     CHECK(mixed.code == 2 && mixed.err == "forge retro: --tools writes JSONL to stdout; --json, --stdout, --watch, --threshold and --live-path do not apply\n");
     Result both = runForge({ "retro", "--tools", "--episodes" });
-    CHECK(both.code == 2 && both.err == "forge retro: --tools and --episodes cannot be combined\n");
+    CHECK(both.code == 2 && both.err == "forge retro: --tools, --episodes and --sessions cannot be combined\n");
     Result epMixed = runForge({ "retro", "--episodes", "--json" });
     CHECK(epMixed.code == 2 && epMixed.err == "forge retro: --episodes writes JSONL to stdout; --json, --stdout, --watch, --threshold and --live-path do not apply\n");
 
@@ -7382,6 +7384,267 @@ void retroToolsEmitsOneRecordPerCallWithCommandHeads()
     setWritten(std::filesystem::file_time_type::clock::now());
     CHECK(records(withArgs({})).size() == windowed);
 
+    std::filesystem::remove_all(tmp, ec);
+}
+
+// forge retro --sessions: one JSONL record per session of every project, from transcript layouts
+// nested below each root (two machines' Claude trees, a partial backup copy of one session, a
+// copied `~/.claude` with its history.jsonl, Copilot and VS Code stores one level down). The record
+// is the report's session object plus cache-write tokens, the day-by-model token split, typed skill
+// commands and per-tool calls and errors.
+void retroSessionsEmitsOneRecordPerSessionFromNestedRoots()
+{
+    auto quote = [](std::string_view s) {
+        JsonWriter w;
+        w.string(s);
+        return w.text();
+    };
+    std::string tmp = makeTempDir();
+    // Lines no adapter reads, to make a file the larger copy without changing what it records.
+    const std::string padding = "{\"type\":\"progress\",\"data\":\"" + std::string(4000, 'p') + "\"}\n";
+
+    // Claude Code, machine A: a typed skill command (its skill prompt's parentUuid is the command
+    // message), a typed built-in command (no skill prompt), turns on two UTC days and two models, a
+    // Skill tool load, and a subagent transcript padded to be larger than the session's own file.
+    std::string claudeRoot = tmp + "claude";
+    std::string projA = claudeRoot + "/machineA/projects/-w-ProjA";
+    std::filesystem::create_directories(projA + "/sess-a1/subagents");
+    auto ccLine = [&](std::string_view sid, std::string_view type, std::string_view ts, std::string_view rest) {
+        return "{\"type\":\"" + std::string(type) + "\",\"sessionId\":\"" + std::string(sid) + "\",\"cwd\":\"/w/Proj" +
+               std::string(sid == "sess-b1" ? "B" : "A") + "\",\"timestamp\":\"" + std::string(ts) + "\"," +
+               std::string(rest) + "}\n";
+    };
+    auto turn = [&](std::string_view sid, std::string_view ts, std::string_view req, std::string_view model,
+                    std::string_view usage, std::string_view content) {
+        return ccLine(sid, "assistant", ts,
+                      "\"requestId\":\"" + std::string(req) + "\",\"message\":{\"role\":\"assistant\",\"model\":\"" +
+                          std::string(model) + "\",\"usage\":" + std::string(usage) + ",\"content\":" + std::string(content) + "}");
+    };
+    auto usage = [](int in, int out, int read, int write) {
+        return "{\"input_tokens\":" + std::to_string(in) + ",\"output_tokens\":" + std::to_string(out) +
+               ",\"cache_read_input_tokens\":" + std::to_string(read) + ",\"cache_creation_input_tokens\":" +
+               std::to_string(write) + "}";
+    };
+    auto use = [](std::string_view id, std::string_view name, std::string_view input) {
+        return "{\"type\":\"tool_use\",\"id\":\"" + std::string(id) + "\",\"name\":\"" + std::string(name) + "\",\"input\":" +
+               std::string(input) + "}";
+    };
+    auto result = [&](std::string_view sid, std::string_view ts, std::string_view id, std::string_view errorFlag) {
+        return ccLine(sid, "user", ts,
+                      "\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"" +
+                          std::string(id) + "\",\"content\":\"x\"" + std::string(errorFlag) + "}]}");
+    };
+    auto userText = [&](std::string_view sid, std::string_view ts, std::string_view uuid, std::string_view text) {
+        return ccLine(sid, "user", ts,
+                      "\"uuid\":\"" + std::string(uuid) + "\",\"message\":{\"role\":\"user\",\"content\":" + quote(text) + "}");
+    };
+    std::string a1;
+    a1 += userText("sess-a1", "2026-11-01T23:59:00.000Z", "u1", "go");
+    a1 += userText("sess-a1", "2026-11-01T23:59:03.000Z", "cmd2",
+                   "<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args></command-args>");
+    a1 += userText("sess-a1", "2026-11-01T23:59:04.000Z", "out2", "<local-command-stdout>Set model</local-command-stdout>");
+    a1 += userText("sess-a1", "2026-11-01T23:59:05.000Z", "cmd1",
+                   "<command-message>deploy</command-message>\n<command-name>/deploy</command-name>");
+    a1 += ccLine("sess-a1", "user", "2026-11-01T23:59:06.000Z",
+                 "\"parentUuid\":\"cmd1\",\"isMeta\":true,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\","
+                 "\"text\":\"Base directory for this skill: /s/deploy\\n\\nDeploy.\"}]}");
+    a1 += turn("sess-a1", "2026-11-01T23:59:30.000Z", "q1", "claude-opus-5", usage(10, 20, 100, 40),
+               "[" + use("t1", "Bash", "{\"command\":\"make\"}") + "]");
+    a1 += result("sess-a1", "2026-11-01T23:59:40.000Z", "t1", ",\"is_error\":true");
+    a1 += turn("sess-a1", "2026-11-02T00:00:30.000Z", "q2", "claude-opus-5", usage(1, 2, 3, 4),
+               "[" + use("t2", "Bash", "{\"command\":\"make\"}") + "]");
+    a1 += result("sess-a1", "2026-11-02T00:00:35.000Z", "t2", ",\"is_error\":false");
+    a1 += turn("sess-a1", "2026-11-02T00:00:40.000Z", "q3", "claude-sonnet-5", usage(5, 6, 7, 8),
+               "[" + use("r1", "Read", "{\"file_path\":\"a.cpp\"}") + "," + use("k1", "Skill", "{\"skill\":\"lint\"}") + "]");
+    a1 += result("sess-a1", "2026-11-02T00:00:45.000Z", "r1", "");
+    a1 += result("sess-a1", "2026-11-02T00:00:46.000Z", "k1", "");
+    a1 += "{\"type\":\"cost-state\",\"sessionId\":\"sess-a1\",\"totalCostUSD\":1.5,\"hasUnknownModelCost\":false}\n";
+    writeFixture(projA + "/sess-a1.jsonl", a1);
+    writeFixture(projA + "/sess-a1/subagents/agent-x1.meta.json", "{\"agentType\":\"Explore\"}\n");
+    writeFixture(projA + "/sess-a1/subagents/agent-x1.jsonl",
+                 turn("sess-a1", "2026-11-02T00:01:00.000Z", "s1", "claude-sonnet-5", usage(50, 60, 70, 80),
+                      "[" + use("g1", "Grep", "{}") + "]") +
+                     result("sess-a1", "2026-11-02T00:01:05.000Z", "g1", ",\"is_error\":true") + padding + padding);
+    // A partial copy of the same session in a backup tree that sorts first: the full copy counts.
+    std::string backup = claudeRoot + "/backup/projects/-w-ProjA";
+    std::filesystem::create_directories(backup);
+    writeFixture(backup + "/sess-a1.jsonl", a1.substr(0, a1.find("\"requestId\":\"q2\"")) + "}\n");
+
+    // Claude Code, machine B: a whole copied ~/.claude, whose history.jsonl names a session id but
+    // is no transcript (padded so it would win a size tie-break).
+    std::string dotClaude = claudeRoot + "/machineB/.claude";
+    std::filesystem::create_directories(dotClaude + "/projects/-w-ProjB");
+    writeFixture(dotClaude + "/history.jsonl",
+                 "{\"display\":\"hi\",\"sessionId\":\"sess-b1\",\"timestamp\":1793700000000,\"project\":\"/w/ProjB\"}\n" + padding);
+    writeFixture(dotClaude + "/projects/-w-ProjB/sess-b1.jsonl",
+                 userText("sess-b1", "2026-11-03T08:00:00.000Z", "b0", "hello") +
+                     turn("sess-b1", "2026-11-03T08:00:10.000Z", "b1", "claude-haiku-5", usage(1, 1, 0, 0), "[]"));
+
+    // Copilot, one machine down: a typed skill (trigger user-invoked) beside an agent-invoked one,
+    // a failed and a successful tool call, and per-request usage records on two days and models
+    // (main agent and a subagent). A second session has only shutdown totals, which per-request
+    // records cannot split.
+    std::string copRoot = tmp + "copilot";
+    auto copSession = [&](std::string_view id, std::string_view events) {
+        std::string dir = copRoot + "/machineA/.copilot/session-state/" + std::string(id);
+        std::filesystem::create_directories(dir);
+        writeFixture(dir + "/events.jsonl",
+                     "{\"type\":\"session.start\",\"timestamp\":\"2026-11-04T09:00:00.000Z\",\"data\":{\"sessionId\":\"" +
+                         std::string(id) + "\",\"context\":{\"cwd\":\"/w/ProjC\"}}}\n" + std::string(events));
+    };
+    copSession("cop-n1",
+               "{\"type\":\"user.message\",\"timestamp\":\"2026-11-04T09:00:01.000Z\",\"data\":{\"content\":\"/review now\"}}\n"
+               "{\"type\":\"skill.invoked\",\"timestamp\":\"2026-11-04T09:00:02.000Z\",\"data\":{\"name\":\"review\",\"trigger\":\"user-invoked\",\"contentLength\":40}}\n"
+               "{\"type\":\"skill.invoked\",\"timestamp\":\"2026-11-04T09:00:03.000Z\",\"data\":{\"name\":\"lint\",\"trigger\":\"agent-invoked\",\"contentLength\":40}}\n"
+               "{\"type\":\"tool.execution_start\",\"timestamp\":\"2026-11-04T09:00:04.000Z\",\"data\":{\"toolCallId\":\"p1\",\"toolName\":\"powershell\",\"arguments\":{\"command\":\"make\"}}}\n"
+               "{\"type\":\"tool.execution_complete\",\"timestamp\":\"2026-11-04T09:00:05.000Z\",\"data\":{\"toolCallId\":\"p1\",\"success\":false}}\n"
+               "{\"type\":\"tool.execution_start\",\"timestamp\":\"2026-11-04T09:00:06.000Z\",\"data\":{\"toolCallId\":\"p2\",\"toolName\":\"view\",\"arguments\":{}}}\n"
+               "{\"type\":\"tool.execution_complete\",\"timestamp\":\"2026-11-04T09:00:07.000Z\",\"data\":{\"toolCallId\":\"p2\",\"success\":true}}\n"
+               "{\"type\":\"session.usage_record\",\"timestamp\":\"2026-11-04T10:00:00.000Z\",\"data\":{\"usage\":{\"model\":\"m1\",\"inputTokens\":100,"
+               "\"cacheReadTokens\":30,\"cacheWriteTokens\":10,\"outputTokens\":5,\"cost\":1}}}\n"
+               "{\"type\":\"session.usage_record\",\"timestamp\":\"2026-11-05T10:00:00.000Z\",\"agentId\":\"sub1\",\"data\":{\"usage\":{\"model\":\"m2\","
+               "\"inputTokens\":200,\"outputTokens\":7,\"cost\":0}}}\n"
+               "{\"type\":\"assistant.message\",\"timestamp\":\"2026-11-05T10:00:01.000Z\",\"data\":{\"apiCallId\":\"c1\",\"model\":\"m1\"}}\n");
+    copSession("cop-n2",
+               "{\"type\":\"assistant.message\",\"timestamp\":\"2026-11-04T09:00:01.000Z\",\"data\":{\"apiCallId\":\"c1\",\"model\":\"m1\"}}\n"
+               "{\"type\":\"session.shutdown\",\"timestamp\":\"2026-11-04T09:00:02.000Z\",\"data\":{\"totalPremiumRequests\":1,\"totalNanoAiu\":7,"
+               "\"agentMetrics\":{\"main\":{\"modelMetrics\":{\"m1\":{\"tokenDetails\":{\"input\":{\"tokenCount\":10},\"output\":{\"tokenCount\":1}}}}}}}}\n");
+
+    // VS Code Chat, one level down: a typed /fix and a terminal call; VS Code records no cache
+    // tokens and no failure flag.
+    std::string vscRoot = tmp + "vscode";
+    std::string ws = vscRoot + "/machineA/workspaceStorage/ws1";
+    std::filesystem::create_directories(ws + "/chatSessions");
+    writeFixture(ws + "/workspace.json", "{\"folder\":\"file:///w/ProjD\"}\n");
+    writeFixture(ws + "/chatSessions/vsc-n1.jsonl",
+                 "{\"kind\":0,\"v\":{\"sessionId\":\"vsc-n1\",\"creationDate\":1793966400000,\"requests\":[{\"requestId\":\"r0\","
+                 "\"timestamp\":1793966400000,\"responseTimestamp\":1793966410000,\"modelId\":\"gpt-x\",\"message\":{\"text\":\"/fix it\"},"
+                 "\"promptTokens\":1000,\"completionTokens\":50,\"result\":{\"metadata\":{\"toolCallRounds\":[{\"toolCalls\":[{\"id\":\"c1\","
+                 "\"name\":\"run_in_terminal\",\"arguments\":" +
+                     quote("{\"command\":\"make\"}") + "}]}]}}}]}}\n");
+
+    auto run = [&](std::initializer_list<std::string_view> extra) {
+        std::vector<std::string_view> args = { "retro", "--sessions", "--claude-projects-dir", claudeRoot,
+                                               "--copilot-dir", copRoot, "--vscode-storage-dir", vscRoot };
+        args.insert(args.end(), extra.begin(), extra.end());
+        return runForge(args);
+    };
+    auto records = [](const Result& r) {
+        std::vector<JsonValue> out;
+        for (std::string_view line : splitLines(r.out)) {
+            auto parsed = parseJson(line);
+            CHECK(parsed && parsed->isObject());
+            if (parsed)
+                out.push_back(std::move(*parsed));
+        }
+        return out;
+    };
+    auto ids = [&](const Result& r) {
+        std::vector<std::string> out;
+        for (const auto& rec : records(r))
+            out.push_back(rec.get("sessionId") ? rec.get("sessionId")->strVal : "?");
+        return out;
+    };
+    // A value as text: numbers in %g, null as "null", objects and arrays as compact JSON with
+    // unquoted keys and strings.
+    std::function<std::string(const JsonValue*)> text = [&](const JsonValue* v) -> std::string {
+        if (!v)
+            return "missing";
+        if (v->isNull())
+            return "null";
+        if (v->isString())
+            return v->strVal;
+        if (v->isNumber()) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%g", v->numVal);
+            return buf;
+        }
+        if (v->isBool())
+            return v->boolOr() ? "true" : "false";
+        std::string out = v->isArray() ? "[" : "{";
+        for (std::size_t i = 0; i < (v->isArray() ? v->arrVal.size() : v->objKeys.size()); ++i)
+            out += (i ? "," : "") + (v->isArray() ? text(&v->arrVal[i]) : v->objKeys[i] + ":" + text(&v->objVals[i]));
+        return out + (v->isArray() ? "]" : "}");
+    };
+
+    Result all = run({});
+    CHECK(all.code == 0);
+    // Sorted by start; the backup copy, history.jsonl and the subagent transcript add no session.
+    CHECK(ids(all) == std::vector<std::string>({ "sess-a1", "sess-b1", "cop-n1", "cop-n2", "vsc-n1" }));
+    auto rs = records(all);
+    auto rec = [&](std::string_view id) -> const JsonValue* {
+        for (const auto& r : rs)
+            if (r.get("sessionId") && r.get("sessionId")->strVal == id)
+                return &r;
+        return nullptr;
+    };
+    auto at = [&](std::string_view id, std::string_view key) {
+        const JsonValue* r = rec(id);
+        return text(r ? r->get(key) : nullptr);
+    };
+
+    // Claude: main-agent tokens with cache read and write (input includes both), subagent tokens
+    // apart, the split by UTC day and model covering both, typed skills apart from typed built-ins
+    // and from Skill tool loads, and per-tool calls and failures including the subagent's.
+    CHECK(at("sess-a1", "host") == "claude" && at("sess-a1", "source") == "claude-code");
+    CHECK(at("sess-a1", "project") == "ProjA" && at("sess-a1", "projectPath") == "/w/ProjA");
+    CHECK(at("sess-a1", "turns") == "3");
+    CHECK(at("sess-a1", "inputTokens") == "178" && at("sess-a1", "cacheReadTokens") == "110" &&
+          at("sess-a1", "cacheWriteTokens") == "52" && at("sess-a1", "outputTokens") == "28");
+    CHECK(at("sess-a1", "subagentCount") == "1" && at("sess-a1", "subagentInputTokens") == "200" &&
+          at("sess-a1", "subagentCacheReadTokens") == "70" && at("sess-a1", "subagentCacheWriteTokens") == "80" &&
+          at("sess-a1", "subagentOutputTokens") == "60");
+    CHECK(at("sess-a1", "byDayModel") ==
+          "[{day:2026-11-01,model:claude-opus-5,inputTokens:150,cacheReadTokens:100,cacheWriteTokens:40,outputTokens:20},"
+          "{day:2026-11-02,model:claude-opus-5,inputTokens:8,cacheReadTokens:3,cacheWriteTokens:4,outputTokens:2},"
+          "{day:2026-11-02,model:claude-sonnet-5,inputTokens:220,cacheReadTokens:77,cacheWriteTokens:88,outputTokens:66}]");
+    CHECK(at("sess-a1", "byDayModelGap") == "null");
+    CHECK(at("sess-a1", "commands") == "{deploy:1,model:1}");
+    CHECK(at("sess-a1", "skillCommands") == "{deploy:1}");
+    CHECK(at("sess-a1", "tools") == "{Bash:{calls:2,errors:1},Grep:{calls:1,errors:1},Read:{calls:1,errors:0},Skill:{calls:1,errors:0}}");
+    CHECK(at("sess-a1", "models") == "{claude-opus-5:2,claude-sonnet-5:1}");
+    CHECK(at("sess-a1", "agents") == "{Explore:1}");
+    CHECK(at("sess-a1", "costUsd") == "1.5" && at("sess-a1", "premiumRequests") == "null" && at("sess-a1", "nanoAiu") == "null");
+    CHECK(rec("sess-a1") && rec("sess-a1")->get("skills") && rec("sess-a1")->get("skills")->arrVal.size() == 1 &&
+          text(rec("sess-a1")->get("skills")->arrVal[0].get("name")) == "lint");
+    CHECK(at("sess-b1", "turns") == "1" && at("sess-b1", "costUsd") == "null");
+
+    // Copilot: records split by day and model; a typed skill counts, an agent-invoked one does not;
+    // shutdown totals alone cannot be split, and the record says why instead of guessing.
+    CHECK(at("cop-n1", "host") == "copilot" && at("cop-n1", "inputTokens") == "100" && at("cop-n1", "cacheWriteTokens") == "10");
+    CHECK(at("cop-n1", "byDayModel") ==
+          "[{day:2026-11-04,model:m1,inputTokens:100,cacheReadTokens:30,cacheWriteTokens:10,outputTokens:5},"
+          "{day:2026-11-05,model:m2,inputTokens:200,cacheReadTokens:0,cacheWriteTokens:0,outputTokens:7}]");
+    CHECK(at("cop-n1", "commands") == "{review:1}" && at("cop-n1", "skillCommands") == "{review:1}");
+    CHECK(at("cop-n1", "tools") == "{powershell:{calls:1,errors:1},view:{calls:1,errors:0}}");
+    CHECK(at("cop-n1", "premiumRequests") == "1" && at("cop-n1", "costUsd") == "null");
+    CHECK(at("cop-n2", "inputTokens") == "10" && at("cop-n2", "byDayModel") == "null" && at("cop-n2", "byDayModelGap") != "null");
+
+    // VS Code: no cache counts and no failure flag are recorded, so they are null, not zero; which
+    // typed commands were skills is not recorded either.
+    CHECK(at("vsc-n1", "host") == "vscode" && at("vsc-n1", "project") == "ProjD");
+    CHECK(at("vsc-n1", "inputTokens") == "1000" && at("vsc-n1", "cacheReadTokens") == "null" &&
+          at("vsc-n1", "cacheWriteTokens") == "null");
+    CHECK(at("vsc-n1", "byDayModel") ==
+          "[{day:2026-11-06,model:gpt-x,inputTokens:1000,cacheReadTokens:null,cacheWriteTokens:null,outputTokens:50}]");
+    CHECK(at("vsc-n1", "commands") == "{fix:1}" && at("vsc-n1", "skillCommands") == "null");
+    CHECK(at("vsc-n1", "tools") == "{run_in_terminal:{calls:1,errors:null}}");
+
+    // Selection: the window keeps sessions whose last event is inside it; --source and --session
+    // narrow; options that do not apply are named errors.
+    CHECK(ids(run({ "--since", "2026-11-03" })) == std::vector<std::string>({ "sess-b1", "cop-n1", "cop-n2", "vsc-n1" }));
+    CHECK(ids(run({ "--until", "2026-11-03" })) == std::vector<std::string>({ "sess-a1" }));
+    CHECK(ids(run({ "--source", "copilot" })) == std::vector<std::string>({ "cop-n1", "cop-n2" }));
+    CHECK(ids(run({ "--session", "vsc-n1" })) == std::vector<std::string>({ "vsc-n1" }));
+    Result project = run({ "--project", tmp });
+    CHECK(project.code == 2 && project.err == "forge retro: --sessions reads every project's sessions; --project, --all-projects, "
+                                              "--summary, --no-commands and --top do not apply\n");
+    Result mixed = runForge({ "retro", "--sessions", "--tools" });
+    CHECK(mixed.code == 2 && mixed.err == "forge retro: --tools, --episodes and --sessions cannot be combined\n");
+    Result report = runForge({ "retro", "--sessions", "--json" });
+    CHECK(report.code == 2 && report.err == "forge retro: --sessions writes JSONL to stdout; --json, --stdout, --watch, --threshold and --live-path do not apply\n");
+
+    std::error_code ec;
     std::filesystem::remove_all(tmp, ec);
 }
 

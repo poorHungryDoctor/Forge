@@ -44,6 +44,7 @@ std::string retroUsage()
            "                   [selection options]\n"
            "       forge retro --episodes [--summary] [--no-commands] [--all-projects]\n"
            "                   [selection options]\n"
+           "       forge retro --sessions [selection options]\n"
            "       forge retro --help | -h\n"
            "\n"
            "options:\n"
@@ -70,7 +71,7 @@ std::string retroUsage()
            "  --watch-once                run one watch scan/snapshot update and exit\n"
            "  --live-path <p>             override live snapshot output path\n"
            "\n"
-           "tool-call and episode records:\n"
+           "tool-call, episode and session records:\n"
            "  --tools                     print one JSON line per tool call in the selected\n"
            "                              sessions (no git, no report); --project/--since/\n"
            "                              --until/--branch/--session/--source and the\n"
@@ -78,6 +79,11 @@ std::string retroUsage()
            "  --episodes                  print one JSON line per extracted claim,\n"
            "                              failure, or user correction in the selected\n"
            "                              sessions (no git, no report)\n"
+           "  --sessions                  print one JSON line per session of every\n"
+           "                              project (no git, no report; window default:\n"
+           "                              all history); --since/--until/--branch/\n"
+           "                              --session/--source and the directory overrides\n"
+           "                              select\n"
            "  --summary                   with --tools: calls by host/tool, command\n"
            "                              heads, and targets;\n"
            "                              with --episodes: counts, top failing targets,\n"
@@ -110,6 +116,24 @@ std::string retroUsage()
            "  Example:\n"
            "    forge retro --tools --all-projects --since 30d |\n"
            "      forge table --group-by target --count\n"
+           "  Keys for --sessions, always present: host, sessionId, source, project,\n"
+           "  projectPath, branch, startedAt, endedAt, durationMs (wall clock), activeMs,\n"
+           "  turns; for the main agent inputTokens (all input, the cache read and written\n"
+           "  included), cacheReadTokens, cacheWriteTokens, outputTokens; subagentCount\n"
+           "  and the same four subagent* counts; usageGap; byDayModel (per UTC day and\n"
+           "  model, main agent and subagents: {day, model, the four counts}) or null,\n"
+           "  with byDayModelGap saying why; premiumRequests, nanoAiu (Copilot),\n"
+           "  copilotCredits (VS Code), costUsd, unknownModelCost (Claude); models (turns\n"
+           "  per model); tools ({calls, errors} per tool, subagents included, errors as\n"
+           "  --tools error); commands (typed slash commands); skillCommands (those that\n"
+           "  loaded a skill; null for VS Code); agents; filesTouched; thinkingBlocks,\n"
+           "  nonemptyThinkingBlocks, compactions; skills (spans); subagents. Counts\n"
+           "  cover the whole session. A value the host did not record is null, never 0.\n"
+           "  The --json report's sessions are the same objects.\n"
+           "  Each root may hold its layout at any depth (say, a folder per machine):\n"
+           "  Claude <dir>/<session>.jsonl outside subagents/, Copilot\n"
+           "  session-state/<id>/events.jsonl, VS Code <dir>/workspace.json beside\n"
+           "  chatSessions/; a session found twice is read once, the largest copy.\n"
            "\n"
            "retro correlates git history with Claude Code, Copilot CLI / Agent Host, and VS\n"
            "Code Chat transcripts to report token/credit cost, skill context footprint +\n"
@@ -286,9 +310,14 @@ struct SessionFacts {
     std::map<std::string, std::int64_t> skills;
     std::map<std::string, std::int64_t> agents;
     std::map<std::string, std::int64_t> commands;
+    std::map<std::string, std::int64_t> skillCommands; // skills the user typed as a slash command
     std::string source = "claude-code";
     TokenUsage usage;
     TokenUsage subagentUsage;
+    // usage + subagentUsage by (UTC day `YYYY-MM-DD`, model), "" where the host wrote none; emptied
+    // with dayModelGap set when the host's per-request counts do not add up to those totals.
+    std::map<std::pair<std::string, std::string>, TokenUsage> dayModelUsage;
+    std::optional<std::string> dayModelGap;
     double premiumRequests = 0.0;
     double copilotCredits = 0.0;
     std::int64_t nanoAiu = 0;
@@ -1550,6 +1579,7 @@ struct ParsedClaudeStream {
     std::string lastTs;
     std::optional<double> costUsd; // last cost-state; they are cumulative and sometimes repeated
     bool unknownModelCost = false;
+    bool namedBySession = false; // the file name (without .jsonl) is a sessionId some line records
     std::vector<ClaudeEvent> events;
 };
 
@@ -1605,11 +1635,14 @@ ParsedClaudeStream parseClaudeJsonlFile(const fs::path& jsonlPath, const Evidenc
         return out;
 
     std::unordered_map<std::string, std::size_t> reqTurnIdx;
+    const std::string stem = toUtf8(jsonlPath.stem());
     std::string_view text = bytes->bytes();
     forEachJsonObject(text, [&](JsonRef obj, std::string_view) {
-        if (out.sessionId.empty())
-            if (auto sid = obj.get("sessionId"); sid && sid->isString() && !sid->str().empty())
+        if (auto sid = obj.get("sessionId"); sid && sid->isString() && !sid->str().empty()) {
+            if (out.sessionId.empty())
                 out.sessionId = sid->str();
+            out.namedBySession = out.namedBySession || sid->str() == stem;
+        }
         if (out.cwd.empty())
             if (auto c = obj.get("cwd"); c && c->isString() && !c->str().empty()) {
                 out.cwd = c->str();
@@ -1677,6 +1710,8 @@ ParsedClaudeStream parseClaudeJsonlFile(const fs::path& jsonlPath, const Evidenc
                     ev.ts = lineTs;
                     ev.type = ClaudeEvent::Type::toolResult;
                     ev.commandName = std::string(trim(std::string_view(content->str()).substr(tagStart + 15, tagEnd - (tagStart + 15))));
+                    if (auto id = obj.get("uuid"))
+                        ev.messageId = id->strOr(); // a typed skill's prompt names it as parentUuid
                     out.events.push_back(std::move(ev));
                 } else if (role == "user") {
                     ClaudeEvent ev{};
@@ -1899,7 +1934,10 @@ SessionFacts parseClaudeSession(const fs::path& jsonlPath, const EvidenceOptions
 {
     ParsedClaudeStream stream = parseClaudeJsonlFile(jsonlPath, episodeOpts);
     SessionFacts sf;
-    sf.sessionId = stream.sessionId;
+    // Claude Code names a transcript after its session (all 23 on this machine, 2026-12-08); a file
+    // named after none of the ids it records (history.jsonl in a copied ~/.claude, a subagent
+    // transcript) is no session, and an empty id makes the caller drop it.
+    sf.sessionId = stream.namedBySession ? stream.sessionId : std::string();
     sf.projectPath = stream.cwd;
     appendClaudeToolCalls(stream, false, sf.toolCalls);
     if (episodeOpts.enabled)
@@ -1913,6 +1951,7 @@ SessionFacts parseClaudeSession(const fs::path& jsonlPath, const EvidenceOptions
     std::size_t activeSpanIdx = std::numeric_limits<std::size_t>::max();
     std::unordered_map<std::string, std::size_t> skillCallSpanIdx;
     std::unordered_map<std::string, std::size_t> skillResultSpanIdx;
+    std::unordered_map<std::string, std::string> commandByUuid; // typed slash commands
     // A prompt is a user text message or a slash command (a tool result with no tool_use_id);
     // every other timestamped event is agent work.
     std::vector<std::pair<std::string, bool>> marks;
@@ -1952,12 +1991,19 @@ SessionFacts parseClaudeSession(const fs::path& jsonlPath, const EvidenceOptions
         } else if (ev.type == ClaudeEvent::Type::toolResult) {
             if (!ev.commandName.empty())
                 sf.commands[ev.commandName]++;
+            if (ev.id.empty() && !ev.commandName.empty() && !ev.messageId.empty())
+                commandByUuid[ev.messageId] = ev.commandName;
             if (!ev.id.empty() && !ev.messageId.empty()) {
                 auto it = skillCallSpanIdx.find(ev.id);
                 if (it != skillCallSpanIdx.end())
                     skillResultSpanIdx[ev.messageId] = it->second;
             }
         } else if (ev.type == ClaudeEvent::Type::skillPrompt) {
+            // A skill typed as /name: its prompt follows the command message and names it as
+            // parentUuid, with no sourceToolUseID (measured: the one typed skill on this machine,
+            // 2026-12-08); a built-in command such as /model writes no skill prompt.
+            if (auto cmd = commandByUuid.find(ev.messageId); ev.id.empty() && cmd != commandByUuid.end())
+                sf.skillCommands[cmd->second]++;
             std::size_t spanIdx = sf.skillSpans.size();
             if (auto call = skillCallSpanIdx.find(ev.id); call != skillCallSpanIdx.end())
                 spanIdx = call->second;
@@ -1971,6 +2017,7 @@ SessionFacts parseClaudeSession(const fs::path& jsonlPath, const EvidenceOptions
         } else if (ev.type == ClaudeEvent::Type::turnMeta) {
             sf.turns++;
             sf.usage.add(ev.usage);
+            sf.dayModelUsage[{ ev.ts.substr(0, 10), ev.model }].add(ev.usage);
             if (activeSpanIdx < sf.skillSpans.size()) {
                 sf.skillSpans[activeSpanIdx].turns++;
                 sf.skillSpans[activeSpanIdx].usage.add(ev.usage);
@@ -2027,6 +2074,7 @@ SessionFacts parseClaudeSession(const fs::path& jsonlPath, const EvidenceOptions
                 else if (sev.type == ClaudeEvent::Type::turnMeta) {
                     sr.turns++;
                     sr.usage.add(sev.usage);
+                    sf.dayModelUsage[{ sev.ts.substr(0, 10), sev.model }].add(sev.usage);
                     if (!sev.model.empty() && sev.model != "<synthetic>")
                         sr.model = sev.model;
                 }
@@ -2077,6 +2125,8 @@ std::pair<std::string, std::optional<SessionFacts>> parseCopilotSession(const fs
         std::string agentId; // empty: the main agent
         TokenUsage usage;
         double premiumReq = 0.0;
+        std::string day;   // UTC `YYYY-MM-DD` of the record's timestamp
+        std::string model; // usage.model, present on all 8586 records on this machine (2026-12-08)
     };
     std::vector<UsageRec> usageRecs;
     std::string_view shutdownLine; // the last session.shutdown event, reparsed after the scan
@@ -2308,6 +2358,11 @@ std::pair<std::string, std::optional<SessionFacts>> parseCopilotSession(const fs
             else if (auto c = data->get("content"); c && c->isString())
                 chars = utf8CodePointCount(c->str());
             sf.skills[sname]++;
+            // trigger: user-invoked (a slash command or UI action), agent-invoked or context-load,
+            // per SkillInvokedTrigger in Copilot 1.0.114's schemas/session-events.schema.json; this
+            // machine's 33 skill events (2026-12-08) were all agent-invoked.
+            if (auto trigger = data->get("trigger"); trigger && trigger->strOr() == "user-invoked")
+                sf.skillCommands[sname]++;
             if (activeSpanIdx < sf.skillSpans.size()) {
                 auto& prev = sf.skillSpans[activeSpanIdx];
                 prev.nanoAiu = std::max<std::int64_t>(0, lastCheckpointNano - spanStartNano);
@@ -2367,7 +2422,9 @@ std::pair<std::string, std::optional<SessionFacts>> parseCopilotSession(const fs
                 usageRecs.push_back(UsageRec{
                     obj.get("agentId") ? std::string(obj.get("agentId")->strOr()) : std::string(),
                     tu,
-                    cost });
+                    cost,
+                    obj.get("timestamp") ? std::string(obj.get("timestamp")->strOr().substr(0, 10)) : std::string(),
+                    u->get("model") ? std::string(u->get("model")->strOr()) : std::string() });
                 if (activeSpanIdx < sf.skillSpans.size()) {
                     sf.skillSpans[activeSpanIdx].usage.add(tu);
                     sf.skillSpans[activeSpanIdx].premiumRequests += cost;
@@ -2499,6 +2556,10 @@ std::pair<std::string, std::optional<SessionFacts>> parseCopilotSession(const fs
         sf.subagentUsage.add(sr.usage);
         sf.subagentRuns.push_back(sr);
     }
+    // Only per-request records carry a time and model; settleDayModelSplit drops the split when
+    // they do not cover the shutdown's totals.
+    for (const auto& r : usageRecs)
+        sf.dayModelUsage[{ r.day, r.model }].add(r.usage);
 
     sf.outputTokens = sf.usage.outputTokens + sf.subagentUsage.outputTokens;
     sf.durationMs = spanMs(sf.startedAt, sf.endedAt);
@@ -2887,6 +2948,7 @@ std::optional<SessionFacts> parseVscodeChatSession(const fs::path& jsonlPath, co
                                 : (r.get("modelId") ? std::string(r.get("modelId")->strOr()) : "");
         if (!model.empty())
             sf.models[model]++;
+        sf.dayModelUsage[{ reqTs.substr(0, 10), model }].add(TokenUsage{ pTok, cTok, 0, 0, 0 });
 
         std::vector<std::string> turnSkills;
         std::int64_t turnToolCalls = 0;
@@ -3020,6 +3082,54 @@ bool lastWrittenBefore(const fs::path& file, std::string_view since)
     return msToIso(ms) < since;
 }
 
+// Calls onDirectory(dir) for each directory below root, which returns false to skip what lies below
+// dir, and onFile(file) for each regular file. Links to directories are not followed, so a link
+// cannot loop the walk; an unreadable directory is skipped.
+template <typename D, typename F>
+void walkTree(const fs::path& root, D&& onDirectory, F&& onFile)
+{
+    std::error_code ec;
+    fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec);
+    for (; !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        if (it->is_directory(ec)) {
+            if (!onDirectory(it->path()))
+                it.disable_recursion_pending();
+        } else if (it->is_regular_file(ec)) {
+            onFile(it->path());
+        }
+    }
+}
+
+// The --tools and --sessions host name for a session's source.
+std::string_view toolHost(std::string_view source)
+{
+    if (source == "claude-code")
+        return "claude";
+    if (source == "vscode-chat")
+        return "vscode";
+    return "copilot"; // copilot-cli and vscode-agent, both written by Copilot to ~/.copilot
+}
+
+// Keeps sf's split of tokens by day and model only when it adds up to the session's tokens, main
+// agent and subagents; otherwise empties it and says why. Claude Code and VS Code Chat add each
+// turn to both, so only Copilot can differ: its totals come from session.shutdown, its split from
+// per-request session.usage_record events, and of this machine's 49 sessions with a shutdown
+// (2026-12-08) 14 had no record before it and 6 had records 0.3-2.7% short of it.
+void settleDayModelSplit(SessionFacts& sf)
+{
+    TokenUsage split;
+    for (const auto& [key, usage] : sf.dayModelUsage)
+        split.add(usage);
+    TokenUsage total = sf.usage;
+    total.add(sf.subagentUsage);
+    if (split.inputTokens == total.inputTokens && split.cacheReadTokens == total.cacheReadTokens &&
+        split.cacheCreationTokens == total.cacheCreationTokens && split.outputTokens == total.outputTokens)
+        return;
+    sf.dayModelUsage.clear();
+    sf.dayModelGap = "the per-request token counts (Copilot session.usage_record events) do not add up to the "
+                     "session's totals (session.shutdown), so tokens cannot be split by day and model";
+}
+
 std::vector<SessionFacts> collectAllSessions(
     std::string_view projectPath,
     std::string_view projectName,
@@ -3044,43 +3154,49 @@ std::vector<SessionFacts> collectAllSessions(
     };
     std::vector<Transcript> transcripts;
     std::error_code ec;
+    // Each root may hold its host's layout at any depth (copied trees, a folder per machine): the
+    // walks below find the layout wherever it sits, and a session found twice is read once.
+    auto addSorted = [&](Host host, std::vector<std::pair<fs::path, std::string>> found) {
+        std::sort(found.begin(), found.end());
+        for (auto& [path, folderUri] : found)
+            transcripts.push_back({ host, std::move(path), std::move(folderUri) });
+    };
 
     if (sourceFilter == "all" || sourceFilter == "claude") {
+        // <project dir>/<session>.jsonl, the project dir named encodedCwd of the project unless
+        // allProjects. `subagents` directories are skipped: parseClaudeSession attaches them to
+        // their session.
         fs::path cRoot = claudeProjectsDir.empty() ? (homeDir() / ".claude" / "projects") : fromUtf8(claudeProjectsDir);
-        std::vector<fs::path> projDirs;
-        if (allProjects) {
-            for (const auto& entry : fs::directory_iterator(cRoot, ec))
-                if (entry.is_directory())
-                    projDirs.push_back(entry.path());
-        } else if (fs::is_directory(cRoot / encodedCwd(projectPath), ec)) {
-            projDirs.push_back(cRoot / encodedCwd(projectPath));
-        }
-        std::vector<fs::path> files;
-        for (const auto& projDir : projDirs)
-            for (const auto& entry : fs::directory_iterator(projDir, ec))
-                if (entry.is_regular_file() && entry.path().extension() == ".jsonl" &&
-                    !lastWrittenBefore(entry.path(), since))
-                    files.push_back(entry.path());
-        std::sort(files.begin(), files.end());
-        for (auto& f : files)
-            transcripts.push_back({ Host::claude, std::move(f), {} });
+        const fs::path projectDir = fromUtf8(encodedCwd(projectPath));
+        std::vector<std::pair<fs::path, std::string>> found;
+        walkTree(
+            cRoot, [](const fs::path& dir) { return dir.filename() != "subagents"; },
+            [&](const fs::path& file) {
+                if (file.extension() == ".jsonl" && (allProjects || file.parent_path().filename() == projectDir) &&
+                    !lastWrittenBefore(file, since))
+                    found.emplace_back(file, std::string());
+            });
+        addSorted(Host::claude, std::move(found));
     }
 
     if (sourceFilter == "all" || sourceFilter == "copilot") {
+        // session-state/<session>/events.jsonl
         fs::path copRoot = copilotDir.empty() ? (homeDir() / ".copilot") : fromUtf8(copilotDir);
-        fs::path ssDir = copRoot / "session-state";
-        if (fs::is_directory(ssDir, ec)) {
-            std::vector<fs::path> dirs;
-            for (const auto& entry : fs::directory_iterator(ssDir, ec))
-                if (entry.is_directory() && !toUtf8(entry.path().filename()).starts_with("."))
-                    dirs.push_back(entry.path());
-            std::sort(dirs.begin(), dirs.end());
-            for (const auto& d : dirs) {
-                fs::path ef = d / "events.jsonl";
-                if (fs::is_regular_file(ef, ec) && !lastWrittenBefore(ef, since))
-                    transcripts.push_back({ Host::copilot, std::move(ef), {} });
-            }
-        }
+        std::vector<std::pair<fs::path, std::string>> found;
+        walkTree(
+            copRoot,
+            [&](const fs::path& dir) {
+                if (dir.filename() != "session-state")
+                    return true;
+                for (const auto& entry : fs::directory_iterator(dir, ec))
+                    if (fs::path ef = entry.path() / "events.jsonl";
+                        entry.is_directory() && !toUtf8(entry.path().filename()).starts_with(".") &&
+                        fs::is_regular_file(ef, ec) && !lastWrittenBefore(ef, since))
+                        found.emplace_back(std::move(ef), std::string());
+                return false;
+            },
+            [](const fs::path&) {});
+        addSorted(Host::copilot, std::move(found));
     }
 
     const std::string targetNorm = normPathCompare(projectPath);
@@ -3097,36 +3213,32 @@ std::vector<SessionFacts> collectAllSessions(
             vscRoot = homeDir() / ".config" / "Code" / "User" / "workspaceStorage";
 #endif
         }
-        if (fs::is_directory(vscRoot, ec)) {
-            std::vector<fs::path> wsDirs;
-            for (const auto& entry : fs::directory_iterator(vscRoot, ec))
-                if (entry.is_directory())
-                    wsDirs.push_back(entry.path());
-            std::sort(wsDirs.begin(), wsDirs.end());
-            for (const auto& wd : wsDirs) {
+        // <workspace>/workspace.json beside <workspace>/chatSessions/*.jsonl; nothing below a
+        // workspace is walked.
+        std::vector<std::pair<fs::path, std::string>> found;
+        walkTree(
+            vscRoot,
+            [&](const fs::path& wd) {
                 fs::path wj = wd / "workspace.json";
+                if (!fs::is_regular_file(wj, ec))
+                    return true;
                 fs::path cs = wd / "chatSessions";
-                if (!fs::is_regular_file(wj, ec) || !fs::is_directory(cs, ec))
-                    continue;
+                if (!fs::is_directory(cs, ec))
+                    return false;
                 auto wbytes = readFile(toUtf8(wj));
-                if (!wbytes)
-                    continue;
-                auto wobj = parseJson(*wbytes);
+                auto wobj = wbytes ? parseJson(*wbytes) : std::nullopt;
                 if (!wobj || !wobj->isObject())
-                    continue;
+                    return false;
                 std::string_view folderUri = wobj->get("folder") ? wobj->get("folder")->strOr() : "";
                 if (!allProjects && (folderUri.empty() || normPathCompare(uriToPath(folderUri)) != targetNorm))
-                    continue;
-                std::vector<fs::path> chatFiles;
+                    return false;
                 for (const auto& ce : fs::directory_iterator(cs, ec))
-                    if (ce.is_regular_file() && ce.path().extension() == ".jsonl" &&
-                        !lastWrittenBefore(ce.path(), since))
-                        chatFiles.push_back(ce.path());
-                std::sort(chatFiles.begin(), chatFiles.end());
-                for (auto& cf : chatFiles)
-                    transcripts.push_back({ Host::vscode, std::move(cf), std::string(folderUri) });
-            }
-        }
+                    if (ce.is_regular_file() && ce.path().extension() == ".jsonl" && !lastWrittenBefore(ce.path(), since))
+                        found.emplace_back(ce.path(), std::string(folderUri));
+                return false;
+            },
+            [](const fs::path&) {});
+        addSorted(Host::vscode, std::move(found));
     }
 
     auto inWindow = [&](const SessionFacts& s) -> bool {
@@ -3180,12 +3292,21 @@ std::vector<SessionFacts> collectAllSessions(
         order[i] = i;
     std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return sizes[a] > sizes[b]; });
     std::vector<std::optional<SessionFacts>> parsed(transcripts.size());
-    forEachIndex(order.size(), std::max(1u, std::thread::hardware_concurrency()),
-                 [&](std::size_t k) { parsed[order[k]] = parse(transcripts[order[k]]); });
+    forEachIndex(order.size(), std::max(1u, std::thread::hardware_concurrency()), [&](std::size_t k) {
+        if ((parsed[order[k]] = parse(transcripts[order[k]])))
+            settleDayModelSplit(*parsed[order[k]]);
+    });
+    // A session found more than once (a copy under another folder of the root) is the largest copy:
+    // each host only appends to a transcript, so the largest holds the others.
+    std::map<std::pair<std::string_view, std::string>, std::size_t> copyOf;
+    for (std::size_t i = 0; i < parsed.size(); ++i)
+        if (parsed[i])
+            if (auto [it, fresh] = copyOf.try_emplace({ toolHost(parsed[i]->source), parsed[i]->sessionId }, i);
+                !fresh && sizes[i] > sizes[it->second])
+                it->second = i;
     std::vector<SessionFacts> out;
-    for (auto& sf : parsed)
-        if (sf)
-            out.push_back(std::move(*sf));
+    for (const auto& [key, i] : copyOf)
+        out.push_back(std::move(*parsed[i]));
 
     std::sort(out.begin(), out.end(), [](const SessionFacts& a, const SessionFacts& b) {
         if (a.startedAt != b.startedAt)
@@ -3196,16 +3317,6 @@ std::vector<SessionFacts> collectAllSessions(
 }
 
 // --- Tool-call records (`--tools`) ---
-
-// The --tools host name for a session's source.
-std::string_view toolHost(std::string_view source)
-{
-    if (source == "claude-code")
-        return "claude";
-    if (source == "vscode-chat")
-        return "vscode";
-    return "copilot"; // copilot-cli and vscode-agent, both written by Copilot to ~/.copilot
-}
 
 // Whether ts lies in the window; a call without a timestamp is kept (its session already is).
 bool callInWindow(std::string_view ts, std::string_view since, std::string_view until)
@@ -4289,6 +4400,185 @@ std::string renderMarkdown(const RetroReport& report)
     return out.str();
 }
 
+// Writes session s as one JSON object: an item of the `--json` report's sessions and a `--sessions`
+// line. A value the host does not record is null, never zero: main-agent tokens with a usageGap,
+// cache tokens in VS Code Chat (it writes prompt and completion counts only), premium requests and
+// nano-AIU outside Copilot, credits outside VS Code Chat, USD outside Claude Code (or without a
+// cost-state line), which typed commands were skills in VS Code Chat (not established from its
+// logs), and a tool's errors when none of its calls carries the host's failure flag.
+void writeSessionObject(JsonWriter& json, const SessionFacts& s)
+{
+    const bool claude = s.source == "claude-code";
+    const bool vscodeChat = s.source == "vscode-chat";
+    const bool copilot = !claude && !vscodeChat;
+    auto text = [&](std::string_view value) { value.empty() ? json.null() : json.string(value); };
+    auto count = [&](bool known, std::int64_t value) { known ? json.integer(value) : json.null(); };
+    // inputTokens is every input token, the cache read and the cache written included.
+    auto tokens = [&](const TokenUsage& u, bool known, const std::array<const char*, 4>& keys) {
+        json.key(keys[0]);
+        count(known, u.totalInputTokens());
+        json.key(keys[1]);
+        count(known && !vscodeChat, u.cacheReadTokens);
+        json.key(keys[2]);
+        count(known && !vscodeChat, u.cacheCreationTokens);
+        json.key(keys[3]);
+        count(known, u.outputTokens);
+    };
+    const std::array<const char*, 4> plain = { "inputTokens", "cacheReadTokens", "cacheWriteTokens", "outputTokens" };
+    auto counts = [&](const std::map<std::string, std::int64_t>& m) {
+        json.beginObject();
+        for (const auto& [name, n] : m)
+            json.key(name).integer(n);
+        json.endObject();
+    };
+    auto cost = [&](double premiumRequests, double credits, std::int64_t nanoAiu) {
+        json.key("premiumRequests");
+        copilot ? json.number(premiumRequests, 2) : json.null();
+        json.key("copilotCredits");
+        vscodeChat ? json.number(credits, 4) : json.null();
+        json.key("nanoAiu");
+        count(copilot, nanoAiu);
+    };
+
+    json.beginObject();
+    json.key("host").string(toolHost(s.source));
+    json.key("sessionId").string(s.sessionId);
+    json.key("source").string(s.source);
+    json.key("project");
+    text(basenameOf(s.projectPath));
+    json.key("projectPath");
+    text(s.projectPath);
+    json.key("branch");
+    text(s.branch);
+    json.key("startedAt");
+    text(s.startedAt);
+    json.key("endedAt");
+    text(s.endedAt);
+    json.key("durationMs");
+    count(s.durationMs.has_value(), s.durationMs.value_or(0));
+    json.key("activeMs");
+    count(s.activeMs.has_value(), s.activeMs.value_or(0));
+    json.key("turns").integer(s.turns);
+    tokens(s.usage, !s.usageGap, plain);
+    json.key("subagentCount").integer(s.subagentRuns.size());
+    tokens(s.subagentUsage, true,
+           { "subagentInputTokens", "subagentCacheReadTokens", "subagentCacheWriteTokens", "subagentOutputTokens" });
+    json.key("usageGap");
+    s.usageGap ? json.string(*s.usageGap) : json.null();
+    json.key("byDayModel");
+    if (s.usageGap || s.dayModelGap) {
+        json.null();
+    } else {
+        json.beginArray();
+        for (const auto& [dayModel, usage] : s.dayModelUsage) {
+            json.beginObject().key("day");
+            text(dayModel.first);
+            json.key("model");
+            text(dayModel.second);
+            tokens(usage, true, plain);
+            json.endObject();
+        }
+        json.endArray();
+    }
+    json.key("byDayModelGap");
+    s.dayModelGap ? json.string(*s.dayModelGap) : json.null();
+    cost(s.premiumRequests, s.copilotCredits, s.nanoAiu);
+    json.key("costUsd");
+    s.costUsd ? json.number(*s.costUsd, 4) : json.null();
+    json.key("unknownModelCost");
+    s.costUsd ? json.boolean(s.unknownModelCost) : json.null();
+    json.key("models");
+    counts(s.models);
+    // Every call --tools lists for the session (subagents' included), whatever its time.
+    struct Tally {
+        std::int64_t calls = 0;
+        std::int64_t errors = 0;
+        bool flagged = false; // some call carries the host's failure flag
+    };
+    std::map<std::string, Tally> tools;
+    for (const auto& call : s.toolCalls) {
+        Tally& t = tools[call.tool];
+        t.calls++;
+        t.flagged = t.flagged || call.error.has_value();
+        t.errors += call.error.value_or(false) ? 1 : 0;
+    }
+    json.key("tools").beginObject();
+    for (const auto& [name, t] : tools) {
+        json.key(name).beginObject().key("calls").integer(t.calls).key("errors");
+        count(t.flagged, t.errors);
+        json.endObject();
+    }
+    json.endObject();
+    json.key("commands");
+    counts(s.commands);
+    json.key("skillCommands");
+    if (vscodeChat)
+        json.null();
+    else
+        counts(s.skillCommands);
+    json.key("agents");
+    counts(s.agents);
+    json.key("filesTouched");
+    counts(s.filesTouched);
+    json.key("thinkingBlocks").integer(s.thinkingBlocks);
+    json.key("nonemptyThinkingBlocks").integer(s.nonemptyThinkingBlocks);
+    json.key("compactions").integer(s.compactions);
+    json.key("skills").beginArray();
+    for (const auto& sp : s.skillSpans) {
+        json.beginObject();
+        json.key("name").string(sp.name);
+        json.key("contentChars").integer(sp.contentChars);
+        json.key("estContextTokens").integer(sp.estContextTokens);
+        json.key("turns").integer(sp.turns);
+        json.key("toolCalls").integer(sp.toolCalls);
+        json.key("subagents").integer(sp.subagents);
+        json.key("inputTokens");
+        count(!sp.usageGap, sp.usage.totalInputTokens());
+        json.key("outputTokens");
+        count(!sp.usageGap, sp.usage.outputTokens);
+        cost(sp.premiumRequests, sp.copilotCredits, sp.nanoAiu);
+        json.key("usageGap");
+        sp.usageGap ? json.string(*sp.usageGap) : json.null();
+        json.endObject();
+    }
+    json.endArray();
+    json.key("subagents").beginArray();
+    for (const auto& sr : s.subagentRuns) {
+        json.beginObject();
+        json.key("agentId").string(sr.agentId);
+        json.key("agentType").string(sr.agentType);
+        json.key("model");
+        text(sr.model);
+        json.key("spawnDepth").integer(sr.spawnDepth);
+        json.key("turns").integer(sr.turns);
+        json.key("toolCalls").integer(sr.toolCalls);
+        tokens(sr.usage, true, plain);
+        json.key("nanoAiu");
+        count(copilot, sr.nanoAiu);
+        json.endObject();
+    }
+    json.endArray();
+    json.endObject();
+}
+
+// One JSON line per session (`--sessions`), in start order. Invalid UTF-8 in transcripts becomes
+// U+FFFD.
+void writeSessionRecords(Sink out, const std::vector<SessionFacts>& sessions)
+{
+    std::string buffer;
+    for (const auto& s : sessions) {
+        JsonWriter json;
+        writeSessionObject(json, s);
+        buffer += sanitizeUtf8(json.text());
+        buffer += '\n';
+        if (buffer.size() >= 65536) {
+            say(out, buffer);
+            buffer.clear();
+        }
+    }
+    say(out, buffer);
+}
+
 std::string renderJson(const RetroReport& report)
 {
     JsonWriter json;
@@ -4301,77 +4591,8 @@ std::string renderJson(const RetroReport& report)
     json.key("commitCount").integer(report.commits.size());
     json.key("sessionCount").integer(report.sessions.size());
     json.key("sessions").beginArray();
-    for (const auto& s : report.sessions) {
-        json.beginObject();
-        json.key("sessionId").string(s.sessionId);
-        json.key("source").string(s.source);
-        json.key("startedAt").string(s.startedAt);
-        json.key("endedAt").string(s.endedAt);
-        json.key("turns").integer(s.turns);
-        json.key("inputTokens").integer(s.usage.totalInputTokens());
-        json.key("cacheReadTokens").integer(s.usage.cacheReadTokens);
-        json.key("outputTokens").integer(s.outputTokens);
-        json.key("subagentCount").integer(s.subagentRuns.size());
-        json.key("subagentInputTokens").integer(s.subagentUsage.totalInputTokens());
-        json.key("subagentOutputTokens").integer(s.subagentUsage.outputTokens);
-        json.key("premiumRequests").number(s.premiumRequests, 2);
-        json.key("copilotCredits").number(s.copilotCredits, 4);
-        json.key("nanoAiu").integer(s.nanoAiu);
-        json.key("activeMs");
-        if (s.activeMs)
-            json.integer(*s.activeMs);
-        else
-            json.null();
-        json.key("usageGap");
-        if (s.usageGap)
-            json.string(*s.usageGap);
-        else
-            json.null();
-        json.key("costUsd");
-        if (s.costUsd)
-            json.number(*s.costUsd, 4);
-        else
-            json.null();
-        json.key("skills").beginArray();
-        for (const auto& sp : s.skillSpans) {
-            json.beginObject();
-            json.key("name").string(sp.name);
-            json.key("contentChars").integer(sp.contentChars);
-            json.key("estContextTokens").integer(sp.estContextTokens);
-            json.key("turns").integer(sp.turns);
-            json.key("toolCalls").integer(sp.toolCalls);
-            json.key("subagents").integer(sp.subagents);
-            json.key("inputTokens").integer(sp.usage.totalInputTokens());
-            json.key("outputTokens").integer(sp.usage.outputTokens);
-            json.key("premiumRequests").number(sp.premiumRequests, 2);
-            json.key("copilotCredits").number(sp.copilotCredits, 4);
-            json.key("nanoAiu").integer(sp.nanoAiu);
-            json.key("usageGap");
-            if (sp.usageGap)
-                json.string(*sp.usageGap);
-            else
-                json.null();
-            json.endObject();
-        }
-        json.endArray();
-        json.key("subagents").beginArray();
-        for (const auto& sr : s.subagentRuns) {
-            json.beginObject();
-            json.key("agentId").string(sr.agentId);
-            json.key("agentType").string(sr.agentType);
-            json.key("model").string(sr.model);
-            json.key("spawnDepth").integer(sr.spawnDepth);
-            json.key("turns").integer(sr.turns);
-            json.key("toolCalls").integer(sr.toolCalls);
-            json.key("inputTokens").integer(sr.usage.totalInputTokens());
-            json.key("cacheReadTokens").integer(sr.usage.cacheReadTokens);
-            json.key("outputTokens").integer(sr.usage.outputTokens);
-            json.key("nanoAiu").integer(sr.nanoAiu);
-            json.endObject();
-        }
-        json.endArray();
-        json.endObject();
-    }
+    for (const auto& s : report.sessions)
+        writeSessionObject(json, s);
     json.endArray();
     json.key("signals").beginArray();
     for (const auto& sig : report.signals)
@@ -4678,6 +4899,7 @@ int retroCommand(std::span<const std::string_view> args, Sink out, Sink err)
     bool watchOnce = false;
     bool toolsMode = false;
     bool episodesMode = false;
+    bool sessionsMode = false;
     bool toolsSummary = false;
     bool noCommands = false;
     bool allProjects = false;
@@ -4695,6 +4917,7 @@ int retroCommand(std::span<const std::string_view> args, Sink out, Sink err)
         }
         bool* toolsFlag = a == "--tools"          ? &toolsMode
                           : a == "--episodes"     ? &episodesMode
+                          : a == "--sessions"     ? &sessionsMode
                           : a == "--summary"      ? &toolsSummary
                           : a == "--no-commands"  ? &noCommands
                           : a == "--all-projects" ? &allProjects
@@ -4829,11 +5052,16 @@ int retroCommand(std::span<const std::string_view> args, Sink out, Sink err)
         }
     }
 
-    if (toolsMode && episodesMode) {
-        say(err, "forge retro: --tools and --episodes cannot be combined\n");
+    if (int(toolsMode) + int(episodesMode) + int(sessionsMode) > 1) {
+        say(err, "forge retro: --tools, --episodes and --sessions cannot be combined\n");
         return 2;
     }
-    if (!toolsMode && !episodesMode && (toolsSummary || noCommands || allProjects)) {
+    if (sessionsMode && (!projectArg.empty() || allProjects || toolsSummary || noCommands || topArg)) {
+        say(err, "forge retro: --sessions reads every project's sessions; --project, --all-projects, --summary, "
+                 "--no-commands and --top do not apply\n");
+        return 2;
+    }
+    if (!toolsMode && !episodesMode && !sessionsMode && (toolsSummary || noCommands || allProjects)) {
         say(err, "forge retro: --summary, --no-commands and --all-projects need --tools or --episodes\n");
         return 2;
     }
@@ -4841,8 +5069,10 @@ int retroCommand(std::span<const std::string_view> args, Sink out, Sink err)
         say(err, "forge retro: --evidence-match and --evidence-chars need --episodes\n");
         return 2;
     }
-    if ((toolsMode || episodesMode) && reportOnly) {
-        say(err, std::string("forge retro: ") + (toolsMode ? "--tools" : "--episodes") +
+    if ((toolsMode || episodesMode || sessionsMode) && reportOnly) {
+        std::string mode = toolsMode ? "--tools" : episodesMode ? "--episodes"
+                                                                : "--sessions";
+        say(err, "forge retro: " + mode +
                      " writes JSONL to stdout; --json, --stdout, --watch, --threshold and --live-path do not apply\n");
         return 2;
     }
@@ -4851,18 +5081,27 @@ int retroCommand(std::span<const std::string_view> args, Sink out, Sink err)
     fs::path projPath = projectArg.empty() ? fs::current_path(ec) : fs::absolute(fromUtf8(projectArg), ec);
     std::string projStr = toUtf8(projPath);
     std::string projName = basenameOf(projStr);
-    std::string since = sinceArg.empty() ? defaultSinceDate() : normalizeWindowDate(sinceArg);
+    // --sessions lists every session the roots hold unless --since narrows it.
+    std::string since = normalizeWindowDate(sinceArg);
+    if (sinceArg.empty() && !sessionsMode)
+        since = defaultSinceDate();
     std::string until = normalizeWindowDate(untilArg);
+    allProjects = allProjects || sessionsMode;
 
-    if (toolsMode || episodesMode) {
+    if (toolsMode || episodesMode || sessionsMode) {
         episodeOpts.enabled = episodesMode;
         say(err, "forge retro: scanning " + (allProjects ? std::string("all projects'") : projName + "'s") +
-                     " sessions since " + since + "...\n");
+                     " sessions " + (since.empty() ? std::string("in all history") : "since " + since) + "...\n");
         std::vector<SessionFacts> sessions = collectAllSessions(
             projStr, projName, since, until, claudeDirArg, copilotDirArg, vscodeDirArg, sourceArg, allProjects, episodeOpts);
         std::erase_if(sessions, [&](const SessionFacts& s) {
             return (!branchArg.empty() && s.branch != branchArg) || (!sessionArg.empty() && s.sessionId != sessionArg);
         });
+        if (sessionsMode) {
+            say(err, "forge retro: " + std::to_string(sessions.size()) + " sessions\n");
+            writeSessionRecords(out, sessions);
+            return 0;
+        }
         auto countInWindow = [&](auto itemsGetter) {
             std::size_t n = 0;
             for (const auto& s : sessions)

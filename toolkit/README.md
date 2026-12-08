@@ -2140,6 +2140,7 @@ forge retro --source all|claude|copilot|vscode [--stdout] [--json]
 forge retro --watch [--watch-once] [--live-path <path>]
 forge retro --tools [--summary] [--no-commands] [--all-projects] [--top <n>]
 forge retro --episodes [--summary] [--no-commands] [--all-projects] [--top <n>] [--evidence-match <substr>]... [--evidence-chars <n>]
+forge retro --sessions [--since <date>] [--until <date>] [--branch <name>] [--session <id>] [--source <src>]
 ```
 
 Correlates a repository's git history with AI session transcripts across **Claude Code**
@@ -2148,6 +2149,18 @@ Correlates a repository's git history with AI session transcripts across **Claud
 **VS Code Native Chat** (`workspaceStorage/<hash>/chatSessions/*.jsonl`).
 `--claude-projects-dir <p>`, `--copilot-dir <p>` and `--vscode-storage-dir <p>` override those three
 roots; `--threshold <k=v>` overrides a signal threshold (for example `hotspot_pct=0.5`) and repeats.
+
+Each root may hold its layout at any depth, so a folder of copied trees (one per machine, or a
+copied `~/.claude` beside a copied `~/.copilot`) reads as one store:
+
+- Claude Code: every `*.jsonl` below the root, except under a `subagents` directory (those attach
+  to their session), whose file name is a `sessionId` it records (all 23 transcripts on this
+  machine, 2026-12-08); `history.jsonl` and subagent transcripts are not. Without `--all-projects`
+  the file's directory must be the project's encoded path.
+- Copilot: `session-state/<id>/events.jsonl` wherever a `session-state` directory sits.
+- VS Code: every directory holding `workspace.json` and `chatSessions/`; nothing below it is walked.
+- A session found more than once (same host and `sessionId`) is read once, from its largest copy:
+  hosts only append to a transcript. On this machine's default roots no id repeats (2026-12-08).
 
 - Reports **Highlights / Watch-outs / Stats**, Commits and Sessions tables, **Cost & Subagent
   breakdown** (input, cached input, and output tokens separated between the main agent and
@@ -2180,8 +2193,8 @@ roots; `--threshold <k=v>` overrides a signal threshold (for example `hotspot_pc
 - VS Code Chat logs are replayed as VS Code reads them: kind 0 is the whole document, 1 sets the
   value at path `k`, 2 truncates the array at `k` to length `i` (when present) and appends `v`, 3
   deletes; only the final state is read. A log with an entry VS Code could not apply is skipped.
-- `--json` prints one compact JSON document, one trailing newline. It carries `activeMs`, `usageGap`,
-  and `costUsd` (null when absent) per session, `usageGap` per skill span, and `nanoAiu` per subagent.
+- `--json` prints one compact JSON document, one trailing newline. Its `sessions` are the objects
+  `--sessions` prints, one per line (keys below).
 - Without `--stdout` or `--json`, writes the Markdown report to
   `~/.forge/retros/<project>/<stamp>_<unit>.md` (or `$FORGE_RETROS_DIR`) and prints that path
   to stdout.
@@ -2246,6 +2259,56 @@ top heads, which is why the glued-keyword, literal and operator rules exist.
 resolved targets (with failure counts and max failure streak) counted over every pipeline segment
 (`forge table --group-by head` counts only each command's first head).
 VS Code `chatSessions/*.json` (the older whole-document form) is not read; this machine has none.
+
+### Session records (`--sessions`)
+
+`--sessions` skips git and the report and prints one JSON line per session of every project under
+the three roots, in start order: what the report computes per session, plus cache-write tokens, the
+tokens by day and model, the skills typed as slash commands, and calls and errors per tool, so one
+pass replaces a report per project and a `--tools` run. The window defaults to all history (every
+session the roots hold); `--since`, `--until`, `--branch`, `--session`, `--source` and the directory
+overrides select, as for the report: a session is in the window when its last event is. Counts
+cover the whole session, including events outside the window. `--project`, `--all-projects`,
+`--summary`, `--no-commands` and `--top` are errors. The `--json` report's `sessions` are the same
+objects.
+
+```
+forge retro --sessions > sessions.jsonl
+forge retro --sessions --since 30d | forge table --group-by host --sum costUsd
+```
+
+A value the host did not record is `null`, never 0:
+
+| key | value |
+|---|---|
+| `host`, `source` | `claude`, `copilot`, `vscode` as in `--tools`; `claude-code`, `copilot-cli`, `vscode-agent`, `vscode-chat` |
+| `sessionId`, `project`, `projectPath`, `branch` | as in `--tools`; `branch` as the host recorded it |
+| `startedAt`, `endedAt`, `durationMs`, `activeMs`, `turns` | first and last event, wall clock and active time (see above), model calls by the main agent |
+| `inputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `outputTokens` | main agent; `inputTokens` is every input token, the cache read and the cache written included (Claude `cache_creation_input_tokens`, Copilot `cacheWriteTokens` / `cache_write`); null with `usageGap`; cache counts null for VS Code Chat, which writes prompt and completion counts only |
+| `subagentCount`, `subagentInputTokens`, `subagentCacheReadTokens`, `subagentCacheWriteTokens`, `subagentOutputTokens` | the same for all subagents together |
+| `usageGap` | why the main agent's tokens are unknown, or null |
+| `byDayModel` | one `{day, model, inputTokens, cacheReadTokens, cacheWriteTokens, outputTokens}` per UTC day (`YYYY-MM-DD`) and model, main agent and subagents together, summing exactly to the main plus subagent counts; from each Claude turn, each Copilot `session.usage_record` (its `usage.model`), each VS Code request. Null with `usageGap`, or with `byDayModelGap` |
+| `byDayModelGap` | why tokens cannot be split: a Copilot session whose per-request records do not add up to its `session.shutdown` totals (records missing before the shutdown, or short of it) |
+| `premiumRequests`, `nanoAiu` | Copilot only |
+| `copilotCredits` | VS Code Chat only |
+| `costUsd`, `unknownModelCost` | Claude Code's last `cost-state` (null without one; other hosts null) |
+| `models` | model calls per model (main agent) |
+| `tools` | `{calls, errors}` per tool name over every call `--tools` lists for the session (subagents included); `errors` counts calls whose host failure flag is set (the `--tools` `error` key: Claude `is_error`, Copilot `!success`), null when no call of that tool carries a flag (VS Code never does) |
+| `commands` | slash commands typed, by name without `/` (Claude `<command-name>` tags, Copilot and VS Code prompts starting with `/`) |
+| `skillCommands` | the typed commands that loaded a skill: Claude, a command whose message is the `parentUuid` of a `Base directory for this skill:` prompt with no `sourceToolUseID` (a built-in such as `/model` writes none); Copilot, `skill.invoked` with `trigger` `user-invoked` (Copilot 1.0.114 schema); null for VS Code Chat, whose logs on this machine show no typed skill to establish the shape. Skills the model loaded (Claude `Skill` tool) are in `skills` |
+| `agents`, `filesTouched` | subagents spawned per type; files edited, with edit counts |
+| `thinkingBlocks`, `nonemptyThinkingBlocks`, `compactions` | as the report's signals count them |
+| `skills` | skill spans as in `--json`: `name`, `contentChars`, `estContextTokens`, `turns`, `toolCalls`, `subagents`, `inputTokens`, `outputTokens`, `premiumRequests`, `copilotCredits`, `nanoAiu`, `usageGap` |
+| `subagents` | runs: `agentId`, `agentType`, `model`, `spawnDepth`, `turns`, `toolCalls`, the four token counts, `nanoAiu` |
+
+Measured 2026-12-08 on this laptop, default roots, all history, run from a directory outside any
+repository: 113 sessions (66 Copilot, 23 Claude Code, 24 VS Code Chat) in 0.84-1.19 s over four warm
+runs (2.0 s the first). Cross-check against `forge retro --tools --all-projects --since 2000-01-01`
+run straight after: the same 32,062 tool calls and 480 failure flags per host and tool. The 23 Claude
+Code sessions' main, subagent and day-by-model tokens equal a separate reader that sums each
+transcript's `usage` by `requestId`. `byDayModel` is null for 23 Copilot sessions: 3 with a
+`usageGap`, 20 whose records do not add up to the shutdown totals (14 with no record before the
+shutdown, 6 with records 0.3-2.7% short).
 
 ### Episode records (`--episodes`)
 
