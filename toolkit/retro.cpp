@@ -5250,11 +5250,14 @@ std::string nudgeEditAdvice(std::string_view path, std::string_view oldText, std
 {
     std::string normal(path);
     std::replace(normal.begin(), normal.end(), '\\', '/');
+    // Definitions only: a declaration adds no code, and an edit's text, out of its file, puts any
+    // statement at file scope, where `x.call(y);` reads as one.
     std::vector<IndexedFunction> before = extractFileFunctions(normal, oldText);
+    std::erase_if(before, [](const IndexedFunction& fn) { return fn.declaration; });
     std::vector<IndexedFunction> added;
     for (IndexedFunction& fn : extractFileFunctions(normal, newText)) {
         auto sameName = [&](const IndexedFunction& other) { return other.name == fn.name; };
-        if (std::none_of(before.begin(), before.end(), sameName) && std::none_of(added.begin(), added.end(), sameName))
+        if (!fn.declaration && std::none_of(before.begin(), before.end(), sameName) && std::none_of(added.begin(), added.end(), sameName))
             added.push_back(std::move(fn));
     }
     constexpr std::size_t shown = 3; // enough to act on; the command named in the advice lists more

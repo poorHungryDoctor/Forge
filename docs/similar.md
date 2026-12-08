@@ -9,8 +9,12 @@ words (`I need a routine to`) are dropped, and a word and its synonyms in
 `toolkit/synonyms.txt` (read, load, slurp) are one concept, with functions having
 the word itself before those having only a synonym; the JSON names both
 in `dropped` and `expanded` (`toolkit/README.md`, "forge similar", has the
-rules). It is not semantic clone detection and does not need a compilation
-database.
+rules). For C and C++, a definition's declaration (in a header, say) is attached
+when it is the only one that fits by name, class and parameter types, and is
+shown in `declared` with its file, line and comment: the header to include.
+That comment is searched too, but left out of the function's length; the README
+has the measurement. It is not
+semantic clone detection and does not need a compilation database.
 Use repeatable `--exclude` patterns to skip vendored sources before indexing, for
 example `forge similar --find "parse duration" --exclude "vendor/" --exclude "deps/**"`.
 The patterns use `.gitignore` syntax without negation and are evaluated relative

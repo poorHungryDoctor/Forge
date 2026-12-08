@@ -6631,7 +6631,8 @@ void nudgeAdvisesShellIncumbentsAndNewFunctionsOnly()
     for (std::string_view quiet :
          { R"({"tool_name":"Edit","tool_input":{"file_path":"a.cpp","old_string":"int keep(int a)\n{\n    return a;\n}\n","new_string":"int keep(int a)\n{\n    return a + 1;\n}\n"}})",
            R"({"tool_name":"Edit","tool_input":{"file_path":"notes.md","old_string":"a","new_string":"int parseCount(std::string_view text)\n{\n    return 0;\n}\n"}})",
-           R"({"tool_name":"Edit","tool_input":{"file_path":"a.cpp","old_string":"x","new_string":"int zebraQuux(int a)\n{\n    return a;\n}\n"}})" })
+           R"({"tool_name":"Edit","tool_input":{"file_path":"a.cpp","old_string":"x","new_string":"int zebraQuux(int a)\n{\n    return a;\n}\n"}})",
+           R"({"tool_name":"Edit","tool_input":{"file_path":"toolkit/new.h","old_string":"x","new_string":"// Parses a count.\nint parseCount(std::string_view text);\n"}})" })
         CHECK(advice(quiet).empty());
     CHECK(listed == 3);
 }
@@ -10186,6 +10187,213 @@ void thesaurusParsesAndRejectsMalformedGroups()
     }
 }
 
+// For C and C++ `extractFileFunctions` also returns each function declaration, a prototype ending
+// in ';', that stands at file scope or in a namespace, `extern "C"` block or class body, with the
+// comment above it and in `memberOf` the class whose body holds it (none for a friend); a
+// definition's `memberOf` is the class it is written against (`X::name`). A statement in a function
+// body, an object initialised with literals or by a call, a call with no return type before it, and
+// a type alias are not declarations; nor is anything in JS/TS.
+void findExtractsDeclarationsOutsideFunctionBodies()
+{
+    const std::string header = R"(#pragma once
+#include <string>
+
+namespace lib {
+
+// Escapes text for a JSON document.
+std::string escapeText(std::string_view text,
+                       bool ascii = false);
+
+/* Reads the whole file. */
+std::string slurp(const char* path);
+
+int undocumented(int value);
+
+const std::string banner("hello");
+int counted = countThings(value);
+static const Widget fallback(1, 2);
+using Callback = std::function<void(int)>;
+std::filesystem::remove(path);
+extern "C" __declspec(allocate(".CRT$XLF")) const Callback entry = onLoad;
+
+struct Widget : Base {
+public:
+    // Draws the widget.
+    void draw(int scale) const;
+    friend Widget makeWidget(int size);
+};
+
+} // namespace lib
+
+extern "C" {
+// Opens a handle.
+int openHandle(const char* name);
+}
+
+inline int twice(int x)
+{
+    std::string local(name);
+    int y(x);
+    return helper(x);
+}
+)";
+    using Row = std::tuple<std::string, bool, std::string, int, int, std::string>; // name, declaration, memberOf, first, last, comment
+    std::vector<Row> got;
+    auto functions = extractFileFunctions("include/lib.h", header);
+    for (const IndexedFunction& fn : functions)
+        got.emplace_back(fn.name, fn.declaration, fn.memberOf, fn.first, fn.last, fn.comment);
+    const std::vector<Row> expected = { { "escapeText", true, "", 7, 8, "Escapes text for a JSON document." },
+                                        { "slurp", true, "", 11, 11, "Reads the whole file." },
+                                        { "undocumented", true, "", 13, 13, "" },
+                                        { "draw", true, "Widget", 25, 25, "Draws the widget." },
+                                        { "makeWidget", true, "", 26, 26, "" },
+                                        { "openHandle", true, "", 33, 33, "Opens a handle." },
+                                        { "twice", false, "", 36, 41, "" } };
+    CHECK(got == expected);
+    CHECK(!functions.empty() && functions[0].signature == "std::string escapeText(std::string_view text, bool ascii = false)" &&
+          functions[0].calls.empty());
+    auto source = extractFileFunctions("src/widget.cpp", "#include \"lib.h\"\n\nvoid lib::Widget::draw(int scale) const\n{\n    paint(scale);\n}\n");
+    CHECK(source.size() == 1 && source[0].name == "draw" && !source[0].declaration && source[0].memberOf == "Widget");
+    CHECK(extractFileFunctions("ui/greet.ts", "export declare function greet(name: string): void;\n").empty());
+}
+
+// `attachDeclarations` gives a C/C++ definition the declaration with its name, class and parameter
+// types (names and default arguments left out) when it is the only definition with them and that
+// declaration the only commented one, or the only one; the definition keeps its own comment, and
+// the declaration's is searched too. Two definitions with one identity, two commented declarations,
+// a same-named function in another class or with other types: nothing attached. Declarations are
+// not returned, and one with no definition is counted.
+void findAttachesADeclarationToTheOneDefinitionItDeclares()
+{
+    std::vector<IndexedFunction> all;
+    for (auto [file, text] : std::initializer_list<std::pair<const char*, const char*>>{
+             { "lib/text.h", "#pragma once\n\n"
+                             "// Escapes text for a JSON document.\n"
+                             "std::string escapeText(std::string_view text, bool ascii = false);\n\n"
+                             "// Formats a count of items.\n"
+                             "std::string format(int count);\n"
+                             "// Formats a ratio as a percentage.\n"
+                             "std::string format(double ratio);\n\n"
+                             "// Hashes bytes with FNV-1a.\n"
+                             "std::uint64_t hashBytes(std::string_view bytes);\n\n"
+                             "// Opens the device.\n"
+                             "int openDevice(const char* name);\n\n"
+                             "int plainHelper(int value);\n\n"
+                             "// Parses a version string.\n"
+                             "int parseVersion(std::string_view text);\n\n"
+                             "struct Writer {\n"
+                             "    // Writes a number to the stream.\n"
+                             "    void put(int value);\n"
+                             "};\n"
+                             "// Rounds a ratio.\n"
+                             "int roundRatio(double ratio);\n" },
+             { "lib/fwd.h", "std::uint64_t hashBytes(std::string_view);\n" },
+             { "lib/clampA.h", "// Clamps a value to its range.\nint clampValue(int value);\n" },
+             { "lib/clampB.h", "// Clamps a value to its range.\nint clampValue(int value);\n" },
+             { "lib/text.cpp", "std::string escapeText(std::string_view input, bool ascii)\n{\n    return {};\n}\n\n"
+                               "std::string format(int n)\n{\n    return {};\n}\n\n"
+                               "std::string format(double r)\n{\n    return {};\n}\n\n"
+                               "// Mixes each byte into the state.\n"
+                               "std::uint64_t hashBytes(std::string_view data)\n{\n    return 0;\n}\n\n"
+                               "int plainHelper(int v)\n{\n    return v;\n}\n\n"
+                               "void Writer::put(int v)\n{\n}\n\n"
+                               "void put(int value)\n{\n}\n\n"
+                               "int clampValue(int value)\n{\n    return value;\n}\n\n"
+                               "int roundRatio(float ratio)\n{\n    return 0;\n}\n" },
+             { "a/version.cpp", "int parseVersion(std::string_view text)\n{\n    return 1;\n}\n" },
+             { "b/version.cpp", "int parseVersion(std::string_view text)\n{\n    return 2;\n}\n" } }) {
+        auto functions = extractFileFunctions(file, text);
+        all.insert(all.end(), functions.begin(), functions.end());
+    }
+    DeclarationCounts counts;
+    const auto definitions = attachDeclarations(all, &counts);
+    // file:first of each definition, and file:line and comment of its declaration, "-" when none.
+    std::map<std::string, std::string> declared;
+    for (const IndexedFunction& fn : definitions)
+        declared[fn.file + ":" + std::to_string(fn.first)] =
+            fn.declared ? fn.declared->file + ":" + std::to_string(fn.declared->line) + " " + fn.declared->comment : "-";
+    const std::map<std::string, std::string> expected = { { "lib/text.cpp:1", "lib/text.h:4 Escapes text for a JSON document." },
+                                                          { "lib/text.cpp:6", "lib/text.h:7 Formats a count of items." },
+                                                          { "lib/text.cpp:11", "lib/text.h:9 Formats a ratio as a percentage." },
+                                                          { "lib/text.cpp:17", "lib/text.h:12 Hashes bytes with FNV-1a." },
+                                                          { "lib/text.cpp:22", "lib/text.h:17 " },
+                                                          { "lib/text.cpp:27", "lib/text.h:24 Writes a number to the stream." },
+                                                          { "lib/text.cpp:31", "-" },
+                                                          { "lib/text.cpp:35", "-" },
+                                                          { "lib/text.cpp:40", "-" },
+                                                          { "a/version.cpp:1", "-" },
+                                                          { "b/version.cpp:1", "-" } };
+    CHECK(declared == expected);
+    CHECK(definitions.size() == expected.size() &&
+          std::none_of(definitions.begin(), definitions.end(), [](const IndexedFunction& fn) { return fn.declaration; }));
+    auto hashBytes = std::find_if(definitions.begin(), definitions.end(), [](const IndexedFunction& fn) { return fn.name == "hashBytes"; });
+    CHECK(hashBytes != definitions.end() && hashBytes->comment == "Mixes each byte into the state.");
+    // escapeText, format twice, hashBytes twice, openDevice, plainHelper, parseVersion, put,
+    // clampValue twice, roundRatio; parseVersion, clampValue twice, lib/fwd.h's hashBytes and
+    // roundRatio (defined for float, declared for double) are refused.
+    CHECK(counts.declarations == 12 && counts.attached == 6 && counts.refused == 5 && counts.undefined == 1);
+    // An attached declaration's comment is searched: no definition has "stream" but in `declared`.
+    // A refused one (clampValue's "range") and one without a definition ("device") are not.
+    auto stream = searchFunctionsByIntent(definitions, "stream", 10);
+    CHECK(stream.size() == 1 && stream[0].fn.file == "lib/text.cpp" && stream[0].fn.first == 27);
+    CHECK(searchFunctionsByIntent(definitions, "range", 10).empty() && searchFunctionsByIntent(definitions, "device", 10).empty());
+
+    // The declaration's comment does not count in the function's length: for a word both functions
+    // have, the one with a declaration scores as the one without, and the file order (a.cpp first)
+    // decides. Counted, it would rank below (README: `lowered`, 1 to 9).
+    auto twins = findFixture({ { "b.cpp", "foldInputText", "" }, { "a.cpp", "foldInputText", "" } });
+    for (IndexedFunction& fn : twins)
+        fn.signature = "std::string foldInputText(std::string_view source)";
+    twins[1].declared = FunctionDeclaration{ "fold.h", 3, "Returns text with its ASCII capitals in lower case." };
+    auto source = searchFunctionsByIntent(twins, "source", 10);
+    CHECK(source.size() == 2 && source[0].fn.file == "a.cpp" && std::fabs(source[0].score - source[1].score) < 1e-9);
+    auto capitals = searchFunctionsByIntent(twins, "capitals", 10);
+    CHECK(capitals.size() == 1 && capitals[0].fn.file == "a.cpp");
+}
+
+// `forge similar --find` searches a definition by its declaration's comment and gives the
+// declaration's file, line and comment in "declared", its own comment unchanged, and counts
+// declarations on stderr; a changed header alone is read again and its new comment replaces the
+// old.
+void findSearchesTheDeclarationsCommentAndRereadsAChangedHeader()
+{
+    std::string dir = makeTempDir();
+    auto age = [&](const std::string& name) { // an hour before any index write
+        std::filesystem::last_write_time(pathFromUtf8(dir + name), std::filesystem::file_time_type::clock::now() - std::chrono::hours(1));
+    };
+    writeFixture(dir + "lib.h", "#pragma once\n\n// Escapes text for a JSON document.\nstd::string escapeText(std::string_view text);\n");
+    writeFixture(dir + "lib.cpp", "// Writes each byte, escaped.\nstd::string escapeText(std::string_view input)\n{\n    return {};\n}\n");
+    makeRepository(dir, { "-A" }, "fixtures", __LINE__);
+    age("lib.h");
+    age("lib.cpp");
+    // The first result's name and its declared file, line and comment.
+    auto first = [](const Result& found) {
+        JsonValue doc = parseOutput(found);
+        const JsonValue* results = doc.get("results");
+        if (found.code != 0 || !results || !results->isArray() || results->arrVal.empty())
+            return std::string("none");
+        const JsonValue& hit = results->arrVal[0];
+        const JsonValue* declared = hit.get("declared");
+        const std::string name(hit.get("name")->strOr());
+        if (!declared)
+            return name + " undeclared";
+        return name + " " + std::string(declared->get("file")->strOr()) + ":" + std::to_string(declared->get("line")->intOr()) + " " +
+               std::string(declared->get("comment")->strOr()) + " own:" + std::string(hit.get("comment")->strOr());
+    };
+    withCurrentDirectory(dir, [&] {
+        Result cold = runForge({ "similar", "--find", "json document" });
+        CHECK(first(cold) == "escapeText lib.h:4 Escapes text for a JSON document. own:Writes each byte, escaped.");
+        CHECK(cold.err.find("1 functions, 1 declarations (1 attached, 0 refused, 0 without a definition)") != std::string::npos);
+        writeFixture(dir + "lib.h", "#pragma once\n\n// Quotes a cell of a CSV table.\nstd::string escapeText(std::string_view text);\n");
+        age("lib.h");
+        Result changed = runForge({ "similar", "--find", "csv cell" });
+        CHECK(changed.err.find("(1 re-read, 1 from the index)") != std::string::npos);
+        CHECK(first(changed) == "escapeText lib.h:4 Quotes a cell of a CSV table. own:Writes each byte, escaped.");
+        CHECK(first(runForge({ "similar", "--find", "json document" })) == "none");
+    });
+    removeAll(dir);
+}
+
 // `forge similar --find` keeps each file's functions in build/similar/functions.index and re-reads
 // only files new or changed in size or modification time, or modified too close to the index's
 // write for the time to tell (git's racily clean case) until a later run sees them older; it drops
@@ -10248,17 +10456,21 @@ void findIndexReusesUnchangedFilesAndRereadsTheRest()
         Result settled = find();
         CHECK(counted(settled, "(0 re-read, 3 from the index)") && settled.out == racy.out);
 
-        // A truncated, altered or other-version index is rebuilt, never trusted.
+        // A truncated, altered or other-version index is rebuilt, never trusted: a later tag, and
+        // FSF1, written before declarations were indexed.
         std::string good = readFile(index).value_or("");
         CHECK(good.size() > 32 && good.starts_with("FSF"));
         std::string altered = good;
         if (std::size_t at = altered.find("beta_count"); at != std::string::npos)
             altered[at + 9] = 'u';
-        std::string body = good.substr(0, good.size() - 16);
-        body[3] = static_cast<char>(body[3] + 1);
-        Hasher hash;
-        hash.add(body);
-        for (const std::string& bad : { good.substr(0, good.size() / 2), altered, body + hash.hex() }) {
+        auto retagged = [&](char version) {
+            std::string body = good.substr(0, good.size() - 16);
+            body[3] = version;
+            Hasher hash;
+            hash.add(body);
+            return body + hash.hex();
+        };
+        for (const std::string& bad : { good.substr(0, good.size() / 2), altered, retagged(static_cast<char>(good[3] + 1)), retagged('1') }) {
             writeFixture(index, bad);
             Result rebuilt = find();
             CHECK(counted(rebuilt, "(3 re-read, 0 from the index)") && rebuilt.out == settled.out);
@@ -10545,6 +10757,9 @@ int runSimilarTests()
     findScoresAQueryWordAndItsSynonymsAsOneConcept();
     findDropsFillerWordsAndRanksTestCodeAfterHelpers();
     thesaurusParsesAndRejectsMalformedGroups();
+    findExtractsDeclarationsOutsideFunctionBodies();
+    findAttachesADeclarationToTheOneDefinitionItDeclares();
+    findSearchesTheDeclarationsCommentAndRereadsAChangedHeader();
     findIndexReusesUnchangedFilesAndRereadsTheRest();
     likeModeRanksEditedAndReorderedFunctionsByIrShingles();
     persistentManifestAndShingleIndexHitRecoverAndInvalidate();
@@ -20790,6 +21005,9 @@ int runAllTests()
     findScoresAQueryWordAndItsSynonymsAsOneConcept();
     findDropsFillerWordsAndRanksTestCodeAfterHelpers();
     thesaurusParsesAndRejectsMalformedGroups();
+    findExtractsDeclarationsOutsideFunctionBodies();
+    findAttachesADeclarationToTheOneDefinitionItDeclares();
+    findSearchesTheDeclarationsCommentAndRereadsAChangedHeader();
     findIndexReusesUnchangedFilesAndRereadsTheRest();
     likeModeRanksEditedAndReorderedFunctionsByIrShingles();
     persistentManifestAndShingleIndexHitRecoverAndInvalidate();

@@ -2247,7 +2247,18 @@ IrBpeModel trainIrBpe(std::span<const int> sequence, int baseVocab, std::size_t 
 // Applies model's merge rules greedily to tokens and returns compressed (tokenId, hasLine) pairs.
 std::vector<std::pair<int, bool>> applyIrBpe(const IrBpeModel& model, std::span<const int> tokens, std::span<const int> lines);
 
-// One function/method/type extracted for proactive intent search (--find).
+// Where a C/C++ definition is declared, as `attachDeclarations` found it: the file and first line
+// of the declaration, and the comment above it.
+struct FunctionDeclaration {
+    std::string file;
+    int line = 0;
+    std::string comment;
+};
+
+// One function/method/type extracted for proactive intent search (--find). declaration: a C/C++
+// prototype ending in ';', not a definition (no calls). memberOf: C/C++, the class a declaration's
+// body or a definition's `X::name` names, empty for a free function. declared: for a definition,
+// the declaration `attachDeclarations` attached to it.
 struct IndexedFunction {
     std::string file;
     int first = 0;
@@ -2257,6 +2268,9 @@ struct IndexedFunction {
     std::string signature;
     std::string comment;
     std::vector<std::string> calls;
+    bool declaration = false;
+    std::string memberOf;
+    std::optional<FunctionDeclaration> declared;
 };
 
 // One ranked result from proactive intent search (--find). score: BM25 relevance, 0 when only the
@@ -2299,23 +2313,42 @@ struct FindNotes {
 };
 
 // Extracts function/method definitions with adjacent doc comments and called identifiers from one
-// source file (C/C++ sources & headers, JS/TS, Python).
+// source file (C/C++ sources & headers, JS/TS, Python), and for C/C++ the function declarations
+// that stand outside function bodies, with their comments.
 std::vector<IndexedFunction> extractFileFunctions(std::string_view relPath, std::string_view text);
 
+// What `attachDeclarations` did with each C/C++ declaration: attached to its definition; refused,
+// because no one definition or no one declaration fits (several do, or the parameter types differ
+// or cannot be read); or without a definition of its name and class.
+struct DeclarationCounts {
+    std::size_t declarations = 0;
+    std::size_t attached = 0;
+    std::size_t refused = 0;
+    std::size_t undefined = 0;
+};
+
+// The definitions among functions, a C/C++ definition carrying in `declared` the declaration with
+// its name, `memberOf` and parameter types (default arguments and parameter names left out) when it
+// is the only definition with them and that declaration is the only one of them with a comment, or,
+// when none has one, the only one. Declarations themselves are not returned. counts: when given,
+// set.
+std::vector<IndexedFunction> attachDeclarations(std::vector<IndexedFunction> functions, DeclarationCounts* counts = nullptr);
+
 // The functions of a repository's source files, and how many files were listed and how many of them
-// were read rather than taken from the function index.
+// were read rather than taken from the function index. declarations: what `attachDeclarations` did.
 struct RepoFunctions {
     std::vector<IndexedFunction> functions;
     std::size_t files = 0;
     std::size_t reread = 0;
+    DeclarationCounts declarations;
 };
 
 // Every function `extractFileFunctions` finds in the source files of the working directory's
-// repository (of the working directory itself outside one), honouring .gitignore. Inside a
-// repository, a file whose size and modification time match build/similar/functions.index, and
-// whose time is older than the index's write by more than timestamps can blur, is not read; the
-// index is rewritten when anything else was. exclusions: extra gitignore globs to skip. langFilter:
-// "cpp", "js" or "py", or empty for all.
+// repository (of the working directory itself outside one), honouring .gitignore, with
+// `attachDeclarations` applied. Inside a repository, a file whose size and modification time match
+// build/similar/functions.index, and whose time is older than the index's write by more than
+// timestamps can blur, is not read; the index is rewritten when anything else was. exclusions:
+// extra gitignore globs to skip. langFilter: "cpp", "js" or "py", or empty for all.
 RepoFunctions indexRepoFunctions(std::span<const GrepIgnoreRule> exclusions, std::string_view langFilter);
 
 // The advice `forge nudge` gives an agent about one pending tool call, or an empty string for none.

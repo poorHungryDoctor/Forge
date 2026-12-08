@@ -1522,12 +1522,121 @@ and limits: [`docs/similar.md`](../docs/similar.md).
   within the bound of the diagonal.
 
   Each JSON result has `match`: `exact`, `prefix`, `substring`, `subsequence`, `typo` (with
-  `distance`) or `bm25`, and `test`; the document has `corrected` and `expanded` (`{}` when
-  empty) and `dropped` (`[]` when empty).
+  `distance`) or `bm25`, and `test`, and a C/C++ definition with an attached declaration has
+  `declared` (below; its comment is searched too); the document has `corrected` and `expanded` (`{}` when empty) and `dropped`
+  (`[]` when empty).
 
-  **Index.** Inside a git repository the extracted functions are kept per file in
+  **Declarations.** In C and C++ a shared helper's doc comment is usually on its declaration in a
+  header, and its definition in a source file has none. So for C/C++ files `extractFileFunctions`
+  also reads each declaration (a prototype ending in `;`) with the comment above it, by the same
+  header, name and comment rules as definitions. A declaration counts only where one can stand: at
+  file scope or in a namespace, `extern "C"` block or class body. Every `{` is classed by the
+  statement before it (`declarationScope`), so `std::string s(path);` in a function body or lambda
+  is an object, not a declaration. Also refused: an object initialised by a call (`int n =
+  count(x)`), with literals (`Widget w(1, 2)`, `std::string s("x")`), a call with no type before
+  the name, and an `=` after the parameter list other than `= 0`, `= default` or `= delete`. Each
+  declaration and definition carries `memberOf`: the class body a declaration is in (none for a
+  `friend`), or the `X` of a definition written `X::name` (else the class body it is in).
+
+  After the index is loaded, `attachDeclarations` joins them by identity: name, `memberOf` and
+  parameter types (`parameterTypes`: each parameter without its default argument and name, a lone
+  `void` none, then a member's `const`, `volatile`, `&`, `&&`). A definition gets a declaration
+  when it is the only definition with that identity and the declaration is the only one of them
+  with a comment, or, none having one, the only one. Anything else is refused: two definitions of
+  one identity (an `#if` twin, a fixture's copy, an unrelated function in another file), two
+  commented declarations, types that differ (an overload defined elsewhere, or `const _GUID&`
+  against `const GUID&`) or cannot be read (a signature cut at 200 characters). A declaration
+  with no definition of its name and class (an external API, a fixture) is never a result. Class
+  members match exactly: `void put(int)` in `struct Writer` attaches to `void Writer::put(int v)`,
+  not to a free `put(int)`. A namespace-qualified definition (`void ns::f()`) is matched as a member
+  of class `ns` and so is refused; the three definitions here written `ns::name` are statements the
+  definition extractor misreads (`std::find(...)` on a line holding a `{`), not functions, and
+  declare nothing. The result carries `"declared": {"file",
+  "line", "comment"}`, the header to include and its comment; its own `comment` is unchanged. The
+  stderr summary counts declarations, attached, refused and without a definition.
+
+  Measured on this repository (2026-12-08, 136 source files): 461 declarations, 236 with a comment;
+  by name and class, 328 declared names have one definition, 10 several (6 overloads that the types
+  tell apart: `JsonWriter::number`, `joinPath`, `isTestPath`, `environmentVariable`, two `hash*`
+  helpers; 4 with two definitions of one identity: three `#if` twins and `scoreText`'s fixture
+  copy) and 101 none (108 of the 114 declarations in `toolkit/fixtures`); 6 definitions have
+  several declarations (3 a
+  `friend` and the free declaration, `trim` in forge.h and a fixture, `depFunction` in three
+  fixtures, `forgeDbgHelpMutex` in two sources). Outcome: 328 attached, 19 refused (4 two
+  definitions, 5 several declarations, 4 a second, uncommented declaration of an attached one, 3
+  types differing, 3 types unreadable), 114 without a definition. No commented declaration with one
+  definition by name differed from it in types. Not checked: a definition the extractor misses (a
+  header over four lines, a nested namespace) leaves its declarations "without a definition".
+
+  The declaration's comment is searched as comment text (weight 2, as the definition's own; not
+  again when it is the same text) and counts in document frequency, but is left out of the
+  function's length, the weighted word count BM25's length normalisation divides by. Counted in
+  the length, a function that gains text ranks lower for words it already matched: `lowered` fell
+  from 1 to 9 for `make a string lowercase` on gaining "text with its ASCII capitals in lower
+  case", and the change lost more answers than it found. A test
+  (`findAttachesADeclarationToTheOneDefinitionItDeclares`) holds both: a function found only
+  through its declaration's comment, and two otherwise identical functions scoring the same for a
+  word both have when only one has a declaration. Ranks of the
+  first right answer, `>10` when not in the top 10, for the queries that moved (shown: the comment
+  in `declared` only, the same ranks as before declarations were read; counted in length;
+  shipped):
+
+  | Query | Shown | Counted in length | Shipped |
+  | --- | ---: | ---: | ---: |
+  | `I need a routine to read a whole file into memory` | >10 | 2 | 1 |
+  | `I need a routine to slurp a file` | 2 | 4 | 3 |
+  | `parse an unsigned integer from text` | 1 | 2 | 1 |
+  | `compare two strings ignoring case` | 3 | 3 | 4 |
+  | `save bytes to disk without leaving a half-written file` | 4 | 4 | 2 |
+  | `quote an argument for the windows command line` | 2 | 3 | 2 |
+  | `trim whitespace from a string` | 6 | 2 | 1 |
+  | `split text into lines` | 1 | 3 | 1 |
+  | `lowercase a string` | 1 | 2 | 1 |
+  | `pretty print json` | 2 | 6 | 2 |
+  | `parse a json document` | 3 | 1 | 1 |
+  | `unified diff of two texts` | 1 | 2 | 1 |
+  | `run a program and wait for its exit code` | 2 | 1 | 1 |
+  | `find the root of the git repo` | 10 | 6 | 6 |
+  | `replace invalid utf-8 sequences` | >10 | 1 | 1 |
+  | `format a byte count as a human readable size` | 2 | 4 | 5 |
+  | `str to int` | 1 | 1 | 3 |
+  | `load a whole file` | 2 | 1 | 1 |
+  | `break text into rows` (second set) | 8 | >10 | 8 |
+  | `check the bytes are valid unicode` | 10 | >10 | 7 |
+  | `launch a child program and wait for it` | 3 | 3 | 2 |
+  | `make a string lowercase` | 1 | 9 | 1 |
+  | `escape a string for json output` | >10 | 8 | 4 |
+  | `compare version numbers` | 5 | 5 | 3 |
+  | `load the whole contents of a file` | 9 | 1 | 1 |
+  | `is standard input a terminal` | 2 | 4 | 4 |
+
+  | Search | 41 queries: top 1 / 3 / 10 | 14 requests: top 1 / 3 / 10 |
+  | --- | ---: | ---: |
+  | shown (rejected) | 25 / 34 / 37 | 5 / 8 / 12 |
+  | counted in length (rejected) | 25 / 34 / 39 | 5 / 7 / 11 |
+  | **shipped** | **30 / 36 / 39** | **6 / 9 / 13** |
+
+  Shown only changes no rank. Counted in length pushed five answers out of the top 3 (`slurp`,
+  `pretty print json`, `format a byte count`, `make a string lowercase`, `is standard input a
+  terminal`). Shipped pushes three out, each still in the top 5: `compare two strings ignoring
+  case` (3 to 4), `format a byte count as a human readable size` (2 to 5), `is standard input a
+  terminal` (2 to 4); `str to int` falls from 1 to 3. `forge nudge` on a new
+  `parseUnsignedNumber` ("Parses an unsigned decimal integer.") now names `parseUnsignedInt64`
+  first. Still out of the top 3: those three, `find the root of the git repo` (6), `turn a string
+  into a number` and `delete a directory tree` (>10), and of the second set `break text into rows`
+  (8), `check the bytes are valid unicode` (7), `escape a string for json output` (4) and
+  `convert wide characters to utf8` (>10). The last is missed by all three variants:
+  `utf16ToUtf8`'s comment says "Converts" and "UTF-8", which split into words no query word
+  matches. Neither set is held out: the failures that prompted this change were found in them.
+
+  Cost (i5-1035G4, Windows 11, three queries, interleaved, minimum of 9 runs): warm 105 to 114 ms
+  before, 117 to 126 ms after; cold (index deleted) 234 to 243 ms before, 252 to 263 ms after. The
+  index grew from 700,806 to 822,364 bytes.
+
+  **Index.** Inside a git repository the extracted functions and declarations are kept per file in
   `build/similar/functions.index` (tag, write time, then per file its path, size, modification
-  time and functions, then a checksum; written atomically). A run lists the tree as before, takes
+  time and functions, then a checksum; written atomically). Declarations are joined to definitions
+  after loading, on every run, so an edited header is the only file re-read. A run lists the tree as before, takes
   a file's functions from the index when its size and modification time are unchanged, re-reads
   new and changed files, drops files that are gone, and rewrites the index only when it read or
   dropped something. Size and time are the identity git's own index trusts, with the same hole: a
@@ -1661,8 +1770,8 @@ and limits: [`docs/similar.md`](../docs/similar.md).
   are in hundreds of signatures), `read a whole file into memory` (`memory` matches `forge
   memory`'s functions), `replace invalid utf-8 sequences`. In the last two the right answer's
   description (`readFile`: "The whole contents of the file at path"; `sanitizeUtf8`: "replaced by
-  U+FFFD") is on its declaration in `forge.h`, and the index reads only definitions, whose
-  comment is the one above the definition.
+  U+FFFD") is on its declaration in `forge.h`; with declarations searched both are found first
+  ("Declarations" above).
   A plural fold (`separators` to `separator` when no function has the plural) was not built: no
   query word in the set is missing as a plural (every `corrected` entry is a misspelling), so it
   would move nothing.
@@ -2695,7 +2804,8 @@ adds it to the agent's context beside the tool result. It never blocks or change
 - An `Edit` or `Write` that defines a function its file did not define is shown up to three
   functions of the repository that rank highest for the new function's name and comment, by the
   ranking of `forge similar --find`, without the function itself. No new function, no listing of the
-  repository.
+  repository. A declaration the edit adds is not a new function: an edit's text, read out of its
+  file, puts every statement at file scope, where `x.call(y);` would read as one.
 
 Why a hook: over 2026-11-09 to 2026-12-08 this repository's sessions (`forge retro --tools --since 30d`,
 5,143 shell calls) started `grep` 3,084 times, `sed` 1,743, `head` 1,696 and `tail` 1,154, against 41
@@ -2711,7 +2821,11 @@ re-read and the index rewritten, as for `forge similar --find`. With the thesaur
 and test code last (2026-12-08, same machine, interleaved, minimum of 9), an edit adding
 `parseUnsignedNumber` ("Parses an unsigned decimal integer.") to `ps.cpp` took 112 ms against 109
 ms before, and the advice changed from `parseDecimal`, `upperNumber` (a JSON number writer),
-`parseCountArg` to `parseSize`, `parseCountArg`, `parseDecimal`: three parsers.
+`parseCountArg` to `parseSize`, `parseCountArg`, `parseDecimal`: three parsers. With declarations
+indexed and their comments searched (`forge similar`, "Declarations"), the advice is
+`parseUnsignedInt64` (its comment, "Parses an unsigned base-10 integer ...", is on its declaration
+in `forge.h`), `parseSize`, `parseCountArg`, and the edit took 124 ms against 110 ms before (same
+machine, interleaved, minimum of 9, 2026-12-08).
 
 Exit 0 with or without advice, 1 when stdin is not a JSON object (Claude Code then runs the call
 anyway), 2 on bad arguments. Copilot CLI's `preToolUse` hook has no documented way to add context

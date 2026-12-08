@@ -2316,6 +2316,10 @@ std::string similarHelp()
            "                         function has nor the thesaurus lists is scored\n"
            "                         as its nearest misspelling. stderr and the JSON\n"
            "                         (\"dropped\", \"expanded\", \"corrected\") say each.\n"
+           "                         A C/C++ definition gets \"declared\" (file, line,\n"
+           "                         comment): the one declaration that fits its name,\n"
+           "                         class and parameter types; its comment is searched\n"
+           "                         too, but not counted in the function's length.\n"
            "                         Each file's functions are kept in\n"
            "                         build/similar/functions.index and re-read when\n"
            "                         its size or time changes, or when it was\n"
@@ -4196,6 +4200,196 @@ std::vector<std::string> collectBodyCalls(const std::vector<std::string_view>& c
     return calls;
 }
 
+// The '(' and ')' of a cleaned C/C++ header's parameter list: the first '(' outside template angle
+// brackets and the ')' that closes it, or nothing when either is missing.
+std::optional<std::pair<std::size_t, std::size_t>> parameterListSpan(std::string_view h)
+{
+    int angle = 0;
+    std::size_t openParen = std::string_view::npos;
+    for (std::size_t i = 0; i < h.size(); ++i) {
+        if (h[i] == '<')
+            ++angle;
+        else if (h[i] == '>' && angle > 0)
+            --angle;
+        else if (h[i] == '(' && angle == 0) {
+            openParen = i;
+            break;
+        }
+    }
+    if (openParen == std::string_view::npos)
+        return std::nullopt;
+    int depth = 0;
+    for (std::size_t i = openParen; i < h.size(); ++i) {
+        if (h[i] == '(')
+            ++depth;
+        else if (h[i] == ')' && --depth == 0)
+            return std::pair{ openParen, i };
+    }
+    return std::nullopt;
+}
+
+// The parameter types of a cleaned C/C++ header, which tell overloads apart: each parameter without
+// its default argument and its name, with a space only between two words, joined by ','; a lone
+// `void` is no parameter; then the `const`, `volatile`, `&` and `&&` after the list, which tell a
+// member's overloads apart. Nothing when the header has no parameter list, or a parameter is blank
+// or starts with a digit, as in an object initialised with literals (`Widget fallback(1, 2)`).
+std::optional<std::string> parameterTypes(std::string_view header)
+{
+    auto span = parameterListSpan(header);
+    if (!span)
+        return std::nullopt;
+    const std::string_view list = header.substr(span->first + 1, span->second - span->first - 1);
+    // Words that end a type, never name a parameter: `unsigned int`, `char* const`.
+    static const std::unordered_set<std::string_view> typeWords = { "int", "char", "short", "long", "double", "float", "bool",
+                                                                    "void", "signed", "unsigned", "const", "volatile", "auto", "wchar_t",
+                                                                    "char8_t", "char16_t", "char32_t" };
+    std::vector<std::string_view> params;
+    int depth = 0;
+    std::size_t start = 0;
+    for (std::size_t i = 0; i <= list.size(); ++i) {
+        const char c = i < list.size() ? list[i] : ',';
+        if (c == '(' || c == '<' || c == '[' || c == '{')
+            ++depth;
+        else if ((c == ')' || c == '>' || c == ']' || c == '}') && depth > 0)
+            --depth;
+        else if (c == ',' && depth == 0) {
+            params.push_back(list.substr(start, i - start));
+            start = i + 1;
+        }
+    }
+    std::string types;
+    for (std::size_t p = 0; p < params.size(); ++p) {
+        std::string_view param = params[p];
+        depth = 0;
+        for (std::size_t i = 0; i < param.size(); ++i) {
+            if (param[i] == '(' || param[i] == '<' || param[i] == '[')
+                ++depth;
+            else if ((param[i] == ')' || param[i] == '>' || param[i] == ']') && depth > 0)
+                --depth;
+            else if (param[i] == '=' && depth == 0) {
+                param = param.substr(0, i);
+                break;
+            }
+        }
+        param = trim(param);
+        if (param.empty() ? params.size() > 1 : std::isdigit(static_cast<unsigned char>(param.front())) != 0)
+            return std::nullopt;
+        std::size_t word = param.size();
+        while (word > 0 && isWordChar(param[word - 1]))
+            --word;
+        if (std::string_view rest = trim(param.substr(0, word));
+            word < param.size() && !rest.empty() && !typeWords.contains(param.substr(word)) &&
+            (isWordChar(rest.back()) || std::string_view("*&>.").find(rest.back()) != std::string_view::npos))
+            param = rest;
+        types += p ? "," : "";
+        for (std::size_t i = 0; i < param.size(); ++i) {
+            if (!std::isspace(static_cast<unsigned char>(param[i])))
+                types += param[i];
+            else if (i + 1 < param.size() && !std::isspace(static_cast<unsigned char>(param[i + 1])) && !types.empty() &&
+                     isWordChar(types.back()) && isWordChar(param[i + 1]))
+                types += ' ';
+        }
+    }
+    if (types == "void")
+        types.clear();
+    std::string_view after = header.substr(span->second + 1);
+    after = after.substr(0, std::min(after.find("->"), after.find('=')));
+    for (std::size_t i = 0; i < after.size();) {
+        std::size_t end = i;
+        while (end < after.size() && isWordChar(after[end]))
+            ++end;
+        if (end == i)
+            end = after[i] == '&' ? after.find_first_not_of('&', i) : i + 1;
+        end = std::min(end, after.size());
+        std::string_view token = after.substr(i, end - i);
+        if (token == "const" || token == "volatile" || token == "&" || token == "&&")
+            types += " " + std::string(token);
+        i = end;
+    }
+    return types;
+}
+
+// The class a C/C++ definition header writes its function against: X in `int X::name(...)`, or
+// empty.
+std::string memberQualifier(std::string_view header)
+{
+    auto span = parameterListSpan(header);
+    if (!span)
+        return {};
+    std::string_view before = trim(header.substr(0, span->first));
+    while (!before.empty() && (isWordChar(before.back()) || before.back() == '~'))
+        before.remove_suffix(1);
+    if (!before.ends_with("::"))
+        return {};
+    before.remove_suffix(2);
+    std::size_t start = before.size();
+    while (start > 0 && isWordChar(before[start - 1]))
+        --start;
+    return std::string(before.substr(start));
+}
+
+// What a '{' opens, so that a ';' is read as ending a declaration only where one can stand: the
+// class name for the body of a named class, struct or union, empty for a namespace or `extern "C"`
+// block, and nothing for anything else (a function body, initializer, enum, lambda), where
+// `std::string s(path);` is an object, not a declaration. statement: the cleaned text before the
+// '{' since the last ';', '{' or '}', preprocessor lines left out.
+std::optional<std::string> declarationScope(std::string_view statement)
+{
+    auto word = [](std::string_view text) {
+        std::size_t n = 0;
+        while (n < text.size() && isWordChar(text[n]))
+            ++n;
+        return text.substr(0, n);
+    };
+    std::string_view s = trim(statement);
+    // Access labels and a template header come before what the statement declares.
+    for (bool stripped = true; stripped;) {
+        stripped = false;
+        for (std::string_view label : { "public", "protected", "private" })
+            if (word(s) == label) {
+                std::string_view rest = trim(s.substr(label.size()));
+                if (rest.starts_with(':') && !rest.starts_with("::")) {
+                    s = trim(rest.substr(1));
+                    stripped = true;
+                }
+            }
+        if (word(s) == "template") {
+            std::size_t open = s.find('<');
+            int angle = 0;
+            for (std::size_t i = open; open != std::string_view::npos && i < s.size(); ++i) {
+                angle += s[i] == '<' ? 1 : s[i] == '>' ? -1
+                                                       : 0;
+                if (angle == 0) {
+                    s = trim(s.substr(i + 1));
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+    }
+    const std::string_view first = word(s);
+    if (first == "namespace" || first == "extern" || (first == "inline" && word(trim(s.substr(first.size()))) == "namespace"))
+        return std::string();
+    if ((first != "class" && first != "struct" && first != "union") || s.find_first_of("(=") != std::string_view::npos)
+        return std::nullopt;
+    // The name is the last word before a base clause: `class Widget final : public Base`.
+    std::string name;
+    for (std::size_t i = first.size(); i < s.size();) {
+        if (s[i] == ':' && (i + 1 >= s.size() || s[i + 1] != ':'))
+            break;
+        if (std::string_view w = word(s.substr(i)); !w.empty()) {
+            if (w != "final")
+                name = w;
+            i += w.size();
+        } else {
+            i += s[i] == ':' ? 2 : 1;
+        }
+    }
+    if (name.empty())
+        return std::nullopt;
+    return name;
+}
+
 // Extracts the function name from a cleaned C/C++ or JS/TS header ending before '{'.
 std::string extractFuncNameFromHeader(std::string_view header, bool isJs)
 {
@@ -4221,45 +4415,13 @@ std::string extractFuncNameFromHeader(std::string_view header, bool isJs)
             return {};
         }
     }
-    // Find the matching '(' of the parameter list by scanning backward from the last ')'.
-    // Strip trailing qualifiers (const, noexcept, override, final, -> Ret, : init-list).
-    std::size_t closeParen = std::string_view::npos;
     if (!isJs) {
-        // Avoid picking ')' inside a member initializer list after ') : a(1), b(2)'
-        int depth = 0;
-        std::size_t firstOpen = h.find('(');
-        if (firstOpen == std::string_view::npos)
+        // The first '(' outside `<...>`, so that neither `Ret (*fn)(...)`'s inner list nor a member
+        // initializer list after `) : a(1)` is taken for the parameter list.
+        auto span = parameterListSpan(h);
+        if (!span)
             return {};
-        // For C++ `Ret (*fn)(...)` or normal `Ret foo(args)`, find the closing ')' of the main param list.
-        // Walk from the start to skip template `<...>` then find matching `(...)`.
-        int angle = 0;
-        std::size_t openParen = std::string_view::npos;
-        for (std::size_t i = 0; i < h.size(); ++i) {
-            if (h[i] == '<')
-                ++angle;
-            else if (h[i] == '>' && angle > 0)
-                --angle;
-            else if (h[i] == '(' && angle == 0) {
-                openParen = i;
-                break;
-            }
-        }
-        if (openParen == std::string_view::npos)
-            return {};
-        depth = 0;
-        for (std::size_t i = openParen; i < h.size(); ++i) {
-            if (h[i] == '(')
-                ++depth;
-            else if (h[i] == ')') {
-                if (--depth == 0) {
-                    closeParen = i;
-                    break;
-                }
-            }
-        }
-        if (closeParen == std::string_view::npos)
-            return {};
-        std::string_view before = trim(h.substr(0, openParen));
+        std::string_view before = trim(h.substr(0, span->first));
         if (before.empty() || before.back() == '=' || before.back() == ',')
             return {};
         std::size_t end = before.size();
@@ -4415,10 +4577,11 @@ void collectRepoSourceFiles(const std::filesystem::path& dir, const std::string&
 // build/similar/functions.index: the tag; the time the run that wrote it started and the racy
 // window (both in the ticks `statFileMeta` gives); the file count; per source file its
 // repository-relative path, size, modification time and function count, and per function its first
-// and last line, language, name, signature, comment and calls; then the checksum of everything
-// before it. Bump the tag when this layout or anything `extractFileFunctions` emits changes, so
-// that an index written by an older build is rebuilt rather than trusted.
-constexpr std::string_view functionIndexTag = "FSF1";
+// and last line, language, name, signature, comment, calls, whether it is a declaration (0 or 1)
+// and `memberOf`; then the checksum of everything before it. Bump the tag when this layout or
+// anything `extractFileFunctions` emits changes, so that an index written by an older build is
+// rebuilt rather than trusted. FSF2: declarations and `memberOf` added.
+constexpr std::string_view functionIndexTag = "FSF2";
 
 // One source file as the function index last read it.
 struct IndexedFile {
@@ -4476,6 +4639,10 @@ std::optional<FunctionIndex> readFunctionIndex(std::string_view path)
             for (std::uint32_t c = 0; c < callCount; ++c)
                 if (!readStr(bytes, pos, fn.calls.emplace_back()))
                     return std::nullopt;
+            std::uint32_t declaration = 0;
+            if (!readU32(bytes, pos, declaration) || declaration > 1 || !readStr(bytes, pos, fn.memberOf))
+                return std::nullopt;
+            fn.declaration = declaration == 1;
             file.functions.push_back(std::move(fn));
         }
         index.files.emplace(std::move(path), std::move(file));
@@ -4507,6 +4674,8 @@ void writeFunctionIndex(std::string_view root, std::int64_t startTicks, const st
             appendU32(bytes, static_cast<std::uint32_t>(fn.calls.size()));
             for (const std::string& call : fn.calls)
                 appendStr(bytes, call);
+            appendU32(bytes, fn.declaration ? 1 : 0);
+            appendStr(bytes, fn.memberOf);
         }
     }
     bytes += checksum(bytes);
@@ -4516,6 +4685,61 @@ void writeFunctionIndex(std::string_view root, std::int64_t startTicks, const st
 }
 
 } // namespace
+
+std::vector<IndexedFunction> attachDeclarations(std::vector<IndexedFunction> functions, DeclarationCounts* counts)
+{
+    // A function's identity: name, class and parameter types. Two definitions with one identity (an
+    // overload's twin under `#if`, a fixture's copy, or an unrelated function in another file)
+    // leave no way to tell which a declaration declares, so neither gets it; nor does a definition
+    // whose types cannot be read, as in a signature cut at 200 characters.
+    using Identity = std::tuple<std::string, std::string, std::string>;
+    auto identity = [](const IndexedFunction& fn) -> std::optional<Identity> {
+        auto types = parameterTypes(fn.signature);
+        if (!types)
+            return std::nullopt;
+        return Identity{ fn.name, fn.memberOf, std::move(*types) };
+    };
+    std::map<Identity, std::vector<std::size_t>> definitions, declarations;
+    std::set<std::pair<std::string, std::string>> defined; // name and class of every definition
+    DeclarationCounts tally;
+    for (std::size_t i = 0; i < functions.size(); ++i) {
+        const IndexedFunction& fn = functions[i];
+        if (fn.lang != "cpp")
+            continue;
+        if (!fn.declaration)
+            defined.emplace(fn.name, fn.memberOf);
+        if (auto key = identity(fn))
+            (fn.declaration ? declarations : definitions)[std::move(*key)].push_back(i);
+        else if (fn.declaration)
+            ++tally.refused;
+        tally.declarations += fn.declaration ? 1 : 0;
+    }
+    for (const auto& [key, indices] : declarations) {
+        auto found = definitions.find(key);
+        if (found == definitions.end() || found->second.size() != 1) {
+            const bool any = defined.contains({ std::get<0>(key), std::get<1>(key) });
+            (any ? tally.refused : tally.undefined) += indices.size();
+            continue;
+        }
+        // The one commented declaration, or the only declaration when none has a comment.
+        std::vector<std::size_t> commented;
+        std::copy_if(indices.begin(), indices.end(), std::back_inserter(commented),
+                     [&](std::size_t i) { return !functions[i].comment.empty(); });
+        const std::vector<std::size_t>& candidates = commented.empty() ? indices : commented;
+        if (candidates.size() != 1) {
+            tally.refused += indices.size();
+            continue;
+        }
+        const IndexedFunction& declaration = functions[candidates.front()];
+        functions[found->second.front()].declared = FunctionDeclaration{ declaration.file, declaration.first, declaration.comment };
+        ++tally.attached;
+        tally.refused += indices.size() - 1;
+    }
+    std::erase_if(functions, [](const IndexedFunction& fn) { return fn.declaration; });
+    if (counts)
+        *counts = tally;
+    return functions;
+}
 
 RepoFunctions indexRepoFunctions(std::span<const GrepIgnoreRule> exclusions, std::string_view langFilter)
 {
@@ -4582,6 +4806,7 @@ RepoFunctions indexRepoFunctions(std::span<const GrepIgnoreRule> exclusions, std
     }
     if (position && changed)
         writeFunctionIndex(position->root, startTicks, kept);
+    result.functions = attachDeclarations(std::move(result.functions), &result.declarations);
     return result;
 }
 
@@ -4675,26 +4900,48 @@ std::vector<IndexedFunction> extractFileFunctions(std::string_view relPath, std:
     std::vector<std::string_view> cleanLines = splitLinesPreserveEmpty(cleaned);
     bool isJs = (lang == "js");
     int depth = 0;
+    // Per open brace, what `declarationScope` says it opens; statement: the text since the last
+    // ';', '{' or '}'. innermost: the scope a declaration would stand in, or nothing inside a body.
+    std::vector<std::optional<std::string>> scopes;
+    std::string statement;
+    auto innermost = [&] { return scopes.empty() ? std::optional<std::string>(std::string()) : scopes.back(); };
     for (std::size_t i = 0; i < cleanLines.size(); ++i) {
         std::string_view line = cleanLines[i];
         int depthAtStart = depth;
+        const std::optional<std::string> enclosing = innermost();
+        const bool directive = trim(line).starts_with('#');
         std::size_t bracePos = std::string_view::npos;
         for (std::size_t c = 0; c < line.size(); ++c) {
             if (line[c] == '{') {
                 if (bracePos == std::string_view::npos && depth <= 1)
                     bracePos = c;
                 ++depth;
+                scopes.push_back(innermost() ? declarationScope(statement) : std::nullopt);
+                statement.clear();
             } else if (line[c] == '}') {
                 if (depth > 0)
                     --depth;
+                if (!scopes.empty())
+                    scopes.pop_back();
+                statement.clear();
+            } else if (line[c] == ';') {
+                statement.clear();
+            } else if (!directive) {
+                statement.push_back(line[c]);
             }
         }
-        if (bracePos == std::string_view::npos || depthAtStart > 1)
+        if (!directive)
+            statement.push_back('\n');
+        // A definition's header ends at the '{' of its body; a C/C++ declaration's at the ';' that
+        // ends a line where declarations stand.
+        const bool declaration =
+            (bracePos == std::string_view::npos || depthAtStart > 1) && !isJs && trim(line).ends_with(';') && innermost();
+        if (!declaration && (bracePos == std::string_view::npos || depthAtStart > 1))
             continue;
 
-        // Gather 1-4 lines of header ending right before '{'
+        // Gather 1-4 lines of header ending right before '{' or ';'
         std::size_t headerStart = i;
-        std::string header(trim(line.substr(0, bracePos)));
+        std::string header(trim(line.substr(0, declaration ? line.rfind(';') : bracePos)));
         while (headerStart > 0 && headerStart + 3 > i) {
             bool needMore = header.empty() || header.find('(') == std::string::npos;
             if (!needMore && !isJs) {
@@ -4718,6 +4965,47 @@ std::vector<IndexedFunction> extractFileFunctions(std::string_view relPath, std:
         std::string name = extractFuncNameFromHeader(header, isJs);
         if (name.empty())
             continue;
+        if (declaration) {
+            // An object, not a function: initialised by a call (`int n = count(x)`), with literals
+            // (`Widget w(1, 2)`), or with string literals the cleaning blanked (`std::string s("x")`);
+            // or a call with no type before it (`std::filesystem::remove(path)`). After the list
+            // only `= 0`, `= default` and `= delete` may follow an '='.
+            auto types = parameterTypes(header);
+            auto span = parameterListSpan(header);
+            if (header.find_first_of("{}") != std::string::npos || !types || !span)
+                continue;
+            const std::string_view head = header;
+            bool quoted = false;
+            for (std::size_t j = headerStart; j <= i; ++j)
+                quoted = quoted || rawLines[j].find_first_of("\"'") != std::string_view::npos;
+            std::string_view returns = trim(head.substr(0, span->first));
+            returns.remove_suffix(name.size());
+            while (returns.ends_with("::")) {
+                returns.remove_suffix(2);
+                while (!returns.empty() && isWordChar(returns.back()))
+                    returns.remove_suffix(1);
+            }
+            const std::size_t assigned = head.find('=', span->second);
+            const std::string_view assignedTo = assigned == std::string_view::npos ? "0" : trim(head.substr(assigned + 1));
+            if (head.substr(0, span->first).find('=') != std::string_view::npos ||
+                (quoted && trim(head.substr(span->first + 1, span->second - span->first - 1)).empty()) ||
+                (trim(returns).empty() && name != *innermost() && !name.starts_with('~')) ||
+                (assignedTo != "0" && assignedTo != "default" && assignedTo != "delete"))
+                continue;
+            IndexedFunction fn;
+            fn.file = std::string(relPath);
+            fn.first = static_cast<int>(headerStart + 1);
+            fn.last = static_cast<int>(i + 1);
+            fn.lang = lang;
+            fn.name = std::move(name);
+            fn.signature = header.size() > 200 ? header.substr(0, 200) : header;
+            fn.comment = collectLeadingComment(rawLines, headerStart, false);
+            fn.declaration = true;
+            // A friend declared in a class body is a free function, not a member.
+            fn.memberOf = header.starts_with("friend ") ? std::string() : *innermost();
+            out.push_back(std::move(fn));
+            continue;
+        }
 
         // Find matching closing '}' for the brace opened at (i, bracePos)
         int bodyDepth = depthAtStart;
@@ -4750,6 +5038,11 @@ std::vector<IndexedFunction> extractFileFunctions(std::string_view relPath, std:
         fn.signature = header.size() > 200 ? header.substr(0, 200) : header;
         fn.comment = collectLeadingComment(rawLines, headerStart, false);
         fn.calls = collectBodyCalls(cleanLines, i, last, fn.name);
+        if (!isJs) {
+            fn.memberOf = memberQualifier(header);
+            if (fn.memberOf.empty())
+                fn.memberOf = enclosing.value_or("");
+        }
         out.push_back(std::move(fn));
     }
     return out;
@@ -4940,6 +5233,17 @@ std::vector<SimilarFindHit> searchFunctionsByIntent(std::span<const IndexedFunct
         DocTerms& doc = docs[i];
         addField(fn.name, 3.0, doc);
         addField(fn.comment, 2.0, doc);
+        // The declaration's comment is searched as comment text, since a C/C++ helper's doc comment
+        // is usually on its header declaration only, but is left out of the length BM25 normalises
+        // by: counted, it ranks a documented helper below an undocumented one for words both
+        // already match (`lowered` fell from 1 to 9 for "make a string lowercase"; README,
+        // "--find", has both request sets measured each way). The same text twice says nothing new.
+        if (fn.declared && fn.declared->comment != fn.comment) {
+            std::vector<std::string> terms;
+            splitIdentifierTerms(fn.declared->comment, terms);
+            for (const std::string& term : terms)
+                doc.tf[term] += 2.0;
+        }
         addField(fn.signature, 1.5, doc);
         for (const std::string& c : fn.calls)
             addField(c, 1.0, doc);
@@ -5255,9 +5559,12 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
         char elapsed[32];
         std::snprintf(elapsed, sizeof elapsed, "%.1f", ms);
+        const DeclarationCounts& declared = repo.declarations;
         say(err, name + "indexed " + std::to_string(indexedFiles) + " files (" + std::to_string(repo.reread) + " re-read, " +
                      std::to_string(indexedFiles - repo.reread) + " from the index), " + std::to_string(allFunctions.size()) +
-                     " functions, " + std::to_string(hits.size()) + " hits, " + elapsed + " ms\n");
+                     " functions, " + std::to_string(declared.declarations) + " declarations (" + std::to_string(declared.attached) +
+                     " attached, " + std::to_string(declared.refused) + " refused, " + std::to_string(declared.undefined) +
+                     " without a definition), " + std::to_string(hits.size()) + " hits, " + elapsed + " ms\n");
         // A rewritten, widened or dropped word is said, so that a near or synonym match never reads
         // as an exact one.
         auto sayRewritten = [&](std::string_view verb, const std::map<std::string, std::vector<std::string>>& rewritten,
@@ -5324,7 +5631,10 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
             json.key("test").boolean(hit.test).key("file").string(hit.fn.file).key("first").integer(hit.fn.first).key("last").integer(hit.fn.last).key("lang").string(hit.fn.lang).key("name").string(hit.fn.name).key("signature").string(hit.fn.signature).key("comment").string(hit.fn.comment).key("calls").beginArray();
             for (const std::string& c : hit.fn.calls)
                 json.string(c);
-            json.endArray().endObject();
+            json.endArray();
+            if (const auto& declared = hit.fn.declared)
+                json.key("declared").beginObject().key("file").string(declared->file).key("line").integer(declared->line).key("comment").string(declared->comment).endObject();
+            json.endObject();
         }
         json.endArray().endObject();
         say(out, json.text() + "\n");
