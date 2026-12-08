@@ -47,7 +47,9 @@ std::string tidyHelp()
                                              "outside Git). Uses each source's .clang-tidy config, or defaults to\n"
                                              "performance, bugprone, and analyzer checks.\n"
                                              "Example: forge tidy src/main.cpp --checks 'modernize-use-nullptr' --text\n"
-                                             "Exit 0 when clean, 1 for findings, 2 for invalid input or an incomplete check.\n";
+                                             "Exit 0 when clean, 1 for findings, 2 for invalid input or an incomplete check.\n"
+                                             "A unit clang-tidy skips (no database entry it matches) is named on stderr,\n"
+                                             "is not counted as checked, and makes the check incomplete.\n";
 }
 
 struct TidyOptions {
@@ -198,6 +200,46 @@ std::vector<TidyDiagnostic> parseClangTidyDiagnostics(std::string_view output)
             diagnostics.push_back(std::move(diag));
     }
     return diagnostics;
+}
+
+// Whether one clang-tidy run checked its unit, and why the check is incomplete (empty when it is
+// not).
+struct TidyVerdict {
+    bool checked = false;
+    std::string failure;
+};
+
+// Whether any error in diagnostics is a warning promoted by WarningsAsErrors, which makes
+// clang-tidy exit 1 though the unit compiled.
+bool tidyErrorsPromoted(std::span<const TidyDiagnostic> diagnostics)
+{
+    return std::any_of(diagnostics.begin(), diagnostics.end(), [](const TidyDiagnostic& d) {
+        return d.severity == "error" && d.check.ends_with(",-warnings-as-errors");
+    });
+}
+
+// The verdict on one clang-tidy run. result: the run; diagnostics: those parsed from both of its
+// output streams. A compile error leaves the unit checked but the check incomplete. clang-tidy
+// prints "Skipping <path>. Compile command not found." on stderr and exits 0 when no database entry
+// matches the file it was given (`clang-tidy` 23.1.1, 2026-12-08), so a clean exit is not proof of
+// a check: any line starting "Skipping " on either stream marks the unit unchecked.
+TidyVerdict tidyVerdict(const ProcessResult& result, std::span<const TidyDiagnostic> diagnostics)
+{
+    for (std::string_view stream : { std::string_view(result.err), std::string_view(result.out) })
+        for (std::string_view line : splitLines(stream))
+            if (line = trim(line); line.starts_with("Skipping "))
+                return { false, "clang-tidy did not check it: " + std::string(line) };
+    const bool compileError = std::any_of(diagnostics.begin(), diagnostics.end(), [](const TidyDiagnostic& d) {
+        return d.severity == "error" && !d.check.ends_with(",-warnings-as-errors");
+    });
+    if (compileError || (result.exitCode != 0 && !(result.exitCode == 1 && tidyErrorsPromoted(diagnostics)))) {
+        std::string_view detail = trim(result.err.empty() ? result.out : result.err);
+        std::string failure = "clang-tidy failed (exit " + std::to_string(result.exitCode) + ")";
+        if (!detail.empty())
+            failure += ": " + std::string(detail.substr(0, detail.find_first_of("\r\n")));
+        return { true, std::move(failure) };
+    }
+    return { true, {} };
 }
 
 bool isTidyHeader(std::string_view path)
@@ -545,6 +587,7 @@ int tidyCommand(std::span<const std::string_view> args, Sink out, Sink err)
     struct UnitResult {
         std::vector<TidyDiagnostic> diagnostics;
         std::string failure;
+        bool checked = false;
         bool skippedFixes = false;
     };
     std::vector<UnitResult> results(total);
@@ -585,29 +628,17 @@ int tidyCommand(std::span<const std::string_view> args, Sink out, Sink err)
             report.diagnostics = parseClangTidyDiagnostics(result->out);
             auto errDiags = parseClangTidyDiagnostics(result->err);
             std::move(errDiags.begin(), errDiags.end(), std::back_inserter(report.diagnostics));
-            bool promoted = false;
-            bool compileError = false;
-            for (const auto& diag : report.diagnostics) {
-                if (diag.severity != "error")
-                    continue;
-                if (diag.check.ends_with(",-warnings-as-errors"))
-                    promoted = true;
-                else
-                    compileError = true;
-            }
-            if (compileError || (result->exitCode != 0 && !(result->exitCode == 1 && promoted))) {
-                std::string_view detail = trim(result->err.empty() ? result->out : result->err);
-                report.failure = "clang-tidy failed (exit " + std::to_string(result->exitCode) + ")";
-                if (!detail.empty())
-                    report.failure += ": " + std::string(detail.substr(0, detail.find_first_of("\r\n")));
-            } else if (opts.fix && opts.onlyTargets && !report.diagnostics.empty()) {
+            auto verdict = tidyVerdict(*result, report.diagnostics);
+            report.checked = verdict.checked;
+            report.failure = std::move(verdict.failure);
+            if (report.failure.empty() && opts.fix && opts.onlyTargets && !report.diagnostics.empty()) {
                 const auto fixScope = tidyFixScope(result->out, unit.command.directory, targetPaths);
                 if (fixScope == TidyFixScope::excluded) {
                     report.skippedFixes = true;
                 } else if (fixScope == TidyFixScope::selected) {
                     argv[argv.size() - 2] = "--fix";
                     auto fixed = runProcess(*clangTidy, argv, "", root);
-                    if (!fixed || (fixed->exitCode != 0 && !(fixed->exitCode == 1 && promoted)))
+                    if (!fixed || (fixed->exitCode != 0 && !(fixed->exitCode == 1 && tidyErrorsPromoted(report.diagnostics))))
                         report.failure = fixed ? "clang-tidy --fix failed (exit " + std::to_string(fixed->exitCode) + ")"
                                                : fixed.error();
                 }
@@ -634,9 +665,11 @@ int tidyCommand(std::span<const std::string_view> args, Sink out, Sink err)
     }
 
     bool incomplete = false;
+    std::size_t checkedCount = 0;
     std::vector<TidyDiagnostic> allDiagnostics;
     for (std::size_t i = 0; i < total; ++i) {
         auto& report = results[i];
+        checkedCount += report.checked;
         if (!report.failure.empty()) {
             say(err, "forge tidy: " + (*selected)[i]->file + ": " + report.failure + "\n");
             incomplete = true;
@@ -661,7 +694,7 @@ int tidyCommand(std::span<const std::string_view> args, Sink out, Sink err)
             ++warningCount;
     }
 
-    emitTidyReport(opts, total, allDiagnostics, warningCount, errorCount, out, err);
+    emitTidyReport(opts, checkedCount, allDiagnostics, warningCount, errorCount, out, err);
     return incomplete ? 2 : allDiagnostics.empty() ? 0
                                                    : 1;
 }
@@ -807,6 +840,27 @@ void testTidyReplacementScope()
     CHECK(tidyFixScope("        - FilePath: \"nonliteral\\tfile.h\"\n", directory, paths) == TidyFixScope::excluded);
 }
 
+// clang-tidy 23.1.1 exits 0 having checked nothing when no database entry matches the file: the run
+// must read as a skipped unit, not a clean one.
+void testTidyVerdict()
+{
+    constexpr std::string_view skip = "Skipping C:\\repo\\m.c. Compile command not found.";
+    auto skipped = tidyVerdict(ProcessResult{ 0, "", std::string(skip) + "\r\n" }, {});
+    CHECK(!skipped.checked);
+    CHECK(skipped.failure.find(skip) != std::string::npos);
+
+    auto clean = tidyVerdict(ProcessResult{ 0, "", "" }, {});
+    CHECK(clean.checked && clean.failure.empty());
+
+    // A compile error is a checked unit whose check is incomplete; a promoted warning is a finding.
+    std::vector<TidyDiagnostic> compileError{ { "m.c", 1, 10, "error", "clang-diagnostic-error", "'a.h' file not found" } };
+    auto broken = tidyVerdict(ProcessResult{ 1, "m.c:1:10: error: 'a.h' file not found [clang-diagnostic-error]\n", "" }, compileError);
+    CHECK(broken.checked && broken.failure.starts_with("clang-tidy failed (exit 1)"));
+    std::vector<TidyDiagnostic> promoted{ { "m.c", 1, 1, "error", "modernize-use-nullptr,-warnings-as-errors", "use nullptr" } };
+    auto finding = tidyVerdict(ProcessResult{ 1, "", "" }, promoted);
+    CHECK(finding.checked && finding.failure.empty());
+}
+
 #undef CHECK
 
 } // namespace
@@ -818,6 +872,7 @@ int runTidyTests()
     testParseTidyOptions();
     testTidyJobs();
     testTidyReplacementScope();
+    testTidyVerdict();
     return tidyTestFailures;
 }
 #endif

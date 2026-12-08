@@ -1833,11 +1833,14 @@ It runs one `clang-tidy` per available hardware thread (never more than the sele
 `-j`/`--jobs <N>` sets the number instead. `--fix` runs one unit at a time, since fixes from two units
 can edit the same header, so `--fix` with `--jobs` above 1 is an error.
 
-Stdout is compact JSON (`checked`: units attempted, `diagnostics`: unique findings, `counts`:
+Stdout is compact JSON (`checked`: units clang-tidy checked, `diagnostics`: unique findings, `counts`:
 warning/error totals) or diagnostic lines and per-check counts with `--text`. Progress and failure
 details go to stderr.
 Exit 0 means no findings, 1 means findings (even if `--fix` applied a change), and 2 means invalid
-input, a tool failure, or a compile error. An incomplete check can still report diagnostics.
+input, a tool failure, a compile error, or a skipped unit. An incomplete check can still report
+diagnostics. `clang-tidy` 23.1.1 prints `Skipping <path>. Compile command not found.` and exits 0
+when no database entry matches the file; Forge names such a unit on stderr and does not count it
+as checked.
 
 ## forge opt
 
