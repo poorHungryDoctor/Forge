@@ -339,7 +339,7 @@ CompilerArguments compilerArguments(const Directives& directives, Language langu
 {
     CompilerArguments arguments;
 #ifdef _WIN32
-    arguments.before = { "--no-default-config", "/nologo", "/clang:-std=" + directives.standard, "/clang:-" + directives.optimization, "/MT" };
+    arguments.before = { "--no-default-config", "/nologo", "/clang:-std=" + directives.standard, "/clang:-" + directives.optimization, "/MT", "/clang:-fuse-ld=lld" };
     if (language == Language::cpp)
         arguments.before.push_back("/EHsc");
     for (const std::string& define : directives.defines)

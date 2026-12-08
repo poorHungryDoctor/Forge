@@ -2480,6 +2480,30 @@ std::string libClangPath(std::string_view cacheRoot);
 // $HOME/.cache on POSIX; UTF-8, empty when unset.
 std::string toolchainCacheRoot();
 
+#ifdef _WIN32
+// The MSVC toolset and Windows SDK versions fetchMsvc.sh unpacks on a Windows machine with no
+// Visual Studio (README "Prerequisites"); a change here changes that script's pinned downloads in
+// the same commit.
+inline constexpr std::string_view msvcToolsVersion = "14.44.35207";
+inline constexpr std::string_view windowsSdkVersion = "10.0.26100.0";
+
+// The fetched MSVC and Windows SDK headers and libraries under cacheRoot (as toolchainDirectory's):
+// root is laid out as clang's /winsysroot expects; include and lib are the INCLUDE and LIB lists
+// that point clang and lld-link at it. All empty when cacheRoot is empty.
+struct MsvcSysroot {
+    std::string root;
+    std::string include;
+    std::string lib;
+};
+MsvcSysroot msvcSysroot(std::string_view cacheRoot);
+
+// Sets INCLUDE and LIB for this process and its children to the fetched sysroot when that directory
+// exists and INCLUDE is not already set, so clang, libclang and lld-link find the standard headers
+// and libraries without Visual Studio. Otherwise clang's own search for an install is left as it
+// is.
+void adoptFetchedMsvc();
+#endif
+
 // A named error unless reported, clang_getClangVersion's text ("clang version 23.1.1 (...)"), names
 // the version expected.
 std::expected<void, std::string> checkLibClangVersion(std::string_view reported, std::string_view expected);

@@ -20,6 +20,7 @@ def setup(tmp_path):
     (root / "toolkit").mkdir(parents=True)
     shutil.copy2(source / "setup.sh", root / "setup.sh")
     (root / "toolkit/fetchLlvm.sh").write_text("echo 'fetch stub'\n", newline="\n")
+    (root / "toolkit/fetchMsvc.sh").write_text("echo 'fetch stub'\n", newline="\n")
     binary = "forge.exe" if os.name == "nt" else "forge"
     (root / "toolkit/build.sh").write_text(
         'cd "$(dirname "$0")"\n'

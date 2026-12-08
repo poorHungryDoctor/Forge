@@ -2509,6 +2509,31 @@ std::string toolchainCacheRoot()
     return utf16ToUtf8(environmentVariable(L"LOCALAPPDATA"));
 }
 
+MsvcSysroot msvcSysroot(std::string_view cacheRoot)
+{
+    if (cacheRoot.empty())
+        return {};
+    const std::string root = std::string(cacheRoot) + "\\toolchains\\msvc-" + std::string(msvcToolsVersion);
+    const std::string vc = root + "\\VC\\Tools\\MSVC\\" + std::string(msvcToolsVersion);
+    const std::string kitInclude = root + "\\Windows Kits\\10\\Include\\" + std::string(windowsSdkVersion);
+    const std::string kitLib = root + "\\Windows Kits\\10\\Lib\\" + std::string(windowsSdkVersion);
+    return { root, vc + "\\include;" + kitInclude + "\\ucrt;" + kitInclude + "\\um;" + kitInclude + "\\shared;" + kitInclude + "\\winrt",
+             vc + "\\lib\\x64;" + kitLib + "\\ucrt\\x64;" + kitLib + "\\um\\x64" };
+}
+
+void adoptFetchedMsvc()
+{
+    if (!environmentVariable(L"INCLUDE").empty())
+        return;
+    const MsvcSysroot sysroot = msvcSysroot(toolchainCacheRoot());
+    const DWORD attributes = sysroot.root.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(utf8ToUtf16(sysroot.root).c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY))
+        return;
+    SetEnvironmentVariableW(L"INCLUDE", utf8ToUtf16(sysroot.include).c_str());
+    if (environmentVariable(L"LIB").empty())
+        SetEnvironmentVariableW(L"LIB", utf8ToUtf16(sysroot.lib).c_str());
+}
+
 std::vector<ToolCandidate> findToolCandidates(std::string_view tool)
 {
     std::wstring wideTool = utf8ToUtf16(tool);
@@ -3340,6 +3365,7 @@ int wmain(int argc, wchar_t** argv)
     // Binary mode: stdout carries file paths for other tools, so "\n" must not become "\r\n".
     _setmode(_fileno(stdout), _O_BINARY);
     _setmode(_fileno(stderr), _O_BINARY);
+    adoptFetchedMsvc();
     if (argc >= 2 && (std::wstring_view(argv[1]) == L"claims" || std::wstring_view(argv[1]) == L"json" || std::wstring_view(argv[1]) == L"plan" || std::wstring_view(argv[1]) == L"deps" || std::wstring_view(argv[1]) == L"impact" || std::wstring_view(argv[1]) == L"sort" || std::wstring_view(argv[1]) == L"table" || std::wstring_view(argv[1]) == L"grep" || std::wstring_view(argv[1]) == L"pack" || std::wstring_view(argv[1]) == L"eval" || std::wstring_view(argv[1]) == L"lines"))
         _setmode(_fileno(stdin), _O_BINARY);
     SetConsoleOutputCP(CP_UTF8);

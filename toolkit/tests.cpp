@@ -1353,6 +1353,24 @@ void toolchainDirectoryIsThePinnedLlvmUnderTheCacheRoot()
     CHECK(toolchainDirectory("").empty());
 }
 
+#ifdef _WIN32
+// The fetched MSVC sysroot (README "Prerequisites"): the pinned toolset's directory under the cache
+// root, and INCLUDE and LIB lists naming the pinned toolset and SDK inside it.
+void msvcSysrootIsThePinnedToolsetUnderTheCacheRoot()
+{
+    const MsvcSysroot sysroot = msvcSysroot("C:\\Users\\x\\AppData\\Local");
+    const std::string root = "C:\\Users\\x\\AppData\\Local\\toolchains\\msvc-" + std::string(msvcToolsVersion);
+    const std::string vc = root + "\\VC\\Tools\\MSVC\\" + std::string(msvcToolsVersion);
+    const std::string include = root + "\\Windows Kits\\10\\Include\\" + std::string(windowsSdkVersion);
+    const std::string lib = root + "\\Windows Kits\\10\\Lib\\" + std::string(windowsSdkVersion);
+    CHECK(sysroot.root == root);
+    CHECK(sysroot.include == vc + "\\include;" + include + "\\ucrt;" + include + "\\um;" + include + "\\shared;" + include + "\\winrt");
+    CHECK(sysroot.lib == vc + "\\lib\\x64;" + lib + "\\ucrt\\x64;" + lib + "\\um\\x64");
+    const MsvcSysroot none = msvcSysroot("");
+    CHECK(none.root.empty() && none.include.empty() && none.lib.empty());
+}
+#endif
+
 // The one test that depends on the build machine (design "Test-first"): it is expected to have the
 // pinned clang-format, the same LLVM that provides clang-cl (build.sh requires clang-cl of the
 // pinned major version or newer).
@@ -20121,6 +20139,9 @@ int runAllTests()
     selectClangFormatErrorListsCandidates();
     selectClangFormatErrorForNone();
     toolchainDirectoryIsThePinnedLlvmUnderTheCacheRoot();
+#ifdef _WIN32
+    msvcSysrootIsThePinnedToolsetUnderTheCacheRoot();
+#endif
     findsPinnedClangFormatOnThisMachine();
     lfRoundTrips();
     crlfDecodesToLfAndRoundTrips();
@@ -20435,6 +20456,7 @@ int wmain(int argc, wchar_t** argv)
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
     _setmode(_fileno(stderr), _O_BINARY);
+    adoptFetchedMsvc();
 
     std::vector<std::string> args;
     for (int i = 1; i < argc; ++i)

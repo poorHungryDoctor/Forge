@@ -43,9 +43,15 @@ There are no packaged releases; Forge is built from source.
 
 ### Prerequisites
 
-- **Windows x64:** [Git for Windows](https://git-scm.com/download/win) (for Git Bash) and
-  Visual Studio 2022 or its Build Tools with the **Desktop development with C++**
-  workload, which brings the C runtime and Windows SDK libraries the link needs.
+- **Windows x64:** [Git for Windows](https://git-scm.com/download/win) (for Git Bash).
+  The build compiles with the pinned clang-cl and links with its lld-link; it needs
+  Microsoft's C/C++ runtime and Windows SDK headers and libraries, from either Visual
+  Studio 2022 or its Build Tools with the **Desktop development with C++** workload, or,
+  on a machine with neither, `toolkit/fetchMsvc.sh`. That script asks first, then puts
+  MSVC 14.44.35207 and Windows SDK 10.0.26100.0 in
+  `%LOCALAPPDATA%\toolchains\msvc-14.44.35207` (a 277 MB download; 733 MB kept, measured
+  on Windows 11, 2026-12-05), where `build.sh` and `forge` find them. The files are under
+  the Visual Studio licence terms.
 - **Linux x64:** Bash, `curl`, `tar` with xz support, and a C++ standard library with
   C++23 support; CI builds on Ubuntu 24.04.
 - Free disk for the pinned LLVM, fetched once per machine: 1.6 GB on Windows (a 901 MB
@@ -82,6 +88,7 @@ To update later: `git pull && bash setup.sh`.
 
 ```bash
 bash toolkit/fetchLlvm.sh   # the pinned LLVM 23.1.1, once per machine
+bash toolkit/fetchMsvc.sh   # Windows without Visual Studio: asks, then fetches the MSVC and SDK files
 bash toolkit/build.sh       # builds forge and runs its tests
 echo "export PATH=\"$PWD/toolkit/build:\$PATH\"" >> ~/.bashrc && source ~/.bashrc
 forge --version             # forge <commit>: the checkout it was built from

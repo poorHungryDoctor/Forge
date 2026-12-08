@@ -145,6 +145,7 @@ addToWindowsUserPath() {
 
 echo "==> Building forge CLI" >&2
 bash "$ROOT/toolkit/fetchLlvm.sh"
+bash "$ROOT/toolkit/fetchMsvc.sh"
 bash "$ROOT/toolkit/build.sh"
 
 export PATH="$BUILD_DIR:$PATH"

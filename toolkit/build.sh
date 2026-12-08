@@ -329,7 +329,17 @@ if [ "$platform" = windows ]; then
     export MSYS2_ARG_CONV_EXCL="*"
 
     flags=(--no-default-config /nologo /clang:-std=c++23 /O2 /MT /EHsc /W4 /WX /Z7 "/I$output")
-    linkFlags=(--no-default-config /nologo /MT)
+    # lld-link from the same LLVM on every machine: one without Visual Studio has no link.exe, and in
+    # Git Bash the name finds coreutils' link instead.
+    linkFlags=(--no-default-config /nologo /MT -fuse-ld=lld)
+    # The MSVC and Windows SDK files fetchMsvc.sh unpacks for a machine without Visual Studio; when
+    # they are there the build uses them, and compile_commands.json records it for clangd and forge.
+    msvcPinned="$(sed -n 's/.*msvcToolsVersion = "\([0-9.]*\)".*/\1/p' forge.h)"
+    sysroot="$(cygpath -u "${LOCALAPPDATA:-}")/toolchains/msvc-$msvcPinned"
+    if [ -n "$msvcPinned" ] && [ -d "$sysroot" ]; then
+        flags+=(/winsysroot "$(cygpath -m "$sysroot")")
+        linkFlags+=(/winsysroot "$(cygpath -m "$sysroot")")
+    fi
     if [ "$san" -eq 1 ]; then
         # Clang 23.1.1's use-after-return instrumentation breaks nested x64 exception unwinding.
         flags+=(-fsanitize=address,undefined -fno-sanitize-recover=all /Oy-
