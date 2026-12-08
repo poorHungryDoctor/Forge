@@ -51,17 +51,21 @@ previous prev
 current cur
 run execute exec spawn launch
 allocate alloc malloc
-lower lowercase
+lower lowercase lowered
 upper uppercase
 hash digest checksum
 trim strip
-split tokenize
-join concat concatenate
+split tokenize break
+join concat concatenate combine
 find search lookup locate
 format print render
 separator delimiter sep
 compare cmp
 equal equals eq
 unique distinct
+replace overwrite substitute
+terminal tty console
+percent percentage pct
+escape quote
 
 filler: me my we our you your need needs want wants routine routines function functions method methods helper helpers procedure to that which for of into with from in on at by as and or the an it its this these those there some any how whether be can could would should will do does so just please something thing way using via given if when like already existing

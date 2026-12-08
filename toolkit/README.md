@@ -1499,7 +1499,7 @@ and limits: [`docs/similar.md`](../docs/similar.md).
   **Thesaurus.** `toolkit/synonyms.txt`: one group of interchangeable words per line, lowercase,
   `#` comments, and the `filler:` line; a word may be in several groups (`make` builds and
   creates). It is compiled into forge by `build.sh`, the same loop that compiles `english.txt`
-  and `words.txt` into `words.cpp`, so nothing is read at run time. 50 groups: build terms
+  and `words.txt` into `words.cpp`, so nothing is read at run time. 54 groups: build terms
   (`build make compile cmake ninja link`), verbs (`read load fetch slurp`, `write save store
   emit`, `remove delete erase unlink drop del`, `parse decode convert`, `run execute exec spawn
   launch`, `find search lookup locate`, `format print render`, ...), and abbreviations (`dir`,
@@ -1666,6 +1666,17 @@ and limits: [`docs/similar.md`](../docs/similar.md).
   A plural fold (`separators` to `separator` when no function has the plural) was not built: no
   query word in the set is missing as a plural (every `corrected` entry is a misspelling), so it
   would move nothing.
+
+  A second set of 14 requests, written without sight of the thesaurus and worded away from the
+  function names (`break text into rows` for `splitLines`, `launch a child program and wait for
+  it` for `runProcess`), was run afterwards (top 1 / top 3 / top 10 of 14): 3 / 3 / 6 before the
+  thesaurus, 3 / 5 / 8 with the 50 groups measured above. Its misses named words the list lacked,
+  so four groups were added (`replace overwrite substitute`, `terminal tty console`, `percent
+  percentage pct`, `escape quote`) and three extended (`break` with split, `combine` with join,
+  `lowered` with lower): 5 / 8 / 12, and on the 41 queries above 25 / 34 / 37 (`lowercase a
+  string`, 2 to 1; no other rank changed). The 14 are no longer a held-out set. Still missing
+  there: `escape a string for json output` and `convert wide characters to utf8`, which fell out
+  of the top 10 when `convert` joined `parse` and `decode`.
 
   Cost (i5-1035G4, Windows 11, warm index, interleaved, minimum of 9): 114, 116 and 119 ms for
   three queries (a request, a name, a phrase) against 112, 112 and 116 ms before; `forge.exe` grew
