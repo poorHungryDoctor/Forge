@@ -498,37 +498,6 @@ std::expected<std::vector<std::string>, std::string> optCompileArguments(
     return result;
 }
 
-struct TempDirGuard {
-    std::filesystem::path dir;
-    explicit TempDirGuard(std::filesystem::path value) : dir(std::move(value)) {}
-    TempDirGuard(const TempDirGuard&) = delete;
-    TempDirGuard& operator=(const TempDirGuard&) = delete;
-    ~TempDirGuard()
-    {
-        if (!dir.empty()) {
-            std::error_code ec;
-            std::filesystem::remove_all(dir, ec);
-        }
-    }
-};
-
-std::expected<std::filesystem::path, std::string> createTempOptDir()
-{
-    std::error_code ec;
-    auto base = std::filesystem::temp_directory_path(ec);
-    if (ec)
-        return std::unexpected("cannot locate temporary directory: " + ec.message());
-    auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-    for (int attempt = 0; attempt < 64; ++attempt) {
-        auto dir = base / ("forge-opt-" + std::to_string(stamp) + "-" + std::to_string(attempt));
-        if (std::filesystem::create_directory(dir, ec))
-            return dir;
-        if (ec)
-            return std::unexpected("cannot create temporary directory: " + ec.message());
-    }
-    return std::unexpected("cannot reserve a unique temporary directory");
-}
-
 std::string firstErrorLine(std::string_view text)
 {
     std::string_view first;
@@ -552,7 +521,8 @@ std::expected<StrippedCompileArgs, std::string> stripCompileOutputArgs(const Com
     std::size_t end = command.arguments.size();
 
     for (std::size_t i = 1; i < end; ++i) {
-        std::string_view original = command.arguments[i];
+        const std::string spelled = slashedOpenMp(command.arguments[i], stripped.clStyle);
+        std::string_view original = spelled;
         if (original == "--") {
             end = i;
             break;
@@ -628,12 +598,11 @@ int optCommand(std::span<const std::string_view> args, Sink out, Sink err)
     if (selected->empty()) {
         say(err, "forge opt: no matching translation units\n");
     } else {
-        auto tempDir = createTempOptDir();
+        auto tempDir = createTempDirectory("forge-opt");
         if (!tempDir)
             return fail(tempDir.error());
-        TempDirGuard tempGuard{ *tempDir };
-        const auto yaml = *tempDir / "unit.opt.yaml";
-        const std::string objPath = pathToUtf8(*tempDir / "unit.obj");
+        const auto yaml = tempDir->path / "unit.opt.yaml";
+        const std::string objPath = pathToUtf8(tempDir->path / "unit.obj");
         const std::string yamlPath = pathToUtf8(yaml);
 
         std::array<std::optional<std::string>, 3> drivers;
@@ -828,6 +797,12 @@ int runOptTests()
         Sink err{ &errStr, writeStr, false };
         int code = optCommand(std::vector<std::string_view>{ "--help" }, out, err);
         OPT_CHECK(code == 0 && errStr.empty() && outStr.starts_with("usage: forge opt"));
+    }
+
+    // 5. clang-cl's -openmp survives the output strip; /clang:-openmp is -o with the file `penmp`.
+    {
+        auto cl = optCompileArguments(CompileCommand{ "C:/b", "a.c", { "clang-cl", "-openmp", "/clang:-openmp", "/c", "a.c" } }, "a.obj", "a.yaml");
+        OPT_CHECK(cl && std::ranges::count(*cl, std::string("/openmp")) == 1 && std::ranges::count(*cl, std::string("/clang:-openmp")) == 0);
     }
 
 #undef OPT_CHECK

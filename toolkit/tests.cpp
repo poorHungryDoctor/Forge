@@ -8028,8 +8028,8 @@ using Strings = std::vector<std::string>;
 
 void irArgumentsForAClStyleCompiler()
 {
-    CompileCommand command{ "C:/b", "a.cpp", { "C:/x/CL.EXE", "/nologo", "/DFORGE_TESTS", "/Fobuild/x.obj", "/Febuild/y.exe", "/c", "a.cpp" } };
-    Strings expected = { "/nologo", "/DFORGE_TESTS", "a.cpp", "/O2", "/clang:-fno-vectorize", "/clang:-fno-slp-vectorize", "/clang:-fno-unroll-loops", "/clang:-S", "/clang:-emit-llvm",
+    CompileCommand command{ "C:/b", "a.cpp", { "C:/x/CL.EXE", "/nologo", "/DFORGE_TESTS", "-openmp", "/Fobuild/x.obj", "/Febuild/y.exe", "/c", "a.cpp" } };
+    Strings expected = { "/nologo", "/DFORGE_TESTS", "/openmp", "a.cpp", "/O2", "/clang:-fno-vectorize", "/clang:-fno-slp-vectorize", "/clang:-fno-unroll-loops", "/clang:-S", "/clang:-emit-llvm",
                          "/clang:-gline-tables-only", "/clang:-MD", "/clang:-MFdep.d", "/Foir.ll" };
     CHECK(irArguments(command, true, "ir.ll", "dep.d") == expected);
     expected.insert(expected.end() - 1, "/clang:-fno-inline");
@@ -11153,6 +11153,12 @@ void libclangArgumentsDropTheCompilerAndTheSourceAndAddForgesOwn()
     CHECK((libClangArguments(strictCl) == Strings{ "--driver-mode=cl", "/W4", "/c", "-DFORGE_KEYS", "/clang:-working-directory=/d" }));
     CompileCommand depOut{ "/d", "a.c", { "clang", "-Iinc", "-MD", "-MF", "obj/a.o.d", "-c", "a.c", "-o", "obj/a.o" } };
     CHECK((libClangArguments(depOut) == Strings{ "-Iinc", "-c", "-DFORGE_KEYS", "-working-directory", "/d" }));
+    // clang-cl's -openmp is OpenMP, not -o with the file `penmp`; to clang it is that file.
+    CompileCommand openMpCl{ "/d", "a.c", { "clang-cl", "-openmp", "-openmp:experimental", "-openmp-", "/c", "a.c" } };
+    CHECK((libClangArguments(openMpCl) ==
+           Strings{ "--driver-mode=cl", "/openmp", "/openmp:experimental", "/openmp-", "/c", "-DFORGE_KEYS", "/clang:-working-directory=/d" }));
+    CompileCommand openMpGcc{ "/d", "a.c", { "clang", "-openmp", "-c", "a.c" } };
+    CHECK((libClangArguments(openMpGcc) == Strings{ "-c", "-DFORGE_KEYS", "-working-directory", "/d" }));
 #ifdef _WIN32
     // Windows paths ignore case, so a database spelling the file in another case still names the
     // unit.
@@ -18950,10 +18956,37 @@ int runDepsTests()
     return failures == failedBefore ? 0 : 1;
 }
 
+#ifdef _WIN32
+namespace {
+
+// forge tidy parses a clang-cl unit built with -openmp with _OPENMP defined, though clang-tidy on
+// its own drops -openmp as -o with the file `penmp` (LLVM 23.1.1).
+void tidyKeepsClangClOpenMp()
+{
+    const std::string dir = makeTempDir();
+    writeFixture(dir + "omp.c", "#ifndef _OPENMP\n#error _OPENMP is not defined\n#endif\nint value;\n");
+    JsonWriter db;
+    db.beginArray().beginObject().key("directory").string(slashes(dir)).key("file").string("omp.c").key("arguments").beginArray();
+    db.string("clang-cl").string("-openmp").string("/c").string("omp.c").endArray().endObject().endArray();
+    writeFixture(dir + "compile_commands.json", db.text());
+    withCurrentDirectory(dir, [&] {
+        auto run = runForge({ "tidy", "omp.c", "--checks", "bugprone-branch-clone" });
+        CHECK(run.code == 0 && (run.out + run.err).find("_OPENMP is not defined") == std::string::npos);
+    });
+    removeAll(dir);
+}
+
+} // namespace
+#endif
+
 int runLlvmCommandTests(std::string_view command)
 {
     const int before = failures;
     failures += command == "tidy" ? runTidyTests() : runOptTests();
+#ifdef _WIN32
+    if (command == "tidy")
+        tidyKeepsClangClOpenMp();
+#endif
     const std::string dir = makeTempDir();
     std::filesystem::create_directory(pathFromUtf8(dir + "src"));
     std::filesystem::create_directory(pathFromUtf8(dir + "objects"));

@@ -630,55 +630,6 @@ std::expected<BuildtimeReport, std::string> loadTraces(const std::vector<std::st
     return report;
 }
 
-struct TempBuildtimeDir {
-    std::filesystem::path path;
-
-    TempBuildtimeDir() = default;
-    explicit TempBuildtimeDir(std::filesystem::path p) : path(std::move(p)) {}
-    TempBuildtimeDir(const TempBuildtimeDir&) = delete;
-    TempBuildtimeDir& operator=(const TempBuildtimeDir&) = delete;
-    TempBuildtimeDir(TempBuildtimeDir&& other) noexcept : path(std::exchange(other.path, {})) {}
-    TempBuildtimeDir& operator=(TempBuildtimeDir&& other) noexcept
-    {
-        if (this != &other) {
-            clearQuietly();
-            path = std::exchange(other.path, {});
-        }
-        return *this;
-    }
-
-    ~TempBuildtimeDir() { clearQuietly(); }
-
-private:
-    void clearQuietly() noexcept
-    {
-        if (path.empty())
-            return;
-        try {
-            std::error_code ec;
-            std::filesystem::remove_all(path, ec);
-        } catch (...) {
-        }
-    }
-};
-
-std::expected<TempBuildtimeDir, std::string> createTempBuildtimeDir()
-{
-    std::error_code ec;
-    auto base = std::filesystem::temp_directory_path(ec);
-    if (ec)
-        return std::unexpected("cannot locate temporary directory: " + ec.message());
-    auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-    for (int attempt = 0; attempt < 64; ++attempt) {
-        auto path = base / ("forge-buildtime-" + std::to_string(stamp) + "-" + std::to_string(attempt));
-        if (std::filesystem::create_directory(path, ec))
-            return TempBuildtimeDir{ std::move(path) };
-        if (ec)
-            return std::unexpected("cannot create temporary directory: " + ec.message());
-    }
-    return std::unexpected("cannot reserve a unique temporary directory");
-}
-
 std::expected<std::vector<std::string>, std::string>
 buildtimeCompileArguments(const CompileCommand& command, std::string_view objPath,
                           std::string_view tracePath)
@@ -728,10 +679,10 @@ std::expected<BuildtimeReport, std::string>
 compileTraces(std::span<const DatabaseUnit* const> selected, std::string_view root, std::size_t workers,
               std::size_t top, Sink err)
 {
-    auto temp = createTempBuildtimeDir();
+    auto temp = createTempDirectory("forge-buildtime");
     if (!temp)
         return std::unexpected(temp.error());
-    TempBuildtimeDir guard = std::move(*temp);
+    TempDirectory guard = std::move(*temp);
     std::vector<CompilationPlan> plans(selected.size());
 
     std::array<std::optional<std::string>, 3> drivers;

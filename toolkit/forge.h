@@ -1383,6 +1383,43 @@ std::expected<void, std::string> writeFileAtomically(std::string_view path, std:
 std::expected<void, std::string> replaceFileContentsIfUnchanged(std::string_view path, std::string_view expected,
                                                                 std::string_view bytes);
 
+// A directory that is removed, with everything in it, when this goes out of scope. path: empty once
+// moved from.
+struct TempDirectory {
+    std::filesystem::path path;
+
+    TempDirectory() = default;
+    explicit TempDirectory(std::filesystem::path p) : path(std::move(p)) {}
+    TempDirectory(const TempDirectory&) = delete;
+    TempDirectory& operator=(const TempDirectory&) = delete;
+    TempDirectory(TempDirectory&& other) noexcept : path(std::exchange(other.path, {})) {}
+    TempDirectory& operator=(TempDirectory&& other) noexcept
+    {
+        if (this != &other) {
+            clearQuietly();
+            path = std::exchange(other.path, {});
+        }
+        return *this;
+    }
+    ~TempDirectory() { clearQuietly(); }
+
+private:
+    void clearQuietly() noexcept
+    {
+        if (path.empty())
+            return;
+        try {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        } catch (...) {
+        }
+    }
+};
+
+// A new empty directory <prefix>-<clock>-<attempt> in the system's temporary directory, or a named
+// error. prefix: names the command that owns it, such as "forge-opt".
+std::expected<TempDirectory, std::string> createTempDirectory(std::string_view prefix);
+
 // How a file ended its lines when read.
 enum class LineEndings {
     lf,
@@ -1967,6 +2004,15 @@ struct CompileCommand {
 // argument is cl, cl.exe, clang-cl or clang-cl.exe (case-insensitive).
 bool isClStyle(const CompileCommand& command);
 
+// argument, but with clang-cl's -openmp, -openmp- and -openmp:experimental spelled /openmp,
+// /openmp- and /openmp:experimental when clStyle (the compiler is cl-style). clang-cl reads both
+// spellings alike, but whatever drops `-o<file>` by its prefix drops the dash spelling too: forge's
+// own output stripping did, and clang-tidy's still does (LLVM 23.1.1), so the unit was parsed
+// without _OPENMP.
+// To clang, and behind /clang:, -openmp is -o with the file `penmp`, so other arguments are
+// unchanged.
+std::string slashedOpenMp(std::string_view argument, bool clStyle);
+
 // directory and name joined with exactly one separator, or name alone when directory is empty.
 std::string joinPath(std::string_view directory, std::string_view name);
 
@@ -2103,7 +2149,7 @@ std::expected<std::vector<const DatabaseUnit*>, std::string> selectCompileUnits(
 // command: the database entry; its first argument is the compiler. inlined: false adds the
 // -fno-inline pass of the design's "Input". irPath: where the IR goes. depPath: where clang writes
 // the make-style dependency file. Removes the compile-only flag (/c, -c) and output flags (/Fo<x>,
-// /Fe<x>, -o <x>, -o<x>); keeps every other flag in order; then appends, cl-style:
+// /Fe<x>, -o <x>, -o<x>); keeps every other flag in order, through slashedOpenMp; then appends, cl-style:
 //   /O2 /clang:-S /clang:-emit-llvm /clang:-gline-tables-only /clang:-MD /clang:-MF<depPath>
 //   [/clang:-fno-inline when !inlined] /Fo<irPath>
 // gcc-style: -O2 -S -emit-llvm -gline-tables-only -MD -MF <depPath> [-fno-inline] -o <irPath>
@@ -2589,11 +2635,12 @@ std::expected<LibClangHandle, std::string> loadLibClang(std::string_view path, s
 // What clang_getClangVersion reports.
 std::string libClangVersion(const LibClang& library);
 
-// libclang's arguments for command (keys design, "Command"): its arguments without the compiler, the
-// one naming the unit's source file and those that make warnings errors, with --driver-mode=cl first
-// when the compiler is cl-style, then -DFORGE_KEYS and `-working-directory <directory>`
-// (`/clang:-working-directory=<directory>` in cl mode, which ignores the bare form) so that relative
-// paths resolve against the database's directory, not forge's.
+// libclang's arguments for command (keys design, "Command"): its arguments without the compiler,
+// the one naming the unit's source file, output and dependency-file flags and those that make
+// warnings errors, the rest through slashedOpenMp, with --driver-mode=cl first when the compiler is
+// cl-style, then -DFORGE_KEYS and `-working-directory <directory>`
+// (`/clang:-working-directory=<directory>` in cl mode, which ignores the bare form) so that
+// relative paths resolve against the database's directory, not forge's.
 std::vector<std::string> libClangArguments(const CompileCommand& command);
 
 // One parsed translation unit, released on destruction; it must not outlive its library.

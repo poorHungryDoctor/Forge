@@ -3409,6 +3409,23 @@ std::expected<void, std::string> writeFileAtomically(std::string_view path, std:
     return replaceFileContents(path, bytes);
 }
 
+std::expected<TempDirectory, std::string> createTempDirectory(std::string_view prefix)
+{
+    std::error_code ec;
+    auto base = std::filesystem::temp_directory_path(ec);
+    if (ec)
+        return std::unexpected("cannot locate temporary directory: " + ec.message());
+    auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        auto path = base / (std::string(prefix) + "-" + std::to_string(stamp) + "-" + std::to_string(attempt));
+        if (std::filesystem::create_directory(path, ec))
+            return TempDirectory{ std::move(path) };
+        if (ec)
+            return std::unexpected("cannot create temporary directory: " + ec.message());
+    }
+    return std::unexpected("cannot reserve a unique temporary directory");
+}
+
 std::expected<void, std::string> replaceFileContentsIfUnchanged(std::string_view path, std::string_view expected,
                                                                 std::string_view bytes)
 {

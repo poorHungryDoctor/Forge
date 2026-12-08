@@ -461,6 +461,24 @@ void emitTidyReport(const TidyOptions& opts, std::size_t checkedCount,
                  std::to_string(errorCount) + " error" + (errorCount == 1 ? "" : "s") + "\n");
 }
 
+// The compile_commands.json clang-tidy reads: every entry of database, its arguments passed through
+// slashedOpenMp. Given the database itself, clang-tidy dropped clang-cl's -openmp as `-o penmp` and
+// parsed OpenMP units without _OPENMP (LLVM 23.1.1, 2026-12-08).
+std::string tidyDatabase(std::span<const DatabaseUnit> database)
+{
+    JsonWriter json;
+    json.beginArray();
+    for (const DatabaseUnit& unit : database) {
+        const bool clStyle = isClStyle(unit.command);
+        json.beginObject().key("directory").string(unit.command.directory).key("file").string(unit.command.file).key("arguments").beginArray();
+        for (const std::string& argument : unit.command.arguments)
+            json.string(slashedOpenMp(argument, clStyle));
+        json.endArray().endObject();
+    }
+    json.endArray();
+    return json.text();
+}
+
 } // namespace
 
 int tidyCommand(std::span<const std::string_view> args, Sink out, Sink err)
@@ -513,6 +531,12 @@ int tidyCommand(std::span<const std::string_view> args, Sink out, Sink err)
     auto clangTidy = selectTool("clang-tidy", findToolCandidates("clang-tidy"));
     if (!clangTidy)
         return fail(clangTidy.error());
+    auto databaseDirectory = createTempDirectory("forge-tidy");
+    if (!databaseDirectory)
+        return fail(databaseDirectory.error());
+    const std::string databasePath = pathToUtf8(databaseDirectory->path);
+    if (auto written = writeFileAtomically(joinPath(databasePath, "compile_commands.json"), tidyDatabase(*database)); !written)
+        return fail(written.error());
 
     const std::size_t total = selected->size();
     const std::size_t workers = tidyWorkerCount(opts, total);
@@ -535,8 +559,8 @@ int tidyCommand(std::span<const std::string_view> args, Sink out, Sink err)
                 std::lock_guard lock(progress);
                 say(err, "forge tidy: [" + std::to_string(idx + 1) + "/" + std::to_string(total) + "] " + unit.file + "\n");
             }
-            std::vector<std::string> argv{ "-p", root, "--quiet", "--use-color=false",
-                                          opts.systemHeaders ? "--system-headers=true" : "--system-headers=false" };
+            std::vector<std::string> argv{ "-p", databasePath, "--quiet", "--use-color=false",
+                                           opts.systemHeaders ? "--system-headers=true" : "--system-headers=false" };
             if (isClStyle(unit.command))
                 argv.push_back("--extra-arg=-Wno-unused-command-line-argument"); // clang-tidy replaces /c with a syntax-only check.
             if (opts.checks)

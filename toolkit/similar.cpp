@@ -40,6 +40,15 @@ bool isClStyle(const CompileCommand& command)
     return name == "cl" || name == "cl.exe" || name == "clang-cl" || name == "clang-cl.exe";
 }
 
+std::string slashedOpenMp(std::string_view argument, bool clStyle)
+{
+    // The three spellings clang-cl 23.1.1 lists; it reads -openmp:llvm as -o with the file
+    // "penmp:llvm" (measured with -###), so that one is left alone.
+    if (clStyle && (argument == "-openmp" || argument == "-openmp-" || argument == "-openmp:experimental"))
+        return "/" + std::string(argument.substr(1));
+    return std::string(argument);
+}
+
 // joined with exactly one separator between directory and name.
 std::string joinPath(std::string_view directory, std::string_view name)
 {
@@ -1126,20 +1135,21 @@ std::expected<std::vector<CompileCommand>, std::string> parseCompileCommands(std
 std::vector<std::string> irArguments(const CompileCommand& command, bool inlined, std::string_view irPath, std::string_view depPath)
 {
     std::vector<std::string> result;
+    const bool clStyle = isClStyle(command);
     for (std::size_t i = 1; i < command.arguments.size(); ++i) {
-        const std::string& argument = command.arguments[i];
+        std::string argument = slashedOpenMp(command.arguments[i], clStyle);
         if (argument == "/c" || argument == "-c" || argument.starts_with("/Fo") || argument.starts_with("/Fe") || argument.starts_with("-o")) {
             if (argument == "-o")
                 ++i;
             continue;
         }
-        result.push_back(argument);
+        result.push_back(std::move(argument));
     }
     // Vectorisation and unrolling copy one loop into several (a vector body, a scalar remainder,
     // unrolled bodies): the optimiser's choice of code size, not the computation. With them on, a
     // 3-line loop that turns '\\' into '/' was 270 tokens and the top group of this repository; the
     // vector and remainder copies of one loop also matched each other (2026-10-21).
-    if (isClStyle(command)) {
+    if (clStyle) {
         for (const char* flag : { "/O2", "/clang:-fno-vectorize", "/clang:-fno-slp-vectorize", "/clang:-fno-unroll-loops", "/clang:-S",
                                   "/clang:-emit-llvm", "/clang:-gline-tables-only", "/clang:-MD" })
             result.push_back(flag);

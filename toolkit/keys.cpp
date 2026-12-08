@@ -710,10 +710,11 @@ bool promotesWarnings(std::string_view argument)
 std::vector<std::string> libClangArguments(const CompileCommand& command)
 {
     std::vector<std::string> result;
-    if (isClStyle(command))
+    const bool clStyle = isClStyle(command);
+    if (clStyle)
         result.push_back("--driver-mode=cl");
     for (std::size_t i = 1; i < command.arguments.size(); ++i) {
-        std::string_view arg = command.arguments[i];
+        std::string arg = slashedOpenMp(command.arguments[i], clStyle);
         // Drop depfile and object-output flags so read-only libclang parses never try to write
         // `.d`/`.o` files relative to a different build directory when run from repo root.
         if (arg == "-MF" || arg == "-MT" || arg == "-MQ" || arg == "-o") {
@@ -726,12 +727,12 @@ std::vector<std::string> libClangArguments(const CompileCommand& command)
             arg.starts_with("/Fp") || arg == "/FS")
             continue;
         if (!namesUnit(command, arg) && !promotesWarnings(arg))
-            result.push_back(std::string(arg));
+            result.push_back(std::move(arg));
     }
     result.push_back("-DFORGE_KEYS");
     // clang-cl's driver ignores a bare -working-directory (measured 2026-10-22: a relative /I then
     // resolved against forge's directory); /clang: passes it through.
-    if (isClStyle(command)) {
+    if (clStyle) {
         result.push_back("/clang:-working-directory=" + command.directory);
     } else {
         result.push_back("-working-directory");

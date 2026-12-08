@@ -1821,6 +1821,9 @@ applicable Git diff. Compilation errors still surface even when outside that sco
 System header findings are hidden unless you pass `--system-headers` and are still subject
 to `--only-targets` if both are set. With `--only-targets --fix`, a unit's fixes are skipped if
 any proposed replacement would write outside the selected scope.
+`clang-tidy` reads a copy of the compile database forge read, written to a temporary directory,
+in which clang-cl's `-openmp`, `-openmp-` and `-openmp:experimental` are spelled with a slash:
+`clang-tidy` 23.1.1 drops the dash spelling as `-o penmp` and parsed the unit without `_OPENMP`.
 It runs one `clang-tidy` per available hardware thread (never more than the selected units);
 `-j`/`--jobs <N>` sets the number instead. `--fix` runs one unit at a time, since fixes from two units
 can edit the same header, so `--fix` with `--jobs` above 1 is an error.
