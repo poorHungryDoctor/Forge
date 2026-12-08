@@ -1626,6 +1626,25 @@ int inspectPaths(std::span<const std::string> paths, Sink out, Sink err)
 
 namespace {
 
+constexpr std::string_view inspectUsage =
+    "usage: forge inspect <path>...\n"
+    "       forge inspect --resolve [--search-dir <dir>...] [--follow-system] [--text] <binary>...\n"
+    "       forge inspect --path [--text] [<name>...]\n"
+    "\n"
+    "Read PE and ELF files, or every one under a directory, and print their needed libraries,\n"
+    "exports and imports as JSON. `forge inspect --resolve --help` and `forge inspect --path --help`\n"
+    "describe those two modes.\n"
+    "\n"
+    "PE32+ and little-endian ELF64 files (x86-64 and AArch64). A directory argument is\n"
+    "walked recursively in sorted report-path order; other files there are skipped and counted, not\n"
+    "errors. A PE needed library resolves to another file this run also read, beside the importer,\n"
+    "matched by name ignoring case; an API set (\"api-ms-\" or \"ext-ms-\") never resolves. An ELF\n"
+    "needed library resolves through the importer's DT_RUNPATH, or its DT_RPATH when there is no\n"
+    "DT_RUNPATH, with $ORIGIN expanded to the importer's own directory. Report paths use \"/\", even\n"
+    "on Windows.\n"
+    "stdout: one compact JSON document, {\"files\":[...]}. stderr: each error, then a summary.\n"
+    "Exit 0 when every path was read, 2 when any could not be (there is no exit 1).\n";
+
 constexpr std::string_view inspectResolveUsage =
     "usage: forge inspect --resolve [--search-dir <dir>...] [--follow-system] [--text] <binary>...\n"
     "\n"
@@ -2788,7 +2807,7 @@ int runInspectPath(std::span<const std::string_view> args, Sink out, Sink err, c
     return exitCode;
 }
 
-int inspectCommand(std::span<const std::string_view> args, Sink out, Sink err, std::string_view topHelpText)
+int inspectCommand(std::span<const std::string_view> args, Sink out, Sink err)
 {
     bool wantResolve = false;
     bool wantPath = false;
@@ -2812,7 +2831,7 @@ int inspectCommand(std::span<const std::string_view> args, Sink out, Sink err, s
     if (wantPath)
         return runInspectPath(args, out, err, makeNativeInspectEnv());
     if (wantHelp) {
-        sayHelp(out, topHelpText);
+        sayHelp(out, inspectUsage);
         return 0;
     }
     if (args.empty()) {

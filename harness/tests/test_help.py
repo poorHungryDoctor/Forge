@@ -91,7 +91,7 @@ def test_native_help_colors_only_terminal_handles_and_honors_opt_out(forge, args
     assert b"\x1b" not in plain.stdout
     styled = terminalOutput(forge, args, environment)
     assert b"\x1b[1;36m" in styled
-    for escape in (b"\x1b[1;36m", b"\x1b[1;32m", b"\x1b[0m"):
+    for escape in (b"\x1b[1;36m", b"\x1b[1;32m", b"\x1b[2m", b"\x1b[0m"):
         styled = styled.replace(escape, b"")
     assert styled == plain.stdout
     for override in ({"NO_COLOR": "1"}, {"TERM": "dumb"}):

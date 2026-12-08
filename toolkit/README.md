@@ -23,9 +23,12 @@ This does not make the parser a complete JSON conformance validator.
 ## Install and help
 
 Forge is built from source; there are no packaged releases. See [Build](#build), then put
-`toolkit/build` on `PATH`. `forge help`, `forge --help`, and `forge -h` are equivalent. Help headings and command
-labels use color only on terminals (including Git Bash); captured/redirected help and
-all JSON/path data stay plain. `NO_COLOR=1` or `TERM=dumb` disables help color.
+`toolkit/build` on `PATH`. `forge help`, `forge --help`, and `forge -h` are equivalent: an index of every command
+grouped by subject, one row each, within 80 columns. `forge <command> --help` gives that command's
+forms, options, output and exit codes. Help headings and command labels use color, and the
+`(Windows)` tag of a Windows-only row is dimmed, only on terminals (including Git Bash);
+captured/redirected help and all JSON/path data stay plain. `NO_COLOR=1` or `TERM=dumb` disables
+help color.
 
 `forge --version` prints the version embedded in the executable on PATH: Git's
 description of the checkout it was built from, such as `forge 1a2b3c4-dirty` (the

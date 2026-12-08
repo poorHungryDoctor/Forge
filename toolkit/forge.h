@@ -1932,7 +1932,7 @@ struct InspectEnv {
 
 int runInspectResolve(std::span<const std::string_view> args, Sink out, Sink err, const InspectEnv& env);
 int runInspectPath(std::span<const std::string_view> args, Sink out, Sink err, const InspectEnv& env);
-int inspectCommand(std::span<const std::string_view> args, Sink out, Sink err, std::string_view topHelpText);
+int inspectCommand(std::span<const std::string_view> args, Sink out, Sink err);
 
 // One translation unit from compile_commands.json.
 struct CompileCommand {

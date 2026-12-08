@@ -184,7 +184,7 @@ void helpPrintsUsageToStdoutAndSucceeds()
 
 void helpStylingChangesOnlyPresentation()
 {
-    for (const auto& args : std::vector<std::vector<std::string_view>>{ { "help" }, { "seek", "--help" }, { "retro", "--help" }, { "tidy", "--help" }, { "opt", "--help" }, { "layout", "--help" }, { "bloat", "--help" }, { "buildtime", "--help" }, { "odr", "--help" }, { "traits", "--help" }, { "traps", "--help" }, { "locks", "--help" }, { "eval", "--help" }, { "shrink", "--help" }, { "shake", "--help" }
+    for (const auto& args : std::vector<std::vector<std::string_view>>{ { "help" }, { "format", "--help" }, { "spell", "--help" }, { "inspect", "--help" }, { "seek", "--help" }, { "retro", "--help" }, { "tidy", "--help" }, { "opt", "--help" }, { "layout", "--help" }, { "bloat", "--help" }, { "buildtime", "--help" }, { "odr", "--help" }, { "traits", "--help" }, { "traps", "--help" }, { "locks", "--help" }, { "eval", "--help" }, { "shrink", "--help" }, { "shake", "--help" }
 #ifdef _WIN32
                                                                         ,
                                                                         { "memory", "--help" }
@@ -195,12 +195,19 @@ void helpStylingChangesOnlyPresentation()
         CHECK(run(args, Sink{ &styled, writeString, true }, Sink{ &error, writeString }) == plain.code);
         CHECK(error == plain.err);
         CHECK(styled.find("\x1b[1;36m") != std::string::npos);
-        for (std::string_view escape : { "\x1b[1;36m", "\x1b[1;32m", "\x1b[0m" }) {
+        if (args[0] == "help")
+            CHECK(styled.find("\x1b[2m(Windows)\x1b[0m\n") != std::string::npos);
+        for (std::string_view escape : { "\x1b[1;36m", "\x1b[1;32m", "\x1b[2m", "\x1b[0m" }) {
             for (auto at = styled.find(escape); at != std::string::npos; at = styled.find(escape))
                 styled.erase(at, escape.size());
         }
         CHECK(styled == plain.out);
     }
+    // A colon inside a path or URL does not make a heading: only "label: " or "label:" at a line's
+    // end does.
+    std::string prose;
+    sayHelp(Sink{ &prose, writeString, true }, "on PATH, in C:\\Program Files\\LLVM\\bin or at https://example.invalid\n");
+    CHECK(prose == "on PATH, in C:\\Program Files\\LLVM\\bin or at https://example.invalid\n");
 }
 
 void versionReportsEmbeddedBuildWithoutHelpStyling()
@@ -4272,45 +4279,57 @@ void formatAllOutsideGitRepositoryGivesTheGitError()
     removeAll(dir);
 }
 
-// A real --help: every form of the command, what stdout and stderr carry, the exit codes, what
-// forge needs, and where the README is.
-void helpDescribesEveryFormItsOutputsAndItsNeeds()
-{
-    Result r = runForge({ "--help" });
-    CHECK(r.code == 0);
-    CHECK(r.err.empty());
-    CHECK(r.out.find("\n  format              ") != std::string::npos);
-    CHECK(r.out.find("\n  format --all        ") != std::string::npos);
-    CHECK(r.out.find("\n  format <path>...    ") != std::string::npos);
-    CHECK(r.out.find("\n  format --changed [") != std::string::npos);
-    CHECK(r.out.find("\n  spell               ") != std::string::npos);
-    CHECK(r.out.find("\n  spell --all         ") != std::string::npos);
-    CHECK(r.out.find("\n  spell <path>...     ") != std::string::npos);
-    CHECK(r.out.find("\n  spell --changed [") != std::string::npos);
-    CHECK(r.out.find("\n  inspect <path>...   ") != std::string::npos);
-    CHECK(r.out.find("clang-format " + std::string(clangFormatVersion)) != std::string::npos);
-#ifdef _WIN32
-    CHECK(r.out.find("%LOCALAPPDATA%\\toolchains\\llvm-" + std::string(clangFormatVersion) + "\\bin") != std::string::npos);
-#else
-    CHECK(r.out.find("$XDG_CACHE_HOME/toolchains/llvm-" + std::string(clangFormatVersion) + "/bin") != std::string::npos);
-#endif
-    CHECK(r.out.find("the .clang-format at the top of the file's repository") != std::string::npos);
-    CHECK(r.out.find("stdout: ") != std::string::npos);
-    CHECK(r.out.find("stderr: ") != std::string::npos);
-    CHECK(r.out.find("Exit 0 on success, 1 on any error") != std::string::npos);
-    CHECK(r.out.find("Exit 0 when every path was read, 2 when any could not be") != std::string::npos);
-    CHECK(r.out.find("toolkit/README.md") != std::string::npos);
-}
-
-// `forge format --help` prints the same help and formats nothing, rather than reading --help as a
-// file name.
-void formatHelpPrintsTheHelp()
+// The top help is an index: grouped one-line rows that fit 80 columns, pointing at each command's
+// own --help and the README. A command's contract (its forms, what stdout and stderr carry, the
+// exit codes, what it needs) is in that command's help, which runs nothing.
+void topHelpIsAnIndexAndCommandHelpsCarryTheContract()
 {
     Result top = runForge({ "--help" });
-    Result r = runForge({ "format", "--help" });
-    CHECK(r.code == 0);
-    CHECK(r.err.empty());
-    CHECK(r.out == top.out);
+    CHECK(top.code == 0);
+    CHECK(top.err.empty());
+    for (std::string_view line : splitLines(top.out))
+        CHECK(line.size() <= 80);
+    CHECK(top.out.find("\nsource:\n  format ") != std::string::npos);
+    CHECK(top.out.find("\n  spell ") != std::string::npos);
+    CHECK(top.out.find("\n  inspect ") != std::string::npos);
+    CHECK(top.out.find("forge <command> --help") != std::string::npos);
+    CHECK(top.out.find("toolkit/README.md") != std::string::npos);
+    CHECK(top.out.find("Exit ") == std::string::npos);
+    CHECK(top.out.find("; forge ") == std::string::npos);
+
+    Result format = runForge({ "format", "--help" });
+    CHECK(format.code == 0);
+    CHECK(format.err.empty());
+    CHECK(format.out.starts_with("usage: forge format"));
+    for (std::string_view form : { "forge format --all", "forge format <path>...", "forge format --changed [<path>...]", "\n  --check " })
+        CHECK(format.out.find(form) != std::string::npos);
+    CHECK(format.out.find("clang-format " + std::string(clangFormatVersion)) != std::string::npos);
+#ifdef _WIN32
+    CHECK(format.out.find("%LOCALAPPDATA%\\toolchains\\llvm-" + std::string(clangFormatVersion) + "\\bin") != std::string::npos);
+#else
+    CHECK(format.out.find("$XDG_CACHE_HOME/toolchains/llvm-" + std::string(clangFormatVersion) + "/bin") != std::string::npos);
+#endif
+    CHECK(format.out.find("the .clang-format at the top of the file's repository") != std::string::npos);
+    CHECK(format.out.find("stdout: ") != std::string::npos);
+    CHECK(format.out.find("stderr: ") != std::string::npos);
+    CHECK(format.out.find("Exit 0 on success, 1 on any error") != std::string::npos);
+
+    Result spell = runForge({ "spell", "-h" });
+    CHECK(spell.code == 0);
+    CHECK(spell.err.empty());
+    CHECK(spell.out.starts_with("usage: forge spell"));
+    for (std::string_view form : { "forge spell --all", "forge spell <path>...", "forge spell --changed [<path>...]" })
+        CHECK(spell.out.find(form) != std::string::npos);
+    CHECK(spell.out.find("stdout: <path>:<line>:<column>: <word>") != std::string::npos);
+    CHECK(spell.out.find("Exit 0 when every word is known") != std::string::npos);
+
+    Result inspect = runForge({ "inspect", "--help" });
+    CHECK(inspect.code == 0);
+    CHECK(inspect.err.empty());
+    CHECK(inspect.out.starts_with("usage: forge inspect <path>..."));
+    CHECK(inspect.out.find("forge inspect --resolve") != std::string::npos);
+    CHECK(inspect.out.find("forge inspect --path") != std::string::npos);
+    CHECK(inspect.out.find("Exit 0 when every path was read, 2 when any could not be") != std::string::npos);
 }
 
 // Args in the order Z, Y, X: Z and X are misformatted (change), Y is already tidy (does not). The
@@ -5430,7 +5449,7 @@ void spellFilesKnowsIdentifiersFromLaterFiles()
 void spellArgumentsFollowFormats()
 {
     Result help = runForge({ "spell", "--help" });
-    CHECK(help.code == 0 && help.out.starts_with("usage: forge"));
+    CHECK(help.code == 0 && help.out.starts_with("usage: forge spell"));
     Result both = runForge({ "spell", "--all", "x.cpp" });
     CHECK(both.code == 1 && both.err.starts_with("forge spell: give --all or file paths, not both"));
     Result allAndChanged = runForge({ "spell", "--all", "--changed" });
@@ -19627,8 +19646,7 @@ int runAllTests()
     formatAllWithPathsGivesItsError();
     nonCppPathIsRejectedBeforeAnythingIsFormatted();
     formatAllOutsideGitRepositoryGivesTheGitError();
-    helpDescribesEveryFormItsOutputsAndItsNeeds();
-    formatHelpPrintsTheHelp();
+    topHelpIsAnIndexAndCommandHelpsCarryTheContract();
     formatPathsFormatsNamedFilesInArgumentOrderAndSecondRunPrintsNothing();
     styleForRootNamesTheRepositoryFileOrTheBuiltInStyle();
     everyFormUsesTheRepositoryClangFormat();

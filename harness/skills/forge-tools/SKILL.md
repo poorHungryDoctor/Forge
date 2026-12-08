@@ -12,8 +12,7 @@ description: >-
 # Use Forge tools
 
 Forge is a local deterministic CLI; it never calls an AI. Invoke `forge help`
-first, and `forge hardware --help`, `forge ps --help`, `forge locks --help`, `forge json --help`, `forge plan --help`, `forge deps --help`, `forge impact --help`, `forge du --help`, `forge sort --help`, `forge table --help`, `forge grep --help`, `forge similar --help`, `forge tidy --help`, `forge opt --help`, `forge layout --help`, `forge bloat --help`, `forge buildtime --help`, `forge odr --help`, `forge traits --help`, `forge headers --help`, `forge traps --help`, `forge run --help`, `forge file --help`, `forge lines --help`, `forge seek --help`, `forge cpu --help`,
-`forge memory --help`, `forge retro --help`, `forge bench --help`, `forge pack --help`, `forge eval --help`, `forge shrink --help`, or `forge shake --help` before those commands.
+first for the command index, and `forge <command> --help` before using a command.
 Help is plain text when captured; stdout data must not be mixed with stderr.
 Do not invent flags, capabilities, measurements, or a successful check.
 Use `forge --version` to identify the executable on PATH; it reports the Git

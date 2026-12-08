@@ -784,9 +784,79 @@ std::wstring environmentVariable(const wchar_t* name);
 #else
 std::string environmentVariable(const char* name);
 #endif
-// The help: every command, what stdout and stderr carry, the exit codes, and what forge needs.
-// Commands are added here in the order they were built.
-std::string usage()
+// The top help: an index of every command by subject, each row one line within 80 columns (a
+// wrapped row breaks the two columns). A command's forms, outputs, exit codes and needs are in its
+// own --help.
+constexpr std::string_view usage =
+    "usage: forge <command> [arguments]\n"
+    "       forge <command> --help\n"
+    "       forge help | --help | -h\n"
+    "       forge --version\n"
+    "\n"
+    "source:\n"
+    "  format      format changed C/C++ lines, named files, or every tracked file\n"
+    "  spell       check comment spelling on changed lines, named files, or all\n"
+    "  claims      explain conditional claims in comments or plain text\n"
+    "  similar     find code that resembles given lines, or every repeated region\n"
+    "  keys        check annotated string arguments against a JSON Schema\n"
+    "\n"
+    "C/C++ analysis:\n"
+    "  tidy        clang-tidy checks: performance, bugprone, analyzer\n"
+    "  opt         LLVM optimization remarks: missed inlines and vectorization\n"
+    "  layout      struct/class padding, safer field orders, and hazards\n"
+    "  odr         cross-TU ODR and ABI layout drift\n"
+    "  traits      moves that copy or are not noexcept; indeterminate fields\n"
+    "  headers     unused direct #includes and heavy header blast radius\n"
+    "  traps       noexcept-throw, slicing, dangling views, boundary narrowing\n"
+    "  bounds      bound roundoff in scalar LLVM IR\n"
+    "  buildtime   compile time and template/header costs via -ftime-trace\n"
+    "\n"
+    "binaries:\n"
+    "  inspect     PE/ELF needed libraries, exports and imports as JSON\n"
+    "  bloat       PE+PDB/ELF64 size, template bloat, duplicate statics, diffs\n"
+    "\n"
+    "search and files:\n"
+    "  grep        recursive text search: regex or fixed, .gitignore aware\n"
+    "  seek        indexed fuzzy filename search (Windows)\n"
+    "  du          disk usage: largest directories, files, extensions (Windows)\n"
+    "  file        identify files by their bytes: binaries, archives, images, text\n"
+    "  lines       print line ranges, --head, --tail, or --count\n"
+    "\n"
+    "data:\n"
+    "  json        query, shape, format, validate, diff, and atomically edit JSON\n"
+    "  table       query and aggregate JSONL/CSV/TSV: --where, --group-by, --top\n"
+    "  sort        sort, unique and count lines: numeric, human, version, keys\n"
+    "  clean       audit and clean AI training data: UTF-8, PII, dedup\n"
+    "  pack        split JSONL by group and pack records into token windows\n"
+    "  eval        compare paired JSONL evaluation runs with bootstrap CI and gate\n"
+    "\n"
+    "system:\n"
+    "  ps          list, filter, manage, wait on, or watch processes (Windows)\n"
+    "  locks       find processes locking files or build directories\n"
+    "  hardware    CPU, RAM, storage, GPU, displays, network, power as JSON (Windows)\n"
+    "  cpu         sample a child's stacks, or capture with WPR/xperf\n"
+#ifdef _WIN32
+    "  memory      profile an owned process (Windows)\n"
+#endif
+    "  watch       monitor long runs: process/GPU/Slurm, log metrics, alerts\n"
+    "\n"
+    "workflow:\n"
+    "  plan        task DAGs: validate, waves, critical path, schedule, run\n"
+    "  deps        source dependency graph, cycles, lock groups\n"
+    "  impact      change blast radius and affected tests/targets\n"
+    "  run         compile and run a cached C/C++23 script (.py via uv)\n"
+    "  bench       benchmark two interleaved commands with a regression gate\n"
+    "  shrink      minimize a failing text, JSONL, or binary input\n"
+    "  shake       rerun a command across perturbed worktrees for nondeterminism\n"
+    "  retro       retrospective and AI workflow cost from git and sessions\n"
+    "\n"
+    "Run `forge <command> --help` for its forms, options, output and exit codes.\n"
+    "Help uses color on terminals only; NO_COLOR=1 or TERM=dumb disables it.\n"
+    "AI: the Claude Code plugin in harness/ carries the forge-tools skill.\n"
+    "More: https://github.com/poorHungryDoctor/Forge (docs: toolkit/README.md).\n";
+
+// The help of `forge format`: its forms, the style it applies, what it needs, outputs, exit codes.
+std::string formatUsage()
 {
     std::string version(clangFormatVersion);
 #ifdef _WIN32
@@ -796,97 +866,49 @@ std::string usage()
     std::string needs = "It needs git, and clang-format " + version + " in $XDG_CACHE_HOME/toolchains/llvm-" + version +
                         "/bin\n(or ~/.cache/...), on PATH.\n";
 #endif
-    return "usage: forge <command> [arguments]\n"
-           "       forge help | --help | -h\n"
-           "       forge --version\n"
+    return "usage: forge format [--check]\n"
+           "       forge format --all [--check]\n"
+           "       forge format <path>... [--check]\n"
+           "       forge format --changed [<path>...] [--check]\n"
            "\n"
-           "commands:\n"
-           "  format              format the lines that differ from HEAD; untracked C/C++ files whole\n"
-           "  format --all        format every tracked C/C++ file in the repository\n"
-           "  format <path>...    format the named files\n"
-           "  format --changed [<path>...]\n"
-           "                      format lines differing from HEAD in the named files (untracked files whole)\n"
-           "                      add --check to list files that would change without writing them; exit 1 if any\n"
-           "  spell               check comment spelling on the lines that differ from HEAD; untracked C/C++ files whole\n"
-           "  spell --all         check comment spelling in every tracked C/C++ file in the repository\n"
-           "  spell <path>...     check comment spelling in the named files\n"
-           "  spell --changed [<path>...]\n"
-           "                      check comment spelling on lines differing from HEAD in the named files\n"
-           "  claims              explain conditional claims in comments or plain text; forge claims --help\n"
-           "  inspect <path>...   read PE and ELF files, or every one under a directory, and print their\n"
-           "                      needed libraries, exports and imports as JSON (also --resolve, --path)\n"
-           "  hardware            inspect local hardware (CPU, RAM/DIMMs, storage/SMART, GPU, displays, net, PCI/USB, power); forge hardware --help (Windows)\n"
-           "  ps                  list, filter, inspect, manage, wait on, or watch processes; forge ps --help (Windows)\n"
-           "  locks               find processes locking files or build directories, with guarded --kill; forge locks --help\n"
-           "  json                query, shape, format, validate, diff, and atomically edit JSON; forge json --help\n"
-           "  plan                DAG validation, waves, critical path, diff, cuts, scheduling, optimize, whatif, and run; forge plan --help\n"
-           "  deps                polyglot source dependency graph, cycles, lock groups, and --emit-plan; forge deps --help\n"
-           "  impact              change blast radius, affected tests/targets, and --emit-plan from git/paths; forge impact --help\n"
-           "  sort                sort, unique and count lines: numeric, human, version, keys, --top, --freq; forge sort --help\n"
-           "  table               query and aggregate JSONL/CSV/TSV streams: --where, --select, --group-by, p95, --sort, --top; forge table --help\n"
-           "  clean               stream-audit and clean AI training data (UTF-8, quality, PII, MinHash dedup, eval contamination); forge clean --help\n"
-           "  pack                split JSONL by group and pack records into token windows; forge pack --help\n"
-           "  eval                compare paired JSONL evaluation runs with cluster bootstrap CI and gate; forge eval --help\n"
-           "  shrink              minimize a failing text, JSONL, or binary input with cached ddmin; forge shrink --help\n"
-           "  shake               rerun a command across perturbed worktrees to find hidden nondeterminism; forge shake --help\n"
-           "  watch               monitor long HPC/training runs (process/GPU/Slurm, log metrics, NaN/spike/stall/leak alerts); forge watch --help\n"
-           "  bench               benchmark two interleaved commands with a regression gate; forge bench --help\n"
-           "  grep                fast recursive text search: regex or fixed, .gitignore aware, context, --json; forge grep --help\n"
-           "  du                  fast parallel disk usage: largest directories, files and extensions; forge du --help (Windows)\n"
-           "  seek                indexed fuzzy filename search; forge seek --help (Windows)\n"
-           "  cpu                 unelevated child stack sampler (--sample-child) and Windows WPR/xperf capture (--capture); forge cpu --help\n"
-           "  retro               deterministic retrospective & AI workflow cost monitor; forge retro --help\n"
-           "  similar             find code that resembles given lines, or every repeated region; forge similar --help\n"
-           "  tidy                run clang-tidy checks (performance, bugprone, analyzer) on C/C++ units; forge tidy --help\n"
-           "  opt                 report LLVM optimization remarks (missed inlines/vectorization); forge opt --help\n"
-           "  layout              analyze C/C++ struct/class padding, suggest safer field orders, and flag hazards; forge layout --help\n"
-           "  bloat               analyze PE+PDB / ELF64 binary size, template bloat, duplicate statics, and diffs; forge bloat --help\n"
-           "  buildtime           profile C/C++ compile time and template/header costs via Clang -ftime-trace; forge buildtime --help\n"
-           "  odr                 detect cross-TU C/C++ ODR and ABI layout drift via libclang; forge odr --help\n"
-           "  traits              find C++ moves that copy or are not noexcept and fields left indeterminate; forge traits --help\n"
-           "  headers             audit C/C++ unused direct #includes and heavy header blast-radius via libclang; forge headers --help\n"
-           "  traps               audit noexcept-throw, object slicing, dangling views, and boundary narrowing via libclang; forge traps --help\n"
-           "  run                 compile a C/C++23 script or snippet once into a cache and run it (.py via uv); forge run --help\n"
-           "  file                what files are by their bytes: PE/ELF/Mach-O, archives, images, text encoding, line endings; forge file --help\n"
-           "  lines               print line ranges, --head or --tail byte for byte, or --count lines/words/bytes; forge lines --help\n"
-           "  bounds              bound roundoff in scalar LLVM IR; forge bounds --help\n"
-           "  keys                check string arguments of annotated functions against a JSON Schema; forge keys --help\n"
-#ifdef _WIN32
-           "  memory              profile an owned process; forge memory --help for modes (Windows)\n"
-#endif
+           "With no arguments, format the lines that differ from HEAD, and untracked C/C++ files whole.\n"
            "\n"
-           "format: clang-format " +
-           version + " with the .clang-format at the top of the file's repository, or\n"
-                     "forge's built-in style without one, then comment paragraphs reflowed to the style's column limit, until a pass\n"
-                     "changes nothing (at most 3), on .c .h .cc .cpp .hpp .cu files.\n" +
+           "options:\n"
+           "  --all        format every tracked C/C++ file in the repository\n"
+           "  <path>...    format the named files whole\n"
+           "  --changed    the default; with paths, format only their lines that differ from HEAD\n"
+           "               (untracked files whole)\n"
+           "  --check      list the files that would change without writing them; exit 1 if any\n"
+           "\n"
+           "clang-format " +
+           version + " with the .clang-format at the top of the file's repository, or forge's\n"
+                     "built-in style without one, then comment paragraphs reflowed to the style's column limit,\n"
+                     "until a pass changes nothing (at most 3), on .c .h .cc .cpp .hpp .cu files.\n" +
            needs +
            "stdout: each file whose bytes changed. stderr: progress, errors and a summary.\n"
-           "Exit 0 on success, 1 on any error; an error names the file and leaves it untouched.\n"
-           "\n"
-           "spell: the words in comments against SCOWL's English list (US, GB, CA and AU spellings), forge's\n"
-           "own words and the code's identifiers, with English rules for possessives and for the inflections\n"
-           "of words the list lacks. It needs git for the bare form and --all.\n"
-           "stdout: <path>:<line>:<column>: <word> for each unknown word. stderr: errors and a summary.\n"
-           "Exit 0 when every word is known, 1 on any unknown word or error.\n"
-           "\n"
-           "inspect: PE32+ and little-endian ELF64 files (x86-64 and AArch64). A directory argument is\n"
-           "walked recursively in sorted report-path order; other files there are skipped and counted, not\n"
-           "errors. A PE needed library resolves to another file this run also read, beside the importer,\n"
-           "matched by name ignoring case; an API set (\"api-ms-\" or \"ext-ms-\") never resolves. An ELF\n"
-           "needed library resolves through the importer's DT_RUNPATH, or its DT_RPATH when there is no\n"
-           "DT_RUNPATH, with $ORIGIN expanded to the importer's own directory. Report paths use \"/\", even\n"
-           "on Windows.\n"
-           "stdout: one compact JSON document, {\"files\":[...]}. stderr: each error, then a summary.\n"
-           "Exit 0 when every path was read, 2 when any could not be (there is no exit 1).\n"
-           "\n"
-           "hardware: Windows-only local hardware inspection (CPU, SMBIOS/system, RAM/DIMMs, DXGI/CUDA,\n"
-           "displays, storage/NVMe SMART, network/Wi-Fi, PCI/USB/PnP problems, power/battery, thermals).\n"
-           "Run `forge hardware --help` for section filters and `--all`.\n"
-           "stdout: one compact JSON document. Exit 0 on success, 1 on error/unsupported platform, 2 on bad args.\n"
-           "Help uses color on terminals only; NO_COLOR=1 or TERM=dumb disables it.\n"
-           "AI: the Claude Code plugin in harness/ carries the forge-tools skill.\n"
-           "More: https://github.com/poorHungryDoctor/Forge (docs: toolkit/README.md).\n";
+           "Exit 0 on success, 1 on any error; an error names the file and leaves it untouched.\n";
 }
+
+// The help of `forge spell`: its forms, the word lists, what it needs, outputs, exit codes.
+constexpr std::string_view spellUsage =
+    "usage: forge spell\n"
+    "       forge spell --all\n"
+    "       forge spell <path>...\n"
+    "       forge spell --changed [<path>...]\n"
+    "\n"
+    "With no arguments, check comment spelling on the lines that differ from HEAD, and in\n"
+    "untracked C/C++ files whole.\n"
+    "\n"
+    "options:\n"
+    "  --all        check every tracked C/C++ file in the repository\n"
+    "  <path>...    check the named files whole\n"
+    "  --changed    the default; with paths, check only their lines that differ from HEAD\n"
+    "\n"
+    "The words in comments are checked against SCOWL's English list (US, GB, CA and AU\n"
+    "spellings), forge's own words and the code's identifiers, with English rules for possessives\n"
+    "and for the inflections of words the list lacks. It needs git for the bare form and --all.\n"
+    "stdout: <path>:<line>:<column>: <word> for each unknown word. stderr: errors and a summary.\n"
+    "Exit 0 when every word is known, 1 on any unknown word or error.\n";
 } // namespace
 
 void say(Sink sink, std::string_view text)
@@ -931,18 +953,34 @@ void sayHelp(Sink sink, std::string_view text)
         std::string_view line = lines[i];
         std::size_t begin = line.find_first_not_of(' ');
         std::size_t end = line.npos;
-        if (begin == 0)
-            end = line.starts_with("--") ? line.find("  ") : line.find(':');
-        else if (begin != line.npos && begin < 4)
+        if (begin == 0 && line.starts_with("--")) {
+            end = line.find("  ");
+        } else if (begin == 0) {
+            // A heading is "label: " or a "label:" that ends the line; the colon of a drive or a
+            // URL is not one.
+            end = line.find(": ");
+            if (end == line.npos && line.ends_with(':'))
+                end = line.size() - 1;
+        } else if (begin != line.npos && begin < 4) {
             end = line.find("  ", begin);
+        }
+        // The platform tag that closes a row is dimmed, so rows that are not portable stand apart.
+        constexpr std::string_view tag = "(Windows)";
+        std::string_view rest = line;
         if (begin != line.npos && end != line.npos && end > begin) {
             say(sink, line.substr(0, begin));
             say(sink, begin == 0 ? "\x1b[1;36m" : "\x1b[1;32m");
             say(sink, line.substr(begin, end - begin));
             say(sink, "\x1b[0m");
-            say(sink, line.substr(end));
+            rest = line.substr(end);
+        }
+        if (rest.ends_with(tag)) {
+            say(sink, rest.substr(0, rest.size() - tag.size()));
+            say(sink, "\x1b[2m");
+            say(sink, tag);
+            say(sink, "\x1b[0m");
         } else {
-            say(sink, line);
+            say(sink, rest);
         }
         if (i + 1 < lines.size() || text.ends_with('\n'))
             say(sink, "\n");
@@ -1015,7 +1053,7 @@ std::expected<std::vector<FormatTarget>, int> selectTargets(std::string_view com
     {
         if (arg == "--help" || arg == "-h")
         {
-            sayHelp(out, usage());
+            sayHelp(out, command == "format" ? formatUsage() : std::string(spellUsage));
             return std::unexpected(0);
         }
         if (arg == "--all")
@@ -1140,24 +1178,18 @@ int runSpell(std::span<const std::string_view> rest, Sink out, Sink err)
     return spellFiles(*targets, out, err);
 }
 
-// Implements `forge inspect` (inspect design, "5. forge inspect", "Command") plus `--resolve` and
-// `--path`. rest: the arguments after "inspect".
-int runInspect(std::span<const std::string_view> rest, Sink out, Sink err)
-{
-    return inspectCommand(rest, out, err, usage());
-}
 } // namespace
 
 int run(std::span<const std::string_view> args, Sink out, Sink err)
 {
     if (args.empty())
     {
-        sayHelp(err, usage());
+        sayHelp(err, usage);
         return 1;
     }
     if (args[0] == "--help" || args[0] == "-h" || args[0] == "help")
     {
-        sayHelp(out, usage());
+        sayHelp(out, usage);
         return 0;
     }
     if (args[0] == "--version")
@@ -1179,7 +1211,7 @@ int run(std::span<const std::string_view> args, Sink out, Sink err)
     if (args[0] == "claims")
         return claimsCommand(args.subspan(1), out, err);
     if (args[0] == "inspect")
-        return runInspect(args.subspan(1), out, err);
+        return inspectCommand(args.subspan(1), out, err);
     if (args[0] == "memory")
         return memoryCommand(args.subspan(1), out, err);
     if (args[0] == "cpu")
@@ -1257,7 +1289,7 @@ int run(std::span<const std::string_view> args, Sink out, Sink err)
     say(err, "forge: unknown command '");
     say(err, args[0]);
     say(err, "'\n");
-    sayHelp(err, usage());
+    sayHelp(err, usage);
     return 1;
 }
 
