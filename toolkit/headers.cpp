@@ -332,6 +332,51 @@ bool isImplementationChildOf(std::string_view parentKey, std::string_view childK
     return false;
 }
 
+constexpr std::size_t noIndex = std::numeric_limits<std::size_t>::max();
+
+// The include structure of one unit, from its one parse. Directives come from libclang's detailed
+// preprocessing record, which lists every #include the preprocessor met, in translation order,
+// including one whose file an include guard or #pragma once then skipped (README "forge headers"
+// gives the probe). clang_getInclusions lists each time the parse entered a file, in the order it
+// did, with the #include that entered it. Pairing the two tells an entered #include from a skipped
+// one and places each in the entry of its file that holds it.
+struct UnitModel {
+    // A file the unit names; files[0] is the unit's own file.
+    struct File {
+        std::string key;  // normalizeHeaderKey(path): the file's identity across units
+        std::string path; // as libclang names it, '/' separators
+        std::string rel;  // relative to the repository root; empty outside it
+        std::uint64_t bytes = 0;
+        std::vector<std::size_t> entries;   // the times the parse entered it, in order
+        std::vector<std::size_t> instances; // the #includes met that name it, in order
+    };
+    // An #include line, held once however many times its file was entered.
+    struct Directive {
+        std::size_t from = 0;
+        std::size_t to = 0;
+        unsigned line = 0;
+    };
+    // An #include as the parse met it: once in each entry of the file holding it.
+    struct Instance {
+        std::size_t directive = 0;
+        std::size_t entry = 0;
+        std::size_t child = noIndex; // the entry it began; noIndex when its file was skipped
+    };
+    // One time the parse entered a file; entries[0] is the unit's own file.
+    struct Entry {
+        std::size_t file = 0;
+        std::size_t parent = noIndex;
+        std::size_t instance = noIndex;     // the instance that began it
+        std::vector<std::size_t> instances; // the instances met in it, in order
+    };
+    std::vector<File> files;
+    std::vector<Directive> directives;
+    std::vector<Instance> instances;
+    std::vector<Entry> entries;
+    // Why replaying this unit's includes would not be exact; empty when it is.
+    std::string problem;
+};
+
 struct DirectInclude {
     std::string spelling;
     std::string resolvedPath;
@@ -376,18 +421,8 @@ struct UnitHeaderReport {
         bool referenced = false;
     };
     std::map<std::string, HeavyPresence> heavyHeaders; // keyed by matched heavy name
+    UnitModel model;
 };
-
-std::uint64_t cachedFileSize(const std::string& path, std::unordered_map<std::string, std::uint64_t>& sizeCache)
-{
-    if (auto it = sizeCache.find(path); it != sizeCache.end())
-        return it->second;
-    std::error_code ec;
-    const auto sz = std::filesystem::file_size(pathFromUtf8(path), ec);
-    const std::uint64_t result = ec ? 0 : static_cast<std::uint64_t>(sz);
-    sizeCache.emplace(path, result);
-    return result;
-}
 
 std::string extractIncludeSpelling(std::span<const std::string_view> lines, unsigned lineNum, std::string_view fallback)
 {
@@ -440,6 +475,150 @@ std::unordered_set<std::string> computeTransitiveClosure(
     return visited;
 }
 
+// The include model of tu; root: the repository root, for project-relative paths.
+UnitModel buildUnitModel(const LibClangApi& lib, CXTranslationUnit tu, std::string_view root)
+{
+    UnitModel model;
+    std::unordered_map<CXFile, std::size_t> byHandle;
+    std::unordered_map<std::string, std::size_t> byKey;
+    const auto fileOf = [&](CXFile handle) -> std::size_t {
+        if (handle == nullptr)
+            return noIndex;
+        if (auto it = byHandle.find(handle); it != byHandle.end())
+            return it->second;
+        std::string path = slashes(cxFileName(lib, handle, false));
+        std::string key = normalizeHeaderKey(path);
+        auto [it, added] = byKey.emplace(key, model.files.size());
+        if (added) {
+            UnitModel::File file;
+            if (auto rel = compilePathUnderRoot(path, root))
+                file.rel = normalizeRelPath(*rel);
+            std::error_code ec;
+            const auto size = std::filesystem::file_size(pathFromUtf8(path), ec);
+            file.bytes = ec ? 0 : static_cast<std::uint64_t>(size);
+            file.key = std::move(key);
+            file.path = std::move(path);
+            model.files.push_back(std::move(file));
+        }
+        byHandle.emplace(handle, it->second);
+        return it->second;
+    };
+    const auto fail = [&](std::string why) {
+        if (model.problem.empty())
+            model.problem = std::move(why);
+    };
+
+    // Each entry clang_getInclusions reports, in the order the parse made them: the file entered,
+    // the file and line of the #include that entered it, and its include depth (0: the unit's
+    // file).
+    struct Inclusion {
+        std::size_t file = noIndex;
+        std::size_t from = noIndex;
+        unsigned line = 0;
+        unsigned depth = 0;
+    };
+    std::vector<Inclusion> inclusions;
+    auto collect = [&](CXFile included, CXSourceLocation* stack, unsigned depth) {
+        Inclusion inclusion{ fileOf(included), noIndex, 0, depth };
+        if (depth > 0) {
+            CXFile from = nullptr;
+            lib.clang_getExpansionLocation(stack[0], &from, &inclusion.line, nullptr, nullptr);
+            inclusion.from = fileOf(from);
+        }
+        inclusions.push_back(inclusion);
+    };
+    lib.clang_getInclusions(
+        tu,
+        [](CXFile included, CXSourceLocation* stack, unsigned depth, CXClientData data) {
+            (*static_cast<decltype(collect)*>(data))(included, stack, depth);
+        },
+        &collect);
+    if (inclusions.empty() || inclusions[0].depth != 0 || inclusions[0].file != 0) {
+        fail("libclang did not report the unit's own file first");
+        return model;
+    }
+
+    // The record comes first among the unit cursor's children, in translation order. `open` is the
+    // stack of entries the preprocessor is inside; a record entry belongs to the innermost one of
+    // its file.
+    model.entries.push_back({});
+    model.files[0].entries.push_back(0);
+    std::vector<std::size_t> open{ 0 };
+    std::size_t next = 1;
+    std::map<std::pair<std::size_t, unsigned>, std::size_t> directiveAt;
+    visitCursorChildren(lib, lib.clang_getTranslationUnitCursor(tu), [&](CXCursor cursor) {
+        const CXCursorKind kind = lib.clang_getCursorKind(cursor);
+        if (kind != CXCursor_InclusionDirective && kind != CXCursor_MacroDefinition &&
+            kind != CXCursor_MacroExpansion)
+            return CXChildVisit_Break;
+        CXFile handle = nullptr;
+        unsigned line = 0;
+        lib.clang_getExpansionLocation(lib.clang_getCursorLocation(cursor), &handle, &line, nullptr, nullptr);
+        const std::size_t file = fileOf(handle);
+        if (file == noIndex) {
+            // The compiler's predefined text: macros only, unless the command line forces an
+            // include, which the model does not place.
+            if (kind == CXCursor_InclusionDirective)
+                fail("an #include forced from the command line");
+            return CXChildVisit_Continue;
+        }
+        while (open.size() > 1 && model.entries[open.back()].file != file)
+            open.pop_back();
+        if (model.entries[open.back()].file != file) {
+            fail("the record places a directive in " + model.files[file].path + ", which no entry holds open");
+            return CXChildVisit_Break;
+        }
+        if (kind != CXCursor_InclusionDirective)
+            return CXChildVisit_Continue;
+        const std::size_t target = fileOf(lib.clang_getIncludedFile(cursor));
+        if (target == noIndex) {
+            fail("an #include in " + model.files[file].path + ":" + std::to_string(line) + " names no file");
+            return CXChildVisit_Break;
+        }
+        auto [at, added] = directiveAt.emplace(std::pair{ file, line }, model.directives.size());
+        if (added)
+            model.directives.push_back({ file, target, line });
+        const std::size_t instance = model.instances.size();
+        model.instances.push_back({ at->second, open.back(), noIndex });
+        model.entries[open.back()].instances.push_back(instance);
+        model.files[target].instances.push_back(instance);
+        if (next < inclusions.size() && inclusions[next].from == file && inclusions[next].line == line) {
+            if (inclusions[next].file != target || inclusions[next].depth != open.size()) {
+                fail("libclang entered " + model.files[file].path + ":" + std::to_string(line) +
+                     " differently from the record");
+                return CXChildVisit_Break;
+            }
+            const std::size_t child = model.entries.size();
+            model.entries.push_back({ target, open.back(), instance, {} });
+            model.instances[instance].child = child;
+            model.files[target].entries.push_back(child);
+            open.push_back(child);
+            ++next;
+        }
+        return CXChildVisit_Continue;
+    });
+    if (next != inclusions.size())
+        fail(std::to_string(inclusions.size() - next) + " file entries match no #include in the record, the first " +
+             model.files[inclusions[next].file].path);
+
+    // Replaying an edit predicts where each file is entered: a file guarded by #pragma once or an
+    // include guard at the first #include naming it, any other at every one. A file entered some
+    // other way breaks that prediction.
+    for (std::size_t f = 1; f < model.files.size(); ++f) {
+        const UnitModel::File& file = model.files[f];
+        if (file.entries.empty())
+            continue;
+        const bool once = file.entries.size() == 1 && !file.instances.empty() &&
+                          model.instances[file.instances[0]].child == file.entries[0];
+        if (!once && file.entries.size() != file.instances.size())
+            fail(file.path + " was entered at " + std::to_string(file.entries.size()) + " of the " +
+                 std::to_string(file.instances.size()) + " #includes naming it: neither the first only nor every one");
+    }
+    if (!model.files[0].instances.empty())
+        fail("the unit's own file is included");
+    return model;
+}
+
 void analyzeHeaderUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit& unit, std::string_view root,
                        const std::unordered_set<std::string>& heavyWatchlist, UnitHeaderReport& report)
 {
@@ -466,108 +645,65 @@ void analyzeHeaderUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit
     } guard{ &lib, &tu };
 
     void* rawTu = nullptr;
-    auto ok = parseLibClangTu(*lib.module, index, source, *arguments, rawTu, CXTranslationUnit_DetailedPreprocessingRecord);
+    auto errors = parseLibClangTuErrors(*lib.module, index, source, *arguments, rawTu,
+                                        CXTranslationUnit_DetailedPreprocessingRecord);
     tu = static_cast<CXTranslationUnit>(rawTu);
-    if (!ok) {
-        report.error = ok.error();
+    if (!errors || !errors->empty()) {
+        if (!errors) {
+            report.error = errors.error();
+        } else {
+            for (const LibClangError& error : *errors)
+                report.error += (report.error.empty() ? "" : "\n") + formatLibClangError(error);
+        }
         return;
     }
 
-    const std::string mainKey = normalizeHeaderKey(source);
+    report.model = buildUnitModel(lib, tu, root);
+    const UnitModel& model = report.model;
     const std::string sourceText = readFile(source).value_or(std::string());
     const std::vector<std::string_view> sourceLines = splitLines(sourceText);
 
-    std::unordered_map<std::string, std::uint64_t> sizeCache;
+    // The exact file graph: an edge for every #include, entered or skipped.
     std::unordered_map<std::string, HeaderNodeMeta> fileMeta;
     std::unordered_map<std::string, std::unordered_set<std::string>> edges;
-    // Maps included heavy header key -> set of (projectHeaderRelPath, line) introducing it.
+    for (const UnitModel::File& file : model.files)
+        fileMeta[file.key] = HeaderNodeMeta{ file.path, file.rel, file.bytes, file.rel.empty(), !file.rel.empty() };
+    for (const UnitModel::Directive& directive : model.directives)
+        edges[model.files[directive.from].key].insert(model.files[directive.to].key);
+
+    // Each watched heavy header -> the (project header, line) pairs whose #include, entered or
+    // skipped, leads to it: from each #include naming it, up its entries to the nearest project
+    // header other than the unit's file.
     std::unordered_map<std::string, std::set<std::pair<std::string, unsigned>>> heavyViaInUnit;
-
-    auto registerFile = [&](const std::string& rawPath, bool isSystem) -> std::string {
-        const std::string key = normalizeHeaderKey(rawPath);
-        auto it = fileMeta.find(key);
-        if (it == fileMeta.end()) {
-            HeaderNodeMeta meta;
-            meta.resolvedPath = slashes(rawPath);
-            meta.bytes = cachedFileSize(rawPath, sizeCache);
-            meta.isSystem = isSystem;
-            if (!isSystem) {
-                if (auto rel = compilePathUnderRoot(rawPath, root)) {
-                    meta.isProject = true;
-                    meta.projectRelPath = *rel;
-                }
+    for (const UnitModel::Instance& instance : model.instances) {
+        const std::string& childKey = model.files[model.directives[instance.directive].to].key;
+        std::string matchedName;
+        if (!matchesHeavyHeader(childKey, heavyWatchlist, matchedName))
+            continue;
+        unsigned line = model.directives[instance.directive].line;
+        for (std::size_t entry = instance.entry; entry != 0;) {
+            const UnitModel::Entry& at = model.entries[entry];
+            if (!model.files[at.file].rel.empty()) {
+                heavyViaInUnit[childKey].emplace(model.files[at.file].rel, line);
+                break;
             }
-            fileMeta.emplace(key, std::move(meta));
-        } else if (isSystem) {
-            it->second.isSystem = true;
+            line = model.directives[model.instances[at.instance].directive].line;
+            entry = at.parent;
         }
-        return key;
-    };
+    }
 
-    // 1. Collect complete inclusion graph via clang_getInclusions.
-    struct InclusionCtx {
-        const LibClangApi* lib;
-        std::string_view root;
-        const std::string* mainKey;
-        std::unordered_map<std::string, HeaderNodeMeta>* fileMeta;
-        std::unordered_map<std::string, std::unordered_set<std::string>>* edges;
-        std::unordered_map<std::string, std::set<std::pair<std::string, unsigned>>>* heavyVia;
-        const std::unordered_set<std::string>* watchlist;
-        std::function<std::string(const std::string&, bool)> registerFile;
-    };
-    InclusionCtx incCtx{ &lib, root, &mainKey, &fileMeta, &edges, &heavyViaInUnit, &heavyWatchlist, registerFile };
-
-    lib.clang_getInclusions(
-        tu,
-        [](CXFile includedFile, CXSourceLocation* inclusionStack, unsigned includeLen, CXClientData clientData) {
-            auto* ctx = static_cast<InclusionCtx*>(clientData);
-            const std::string incPath = cxFileName(*ctx->lib, includedFile, false);
-            if (incPath.empty())
-                return;
-            if (includeLen == 0) {
-                ctx->registerFile(incPath, false);
-                return;
-            }
-            CXFile parentFile = nullptr;
-            unsigned parentLine = 0;
-            ctx->lib->clang_getExpansionLocation(inclusionStack[0], &parentFile, &parentLine, nullptr, nullptr);
-            const std::string parentPath = cxFileName(*ctx->lib, parentFile, false);
-            const bool isSys =
-                ctx->lib->clang_Location_isInSystemHeader(inclusionStack[0]) != 0 ||
-                !compilePathUnderRoot(incPath, ctx->root).has_value();
-            const std::string childKey = ctx->registerFile(incPath, isSys);
-            if (!parentPath.empty()) {
-                const bool parentSys = !compilePathUnderRoot(parentPath, ctx->root).has_value();
-                const std::string parentKey = ctx->registerFile(parentPath, parentSys);
-                (*ctx->edges)[parentKey].insert(childKey);
-            }
-
-            // Track if this is a watched heavy header introduced via a project header.
-            std::string matchedName;
-            if (matchesHeavyHeader(childKey, *ctx->watchlist, matchedName)) {
-                for (unsigned k = 0; k < includeLen; ++k) {
-                    CXFile ancFile = nullptr;
-                    unsigned ancLine = 0;
-                    ctx->lib->clang_getExpansionLocation(inclusionStack[k], &ancFile, &ancLine, nullptr, nullptr);
-                    const std::string ancPath = cxFileName(*ctx->lib, ancFile, false);
-                    if (ancPath.empty())
-                        continue;
-                    const std::string ancKey = normalizeHeaderKey(ancPath);
-                    if (ancKey == *ctx->mainKey)
-                        break;
-                    if (auto rel = compilePathUnderRoot(ancPath, ctx->root)) {
-                        (*ctx->heavyVia)[childKey].emplace(normalizeRelPath(*rel), ancLine);
-                        break; // Nearest project header that introduced this heavy header.
-                    }
-                }
-            }
-        },
-        &incCtx);
-
-    // 2. Walk the syntax tree to collect direct #includes in main file AND every referenced file
-    // from main file.
+    // 2. Walk the syntax tree for every file referenced from the main file.
     std::vector<DirectInclude> directIncludes;
     std::unordered_set<std::string> referencedFiles;
+    for (const UnitModel::Directive& directive : model.directives) {
+        if (directive.from != 0)
+            continue;
+        const UnitModel::File& to = model.files[directive.to];
+        const std::string spelling = extractIncludeSpelling(sourceLines, directive.line, to.path);
+        directIncludes.push_back(DirectInclude{ spelling, to.path, to.key, directive.line,
+                                                spelling.starts_with('<') || to.rel.empty(),
+                                                lineHasKeepPragma(sourceLines, directive.line) });
+    }
 
     auto markLocationFile = [&](CXSourceLocation loc) {
         CXFile expFile = nullptr;
@@ -643,16 +779,10 @@ void analyzeHeaderUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit
 
     struct WalkCtx {
         const LibClangApi* lib;
-        std::string_view root;
-        const std::string* mainKey;
-        const std::vector<std::string_view>* sourceLines;
-        std::vector<DirectInclude>* directIncludes;
-        std::unordered_map<std::string, std::unordered_set<std::string>>* edges;
-        std::function<std::string(const std::string&, bool)> registerFile;
         std::function<void(CXCursor)> markCursor;
         std::function<void(CXType)> markType;
     };
-    WalkCtx walkCtx{ &lib, root, &mainKey, &sourceLines, &directIncludes, &edges, registerFile, markCursor, markType };
+    WalkCtx walkCtx{ &lib, markCursor, markType };
 
     visitCursorChildren(lib, lib.clang_getTranslationUnitCursor(tu), [&](CXCursor cursor) {
         const WalkCtx* ctx = &walkCtx;
@@ -661,27 +791,8 @@ void analyzeHeaderUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit
             return CXChildVisit_Continue;
 
         const CXCursorKind kind = ctx->lib->clang_getCursorKind(cursor);
-        if (kind == CXCursor_InclusionDirective) {
-            CXFile incFile = ctx->lib->clang_getIncludedFile(cursor);
-            if (incFile) {
-                const std::string incPath = cxFileName(*ctx->lib, incFile, false);
-                if (!incPath.empty()) {
-                    unsigned line = 0;
-                    ctx->lib->clang_getExpansionLocation(loc, nullptr, &line, nullptr, nullptr);
-                    const std::string rawSpelling =
-                        takeCxString(*ctx->lib, ctx->lib->clang_getCursorSpelling(cursor));
-                    const std::string spelling = extractIncludeSpelling(*ctx->sourceLines, line, rawSpelling);
-                    const bool isSys = spelling.starts_with('<') ||
-                                       !compilePathUnderRoot(incPath, ctx->root).has_value();
-                    const std::string key = ctx->registerFile(incPath, isSys);
-                    (*ctx->edges)[*ctx->mainKey].insert(key);
-                    ctx->directIncludes->push_back(DirectInclude{
-                        spelling, slashes(incPath), key, line, isSys,
-                        lineHasKeepPragma(*ctx->sourceLines, line) });
-                }
-            }
+        if (kind == CXCursor_InclusionDirective)
             return CXChildVisit_Continue;
-        }
 
         if (kind == CXCursor_MacroExpansion) {
             ctx->markCursor(ctx->lib->clang_getCursorReferenced(cursor));
@@ -710,15 +821,15 @@ void analyzeHeaderUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit
     });
 
     // 3. Compute transitive closures for the TU and each direct include.
-    const auto allIncluded = computeTransitiveClosure(mainKey, edges);
-    report.directIncludeCount = directIncludes.size();
-    for (const std::string& k : allIncluded) {
-        if (k == mainKey)
+    std::vector<std::string> allIncluded;
+    for (std::size_t f = 1; f < model.files.size(); ++f) {
+        if (model.files[f].entries.empty())
             continue;
+        allIncluded.push_back(model.files[f].key);
         ++report.transitiveFileCount;
-        if (auto it = fileMeta.find(k); it != fileMeta.end())
-            report.transitiveBytes += it->second.bytes;
+        report.transitiveBytes += model.files[f].bytes;
     }
+    report.directIncludeCount = directIncludes.size();
 
     std::vector<std::unordered_set<std::string>> directClosures;
     directClosures.reserve(directIncludes.size());
@@ -784,8 +895,6 @@ void analyzeHeaderUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit
 
     // 4. Heavy header blast-radius records for this TU.
     for (const std::string& k : allIncluded) {
-        if (k == mainKey)
-            continue;
         std::string matchedName;
         if (!matchesHeavyHeader(k, heavyWatchlist, matchedName))
             continue;
@@ -1220,6 +1329,56 @@ std::string jsonEscapeHeaders(std::string_view raw)
     return w.text();
 }
 
+// The per-unit reports for every unit of the compile database in the working directory, in its
+// order.
+std::vector<UnitHeaderReport> analyzeFixtureUnits()
+{
+    HeadersSinkBuffer err;
+    CompileTargets targets;
+    targets.all = true;
+    auto setup = prepareLibClangCommand(targets, 1, "forge headers", err.sink(), LibClangProgressTiming::none);
+    std::vector<UnitHeaderReport> reports;
+    if (!setup)
+        return reports;
+    reports.resize(setup->units.size());
+    const auto watchlist = buildHeavyWatchlist({});
+    CXIndex index = setup->lib->clang_createIndex(0, 0);
+    for (std::size_t i = 0; i < setup->units.size(); ++i)
+        analyzeHeaderUnit(*setup->lib, index, *setup->units[i], setup->position.root, watchlist, reports[i]);
+    setup->lib->clang_disposeIndex(index);
+    return reports;
+}
+
+// The report of the unit whose file is `unit`, or null.
+const UnitHeaderReport* fixtureUnit(const std::vector<UnitHeaderReport>& reports, std::string_view unit)
+{
+    for (const UnitHeaderReport& report : reports)
+        if (report.unitFile == unit)
+            return &report;
+    return nullptr;
+}
+
+// The index of the model's file named `name` (its last path component), or noIndex.
+std::size_t modelFile(const UnitModel& model, std::string_view name)
+{
+    for (std::size_t f = 0; f < model.files.size(); ++f)
+        if (headerBasename(model.files[f].path) == name)
+            return f;
+    return noIndex;
+}
+
+// The instance of the #include at `file`:`line`, or null.
+const UnitModel::Instance* modelInstance(const UnitModel& model, std::string_view file, unsigned line)
+{
+    const std::size_t from = modelFile(model, file);
+    for (const UnitModel::Instance& instance : model.instances) {
+        const UnitModel::Directive& directive = model.directives[instance.directive];
+        if (directive.from == from && directive.line == line)
+            return &instance;
+    }
+    return nullptr;
+}
+
 } // namespace
 
 int runHeadersTests()
@@ -1402,6 +1561,44 @@ int runHeadersTests()
         HeadersSinkBuffer badOut, badErr;
         CHECK_HEADERS(headersCommand(std::array<std::string_view, 1>{ "bad.cpp" }, badOut.sink(), badErr.sink()) == 2);
         CHECK_HEADERS(badErr.text.find("every unit failed to parse") != std::string::npos);
+    }
+
+    // 6. The exact include graph. main.cpp meets 7 #includes; the guard of g.h and the #pragma once
+    //    of p.h skip four of them, which keep their edges, a.h -> g.h among them, and only three
+    //    enter a file. h.h, entered at the first and third of its three #includes, breaks the
+    //    replay rule and is named.
+    if (!libClangPath(toolchainCacheRoot()).empty()) {
+        LibClangFixture fixture(
+            { { "main.cpp", "#include \"g.h\"\n#include \"p.h\"\n#include \"a.h\"\n#include \"g.h\"\n#include \"p.h\"\n"
+                            "int main() { return 0; }\n" },
+              { "again.cpp", "#include \"h.h\"\n#include \"h.h\"\n#undef H_H\n#include \"h.h\"\n" } },
+            { { "g.h", "#ifndef G_H\n#define G_H\nstruct G {};\n#endif\n" },
+              { "p.h", "#pragma once\nstruct P {};\n" },
+              { "a.h", "#include \"g.h\"\n#include \"p.h\"\n" },
+              { "h.h", "#ifndef H_H\n#define H_H\nextern int h;\n#endif\n" } });
+        const std::vector<UnitHeaderReport> reports = analyzeFixtureUnits();
+        const UnitHeaderReport* main = fixtureUnit(reports, "main.cpp");
+        CHECK_HEADERS(main != nullptr && main->error.empty());
+        if (main != nullptr) {
+            const UnitModel& model = main->model;
+            CHECK_HEADERS(model.problem.empty());
+            CHECK_HEADERS(model.files.size() == 4 && model.directives.size() == 7 && model.instances.size() == 7 &&
+                          model.entries.size() == 4);
+            const UnitModel::Instance* aToG = modelInstance(model, "a.h", 1);
+            CHECK_HEADERS(aToG != nullptr && aToG->child == noIndex &&
+                          model.directives[aToG->directive].to == modelFile(model, "g.h"));
+            const UnitModel::Instance* aToP = modelInstance(model, "a.h", 2);
+            CHECK_HEADERS(aToP != nullptr && aToP->child == noIndex &&
+                          model.directives[aToP->directive].to == modelFile(model, "p.h"));
+            const UnitModel::Instance* first = modelInstance(model, "main.cpp", 1);
+            CHECK_HEADERS(first != nullptr && first->child != noIndex &&
+                          model.entries[first->child].file == modelFile(model, "g.h"));
+            const UnitModel::Instance* again = modelInstance(model, "main.cpp", 4);
+            CHECK_HEADERS(again != nullptr && again->child == noIndex);
+        }
+        const UnitHeaderReport* irregular = fixtureUnit(reports, "again.cpp");
+        CHECK_HEADERS(irregular != nullptr &&
+                      irregular->model.problem.find("h.h was entered at 2 of the 3 #includes") != std::string::npos);
     }
 
 #undef CHECK_HEADERS

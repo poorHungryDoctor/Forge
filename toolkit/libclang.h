@@ -38,6 +38,8 @@
     X(clang_getDiagnosticSpelling)               \
     X(clang_getSpellingLocation)                 \
     X(clang_getExpansionLocation)                \
+    X(clang_getLocationForOffset)                \
+    X(clang_equalLocations)                      \
     X(clang_getFileName)                         \
     X(clang_File_tryGetRealPathName)             \
     X(clang_Location_isFromMainFile)             \
@@ -53,8 +55,11 @@
     X(clang_getCursorExtent)                     \
     X(clang_getCursorReferenced)                 \
     X(clang_getCursorSemanticParent)             \
+    X(clang_getCursorLexicalParent)              \
     X(clang_getCursorType)                       \
     X(clang_getCanonicalCursor)                  \
+    X(clang_hashCursor)                          \
+    X(clang_getSpecializedCursorTemplate)        \
     X(clang_isCursorDefinition)                  \
     X(clang_getCursorLanguage)                   \
     X(clang_getCXXAccessSpecifier)               \
@@ -88,6 +93,8 @@
     X(clang_Cursor_getArgument)                  \
     X(clang_Cursor_getVarDeclInitializer)        \
     X(clang_isDeclaration)                       \
+    X(clang_isExpression)                        \
+    X(clang_isStatement)                         \
     X(clang_Cursor_getStorageClass)              \
     X(clang_getCursorTLSKind)                    \
     X(clang_getCursorBinaryOperatorKind)         \
@@ -451,17 +458,21 @@ inline void writeFailedUnitsJson(JsonWriter& json, std::span<const FailedUnit> f
 #include <fstream>
 
 // Test fixture: a temporary directory holding the given {file, text} sources and a compile database
-// naming each as a C++23 unit, made the working directory for the fixture's lifetime.
+// naming each as a C++23 unit, plus headers (files no unit names), made the working directory for
+// the fixture's lifetime.
 struct LibClangFixture {
     std::filesystem::path dir;
     std::filesystem::path previous;
 
-    explicit LibClangFixture(const std::vector<std::pair<std::string, std::string>>& sources)
+    explicit LibClangFixture(const std::vector<std::pair<std::string, std::string>>& sources,
+                             const std::vector<std::pair<std::string, std::string>>& headers = {})
     {
         std::error_code ec;
         dir = std::filesystem::temp_directory_path(ec) /
               ("forge-libclang-fixture-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         std::filesystem::create_directories(dir, ec);
+        for (const auto& [file, text] : headers)
+            std::ofstream(dir / file, std::ios::binary | std::ios::trunc) << text;
         JsonWriter db;
         db.beginArray();
         for (const auto& [file, text] : sources) {
