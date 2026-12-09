@@ -11,6 +11,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -226,6 +227,7 @@ std::optional<std::uint32_t> sectionBitForName(std::string_view name)
 std::string_view hardwareUsage()
 {
     return "usage: forge hardware [section...] [--all] [--help]\n"
+           "       forge hardware measure [--quick] [--text] [--out FILE]\n"
            "\n"
            "Fast, unelevated Windows hardware inspection printed as one compact JSON\n"
            "document. Default (no arguments) collects all fast sections; pass `--all` or\n"
@@ -2974,8 +2976,67 @@ int hardwareReportNative(std::uint32_t sections, Sink out, Sink err)
 }
 #endif
 
+std::optional<std::uint64_t> parseSysfsCacheSize(std::string_view text)
+{
+    while (!text.empty() && (text.back() == '\n' || text.back() == ' '))
+        text.remove_suffix(1);
+    if (text.size() < 2) return std::nullopt;
+    std::uint64_t unit = text.back() == 'K' ? 1ull << 10 : text.back() == 'M' ? 1ull << 20
+                                                       : text.back() == 'G'   ? 1ull << 30
+                                                                              : 0;
+    auto count = parseUnsignedInt64(text.substr(0, text.size() - 1));
+    if (unit == 0 || !count) return std::nullopt;
+    return *count * unit;
+}
+
+std::expected<std::vector<MachineCache>, std::string> hardwareCaches()
+{
+    std::vector<MachineCache> caches;
+    // One entry per level and kind: the first the OS lists (per-core caches repeat once per core).
+    auto add = [&](unsigned level, std::string_view kind, std::uint64_t bytes, unsigned lineBytes) {
+        for (const MachineCache& known : caches)
+            if (known.level == level && known.kind == kind) return;
+        MachineCache cache;
+        cache.level = level;
+        cache.kind = kind;
+        cache.bytes = bytes;
+        cache.lineBytes = lineBytes;
+        caches.push_back(cache);
+    };
+#ifdef _WIN32
+    Topology topology;
+    std::string error;
+    if (!readTopology(topology, error)) return std::unexpected(error);
+    for (const Cache& cache : topology.caches)
+        if (std::string_view(cache.type) != "other") add(cache.level, cache.type, cache.sizeBytes, cache.lineBytes);
+#else
+    for (int index = 0;; ++index) {
+        std::string directory = "/sys/devices/system/cpu/cpu0/cache/index" + std::to_string(index) + "/";
+        auto type = readFile(directory + "type");
+        if (!type) break;
+        auto level = readFile(directory + "level");
+        auto size = readFile(directory + "size");
+        auto line = readFile(directory + "coherency_line_size");
+        auto bytes = size ? parseSysfsCacheSize(*size) : std::nullopt;
+        auto levelNumber = level ? parseUnsignedInt64(trimCopy(*level)) : std::nullopt;
+        auto lineNumber = line ? parseUnsignedInt64(trimCopy(*line)) : std::nullopt;
+        if (!bytes || !levelNumber || !lineNumber) return std::unexpected("cannot read " + directory);
+        std::string kind = trimCopy(*type);
+        add(static_cast<unsigned>(*levelNumber), kind == "Data" ? "data" : kind == "Instruction" ? "instruction"
+                                                                                                 : "unified",
+            *bytes,
+            static_cast<unsigned>(*lineNumber));
+    }
+#endif
+    if (caches.empty()) return std::unexpected("no cache information found");
+    std::ranges::sort(caches, [](const MachineCache& a, const MachineCache& b) { return std::tie(a.level, a.kind) < std::tie(b.level, b.kind); });
+    return caches;
+}
+
 int hardwareCommand(std::span<const std::string_view> args, Sink out, Sink err)
 {
+    if (!args.empty() && args[0] == "measure")
+        return measureCommand(args.subspan(1), out, err);
     auto parsed = parseHardwareArgs(args);
     if (!parsed)
     {

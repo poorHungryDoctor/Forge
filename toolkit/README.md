@@ -92,6 +92,59 @@ Every section includes a `"status"` string so partial or unavailable APIs fail v
 silently returning empty arrays. Windows-only; writes no files; exits 0 on success, 1 on runtime
 error or unsupported platform, and 2 on invalid arguments.
 
+### forge hardware measure
+
+```
+forge hardware measure [--quick] [--text] [--out FILE]
+```
+
+Measures the constants other analyses need on the machine it runs on and prints them as one compact
+`forge-machine-1` JSON object (`--text`: a table; `--out FILE`: also write the JSON). x86-64 only;
+unlike the sections above it needs nothing Windows-specific (Linux branches: CPU list through
+`sched_getaffinity`, pinning through `pthread_setaffinity_np`, caches from `/sys/devices/system/cpu/cpu0/cache`;
+unverified, CI builds them but nothing has run them). Run it with the machine otherwise idle: a few
+seconds, 5 interleaved repetitions of each measurement, the minimum kept; `--quick` (2 repetitions,
+under a second) is for tests.
+
+- `clock.cyclesPerSecond`: a chain of dependent 64-bit adds, taken as 1 cycle each (Intel optimization
+  manual and uops.info list `ADD r64, r64` at latency 1). Timestamp ticks are not core cycles under
+  turbo, so every cycle count converts seconds with a clock measured in the same phase.
+- `ops["<class>.<width>"]`: `latency` from one dependent chain, `perCycle` from 12 independent chains;
+  classes `fadd fmul fma fdiv iadd imul`, widths `scalar` (double, 64-bit integer), `v128`, `v256`
+  (four doubles; `iadd` is `paddq`, `imul` is `pmuludq`, 32 x 32 to 64 bit). Kernels are compiled twice
+  with a function target attribute (x86-64 baseline; `avx2,fma`) and chosen from CPUID and XGETBV. A
+  CPU without AVX2 and FMA, or an OS that does not save YMM state, gets no `fma.*` and no `*.v256` keys.
+  An empty GNU `asm volatile` with a register operand after each step stops the compiler folding or
+  reassociating the chains (clang-cl accepts it; the compiled listing shows `addsd` / `vdivpd` etc.
+  with no extra instruction between the empty `#APP`/`#NO_APP` pairs; `fdiv` uses `c / x` so the
+  operands stay full-mantissa).
+- `caches[]` and `load`: load-to-use latency is a pointer chase over one random cycle through every
+  64-byte line of a buffer (Sattolo's algorithm; a test walks the cycle), at a size at most half the
+  level and above the next smaller one. `load.latencyCycles` is the first data cache's latency.
+  Read bandwidth is sequential 256-bit (128-bit without AVX2) loads with 8 accumulators over the same
+  buffer. Instruction caches are listed without measured fields. Pages are 4 KiB, so large buffers
+  include TLB misses.
+- `memory`: the same two measurements over a buffer 16 times the last level (256 MiB at most); about
+  6% of the loads can still hit the last level. Bandwidth is one thread.
+- `coreToCore`: two threads pinned to logical processors i and j pass one atomic counter in its own
+  cache line back and forth; one-way ns is elapsed over twice the round trips. The two directions are
+  not told apart, so the matrix is symmetric by construction; the diagonal is 0 (same processor). Only
+  the current processor group is measured on Windows.
+- `--help` lists the options. Exit 0, 1 on a measurement error, 2 on invalid arguments.
+
+Run on an i5-1035G4 (Ice Lake, 4 cores, 8 logical), Windows 11, while other builds used 4 of the 8
+logical processors (CPU 56 to 85% busy, so not idle): 9.7 and 10.3 s; verified. Latency in cycles
+against published Ice Lake figures: `fadd`/`fmul`/`fma` 4.0 to 4.3 (4), `fdiv` 13.5 to 14.6 (13 to 15),
+`iadd` 1.0 (1), `imul.scalar` 2.9 to 3.1 (3), `imul.v128/v256` 4.7 to 5.0 (`pmuludq` 5), L1 5.1 to 5.3
+(5, AnandTech's Ice Lake preview), L2 16.5 to 19.3 (13, same source). Disagreements: `fma.v256` 4.95 to
+5.04 (4; a lower clock under 256-bit FMA would do it; not tested), L2 (a 256 KiB buffer is 64 pages,
+the size of the L1 data TLB; reasoned, not tested), L3 180 to 204 cycles (30 to 36, same source; the
+other builds share the 6 MiB L3; not tested). The clock read 3.1 GHz in one run and 1.9 GHz in
+another under the same load, so absolute ns and cycle counts from a loaded machine are loose.
+Throughput: 2 per cycle for `fadd`/`fmul`/`fma` at every width (2 ports), 4 for scalar `iadd` and 3 for
+vector `iadd`, `fdiv.v256` 0.13 (one every 8 cycles), `fdiv.v128` 0.25. Core to core: logical
+processors 2k and 2k+1 (SMT siblings) 27 to 48 ns, all other pairs 95 to 240 ns.
+
 ## forge ps (Windows)
 
 Fast Windows process list, inspection, process manager, wait, and interactive terminal view.

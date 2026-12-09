@@ -117,7 +117,7 @@ updateGenerated "$output/version.h.tmp" "$output/version.h"
 } >"$output/words.cpp.tmp"
 updateGenerated "$output/words.cpp.tmp" "$output/words.cpp"
 
-sources=(forge.cpp format.cpp comments.cpp spell.cpp claims.cpp inspect.cpp hardware.cpp memory.cpp cpu.cpp seek.cpp ps.cpp json.cpp plan.cpp deps.cpp du.cpp sort.cpp clean.cpp pack.cpp eval.cpp shrink.cpp shake.cpp watch.cpp bench.cpp grep.cpp retro.cpp similar.cpp similarExplain.cpp tidy.cpp opt.cpp layout.cpp bloat.cpp buildtime.cpp odr.cpp traits.cpp headers.cpp traps.cpp table.cpp run.cpp file.cpp lines.cpp keys.cpp bounds.cpp "$output/words.cpp")
+sources=(forge.cpp format.cpp comments.cpp spell.cpp claims.cpp inspect.cpp hardware.cpp measure.cpp memory.cpp cpu.cpp seek.cpp ps.cpp json.cpp plan.cpp deps.cpp du.cpp sort.cpp clean.cpp pack.cpp eval.cpp shrink.cpp shake.cpp watch.cpp bench.cpp grep.cpp retro.cpp similar.cpp similarExplain.cpp tidy.cpp opt.cpp layout.cpp bloat.cpp buildtime.cpp odr.cpp traits.cpp headers.cpp traps.cpp table.cpp run.cpp file.cpp lines.cpp keys.cpp bounds.cpp "$output/words.cpp")
 
 # Fails with a named error unless the pinned LLVM's libclang C header is under the include directory $1
 # (keys design, "Decisions"; fetchLlvm.sh unpacks it).

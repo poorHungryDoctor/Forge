@@ -697,11 +697,181 @@ void hardwarePureParsersAndCli()
     }
 }
 
+// `forge hardware measure`: the pure parts exactly, then one live --quick run with only checks that
+// hold on any machine.
+void hardwareMeasure()
+{
+    // One cycle through every line: expected by walking the permutation and counting, not by the
+    // code that builds it. Fisher-Yates instead of Sattolo leaves fixed points and short cycles.
+    for (std::size_t lines : { std::size_t{ 1 }, std::size_t{ 2 }, std::size_t{ 3 }, std::size_t{ 64 },
+                               std::size_t{ 1000 }, std::size_t{ 4099 } }) {
+        std::vector<std::uint32_t> next = measureChaseCycle(lines, 7);
+        CHECK(next.size() == lines);
+        std::vector<bool> seen(lines, false);
+        std::size_t at = 0, steps = 0;
+        do {
+            if (at >= lines || seen[at]) break;
+            seen[at] = true;
+            at = next[at];
+            ++steps;
+        } while (at != 0);
+        CHECK(steps == lines && at == 0);
+    }
+    CHECK(measureChaseCycle(1000, 7) == measureChaseCycle(1000, 7));
+    CHECK(measureChaseCycle(1000, 7) != measureChaseCycle(1000, 8));
+
+    // Curve sizes: 4 KiB first, 4 x the last level last, ascending, multiples of 256, two per
+    // doubling (4 KiB to 4 MiB is ten doublings, so 21 points, then the last one).
+    {
+        std::vector<std::uint64_t> sizes = measureCurveSizes(1 << 20);
+        CHECK(sizes.front() == 4096 && sizes.back() == (4u << 20));
+        CHECK(std::is_sorted(sizes.begin(), sizes.end()) && std::adjacent_find(sizes.begin(), sizes.end()) == sizes.end());
+        bool aligned = true;
+        for (std::uint64_t size : sizes) aligned = aligned && size % 256 == 0;
+        CHECK(aligned);
+        CHECK(sizes.size() == 21);
+    }
+
+    // Level picking on a synthetic curve: sizes by hand, caches 32 KiB, 256 KiB, 4 MiB.
+    {
+        const std::vector<std::uint64_t> sizes = { 4096, 8192, 16384, 32768, 65536, 131072,
+                                                   262144, 524288, 1048576, 2097152, 4194304, 16777216 };
+        auto pick = [&](std::uint64_t cache, std::uint64_t smaller) { return measurePickLevel(sizes, cache, smaller); };
+        CHECK(pick(32768, 0) == 2u);              // 16 KiB: the largest at most half of 32 KiB
+        CHECK(pick(262144, 32768) == 5u);         // 128 KiB
+        CHECK(pick(4194304, 262144) == 9u);       // 2 MiB
+        CHECK(!pick(4096, 0).has_value());        // nothing at most 2 KiB
+        CHECK(!pick(65536, 32768).has_value());   // 32 KiB is not above the smaller level
+    }
+
+    // CPUID bits, from the Intel SDM: leaf 1 ECX bit 12 FMA, 27 OSXSAVE, 28 AVX; leaf 7 EBX bit 5 AVX2;
+    // XCR0 bits 1 and 2 are XMM and YMM state.
+    {
+        const std::uint32_t fma = 1u << 12, osxsave = 1u << 27, avx = 1u << 28, avx2 = 1u << 5;
+        CHECK(measureHasAvx2Fma(fma | osxsave | avx, avx2, 7));
+        CHECK(!measureHasAvx2Fma(fma | osxsave | avx, avx2, 3));       // OS does not save YMM
+        CHECK(!measureHasAvx2Fma(fma | avx, avx2, 7));                 // no OSXSAVE
+        CHECK(!measureHasAvx2Fma(osxsave | avx, avx2, 7));             // no FMA
+        CHECK(!measureHasAvx2Fma(fma | osxsave | avx, 0, 7));          // no AVX2
+        CHECK(!measureHasAvx2Fma(fma | osxsave, avx2, 7));             // no AVX
+    }
+
+    CHECK(parseSysfsCacheSize("48K") == 49152u);
+    CHECK(parseSysfsCacheSize("6144K\n") == 6291456u);
+    CHECK(parseSysfsCacheSize("32M") == 33554432u);
+    CHECK(parseSysfsCacheSize("1G") == 1073741824u);
+    CHECK(!parseSysfsCacheSize("").has_value() && !parseSysfsCacheSize("K").has_value() &&
+          !parseSysfsCacheSize("12").has_value() && !parseSysfsCacheSize("1T").has_value());
+
+    // JSON: keys and units, and a key the machine cannot measure is absent.
+    {
+        MachineModel model;
+        model.cpuName = "Test CPU";
+        model.logical = 2;
+        model.cyclesPerSecond = 3.0e9;
+        model.clockMethod = "m";
+        model.ops = { { "fadd.scalar", 4.0, 2.0, 0.0 }, { "fma.v256", 4.0, 2.0, 0.0 } };
+        MachineCache l1;
+        l1.level = 1;
+        l1.kind = "data";
+        l1.bytes = 32768;
+        l1.lineBytes = 64;
+        l1.latencyCycles = 5.0;
+        l1.readBytesPerCycle = 64.0;
+        MachineCache i1;
+        i1.level = 1;
+        i1.kind = "instruction";
+        i1.bytes = 32768;
+        i1.lineBytes = 64;
+        model.caches = { l1, i1 };
+        model.memoryLatencyNs = 80.0;
+        model.memoryReadGBs = 12.5;
+        model.coreLogical = { 0, 1 };
+        model.coreNs = { { 0.0, 40.0 }, { 40.0, 0.0 } };
+        auto doc = parseJson(machineModelJson(model));
+        CHECK(doc.has_value() && doc->objKeys == std::vector<std::string>({ "schema", "cpu", "clock", "ops", "load", "caches", "memory", "coreToCore" }));
+        if (doc) {
+            CHECK(doc->get("schema")->strOr() == "forge-machine-1");
+            CHECK(doc->get("cpu")->get("name")->strOr() == "Test CPU" && doc->get("cpu")->get("logical")->intOr(0) == 2);
+            CHECK(doc->get("clock")->get("cyclesPerSecond")->numVal == 3.0e9 && doc->get("clock")->get("method")->strOr() == "m");
+            const JsonValue* ops = doc->get("ops");
+            CHECK(ops->objKeys == std::vector<std::string>({ "fadd.scalar", "fma.v256" }));
+            CHECK(ops->get("fma.v256")->get("latency")->numVal == 4.0 && ops->get("fma.v256")->get("perCycle")->numVal == 2.0);
+            CHECK(!ops->get("fma.v128") && !ops->get("fadd.v256"));
+            CHECK(doc->get("load")->get("latencyCycles")->numVal == 5.0);
+            const JsonValue* caches = doc->get("caches");
+            CHECK(caches->arrVal.size() == 2);
+            const JsonValue& data = caches->arrVal[0];
+            CHECK(data.get("level")->intOr(0) == 1 && data.get("kind")->strOr() == "data" && data.get("bytes")->intOr(0) == 32768);
+            CHECK(data.get("lineBytes")->intOr(0) == 64 && data.get("latencyCycles")->numVal == 5.0 && data.get("readBytesPerCycle")->numVal == 64.0);
+            const JsonValue& instruction = caches->arrVal[1];
+            CHECK(instruction.get("kind")->strOr() == "instruction" && !instruction.get("latencyCycles") && !instruction.get("readBytesPerCycle"));
+            CHECK(doc->get("memory")->get("latencyNs")->numVal == 80.0 && doc->get("memory")->get("readGBs")->numVal == 12.5);
+            const JsonValue* c2c = doc->get("coreToCore");
+            CHECK(c2c->get("logical")->arrVal.size() == 2 && c2c->get("oneWayNs")->arrVal[0].arrVal[1].numVal == 40.0);
+        }
+    }
+
+    // CLI.
+    {
+        Result help = runForge({ "hardware", "measure", "--help" });
+        CHECK(help.code == 0 && !help.out.empty() && help.err.empty());
+        Result bad = runForge({ "hardware", "measure", "--frob" });
+        CHECK(bad.code == 2 && bad.out.empty() && !bad.err.empty());
+        Result both = runForge({ "hardware", "measure", "cpu" });
+        CHECK(both.code == 2 && both.out.empty());
+    }
+
+    // Live, --quick: only what is physically certain on any machine.
+    {
+        Result live = runForge({ "hardware", "measure", "--quick" });
+        CHECK(live.code == 0);
+        auto doc = parseJson(live.out);
+        CHECK(doc.has_value() && doc->get("schema") && doc->get("schema")->strOr() == "forge-machine-1");
+        if (doc && doc->get("ops")) {
+            auto good = [](const JsonValue* v) { return v && v->isNumber() && std::isfinite(v->numVal) && v->numVal > 0.0; };
+            CHECK(good(doc->get("clock")->get("cyclesPerSecond")));
+            const JsonValue* ops = doc->get("ops");
+            CHECK(ops->get("fadd.scalar") && ops->get("iadd.scalar") && ops->get("fdiv.v128"));
+            for (std::size_t i = 0; i < ops->objKeys.size(); ++i) {
+                const JsonValue& op = ops->objVals[i];
+                CHECK(good(op.get("latency")) && good(op.get("perCycle")));
+                // Independent operations never finish slower than the chain of dependent ones.
+                if (good(op.get("latency")) && good(op.get("perCycle")))
+                    CHECK(op.get("perCycle")->numVal >= 1.0 / op.get("latency")->numVal);
+            }
+            const JsonValue* caches = doc->get("caches");
+            double l1Cycles = 0.0;
+            for (const JsonValue& cache : caches->arrVal) {
+                if (cache.get("kind")->strOr() == "instruction") continue;
+                CHECK(good(cache.get("latencyCycles")) && good(cache.get("readBytesPerCycle")) && good(cache.get("bytes")));
+                if (l1Cycles == 0.0 && good(cache.get("latencyCycles"))) l1Cycles = cache.get("latencyCycles")->numVal;
+            }
+            CHECK(good(doc->get("load")->get("latencyCycles")));
+            const JsonValue* memory = doc->get("memory");
+            CHECK(good(memory->get("latencyNs")) && good(memory->get("readGBs")));
+            // The smallest buffer is served faster than main memory.
+            if (good(memory->get("latencyNs")))
+                CHECK(l1Cycles / doc->get("clock")->get("cyclesPerSecond")->numVal * 1e9 < memory->get("latencyNs")->numVal);
+            const JsonValue* c2c = doc->get("coreToCore");
+            std::size_t n = c2c->get("logical")->arrVal.size();
+            CHECK(n >= 1 && c2c->get("oneWayNs")->arrVal.size() == n);
+            for (std::size_t i = 0; i < n; ++i)
+                for (std::size_t j = 0; j < n; ++j) {
+                    const JsonValue& cell = c2c->get("oneWayNs")->arrVal[i].arrVal[j];
+                    CHECK(i == j ? cell.numVal == 0.0 : good(&cell));
+                    CHECK(cell.numVal == c2c->get("oneWayNs")->arrVal[j].arrVal[i].numVal);
+                }
+        }
+    }
+}
+
 int runHardwareTests()
 {
     int before = checks, failedBefore = failures;
     hardwarePureParsersAndCli();
     hardwareReportsTopologyOrUnsupportedPlatform();
+    hardwareMeasure();
     std::fprintf(stderr, "hardware: %d checks, %d failures\n", checks - before, failures - failedBefore);
     return failures == failedBefore ? 0 : 1;
 }

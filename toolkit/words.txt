@@ -208,3 +208,13 @@ transcendentals
 uncrashed
 uncrashes
 unrun
+
+# CPU measurement (forge hardware measure)
+sattolo
+xmm
+sdm
+pmuludq
+pmulld
+uops
+skylake
+agner

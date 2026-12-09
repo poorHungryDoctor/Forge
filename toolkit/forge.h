@@ -200,6 +200,77 @@ std::expected<std::vector<HardwareThermalZone>, std::string> parseThermalPerfDat
 // Implements `forge hardware`. args: arguments after "hardware".
 int hardwareCommand(std::span<const std::string_view> args, Sink out, Sink err);
 
+// --- forge hardware measure: constants measured on this machine ---
+
+// One cache level of this machine; the measured fields stay empty until measured, and an
+// instruction cache has none.
+struct MachineCache {
+    unsigned level = 0;
+    std::string kind; // "data", "unified" or "instruction"
+    std::uint64_t bytes = 0;
+    unsigned lineBytes = 0;
+    std::optional<double> latencyCycles; // load-to-use, pointer chase well inside the cache
+    std::optional<double> readBytesPerCycle;
+    double spread = 0.0; // worst (max / min - 1) over the repetitions of the two measurements
+};
+
+// The machine's caches, one entry per level and kind, as the OS reports them (Windows:
+// GetLogicalProcessorInformationEx; Linux: /sys/devices/system/cpu/cpu0/cache). Sorted by level,
+// then kind. Returns a named error when none is found.
+std::expected<std::vector<MachineCache>, std::string> hardwareCaches();
+// A sysfs cache size ("48K", "6144K", "32M", "1G") in bytes, or nullopt for anything else.
+std::optional<std::uint64_t> parseSysfsCacheSize(std::string_view text);
+
+// One class and width, e.g. "fma.v256": results per operand-to-result latency and per cycle.
+struct MachineOp {
+    std::string name;
+    double latency = 0.0;  // core cycles from an operand to the result
+    double perCycle = 0.0; // independent results per core cycle
+    double spread = 0.0;   // worst (max / min - 1) over the repetitions of the two measurements
+};
+
+// What `forge hardware measure` finds; machineModelJson writes the forge-machine-1 schema.
+struct MachineModel {
+    std::string cpuName;
+    unsigned logical = 0;
+    double cyclesPerSecond = 0.0;
+    std::string clockMethod;
+    std::vector<MachineOp> ops;
+    std::vector<MachineCache> caches;
+    double memoryLatencyNs = 0.0;
+    double memoryReadGBs = 0.0;
+    double memorySpread = 0.0;
+    std::vector<unsigned> coreLogical;      // logical processors measured
+    std::vector<std::vector<double>> coreNs; // [i][j] one-way ns between coreLogical[i] and [j]
+};
+
+// The model as compact forge-machine-1 JSON. The key "load" is the first data cache's latency.
+std::string machineModelJson(const MachineModel& model);
+// The model as a table for people.
+std::string machineModelText(const MachineModel& model);
+// Measures this machine. quick: a run well under a second whose values are only roughly right.
+// progress: one line per phase. Returns a named error when the machine cannot be measured.
+std::expected<MachineModel, std::string> measureMachine(bool quick, Sink progress);
+// A random permutation of 0..lines-1 that is one cycle: next[i] is the line after line i, and
+// following next from any line visits every line once before returning. lines: at least 1. seed:
+// the same seed gives the same cycle.
+std::vector<std::uint32_t> measureChaseCycle(std::size_t lines, std::uint64_t seed);
+// The buffer sizes of the latency curve: 4 KiB up, two per doubling, multiples of 256 bytes, ending
+// at exactly 4 * lastLevelBytes.
+std::vector<std::uint64_t> measureCurveSizes(std::uint64_t lastLevelBytes);
+// The index in the ascending sizes of the one to measure a cache with: the largest size at most
+// half of cacheBytes (well inside it) and above smallerBytes (the next smaller level, so it misses
+// there), or nullopt when none.
+std::optional<std::size_t> measurePickLevel(std::span<const std::uint64_t> sizes, std::uint64_t cacheBytes,
+                                            std::uint64_t smallerBytes);
+// Whether the 256-bit and FMA kernels may run, from CPUID leaf 1 ECX, leaf 7 EBX and XCR0: AVX and
+// OSXSAVE set, the OS saving XMM and YMM state, and the AVX2 and FMA bits set.
+bool measureHasAvx2Fma(std::uint32_t ecx1, std::uint32_t ebx7, std::uint64_t xcr0);
+// Implements `forge hardware measure`. args: arguments after "measure".
+int measureCommand(std::span<const std::string_view> args, Sink out, Sink err);
+// Usage text for `forge hardware measure --help`.
+std::string_view measureUsage();
+
 int seekCommand(std::span<const std::string_view> args, Sink out, Sink err);
 
 // One name in a seek snapshot. id is the NTFS file reference number, the only identity the
