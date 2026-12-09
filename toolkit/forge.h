@@ -256,7 +256,7 @@ std::expected<MachineModel, std::string> measureMachine(bool quick, Sink progres
 // the same seed gives the same cycle.
 std::vector<std::uint32_t> measureChaseCycle(std::size_t lines, std::uint64_t seed);
 // The buffer sizes of the latency curve: 4 KiB up, two per doubling, multiples of 256 bytes, ending
-// at exactly 4 * lastLevelBytes.
+// at exactly 4 * lastLevelBytes, or at 256 MiB when that is smaller.
 std::vector<std::uint64_t> measureCurveSizes(std::uint64_t lastLevelBytes);
 // The index in the ascending sizes of the one to measure a cache with: the largest size at most
 // half of cacheBytes (well inside it) and above smallerBytes (the next smaller level, so it misses

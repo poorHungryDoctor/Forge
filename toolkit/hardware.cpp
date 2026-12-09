@@ -3086,9 +3086,14 @@ std::vector<std::uint32_t> measureChaseCycle(std::size_t lines, std::uint64_t se
     return next;
 }
 
+// The most one measurement buffer may take. Every curve buffer is alive at once (the sizes sum to
+// about 3.4 times the largest), and the memory buffer is allocated after they are freed; at four
+// times a 256 MiB last level the curve alone would take several GB. 256 MiB keeps a run near 1 GB.
+constexpr std::uint64_t measureMaxBufferBytes = 256ull << 20;
+
 std::vector<std::uint64_t> measureCurveSizes(std::uint64_t lastLevelBytes)
 {
-    const std::uint64_t top = 4 * lastLevelBytes;
+    const std::uint64_t top = std::min(4 * lastLevelBytes, measureMaxBufferBytes);
     std::vector<std::uint64_t> sizes;
     for (int step = 0;; ++step) {
         double size = 4096.0 * std::exp2(step / 2.0);
@@ -3763,8 +3768,10 @@ std::expected<void, std::string> measureMemory(const Timing& timing, bool wide, 
     const std::uint64_t lastLevel = model.caches[levels.back()].bytes;
     const unsigned lineBytes = model.caches[levels.front()].lineBytes;
     // Sixteen times the last level leaves about 6% of the loads to hit in it; a quick run takes
-    // four times, and nothing is capped below four times. 256 MiB bounds the memory a run takes.
-    std::uint64_t bytes = std::max<std::uint64_t>(4 * lastLevel, std::min<std::uint64_t>(timing.quick ? 0 : 16 * lastLevel, 256ull << 20));
+    // four times. measureMaxBufferBytes bounds the memory a run takes; under twice the last level
+    // most loads would hit in it, which is not memory, so that is an error.
+    std::uint64_t bytes = std::min<std::uint64_t>((timing.quick ? 4 : 16) * lastLevel, measureMaxBufferBytes);
+    if (bytes < 2 * lastLevel) return std::unexpected("last level cache of " + std::to_string(lastLevel) + " bytes is too large to measure memory in " + std::to_string(measureMaxBufferBytes >> 20) + " MiB");
     AlignedBytes buffer = allocateAligned(bytes);
     std::uintptr_t start = buildChase(buffer.get(), bytes, lineBytes, 99);
     std::vector<Probe> probes;

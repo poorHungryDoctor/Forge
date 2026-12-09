@@ -730,6 +730,8 @@ void hardwareMeasure()
         for (std::uint64_t size : sizes) aligned = aligned && size % 256 == 0;
         CHECK(aligned);
         CHECK(sizes.size() == 21);
+        // A last level that would put the curve above 256 MiB stops the curve there.
+        CHECK(measureCurveSizes(1ull << 30).back() == (256ull << 20));
     }
 
     // Level picking on a synthetic curve: sizes by hand, caches 32 KiB, 256 KiB, 4 MiB.
