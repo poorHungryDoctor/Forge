@@ -54,8 +54,8 @@ std::string headersHelp()
            ", and deleting each project #include is replayed\n"
            "against the names every file uses. Also reports #includes needed only by other\n"
            "files, headers that do not compile alone with what gives them the missing name,\n"
-           "what each #include alone brings in, heavy-header blast radius and the heaviest\n"
-           "units. Read-only.\n"
+           "what each #include alone brings in, which ones forward declarations can replace,\n"
+           "heavy-header blast radius and the heaviest units. Read-only.\n"
            "\n"
            "  --all            Analyze all units in compile_commands.json (default).\n"
            "  --changed        Analyze units changed from HEAD plus untracked units.\n"
@@ -333,7 +333,7 @@ struct UnitModel {
     struct Entity {
         std::string name;
         std::vector<std::size_t> places; // its declarations, a macro's #defines
-        bool record = false;             // a class, struct or union
+        std::string forward;             // a declaration that can stand in for its definition (forwardDeclaration)
     };
     // A declaration of an entity in slot `slot` of entry `entry`. definition: it defines the
     // entity.
@@ -396,6 +396,11 @@ struct UnitHeaderReport {
         // file -> first #if line whose decision deleting it would change, which the replay does not
         // evaluate again: the #include is then left unjudged
         std::map<std::size_t, unsigned> conditions;
+        // When only its own file needs it and only for declarations: the lines declaring them, or
+        // forwardLeftOut when one of them is no class, struct or union forwardDeclaration can
+        // write.
+        std::vector<std::string> forward;
+        bool forwardLeftOut = false;
     };
     std::vector<Verdict> verdicts; // empty when model.problem is set
     std::size_t lateUses = 0;      // uses no declaration before them meets (judgeIncludes)
@@ -727,7 +732,7 @@ private:
     {
         auto [it, added] = macroByName_.emplace(name, model_.entities.size());
         if (added) {
-            model_.entities.push_back({ std::move(name), {}, false });
+            model_.entities.push_back({ std::move(name), {}, {} });
             cursors_.push_back(lib_.clang_getNullCursor());
         }
         return it->second;
@@ -897,13 +902,50 @@ private:
         return Located{ entry, static_cast<std::size_t>(slot - met.begin()), { line, column } };
     }
 
+    // A declaration naming cursor's class, struct or union without defining it, `namespace a::b {
+    // struct X; }` or `struct X;`, when it is no template or specialization and lies directly in
+    // named namespaces that are not inline; else empty, for what such a line cannot declare.
+    std::string forwardDeclaration(CXCursor cursor)
+    {
+        const CXCursorKind kind = lib_.clang_getCursorKind(cursor);
+        if (!isRecordKind(kind) || !lib_.clang_Cursor_isNull(lib_.clang_getSpecializedCursorTemplate(cursor)))
+            return {};
+        const std::string name = takeCxString(lib_, lib_.clang_getCursorSpelling(cursor));
+        const auto isIdentifier = [](std::string_view text) {
+            return !text.empty() && !std::isdigit(static_cast<unsigned char>(text[0])) &&
+                   std::all_of(text.begin(), text.end(), [](char ch) {
+                       return ch == '_' || std::isalnum(static_cast<unsigned char>(ch));
+                   });
+        };
+        if (!isIdentifier(name))
+            return {};
+        std::string scope;
+        for (CXCursor parent = lib_.clang_getCursorSemanticParent(cursor);
+             lib_.clang_getCursorKind(parent) != CXCursor_TranslationUnit;
+             parent = lib_.clang_getCursorSemanticParent(parent)) {
+            if (lib_.clang_getCursorKind(parent) == CXCursor_LinkageSpec)
+                continue;
+            const std::string space = takeCxString(lib_, lib_.clang_getCursorSpelling(parent));
+            if (lib_.clang_getCursorKind(parent) != CXCursor_Namespace || lib_.clang_Cursor_isInlineNamespace(parent) ||
+                !isIdentifier(space))
+                return {};
+            scope = space + (scope.empty() ? "" : "::") + scope;
+        }
+        const std::string declaration = std::string(kind == CXCursor_StructDecl  ? "struct "
+                                                    : kind == CXCursor_ClassDecl ? "class "
+                                                                                 : "union ") +
+                                        name + ";";
+        return scope.empty() ? declaration : "namespace " + scope + " { " + declaration + " }";
+    }
+
     // The entity of cursor's canonical declaration, made on first sight.
     std::size_t entityOf(CXCursor cursor)
     {
         const CXCursor canonical = lib_.clang_getCanonicalCursor(cursor);
         auto [it, added] = entityIndex_.emplace(canonical, model_.entities.size());
         if (added) {
-            model_.entities.push_back({ takeCxString(lib_, lib_.clang_getCursorSpelling(canonical)), {}, isRecordKind(lib_.clang_getCursorKind(canonical)) });
+            model_.entities.push_back(
+                { takeCxString(lib_, lib_.clang_getCursorSpelling(canonical)), {}, forwardDeclaration(canonical) });
             cursors_.push_back(canonical);
         }
         return it->second;
@@ -1404,6 +1446,10 @@ void judgeIncludes(const UnitModel& model, UnitHeaderReport& report)
             continue;
         UnitHeaderReport::Verdict verdict;
         verdict.directive = d;
+        // The entities whose declarations its own file misses without it, while all it misses are
+        // declarations (forward).
+        std::set<std::size_t> declare;
+        bool forward = true;
         // Deletes it in the walk from root: a use met before that is still there must still be met.
         const auto judge = [&](std::size_t root) {
             replayer.walk(root, noIndex, base, d);
@@ -1425,7 +1471,11 @@ void judgeIncludes(const UnitModel& model, UnitHeaderReport& report)
                 }
                 if (file == directive.from) {
                     verdict.neededHere = true;
-                    return;
+                    forward = forward && !use.complete;
+                    if (!forward)
+                        return;
+                    declare.insert(use.entity);
+                    continue;
                 }
                 auto [it, added] = verdict.neededBy.emplace(file, use.at.line);
                 if (!added)
@@ -1433,9 +1483,20 @@ void judgeIncludes(const UnitModel& model, UnitHeaderReport& report)
             }
         };
         judge(0);
-        // A header judged standing alone must also still compile there.
-        if (!verdict.neededHere && alone[directive.from] != 0)
+        // A header judged standing alone must also still compile there, with declarations in place
+        // of the #include too.
+        if (forward && alone[directive.from] != 0)
             judge(from.entries[0]);
+        if (verdict.neededHere && forward && verdict.neededBy.empty() && verdict.conditions.empty()) {
+            for (std::size_t entity : declare) {
+                verdict.forwardLeftOut = verdict.forwardLeftOut || model.entities[entity].forward.empty();
+                verdict.forward.push_back(model.entities[entity].forward);
+            }
+            std::sort(verdict.forward.begin(), verdict.forward.end());
+            verdict.forward.erase(std::unique(verdict.forward.begin(), verdict.forward.end()), verdict.forward.end());
+            if (verdict.forwardLeftOut)
+                verdict.forward.clear();
+        }
         if (verdict.neededHere) {
             verdict.neededBy.clear();
             verdict.conditions.clear();
@@ -1627,6 +1688,9 @@ struct IncludeSummary {
     std::map<std::string, unsigned> conditions; // file -> first #if line whose decision deleting it changes
     double savings = 0;         // what only it brings in, summed over the judged units (directiveSavings)
     std::size_t savingUnits = 0; // the judged units where that is more than nothing
+    std::set<std::string> forward; // declarations that can replace it, over units (Verdict::forward)
+    std::size_t forwardUnits = 0;  // units where only declarations its own file needs depend on it
+    bool forwardLeftOut = false;   // in one of them, a declaration forwardDeclaration cannot write
 
     bool removable() const { return !keep && unjudged == 0 && needed == 0 && conditions.empty() && neededBy.empty(); }
     bool neededOnlyByOthers() const
@@ -1635,6 +1699,8 @@ struct IncludeSummary {
     }
     // Deleting it would change what an #if decides, which the replay does not evaluate again.
     bool changesConditions() const { return !keep && unjudged == 0 && needed == 0 && !conditions.empty(); }
+    // Every unit it is in needs only declarations from it, in its own file.
+    bool forwardable() const { return !keep && unjudged == 0 && units > 0 && forwardUnits == units; }
 };
 
 struct HeavyViaSummary {
@@ -1753,6 +1819,11 @@ HeadersAnalysis aggregateHeaderReports(const std::vector<UnitHeaderReport>& unit
             summary.needed += verdict.neededHere ? 1 : 0;
             summary.savings += savings[verdict.directive];
             summary.savingUnits += savings[verdict.directive] > 0 ? 1 : 0;
+            if (!verdict.forward.empty() || verdict.forwardLeftOut) {
+                ++summary.forwardUnits;
+                summary.forwardLeftOut = summary.forwardLeftOut || verdict.forwardLeftOut;
+                summary.forward.insert(verdict.forward.begin(), verdict.forward.end());
+            }
             for (const auto& [file, line] : verdict.neededBy) {
                 const UnitModel::File& by = model.files[file];
                 auto [it, added] = summary.neededBy.emplace(by.rel.empty() ? by.path : by.rel, line);
@@ -1891,8 +1962,11 @@ std::vector<const IncludeSummary*> costliestIncludes(const HeadersAnalysis& anal
 void writeHeadersJson(Sink out, const HeadersAnalysis& analysis, std::span<const FailedUnit> failed)
 {
     std::size_t removable = 0;
-    for (const IncludeSummary& summary : analysis.includes)
+    std::size_t forwardLeftOut = 0;
+    for (const IncludeSummary& summary : analysis.includes) {
         removable += summary.removable() ? 1 : 0;
+        forwardLeftOut += summary.forwardable() && summary.forwardLeftOut ? 1 : 0;
+    }
     JsonWriter json;
     json.beginObject()
         .key("tool")
@@ -1903,6 +1977,8 @@ void writeHeadersJson(Sink out, const HeadersAnalysis& analysis, std::span<const
         .integer(analysis.directIncludesChecked)
         .key("removableCount")
         .integer(removable)
+        .key("forwardDeclarationsLeftOut")
+        .integer(forwardLeftOut)
         .key("heavyHeaderCount")
         .integer(analysis.heavyHeaders.size())
         .key("lateUses")
@@ -1957,6 +2033,23 @@ void writeHeadersJson(Sink out, const HeadersAnalysis& analysis, std::span<const
             .beginArray();
         for (const auto& [file, line] : summary.conditions)
             json.beginObject().key("file").string(file).key("line").integer(line).endObject();
+        json.endArray().endObject();
+    }
+    json.endArray().key("forwardDeclarations").beginArray();
+    for (const IncludeSummary& summary : analysis.includes) {
+        if (!summary.forwardable() || summary.forwardLeftOut)
+            continue;
+        json.beginObject()
+            .key("file")
+            .string(summary.file)
+            .key("line")
+            .integer(summary.line)
+            .key("include")
+            .string(summary.include)
+            .key("declarations")
+            .beginArray();
+        for (const std::string& declaration : summary.forward)
+            json.string(declaration);
         json.endArray().endObject();
     }
     json.endArray().key("notSelfContained").beginArray();
@@ -2115,6 +2208,22 @@ void writeHeadersText(Sink out, const HeadersAnalysis& analysis, std::size_t top
         for (const auto& [file, line] : row.conditions)
             text << " " << file << ":" << line;
     });
+    std::vector<const IncludeSummary*> forwardable;
+    std::size_t forwardLeftOut = 0;
+    for (const IncludeSummary& summary : analysis.includes) {
+        if (summary.forwardable() && summary.forwardLeftOut)
+            ++forwardLeftOut;
+        else if (summary.forwardable())
+            forwardable.push_back(&summary);
+    }
+    list("Forward declarations can replace", forwardable, [&](const IncludeSummary& row) {
+        for (const std::string& declaration : row.forward)
+            text << "  " << declaration;
+    });
+    if (forwardLeftOut > 0)
+        text << "\n"
+             << forwardLeftOut << " more #include" << (forwardLeftOut == 1 ? "" : "s")
+             << " needed only for declarations, naming what this does not write (a template, a typedef, a function, a nested class).\n";
     const std::vector<const IncludeSummary*> costliest = costliestIncludes(analysis);
     list(analysis.costsInMs ? "What only each #include brings in, parse ms over units"
                             : "What only each #include brings in, bytes over units",
@@ -2601,13 +2710,31 @@ int runHeadersTests()
 
     // 7. Uses. A pointer parameter needs only a declaration of ns::Widget, a member access its
     //    definition. Expanding W_TWICE expands W_BASE, which its body names. A macro naming the
-    //    file of an #include belongs before the #include, in the file holding it.
+    //    file of an #include belongs before the #include, in the file holding it. So a forward
+    //    declaration can replace pointer.cpp:1 only; tpl.cpp:1 too needs only a declaration, of a
+    //    template, which is left out, and shared.cpp:1 is needed whole by member_w.h after it.
     if (!libClangPath(toolchainCacheRoot()).empty()) {
         LibClangFixture fixture({ { "pointer.cpp", "#include \"w.h\"\nint f(ns::Widget* w);\n" },
                                   { "member.cpp", "#include \"w.h\"\nint g(ns::Widget* w) { return w->x + W_TWICE; }\n" },
-                                  { "computed.cpp", "#define W_HEADER \"w.h\"\n#include W_HEADER\nns::Widget made;\n" } },
+                                  { "computed.cpp", "#define W_HEADER \"w.h\"\n#include W_HEADER\nns::Widget made;\n" },
+                                  { "tpl.cpp", "#include \"t.h\"\nint h(Box<int>* b);\n" },
+                                  { "shared.cpp", "#include \"w.h\"\n#include \"member_w.h\"\nint s(ns::Widget* w);\n" } },
                                 { { "w.h", "#pragma once\nnamespace ns { struct Widget { int x; }; }\n"
-                                           "#define W_BASE 7\n#define W_TWICE (W_BASE * 2)\n" } });
+                                           "#define W_BASE 7\n#define W_TWICE (W_BASE * 2)\n" },
+                                  { "t.h", "#pragma once\ntemplate <class T> struct Box { T v; };\n" },
+                                  { "member_w.h", "#pragma once\ninline int memberW(ns::Widget* w) { return w->x; }\n" } });
+        HeadersSinkBuffer out, err;
+        CHECK_HEADERS(headersCommand(std::array<std::string_view, 1>{ "--all" }, out.sink(), err.sink()) == 0);
+        const auto doc = parseJson(out.text);
+        CHECK_HEADERS(doc.has_value());
+        if (doc) {
+            const JsonValue* forward = doc->get("forwardDeclarations");
+            CHECK_HEADERS(forward != nullptr && forward->arrVal.size() == 1);
+            const JsonValue* pointer = jsonRow(*doc, "forwardDeclarations", "pointer.cpp", 1);
+            CHECK_HEADERS(pointer != nullptr && pointer->get("declarations")->arrVal.size() == 1 &&
+                          pointer->get("declarations")->arrVal[0].strOr("") == "namespace ns { struct Widget; }");
+            CHECK_HEADERS(doc->get("forwardDeclarationsLeftOut")->intOr(-1) == 1);
+        }
         const std::vector<UnitHeaderReport> reports = analyzeFixtureUnits();
         const UnitHeaderReport* pointer = fixtureUnit(reports, "pointer.cpp");
         CHECK_HEADERS(pointer != nullptr && pointer->model.problem.empty());

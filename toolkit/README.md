@@ -2803,6 +2803,12 @@ the include graph and the names each file uses, without recompiling:
 - **Left unjudged:** an `#include` whose deletion would change what an `#if`, `#ifdef` or `#elif`
   decides (its macro no longer defined before it), which the replay does not evaluate again;
   `changesConditions` names each such line. It is neither removable nor shown as needed.
+- **Forward declarations:** an `#include` that only its own file needs, and that only for
+  declarations (a pointer or reference, a function declaration taking one), also with the file
+  standing alone when it is a header. `forwardDeclarations` gives the lines that can replace it
+  when every name is a class, struct or union directly in named namespaces that are not inline
+  (`namespace a::b { struct X; }`); `forwardDeclarationsLeftOut` counts the ones naming anything
+  else (a template, a typedef, a function, a nested class).
 - **Headers that do not compile alone:** a project header the replay enters once whose own code,
   replayed standing alone, misses a name the unit declares before it. A use the unit meets only
   through a declaration after it (a friend class, a member type a source file defines) is not
@@ -2873,13 +2879,13 @@ placed (verified on a fixture and with a libclang probe of both kinds of end).
 `lateUses` counts uses met only by a declaration after them (a template's later specialization,
 say), which a replay only requires to stay declared somewhere.
 
-Stdout is compact JSON (`costUnit`, `removable`, `neededOnlyBy`, `changesConditions`,
-`notSelfContained`, `unjudgedAlone`, `directiveCosts`, `heavyHeaders`, `heaviestUnits`,
-`notReplayed`) or a human-readable table with `--text`. Read-only (never edits source files). A unit
-that fails to parse does not stop the run: the others are analysed (`unitsAnalyzed` counts only
-those), each failure is named with its error on stderr and listed in a JSON `failed` array of
-`{file, error}`. Exit 0 when every unit parsed, 2 on invalid arguments or when any unit failed to
-parse.
+Stdout is compact JSON (`forwardDeclarationsLeftOut`, `costUnit`, `removable`, `neededOnlyBy`,
+`changesConditions`, `forwardDeclarations`, `notSelfContained`, `unjudgedAlone`, `directiveCosts`,
+`heavyHeaders`, `heaviestUnits`, `notReplayed`) or a human-readable table with `--text`. Read-only
+(never edits source files). A unit that fails to parse does not stop the run: the others are
+analysed (`unitsAnalyzed` counts only those), each failure is named with its error on stderr and
+listed in a JSON `failed` array of `{file, error}`. Exit 0 when every unit parsed, 2 on invalid
+arguments or when any unit failed to parse.
 
 ## forge traps
 
