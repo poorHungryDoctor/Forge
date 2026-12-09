@@ -14144,6 +14144,29 @@ void cacheRunsWithoutAReportAreNamedErrors(const std::string& program, const std
     }
 }
 
+// A program named by a relative path with a directory part runs from the current directory: on
+// Windows also with NoDefaultCurrentDirectoryInExePath set, which makes CreateProcessW's search for
+// a name skip the current directory.
+void cacheRunStartsAProgramByARelativePath(const std::string& program)
+{
+    const std::filesystem::path path = pathFromUtf8(program);
+    const std::string relative = pathToUtf8(path.parent_path().filename()) + "/" + pathToUtf8(path.filename());
+#ifdef _WIN32
+    wchar_t saved[16] = {};
+    const bool wasSet = GetEnvironmentVariableW(L"NoDefaultCurrentDirectoryInExePath", saved, 16) != 0;
+    SetEnvironmentVariableW(L"NoDefaultCurrentDirectoryInExePath", L"1");
+#endif
+    withCurrentDirectory(pathToUtf8(path.parent_path().parent_path()), [&] {
+        Result result = runForge({ "cache", "run", "--geometry", "L1=4K/4,L2=16K/4,L3=64K/8,line=64", "--", relative, "fits" });
+        CHECK(result.code == 0);
+        if (result.code != 0)
+            std::fprintf(stderr, "%s", result.err.c_str());
+    });
+#ifdef _WIN32
+    SetEnvironmentVariableW(L"NoDefaultCurrentDirectoryInExePath", wasSet ? saved : nullptr);
+#endif
+}
+
 // forge cache gaps against a unit whose functions each hold one kind of memory operation, counted
 // by hand from the source.
 void cacheGapsCountsWhatTheHooksCannotSee(const std::string& dir)
@@ -14254,6 +14277,7 @@ int runCacheTests()
         if (buildCacheFixture(*flagsReport, *clang, dir, dir + "fixture.c", program, true)) {
             cacheSimulationMatchesHandCountedAccesses(program);
             cacheSharingIsClassifiedByTheBytesEachThreadWrites(program);
+            cacheRunStartsAProgramByARelativePath(program);
             if (buildCacheFixture(*flagsReport, *clang, dir, dir + "fixture.c", unhooked, false))
                 cacheRunsWithoutAReportAreNamedErrors(program, unhooked);
         }

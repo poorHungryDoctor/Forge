@@ -2376,10 +2376,22 @@ std::expected<int, std::string> runProcessInherited(std::string_view program, st
     std::fflush(stdout);
     std::fflush(stderr);
 #ifdef _WIN32
+    // A program named with a directory part is that file, from the current directory, so it is
+    // passed in full. CreateProcessW searched for `dir/app.exe` as for a bare name, a search that
+    // skips the current directory when NoDefaultCurrentDirectoryInExePath is set: it failed to
+    // start (Windows error 2) where `dir\app.exe` and `./dir/app.exe` ran.
+    std::wstring module = utf8ToUtf16(program);
+    if (program.find_first_of("\\/") != std::string_view::npos) {
+        std::error_code error;
+        const std::filesystem::path full = std::filesystem::absolute(std::filesystem::path(module), error);
+        if (error)
+            return std::unexpected("cannot start " + std::string(program) + ": " + error.message());
+        module = full.wstring();
+    }
     // Without STARTF_USESTDHANDLES a console child takes the parent's standard handles, whether
     // they are the console, a file or a pipe. With it the child gets the handles named, which must
     // be inheritable: inheritable copies of forge's own.
-    std::wstring commandLine = buildCommandLine(utf8ToUtf16(program), arguments);
+    std::wstring commandLine = buildCommandLine(module, arguments);
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     auto inheritableCopy = [](DWORD which) {

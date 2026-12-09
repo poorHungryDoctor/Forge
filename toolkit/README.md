@@ -2977,13 +2977,14 @@ window; a load straddling two lines counts one miss per level and two fills; acc
 misses, and one site run by two threads counts both; two threads storing to disjoint bytes of one
 line are `false` sharing with their exact masks, to the same bytes `true`, to different lines not
 shared; a ninth writer's stores are counted as untracked; the top site's function, and on Windows
-its line, are the fixture's. Error cases: a program without the runtime, one that ran no hooked
-access, one that called `_exit`, and malformed or unsupported geometries. `forge cache gaps` is
-run on a C unit and two C++ units under `/WX` (`-Werror`), whose functions each hold one kind of
-operation (a 32-byte load and store, a 16-byte one, a masked load, scalar accesses, `memcpy`, an
-atomic add, a 4-byte and a 16-byte access in functions without hooks), and a header's member
-function both C++ units compile, which counts once as `ns::Box::sum`; it checks each function's
-counts, file and line.
+its line, are the fixture's; the fixture named as `<dir>/fixture.exe` starts from the current
+directory, on Windows also with `NoDefaultCurrentDirectoryInExePath` set. Error cases: a program
+without the runtime, one that ran no hooked access, one that called `_exit`, and malformed or
+unsupported geometries. `forge cache gaps` is run on a C unit and two C++ units under `/WX`
+(`-Werror`), whose functions each hold one kind of operation (a 32-byte load and store, a 16-byte
+one, a masked load, scalar accesses, `memcpy`, an atomic add, a 4-byte and a 16-byte access in
+functions without hooks), and a header's member function both C++ units compile, which counts
+once as `ns::Box::sum`; it checks each function's counts, file and line.
 
 ## forge keys
 
