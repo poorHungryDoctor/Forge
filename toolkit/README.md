@@ -915,6 +915,7 @@ CPU sampling supports two explicit workflows in the same executable:
 .\toolkit\build\forge.exe cpu --help
 .\toolkit\build\forge.exe cpu --sample-child --text -- .\program.exe arg1
 .\toolkit\build\forge.exe cpu --sample-child --interval-ms 2 --duration-ms 10000 --out profile.json --text -- .\program.exe
+.\toolkit\build\forge.exe cpu --sample-child --counter llc-misses --text -- .\program.exe
 .\toolkit\build\forge.exe cpu --capture C:\Profiles\new-cpu-run --duration-ms 10000 --elevate-recorder -- C:\Work\program.exe "input with spaces.dat"
 .\toolkit\build\forge.exe cpu --self-test
 ```
@@ -948,11 +949,12 @@ sleeping/blocked threads), `--keep-running` (leave the child alive after
 `--duration-ms` or cancellation instead of terminating it), `--out PATH` (save
 schemaVersion 3 JSON, compatible with Forge Process Metrics, even alongside `--text`),
 `--child-log PATH` (redirect child stdout/stderr instead of discarding),
-`--symbols DIR` (repeatable local offline symbol directory), and `--cancel-stdin`.
+`--symbols DIR` (repeatable local offline symbol directory), `--cancel-stdin`, and
+`--counter NAME` (sample a hardware counter instead of stacks: see
+[Hardware counters](#hardware-counters---sample-child---counter-windows--linux)).
 
-User-mode sampling cannot observe kernel stacks, other processes, or hardware PMU
-counters, and `SuspendThread` / `ptrace` sampling perturbs tight multi-threaded timing
-more than ETW.
+Stack sampling cannot observe kernel stacks or other processes, and `SuspendThread` /
+`ptrace` sampling perturbs tight multi-threaded timing more than ETW.
 
 #### Target slowdown (Windows)
 
@@ -997,6 +999,130 @@ Looking up unwind tables from a cached `.pdata` instead of `SymFunctionTableAcce
 cut the walk from 0.46 to 0.26 ms per 60-frame sample, but that is sampler time,
 not target time. Linux sampling (stopped thread, frame-pointer walk) is unchanged and
 unmeasured.
+
+### Hardware counters (`--sample-child --counter`, Windows & Linux)
+
+`--counter NAME` samples one hardware counter of the child instead of its stacks,
+without elevation, and gives the samples to functions and source lines:
+
+| `--counter` | Counts | Windows profile source | Linux `perf` event |
+|---|---|---|---|
+| `llc-misses` | last-level cache misses | `LLCMisses` | `cache-misses` |
+| `branch-mispredictions` | mispredicted branches | `BranchMispredictions` | `branch-misses` |
+| `cycles` | core clock cycles | `UnhaltedCoreCycles` | `cycles` |
+| `instructions` | instructions retired | `InstructionRetired` | `instructions` |
+
+A sample is taken every 65,536 events (the interval), at the user-mode instruction the
+counter's overflow interrupt lands on, so a function's events are about its samples
+times 65,536, and a run with fewer events has no sample. The interrupt lands a few
+instructions after the event (skid): a load's misses show on the instructions after it.
+No sample is kept in kernel mode, so system calls' events are not seen, and only the
+target process is sampled, not processes it starts. The other `--sample-child` options
+apply; `--interval-ms`, `--max-depth`, `--wall` and `--symbols` are refused.
+
+`--text` prints the run, the estimate, and the functions and lines with most samples
+(`--top`). The JSON (`"mode":"counter"`) gives `counter`, `source`, `interval`,
+`bucketBytes`, `samples`, `estimatedEvents`, `outsideModules` (samples in code no
+module's profile covered: JIT code, or a DLL before its profile started), `lost`, the
+modules with samples and why their symbols could not be read, `functions` (`name`,
+`address`, `selfHits`, `sourcePath`, `sourceLine`: the function's first line) and
+`lines` (`sourcePath`, `sourceLine`, `function`, `hits`). A function is the code a
+sample landed in, so code inlined into it counts as its own, as in stack sampling; a
+line names the inlined function. `forge opt --profile` reads the functions as it reads
+a stack profile's.
+
+Sampling adds events of its own. On a chain of 3 billion dependent adds, one cycle and
+one instruction each (1.002 instructions an add with the loop), five runs on the machine
+below estimated 1.110 to 1.127 cycles and 1.010 to 1.011 instructions an add: 11 to 13%
+more cycles and 0.8 to 0.9% more instructions than the code takes. The code's
+instruction count is fixed, so the extra instructions are the sampling's (reasoned: the
+counter also counts the kernel's handling of its interrupt, which always follows an
+overflow, so it always lands in the next sample); the extra cycles may also be the code
+restarting after each interrupt. Rare events show no such excess: the mispredictions check below is within
+0.4%. Each sample also costs the target about 15.5 us: a dot product took 2,319 ms
+alone, 3,184 ms while sampling cycles (55,800 samples) and 3,053 ms while sampling
+instructions (47,470 samples), minimum of 5 interleaved runs each; sampling
+mispredictions or LLC misses, under 20 samples a run there, changed nothing measurable.
+
+One counter per run: two counters sampled together count each other's interrupt
+handling. On the machine below, sampling cycles at the same time as instructions gave a
+pointer chase that stalls on memory about 2,900 instruction samples instead of the 370
+its instructions make.
+
+**Windows (x64).** The kernel's profile objects, the interface kernrate used
+(`NtCreateProfileEx`, `NtStartProfile`, `NtStopProfile`, `NtQueryIntervalProfile` in
+ntdll), on the child's own handle and created before it runs: one over its image (found
+from its PEB), one over each DLL as it loads (the module list is read every 10 ms), each
+counting samples in 16-byte buckets, and one over all of user space, which counts every
+sample. A bucket's samples go to the line of its first byte (dbghelp, from the PDB
+beside the module), so a line with under 16 bytes of code can show a neighbour's
+samples; a DLL without a PDB is one row. Sources are found by name
+(`TraceQueryInformation`, which needs no elevation), and the interval is the one Windows
+sets, 65,536 for these sources: changing it needs a privilege (`NtSetIntervalProfile`
+returned `STATUS_PRIVILEGE_NOT_HELD`). A range reaching kernel addresses is refused
+(`STATUS_ACCESS_DENIED`), so samples in kernel mode are lost. A DLL unloaded and another
+loaded at its address count as the first.
+
+**Linux (x86_64).** `perf_event_open` with `PERF_TYPE_HARDWARE`, counting in user mode
+only (`exclude_kernel`, which `kernel.perf_event_paranoid` up to 2 allows, and which
+should keep the interrupt's handling out of the count: reasoned): forge opens one
+event per processor on itself before starting the child, which inherits them and counts
+from its `exec`, at the same 65,536 interval. Addresses are exact; functions come from
+the ELF symbols, which have no lines. A processor or virtual machine without the
+counter, or a kernel setting that refuses it, is a named error. Unverified: it has not
+run on Linux, nor compiled in full: a check here against glibc 2.31 and Linux 5.4
+headers, without a C++23 standard library, found no error in its system calls, and
+CI's Linux build is its first full compile.
+
+Checks (verified: i5-1035G4, 4 cores and 8 threads, Windows 11 26300, memory integrity
+on; other agents' builds kept the machine at 50 to 100% CPU):
+
+- **Mispredictions against a known count.** A loop over 16 MiB of random bytes, 20
+  rounds, with a branch taken when a byte is below 128: 335.5M branches no predictor can
+  learn, so about 167.77M mispredictions. Five runs: 2,554 to 2,570 samples, 167.4M to
+  168.4M (0.998 to 1.004 of that), 99.9 to 100% in the loop's function: half on the
+  branch's line, half on its first arm's, 2 to 3% on its second's.
+- **LLC misses against `forge cache`.** C = A x B for 512 x 512 doubles, in ijk and ikj
+  loop order, ten runs of each, interleaved. `forge cache` simulated 98,308 and 98,309
+  last-level misses: the three 2 MiB matrices fit its 6 MiB 12-way LRU level, so only
+  their first touches miss, 32,768 lines each. The counter: ijk 137 to 276 samples a run
+  (9.0M to 18.1M misses), ikj 20 to 90 (1.3M to 5.9M), 4.2 times as many for ijk
+  (simulated: 1.0; for L1 misses 8.0). 99% of ijk's were on its inner loop's line and
+  97% of ikj's on its loop's two lines; `main`'s initialization, a third of the
+  simulated misses, had under one sample a run. Not in the simulation (reasoned): it
+  models a last level of its own with LRU replacement, while this L3 is shared with the
+  other cores, the GPU and the other agents' compilers; the kernel zeroed the matrices'
+  pages first, in kernel mode, which is not counted; reading B from memory once per row
+  of A is 512 x 32,768 = 16.8M misses, which ijk's runs approach, while ikj reads B in
+  order, which the hardware prefetches.
+- **Cycles and instructions per element against `forge opt --machine`.** Each kernel of
+  [forge opt's accuracy table](#accuracy), alone in its own process on that table's
+  data, about 2 s a run; cycles the minimum of 3 interleaved rounds, instructions the
+  median. Corrected is cycles over the add chain's 1.110 above, which assumes the
+  sampling's excess is the same in this code as in that chain. The bound is the one
+  `forge opt --loops --machine` gives the kernel's hot loop version, per element:
+
+  | Kernel | Bound | Cycles | Corrected | Instructions | Instructions a cycle at the bound |
+  |---|---:|---:|---:|---:|---:|
+  | saxpy, 2048 | 0.145 | 0.460 | 0.414 | 1.64 | 11.3 |
+  | dot, 2048 | 4.22 | 4.344 | 3.914 | 3.79 | 0.90 |
+  | dot, 48 | 4.22 | 2.486 | 2.240 | 4.23 | 1.00 |
+  | matmul ijk, 48 | 4.22 | 4.264 | 3.841 | 9.41 | 2.23 |
+  | matmul ikj, 48 | 0.145 | 0.958 | 0.863 | 2.72 | 18.7 |
+  | stencil, 64 | 0.498 | 3.449 | 3.107 | 8.31 | 16.7 |
+  | pointer chase, 512 | 5.12 | 6.197 | 5.583 | 4.03 | 0.79 |
+  | dot, reassociated | 0.504 | 0.597 | 0.538 | 1.40 | 2.77 |
+  | dot, trip count a multiple of 4 | 4.22 | 4.437 | 3.997 | 3.79 | 0.90 |
+
+  Where the bound is a latency (the 2048-element dots, reassociated or not, matmul ijk,
+  the chase) the corrected cycles are 0.91 to 1.09 times it. Where it is a unit's
+  throughput (saxpy, matmul ikj, stencil) they are 2.9 to 6.2 times it, and meeting it
+  would take 11 to 19 instructions a cycle, where the most measured here is about 4
+  (saxpy, corrected): the bound counts no issue width. The 48-element dot runs at 0.53 of its
+  bound (reasoned: consecutive calls' independent chains overlap). The accuracy table
+  times the same kernels in cycles another way; the corrected cycles are 0.87 to 1.15
+  times its `busy` column, the 5th percentile with the other hyperthread busy, as it
+  mostly was here (the machine was at 67 to 97% CPU).
 
 ### WPR/xperf system ETW capture (`--capture`, Windows)
 
