@@ -39,12 +39,14 @@ struct HeadersOptions {
     std::size_t top = 20;
     std::size_t jobs = 0;
     std::vector<std::string> extraHeavy;
+    std::string costs; // --costs <file>: `forge buildtime --out` JSON
 };
 
 std::string headersHelp()
 {
     return "usage: forge headers [--all | --changed | --base <rev> | <path>...]\n"
-           "                     [--top <N>] [-j|--jobs <N>] [--heavy <name>...] [--text]\n"
+           "                     [--top <N>] [-j|--jobs <N>] [--heavy <name>...]\n"
+           "                     [--costs <file>] [--text]\n"
            "\n"
            "Find the C/C++ #includes that can go, without recompiling: each unit is parsed\n"
            "once with libclang " +
@@ -52,7 +54,8 @@ std::string headersHelp()
            ", and deleting each project #include is replayed\n"
            "against the names every file uses. Also reports #includes needed only by other\n"
            "files, headers that do not compile alone with what gives them the missing name,\n"
-           "heavy-header blast radius and the heaviest units. Read-only.\n"
+           "what each #include alone brings in, heavy-header blast radius and the heaviest\n"
+           "units. Read-only.\n"
            "\n"
            "  --all            Analyze all units in compile_commands.json (default).\n"
            "  --changed        Analyze units changed from HEAD plus untracked units.\n"
@@ -63,6 +66,8 @@ std::string headersHelp()
            "  -j, --jobs <N>   Parse worker count (default: available hardware threads).\n"
            "  --heavy <name>   Add a header name to the heavy blast-radius watchlist\n"
            "                   (repeatable).\n"
+           "  --costs <file>   Weigh each header by its parse time per unit from the JSON\n"
+           "                   `forge buildtime --out` writes, instead of by bytes.\n"
            "  --compile-commands <p>\n"
            "                   Explicit compile_commands.json path or build directory.\n"
            "  --text           Show a human-readable summary instead of compact JSON.\n"
@@ -141,6 +146,10 @@ std::expected<HeadersOptions, std::string> parseHeadersArgs(std::span<const std:
             if (val.empty())
                 return std::unexpected("--heavy requires a header name");
             opts.extraHeavy.emplace_back(val);
+        } else if (arg == "--costs") {
+            if (!opts.costs.empty() || i + 1 >= args.size() || args[i + 1].empty())
+                return std::unexpected("--costs requires one file written by forge buildtime --out");
+            opts.costs = args[++i];
         } else if (auto cc = parseCompileCommandsFlag(args, i, opts.targets.compileCommands); !cc) {
             return std::unexpected(cc.error());
         } else if (*cc) {
@@ -230,6 +239,43 @@ std::unordered_set<std::string> buildHeavyWatchlist(std::span<const std::string>
             set.insert(std::move(cleaned));
     }
     return set;
+}
+
+// Each header's parse time per unit in ms, keyed by normalizeHeaderKey of its path, from the JSON
+// `forge buildtime --out` writes: its self time summed over the units that parsed it (`selfMs`),
+// divided by their number (`units`). A header the trace leaves out costs 0: clang records only
+// events of at least 500 microseconds unless told otherwise (`-ftime-trace-granularity`).
+using HeaderCosts = std::unordered_map<std::string, double>;
+
+// path: the --costs file; root: what its relative header paths are under.
+std::expected<HeaderCosts, std::string> readHeaderCosts(const std::string& path, std::string_view root)
+{
+    const auto text = readFile(path);
+    if (!text)
+        return std::unexpected("cannot read --costs " + path);
+    const auto doc = parseJson(*text);
+    const JsonValue* headers = doc ? doc->get("headers") : nullptr;
+    const JsonValue* summary = doc ? doc->get("summary") : nullptr;
+    const JsonValue* unique = summary != nullptr ? summary->get("headersUnique") : nullptr;
+    if (headers == nullptr || !headers->isArray() || unique == nullptr)
+        return std::unexpected("--costs " + path + " is not forge buildtime --out JSON (no headers or summary.headersUnique)");
+    if (static_cast<std::int64_t>(headers->arrVal.size()) != unique->intOr(-1))
+        return std::unexpected("--costs " + path + " lists " + std::to_string(headers->arrVal.size()) + " of its " +
+                               std::to_string(unique->intOr(-1)) + " headers; costs need every header (forge buildtime --top " +
+                               std::to_string(unique->intOr(-1)) + " --out <file>)");
+    HeaderCosts costs;
+    for (const JsonValue& header : headers->arrVal) {
+        const JsonValue* file = header.get("path");
+        const JsonValue* self = header.get("selfMs");
+        const JsonValue* units = header.get("units");
+        if (file == nullptr || !file->isString() || self == nullptr || !self->isNumber() || units == nullptr ||
+            units->intOr(0) <= 0)
+            return std::unexpected("--costs " + path + " has a header without path, selfMs and units");
+        const std::string name(file->strOr(""));
+        costs[normalizeHeaderKey(isAbsolutePath(name) ? name : joinPath(root, name))] =
+            self->doubleOr() / static_cast<double>(units->intOr(1));
+    }
+    return costs;
 }
 
 constexpr std::size_t noIndex = std::numeric_limits<std::size_t>::max();
@@ -1398,6 +1444,36 @@ void judgeIncludes(const UnitModel& model, UnitHeaderReport& report)
     }
 }
 
+// What deleting each #include line saves in a unit: the weight of the files only it brings in, the
+// files it dominates from the unit's file in the graph where every #include line, skipped ones too,
+// is a node between its file and the file it names. weight: per file. Indexed by directive.
+std::vector<double> directiveSavings(const UnitModel& model, const std::vector<double>& weight)
+{
+    const std::size_t files = model.files.size();
+    std::vector<std::vector<std::size_t>> succs(files + model.directives.size());
+    for (std::size_t d = 0; d < model.directives.size(); ++d) {
+        succs[model.directives[d].from].push_back(files + d);
+        succs[files + d].push_back(model.directives[d].to);
+    }
+    const std::vector<std::size_t> idom = immediateDominators(succs, 0);
+    std::vector<std::vector<std::size_t>> children(succs.size());
+    for (std::size_t v = 1; v < succs.size(); ++v)
+        if (idom[v] != dominatorUnreachable)
+            children[idom[v]].push_back(v);
+    // The dominator tree in breadth-first order; summed back to front, children before parents.
+    std::vector<std::size_t> order{ 0 };
+    for (std::size_t i = 0; i < order.size(); ++i)
+        order.insert(order.end(), children[order[i]].begin(), children[order[i]].end());
+    std::vector<double> subtree(succs.size(), 0.0);
+    for (std::size_t i = order.size(); i-- > 1;) {
+        const std::size_t v = order[i];
+        if (v < files)
+            subtree[v] += weight[v];
+        subtree[idom[v]] += subtree[v];
+    }
+    return { subtree.begin() + static_cast<std::ptrdiff_t>(files), subtree.end() };
+}
+
 void analyzeHeaderUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit& unit, std::string_view root,
                        const std::unordered_set<std::string>& heavyWatchlist, UnitHeaderReport& report)
 {
@@ -1549,6 +1625,8 @@ struct IncludeSummary {
     std::size_t needed = 0;   // of those, units where code in its own file needs it
     std::map<std::string, unsigned> neededBy; // other file -> first line whose code needs it
     std::map<std::string, unsigned> conditions; // file -> first #if line whose decision deleting it changes
+    double savings = 0;         // what only it brings in, summed over the judged units (directiveSavings)
+    std::size_t savingUnits = 0; // the judged units where that is more than nothing
 
     bool removable() const { return !keep && unjudged == 0 && needed == 0 && conditions.empty() && neededBy.empty(); }
     bool neededOnlyByOthers() const
@@ -1607,6 +1685,7 @@ struct HeadersAnalysis {
     std::size_t unitsAnalyzed = 0;
     std::size_t directIncludesChecked = 0;
     std::size_t lateUses = 0;
+    bool costsInMs = false; // savings are --costs parse times, else bytes
     std::vector<IncludeSummary> includes; // every project #include met, by file and line
     std::vector<GapSummary> notSelfContained;
     std::vector<UnjudgedAloneSummary> unjudgedAlone;
@@ -1615,10 +1694,12 @@ struct HeadersAnalysis {
     std::vector<std::pair<std::string, std::string>> notReplayed; // (unit, why its #includes cannot be replayed)
 };
 
-HeadersAnalysis aggregateHeaderReports(const std::vector<UnitHeaderReport>& unitReports)
+// costs: each header's parse time per unit (--costs); null to weigh headers by bytes.
+HeadersAnalysis aggregateHeaderReports(const std::vector<UnitHeaderReport>& unitReports, const HeaderCosts* costs)
 {
     HeadersAnalysis out;
     out.unitsAnalyzed = unitReports.size();
+    out.costsInMs = costs != nullptr;
 
     struct HeavyAccum {
         std::string header;
@@ -1649,6 +1730,19 @@ HeadersAnalysis aggregateHeaderReports(const std::vector<UnitHeaderReport>& unit
                 ++summary.unjudged;
             }
         }
+        // Each file's weight in this unit: its parse time per unit, or its bytes at each entry.
+        std::vector<double> weight(model.files.size(), 0.0);
+        for (std::size_t f = 0; f < model.files.size() && !rep.verdicts.empty(); ++f) {
+            const UnitModel::File& file = model.files[f];
+            if (file.entries.empty())
+                continue;
+            if (costs == nullptr) {
+                weight[f] = static_cast<double>(file.bytes) * static_cast<double>(file.entries.size());
+            } else if (const auto cost = costs->find(file.key); cost != costs->end()) {
+                weight[f] = cost->second;
+            }
+        }
+        const std::vector<double> savings = rep.verdicts.empty() ? std::vector<double>() : directiveSavings(model, weight);
         std::size_t removableHere = 0;
         for (const UnitHeaderReport::Verdict& verdict : rep.verdicts) {
             const UnitModel::Directive& directive = model.directives[verdict.directive];
@@ -1657,6 +1751,8 @@ HeadersAnalysis aggregateHeaderReports(const std::vector<UnitHeaderReport>& unit
             summary.keep = verdict.keep;
             ++summary.units;
             summary.needed += verdict.neededHere ? 1 : 0;
+            summary.savings += savings[verdict.directive];
+            summary.savingUnits += savings[verdict.directive] > 0 ? 1 : 0;
             for (const auto& [file, line] : verdict.neededBy) {
                 const UnitModel::File& by = model.files[file];
                 auto [it, added] = summary.neededBy.emplace(by.rel.empty() ? by.path : by.rel, line);
@@ -1780,6 +1876,18 @@ std::string formatBytesShort(std::uint64_t bytes)
     return s.str();
 }
 
+// The project #includes that bring in something no other line does, the most saving first.
+std::vector<const IncludeSummary*> costliestIncludes(const HeadersAnalysis& analysis)
+{
+    std::vector<const IncludeSummary*> rows;
+    for (const IncludeSummary& summary : analysis.includes)
+        if (summary.savings > 0)
+            rows.push_back(&summary);
+    std::stable_sort(rows.begin(), rows.end(),
+                     [](const IncludeSummary* a, const IncludeSummary* b) { return a->savings > b->savings; });
+    return rows;
+}
+
 void writeHeadersJson(Sink out, const HeadersAnalysis& analysis, std::span<const FailedUnit> failed)
 {
     std::size_t removable = 0;
@@ -1799,6 +1907,8 @@ void writeHeadersJson(Sink out, const HeadersAnalysis& analysis, std::span<const
         .integer(analysis.heavyHeaders.size())
         .key("lateUses")
         .integer(analysis.lateUses)
+        .key("costUnit")
+        .string(analysis.costsInMs ? "ms" : "bytes")
         .key("removable")
         .beginArray();
     for (const IncludeSummary& summary : analysis.includes) {
@@ -1878,6 +1988,23 @@ void writeHeadersJson(Sink out, const HeadersAnalysis& analysis, std::span<const
         for (const auto& [file, line] : unjudged.conditions)
             json.beginObject().key("file").string(file).key("line").integer(line).endObject();
         json.endArray().endObject();
+    }
+    json.endArray().key("directiveCosts").beginArray();
+    for (const IncludeSummary* row : costliestIncludes(analysis)) {
+        json.beginObject()
+            .key("file")
+            .string(row->file)
+            .key("line")
+            .integer(row->line)
+            .key("include")
+            .string(row->include)
+            .key("savings")
+            .number(row->savings)
+            .key("units")
+            .integer(row->savingUnits)
+            .key("removable")
+            .boolean(row->removable())
+            .endObject();
     }
     json.endArray().key("heavyHeaders").beginArray();
     for (const HeavyHeaderSummary& h : analysis.heavyHeaders) {
@@ -1988,6 +2115,19 @@ void writeHeadersText(Sink out, const HeadersAnalysis& analysis, std::size_t top
         for (const auto& [file, line] : row.conditions)
             text << " " << file << ":" << line;
     });
+    const std::vector<const IncludeSummary*> costliest = costliestIncludes(analysis);
+    list(analysis.costsInMs ? "What only each #include brings in, parse ms over units"
+                            : "What only each #include brings in, bytes over units",
+         costliest, [&](const IncludeSummary& row) {
+             std::ostringstream amount;
+             if (analysis.costsInMs)
+                 amount << std::fixed << std::setprecision(1) << row.savings << " ms";
+             else
+                 amount << formatBytesShort(static_cast<std::uint64_t>(row.savings));
+             text << "  " << amount.str();
+             text << " (" << row.savingUnits << " unit" << (row.savingUnits == 1 ? "" : "s") << ")"
+                  << (row.removable() ? ", removable" : "");
+         });
     if (!analysis.notSelfContained.empty()) {
         text << "\nHeaders that do not compile alone (" << analysis.notSelfContained.size() << "):\n";
         const std::size_t limit = std::min(top, analysis.notSelfContained.size());
@@ -2094,6 +2234,13 @@ int headersCommand(std::span<const std::string_view> args, Sink out, Sink err)
                                         LibClangProgressTiming::beforeLoad);
     if (!setup)
         return headersFailure(err, setup.error());
+    std::optional<HeaderCosts> costs;
+    if (!opts.costs.empty()) {
+        auto read = readHeaderCosts(opts.costs, setup->position.root);
+        if (!read)
+            return headersFailure(err, read.error());
+        costs = std::move(*read);
+    }
     if (setup->units.empty()) {
         HeadersAnalysis empty;
         opts.text ? writeHeadersText(out, empty, opts.top, 0) : writeHeadersJson(out, empty, {});
@@ -2137,7 +2284,7 @@ int headersCommand(std::span<const std::string_view> args, Sink out, Sink err)
             failed.push_back({ rep.unitFile, std::move(rep.error) });
     }
 
-    const HeadersAnalysis analysis = aggregateHeaderReports(parsedReports);
+    const HeadersAnalysis analysis = aggregateHeaderReports(parsedReports, costs ? &*costs : nullptr);
     opts.text ? writeHeadersText(out, analysis, opts.top, failed.size()) : writeHeadersJson(out, analysis, failed);
     reportFailedUnits("forge headers", failed, reports.size(), err);
     return failed.empty() ? 0 : 2;
@@ -2669,6 +2816,54 @@ int runHeadersTests()
                           gap.get("include")->strOr("") == "<string>" &&
                           std::string_view(gap.get("provider")->strOr("")).ends_with("/string"));
         }
+    }
+
+    // 9. Directive costs. On a chain each #include saves its whole tail; in a diamond, d3.h, which
+    //    two lines reach, is saved by neither, and each top line saves only its own header.
+    if (!libClangPath(toolchainCacheRoot()).empty()) {
+        LibClangFixture fixture({ { "chain.cpp", "#include \"c1.h\"\n" },
+                                  { "diamond.cpp", "#include \"d1.h\"\n#include \"d2.h\"\n" } },
+                                { { "c1.h", "#include \"c2.h\"\n" },
+                                  { "c2.h", "#include \"c3.h\"\n" },
+                                  { "c3.h", "int c3;\n" },
+                                  { "d1.h", "#include \"d3.h\"\n" },
+                                  { "d2.h", "#include \"d3.h\"\n" },
+                                  { "d3.h", "#pragma once\nint d3;\n" } });
+        std::string headers;
+        const std::array<std::pair<std::string_view, int>, 6> selfMs{
+            { { "c1.h", 1 }, { "c2.h", 2 }, { "c3.h", 4 }, { "d1.h", 8 }, { "d2.h", 16 }, { "d3.h", 32 } }
+        };
+        for (const auto& [file, ms] : selfMs)
+            headers += std::string(headers.empty() ? "" : ",") + "{\"path\":\"" + std::string(file) +
+                       "\",\"selfMs\":" + std::to_string(ms) + ",\"units\":1}";
+        std::ofstream("costs.json") << "{\"summary\":{\"headersUnique\":6},\"headers\":[" << headers << "]}\n";
+        std::ofstream("cut.json") << "{\"summary\":{\"headersUnique\":7},\"headers\":[" << headers << "]}\n";
+        std::ofstream("other.json") << "{\"headers\":[" << headers << "]}\n";
+
+        HeadersSinkBuffer out, err;
+        CHECK_HEADERS(headersCommand(std::array<std::string_view, 3>{ "--all", "--costs", "costs.json" }, out.sink(),
+                                     err.sink()) == 0);
+        const auto doc = parseJson(out.text);
+        CHECK_HEADERS(doc.has_value());
+        if (doc) {
+            CHECK_HEADERS(doc->get("costUnit")->strOr("") == "ms");
+            const std::array<std::tuple<std::string_view, unsigned, double>, 5> expected{
+                { { "chain.cpp", 1, 7 }, { "c1.h", 1, 6 }, { "c2.h", 1, 4 }, { "diamond.cpp", 1, 8 }, { "diamond.cpp", 2, 16 } }
+            };
+            for (const auto& [file, line, savings] : expected) {
+                const JsonValue* row = jsonRow(*doc, "directiveCosts", file, line);
+                CHECK_HEADERS(row != nullptr && row->get("savings")->doubleOr(-1) == savings);
+            }
+            CHECK_HEADERS(doc->get("directiveCosts")->arrVal.size() == expected.size());
+        }
+        HeadersSinkBuffer cutOut, cutErr;
+        CHECK_HEADERS(headersCommand(std::array<std::string_view, 3>{ "--all", "--costs", "cut.json" }, cutOut.sink(),
+                                     cutErr.sink()) == 2);
+        CHECK_HEADERS(cutErr.text.find("lists 6 of its 7 headers") != std::string::npos);
+        HeadersSinkBuffer otherOut, otherErr;
+        CHECK_HEADERS(headersCommand(std::array<std::string_view, 3>{ "--all", "--costs", "other.json" }, otherOut.sink(),
+                                     otherErr.sink()) == 2);
+        CHECK_HEADERS(otherErr.text.find("is not forge buildtime --out JSON") != std::string::npos);
     }
 
 #undef CHECK_HEADERS

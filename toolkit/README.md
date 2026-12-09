@@ -2781,9 +2781,11 @@ own traits say the operation is well-formed.
 ## forge headers
 
 ```bash
-forge headers [--all|--changed|--base <rev>|<path>...] [--top <N>] [-j|--jobs <N>] [--heavy <name>...] [--text]
+forge headers [--all|--changed|--base <rev>|<path>...] [--top <N>] [-j|--jobs <N>] [--heavy <name>...]
+              [--costs <file>] [--text]
 forge headers --all --text
 forge headers --changed --heavy boost/asio.hpp --text
+forge buildtime --all --top 100000 --out times.json && forge headers --costs times.json --text
 ```
 
 Parses selected `compile_commands.json` translation units in parallel with runtime-loaded pinned
@@ -2812,6 +2814,15 @@ the include graph and the names each file uses, without recompiling:
   decide otherwise standing alone (its macro defined in the unit before it, not by what the header
   includes) is not judged alone: `unjudgedAlone` gives it with each such `#if` line and the number
   of units.
+- **What each `#include` brings in:** in a unit's include graph each `#include` line, skipped ones
+  too, is a node between its file and the file it names, and the files a line dominates from the
+  unit's file are what only it brings in. `directiveCosts` ranks project `#include`s by that
+  weight summed over units (`units` counts those where it is more than nothing), marking the
+  removable ones: bytes (a file's size at each entry), or with `--costs <file>` milliseconds of
+  parsing (`costUnit`), each header's `selfMs` over its `units` from the JSON `forge buildtime
+  --out` writes. `forge buildtime` keeps only its `--top` headers, and `--costs` refuses a file
+  that leaves any out; clang's trace drops events under 500 µs unless told otherwise
+  (`-ftime-trace-granularity`), so such a header costs 0.
 - **Heavy-header blast radius:** heavy standard and platform headers (`<regex>`, `<iostream>`,
   `<filesystem>`, `<chrono>`, `<windows.h>`, etc., plus repeatable `--heavy <name>`) pulled into
   project headers: `includedByUnits`, `referencedByUnits` (project code uses a name only the
@@ -2862,12 +2873,13 @@ placed (verified on a fixture and with a libclang probe of both kinds of end).
 `lateUses` counts uses met only by a declaration after them (a template's later specialization,
 say), which a replay only requires to stay declared somewhere.
 
-Stdout is compact JSON (`removable`, `neededOnlyBy`, `changesConditions`, `notSelfContained`,
-`unjudgedAlone`, `heavyHeaders`, `heaviestUnits`, `notReplayed`) or a human-readable table with
-`--text`. Read-only (never edits source files). A unit that fails to parse does not stop the run:
-the others are analysed (`unitsAnalyzed` counts only those), each failure is named with its error on
-stderr and listed in a JSON `failed` array of `{file, error}`. Exit 0 when every unit parsed, 2 on
-invalid arguments or when any unit failed to parse.
+Stdout is compact JSON (`costUnit`, `removable`, `neededOnlyBy`, `changesConditions`,
+`notSelfContained`, `unjudgedAlone`, `directiveCosts`, `heavyHeaders`, `heaviestUnits`,
+`notReplayed`) or a human-readable table with `--text`. Read-only (never edits source files). A unit
+that fails to parse does not stop the run: the others are analysed (`unitsAnalyzed` counts only
+those), each failure is named with its error on stderr and listed in a JSON `failed` array of
+`{file, error}`. Exit 0 when every unit parsed, 2 on invalid arguments or when any unit failed to
+parse.
 
 ## forge traps
 
