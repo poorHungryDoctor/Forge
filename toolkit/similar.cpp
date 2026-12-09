@@ -4538,11 +4538,63 @@ std::string memberQualifier(std::string_view header)
     return std::string(before.substr(start));
 }
 
+// text without the access labels it starts with (`public:`) and the space around it.
+std::string_view afterAccessLabels(std::string_view text)
+{
+    std::string_view s = trim(text);
+    for (bool stripped = true; stripped;) {
+        stripped = false;
+        for (std::string_view label : { "public", "protected", "private" }) {
+            if (!s.starts_with(label) || (s.size() > label.size() && isWordChar(s[label.size()])))
+                continue;
+            std::string_view rest = trim(s.substr(label.size()));
+            if (rest.starts_with(':') && !rest.starts_with("::")) {
+                s = trim(rest.substr(1));
+                stripped = true;
+            }
+        }
+    }
+    return s;
+}
+
+// What statement declares, without what a line above it left there with no ';' (a macro, a
+// comment): the text after its last blank line outside parentheses, access labels dropped. A blank
+// line inside a member initializer list or a base clause is not one: the text before it ends with
+// ',' or the list's ':', or the text after it starts with one. statement: the cleaned text since
+// the last ';', '{' or '}', a '\n' after each line and a preprocessor line left empty.
+std::string_view lastParagraph(std::string_view statement)
+{
+    auto startsList = [](std::string_view text) { return text.starts_with(',') || (text.starts_with(':') && !text.starts_with("::")); };
+    auto endsInList = [](std::string_view text) {
+        return text.ends_with(',') || (text.ends_with(':') && !text.ends_with("::") && !text.ends_with("public:") &&
+                                       !text.ends_with("protected:") && !text.ends_with("private:"));
+    };
+    std::string_view paragraph = afterAccessLabels(statement);
+    int depth = 0;
+    for (std::size_t lineStart = 0, i = 0; i < statement.size(); ++i) {
+        if (statement[i] == '(')
+            ++depth;
+        else if (statement[i] == ')' && depth > 0)
+            --depth;
+        else if (statement[i] == '\n') {
+            if (depth == 0 && trim(statement.substr(lineStart, i - lineStart)).empty()) {
+                std::string_view below = afterAccessLabels(statement.substr(i + 1));
+                if (!below.empty() && !startsList(below) && !endsInList(trim(statement.substr(0, lineStart))))
+                    paragraph = below;
+            }
+            lineStart = i + 1;
+        }
+    }
+    return paragraph;
+}
+
 // What a '{' opens, so that a ';' is read as ending a declaration only where one can stand: the
 // class name for the body of a named class, struct or union, empty for a namespace or `extern "C"`
 // block, and nothing for anything else (a function body, initializer, enum, lambda), where
-// `std::string s(path);` is an object, not a declaration. statement: the cleaned text before the
-// '{' since the last ';', '{' or '}', preprocessor lines left out.
+// `std::string s(path);` is an object, not a declaration. statement: as `lastParagraph` takes it,
+// ending before the '{'. Read whole, a macro call above `namespace testing {` made the namespace a
+// body and left every function of 31 files of a test framework kept in another project's tree
+// unread (2026-12-09).
 std::optional<std::string> declarationScope(std::string_view statement)
 {
     auto word = [](std::string_view text) {
@@ -4551,18 +4603,14 @@ std::optional<std::string> declarationScope(std::string_view statement)
             ++n;
         return text.substr(0, n);
     };
-    std::string_view s = trim(statement);
+    std::string_view s = lastParagraph(statement);
     // Access labels and a template header come before what the statement declares.
     for (bool stripped = true; stripped;) {
         stripped = false;
-        for (std::string_view label : { "public", "protected", "private" })
-            if (word(s) == label) {
-                std::string_view rest = trim(s.substr(label.size()));
-                if (rest.starts_with(':') && !rest.starts_with("::")) {
-                    s = trim(rest.substr(1));
-                    stripped = true;
-                }
-            }
+        if (std::string_view rest = afterAccessLabels(s); rest.size() != s.size()) {
+            s = rest;
+            stripped = true;
+        }
         if (word(s) == "template") {
             std::size_t open = s.find('<');
             int angle = 0;
@@ -4582,16 +4630,20 @@ std::optional<std::string> declarationScope(std::string_view statement)
         return std::string();
     if ((first != "class" && first != "struct" && first != "union") || s.find_first_of("(=") != std::string_view::npos)
         return std::nullopt;
-    // The name is the last word before a base clause: `class Widget final : public Base`.
+    // The name is the last word before a base clause, outside template arguments: `class Widget
+    // final : public Base`, `class Array<OneD, const DataType>`.
     std::string name;
+    int angle = 0;
     for (std::size_t i = first.size(); i < s.size();) {
-        if (s[i] == ':' && (i + 1 >= s.size() || s[i + 1] != ':'))
+        if (s[i] == ':' && angle == 0 && (i + 1 >= s.size() || s[i + 1] != ':'))
             break;
         if (std::string_view w = word(s.substr(i)); !w.empty()) {
-            if (w != "final")
+            if (w != "final" && angle == 0)
                 name = w;
             i += w.size();
         } else {
+            angle += s[i] == '<' ? 1 : s[i] == '>' && angle > 0 ? -1
+                                                                : 0;
             i += s[i] == ':' ? 2 : 1;
         }
     }
@@ -4600,68 +4652,118 @@ std::optional<std::string> declarationScope(std::string_view statement)
     return name;
 }
 
-// Extracts the function name from a cleaned C/C++ or JS/TS header ending before '{'.
-std::string extractFuncNameFromHeader(std::string_view header, bool isJs)
+// The header of the C/C++ function a statement defines or declares. text: its lines, trimmed and
+// joined by one space. firstLine: index of the line it starts on.
+struct CppHeader {
+    std::string text;
+    std::string name;
+    std::size_t firstLine = 0;
+};
+
+// Reads the header out of statement, which is as `lastParagraph` takes it. It is all of the
+// statement, however many lines, but for what is not the function's:
+// - what `lastParagraph` drops;
+// - a requires-clause with its parenthesised expression and the `template <...>` before it, which
+//   stay the function's first lines;
+// - each function-like macro standing alone in front (`DEPRECATED("x")`), told by having nothing
+//   before its name. A destructor has nothing there either, nor a constructor, which is told by
+//   ownClass's name or by the member initializer list after its parameters;
+// - the member initializer list, whose bases and members are not the function's to be found by.
+// The name is the word before the first '(' outside `<...>`, so that neither `Ret (*fn)(...)`'s
+// inner list nor an initializer is taken for the parameter list. Nothing when there is no such
+// word, or it is a control keyword: `if (x)`, and `for (...) call(x);`, which is a statement and
+// not a macro before a header. firstLine: index of the line statement starts on. ownClass: the
+// class whose body the statement stands in, or empty.
+std::optional<CppHeader> cppHeader(std::string_view statement, std::size_t firstLine, std::string_view ownClass)
+{
+    std::string_view header = lastParagraph(statement);
+    std::optional<std::pair<std::size_t, std::size_t>> list;
+    std::string_view name, lead = header;
+    for (;;) {
+        list = parameterListSpan(header);
+        if (!list)
+            return std::nullopt;
+        std::string_view before = trim(header.substr(0, list->first));
+        std::size_t start = before.size();
+        while (start > 0 && (isWordChar(before[start - 1]) || before[start - 1] == '~'))
+            --start;
+        name = before.substr(start);
+        std::string_view after = trim(header.substr(list->second + 1));
+        if (name != "requires") {
+            if (start != 0 || name.empty() || name.front() == '~' || name == ownClass || (after.starts_with(':') && !after.starts_with("::")))
+                break;
+            if (isControlKeyword(name))
+                return std::nullopt;
+            lead = after;
+        }
+        header = after;
+    }
+    if (name.empty() || isControlKeyword(name))
+        return std::nullopt;
+    int depth = 0;
+    for (std::size_t i = list->second + 1; i < header.size(); ++i) {
+        if (header[i] == '(')
+            ++depth;
+        else if (header[i] == ')')
+            --depth;
+        else if (header[i] == ':' && depth == 0) {
+            if (i + 1 < header.size() && header[i + 1] == ':') {
+                ++i;
+                continue;
+            }
+            header = header.substr(0, i);
+            break;
+        }
+    }
+    CppHeader result;
+    result.name = std::string(name);
+    result.firstLine = firstLine + static_cast<std::size_t>(std::count(statement.data(), lead.data(), '\n'));
+    for (std::size_t at = 0; at < header.size();) {
+        const std::size_t end = std::min(header.find('\n', at), header.size());
+        if (std::string_view line = trim(header.substr(at, end - at)); !line.empty())
+            result.text += (result.text.empty() ? "" : " ") + std::string(line);
+        at = end + 1;
+    }
+    return result;
+}
+
+// The name of the function a cleaned JS/TS header ending before '{' defines, or empty.
+std::string jsFunctionName(std::string_view header)
 {
     std::string_view h = trim(header);
     if (h.empty())
         return {};
-    if (isJs) {
-        // Handle `const foo = (...) =>` or `export const foo = async (...) =>`
-        if (auto arrow = h.find("=>"); arrow != std::string_view::npos) {
-            std::size_t eq = h.find('=');
-            if (eq != std::string_view::npos && eq < arrow) {
-                std::string_view lhs = trim(h.substr(0, eq));
-                // Strip optional TypeScript type annotation `: ...`
-                if (auto colon = lhs.find(':'); colon != std::string_view::npos)
-                    lhs = trim(lhs.substr(0, colon));
-                std::size_t end = lhs.size();
-                while (end > 0 && (std::isalnum(static_cast<unsigned char>(lhs[end - 1])) || lhs[end - 1] == '_' || lhs[end - 1] == '$'))
-                    --end;
-                std::string_view name = lhs.substr(end);
-                if (!name.empty() && !isControlKeyword(name))
-                    return std::string(name);
-            }
-            return {};
+    // Handle `const foo = (...) =>` or `export const foo = async (...) =>`
+    if (auto arrow = h.find("=>"); arrow != std::string_view::npos) {
+        std::size_t eq = h.find('=');
+        if (eq != std::string_view::npos && eq < arrow) {
+            std::string_view lhs = trim(h.substr(0, eq));
+            // Strip optional TypeScript type annotation `: ...`
+            if (auto colon = lhs.find(':'); colon != std::string_view::npos)
+                lhs = trim(lhs.substr(0, colon));
+            std::size_t end = lhs.size();
+            while (end > 0 && (std::isalnum(static_cast<unsigned char>(lhs[end - 1])) || lhs[end - 1] == '_' || lhs[end - 1] == '$'))
+                --end;
+            std::string_view name = lhs.substr(end);
+            if (!name.empty() && !isControlKeyword(name))
+                return std::string(name);
         }
+        return {};
     }
-    if (!isJs) {
-        // The first '(' outside `<...>`, so that neither `Ret (*fn)(...)`'s inner list nor a member
-        // initializer list after `) : a(1)` is taken for the parameter list.
-        auto span = parameterListSpan(h);
-        if (!span)
-            return {};
-        std::string_view before = trim(h.substr(0, span->first));
-        if (before.empty() || before.back() == '=' || before.back() == ',')
-            return {};
-        std::size_t end = before.size();
-        std::size_t start = end;
-        while (start > 0 && (std::isalnum(static_cast<unsigned char>(before[start - 1])) || before[start - 1] == '_' ||
-                             before[start - 1] == '~'))
-            --start;
-        std::string_view name = before.substr(start, end - start);
-        if (name.empty() || isControlKeyword(name))
-            return {};
-        // Reject macro calls or statements like `FOO(x)` when there is no return type / qualifier and no `::` or `~`
-        if (start == 0 && name.front() != '~')
-            return {};
-        return std::string(name);
-    } else {
-        std::size_t openParen = h.find('(');
-        if (openParen == std::string_view::npos)
-            return {};
-        std::string_view before = trim(h.substr(0, openParen));
-        if (before.empty())
-            return {};
-        std::size_t end = before.size();
-        std::size_t start = end;
-        while (start > 0 && (std::isalnum(static_cast<unsigned char>(before[start - 1])) || before[start - 1] == '_' || before[start - 1] == '$'))
-            --start;
-        std::string_view name = before.substr(start, end - start);
-        if (name.empty() || isControlKeyword(name))
-            return {};
-        return std::string(name);
-    }
+    std::size_t openParen = h.find('(');
+    if (openParen == std::string_view::npos)
+        return {};
+    std::string_view before = trim(h.substr(0, openParen));
+    if (before.empty())
+        return {};
+    std::size_t end = before.size();
+    std::size_t start = end;
+    while (start > 0 && (std::isalnum(static_cast<unsigned char>(before[start - 1])) || before[start - 1] == '_' || before[start - 1] == '$'))
+        --start;
+    std::string_view name = before.substr(start, end - start);
+    if (name.empty() || isControlKeyword(name))
+        return {};
+    return std::string(name);
 }
 
 void splitIdentifierTerms(std::string_view text, std::vector<std::string>& out)
@@ -4791,8 +4893,8 @@ void collectRepoSourceFiles(const std::filesystem::path& dir, const std::string&
 // and `memberOf`; then the checksum of everything before it. Bump the tag when this layout or
 // anything `extractFileFunctions` emits changes, so that an index written by an older build is
 // rebuilt rather than trusted. FSF2: declarations and `memberOf` added. FSF3: definitions in nested
-// namespaces and classes.
-constexpr std::string_view functionIndexTag = "FSF3";
+// namespaces and classes. FSF4: a C/C++ header read from its whole statement.
+constexpr std::string_view functionIndexTag = "FSF4";
 
 // One source file as the function index last read it.
 struct IndexedFile {
@@ -5112,15 +5214,37 @@ std::vector<IndexedFunction> extractFileFunctions(std::string_view relPath, std:
     bool isJs = (lang == "js");
     int depth = 0;
     // Per open brace, what `declarationScope` says it opens; statement: the text since the last
-    // ';', '{' or '}'. innermost: the scope a declaration would stand in, or nothing inside a body.
+    // ';', '{' or '}', a '\n' after each line, and statementLine the line it starts on. innermost:
+    // the scope a declaration would stand in, or nothing inside a body.
     std::vector<std::optional<std::string>> scopes;
     std::string statement;
+    std::size_t statementLine = 0;
+    // The statement before the line's body brace and the scope it stands in; the statement the
+    // line's last ';' ended; each with the line it starts on.
+    std::string braceStatement, endedStatement;
+    std::size_t braceLine = 0, endedLine = 0;
+    std::optional<std::string> braceScope;
+    // Whether the line continues a preprocessor directive: the line before ended with '\\'.
+    bool continued = false;
+    // A C/C++ brace inside parentheses opens no body and ends no statement: a default argument
+    // (`Options options = {}`), a lambda passed to a call. Reading each as a body lost 25 of this
+    // repository's 3,438 definitions once the header came from the statement (2026-12-09). parens:
+    // the '(' open in statement. insideParens: per open brace, whether it is one of these, and
+    // bracesInParens how many are. afterInner: the last of them has just closed. A word right after
+    // it is a new declaration, not the rest of an expression (`Options{}.verbose()`, `{} + x`): the
+    // parentheses did not balance (two branches of an `#if` each opening one), the brace was a
+    // body, and the statement starts over there.
+    int parens = 0;
+    std::vector<char> insideParens;
+    std::size_t bracesInParens = 0;
+    bool afterInner = false;
     auto innermost = [&] { return scopes.empty() ? std::optional<std::string>(std::string()) : scopes.back(); };
     for (std::size_t i = 0; i < cleanLines.size(); ++i) {
         std::string_view line = cleanLines[i];
         int depthAtStart = depth;
         const std::optional<std::string> enclosing = innermost();
-        const bool directive = trim(line).starts_with('#');
+        const bool directive = continued || trim(line).starts_with('#');
+        continued = directive && trim(line).ends_with('\\');
         // A body opens at file scope or one brace down (a function in a JS function), and at any
         // depth where declarations stand: in a namespace inside a namespace, in a class inside
         // both. Reading only the first brace level gave 622 functions for the 881 C/C++ files of a
@@ -5129,73 +5253,121 @@ std::vector<IndexedFunction> extractFileFunctions(std::string_view relPath, std:
         const bool bodiesOpenHere = depthAtStart <= 1 || enclosing.has_value();
         std::size_t bracePos = std::string_view::npos;
         for (std::size_t c = 0; c < line.size(); ++c) {
-            if (line[c] == '{') {
-                if (bracePos == std::string_view::npos && (depth <= 1 || innermost()))
+            const char ch = line[c];
+            if (afterInner && !std::isspace(static_cast<unsigned char>(ch))) {
+                afterInner = false;
+                if (isWordChar(ch)) {
+                    statement.clear();
+                    statementLine = i;
+                    parens = 0;
+                }
+            }
+            if (ch == '{') {
+                const bool inner = !isJs && parens > 0;
+                if (!inner && bracePos == std::string_view::npos && (depth <= 1 || innermost())) {
                     bracePos = c;
+                    braceStatement = statement;
+                    braceLine = statementLine;
+                    braceScope = innermost();
+                }
                 ++depth;
-                scopes.push_back(innermost() ? declarationScope(statement) : std::nullopt);
-                statement.clear();
-            } else if (line[c] == '}') {
+                scopes.push_back(!inner && innermost() ? declarationScope(statement) : std::nullopt);
+                insideParens.push_back(inner);
+                if (inner) {
+                    ++bracesInParens;
+                    statement.push_back(ch);
+                    continue;
+                }
+            } else if (ch == '}') {
                 if (depth > 0)
                     --depth;
-                if (!scopes.empty())
+                bool inner = false;
+                if (!scopes.empty()) {
                     scopes.pop_back();
-                statement.clear();
-            } else if (line[c] == ';') {
-                statement.clear();
-            } else if (!directive) {
-                statement.push_back(line[c]);
+                    inner = insideParens.back() != 0;
+                    insideParens.pop_back();
+                }
+                if (inner) {
+                    statement.push_back(ch);
+                    afterInner = --bracesInParens == 0;
+                    continue;
+                }
+            } else if (ch == ';' && bracesInParens == 0) {
+                endedStatement.swap(statement);
+                endedLine = statementLine;
+            } else {
+                if (!directive) {
+                    statement.push_back(ch);
+                    parens += ch == '(' ? 1 : ch == ')' && parens > 0 ? -1
+                                                                      : 0;
+                }
+                continue;
             }
+            statement.clear();
+            statementLine = i;
+            parens = 0;
         }
-        if (!directive)
-            statement.push_back('\n');
+        statement.push_back('\n');
         // A definition's header ends at the '{' of its body; a C/C++ declaration's at the ';' that
-        // ends a line where declarations stand.
+        // ends a line where declarations stand. A preprocessor line's own text is in no statement,
+        // so its brace or ';' finds no header there.
         const bool definition = bracePos != std::string_view::npos && bodiesOpenHere;
         const bool declaration = !definition && !isJs && trim(line).ends_with(';') && innermost();
         if (!declaration && !definition)
             continue;
 
-        // Gather 1-4 lines of header ending right before '{' or ';'
         std::size_t headerStart = i;
-        std::string header(trim(line.substr(0, declaration ? line.rfind(';') : bracePos)));
-        while (headerStart > 0 && headerStart + 3 > i) {
-            bool needMore = header.empty() || header.find('(') == std::string::npos;
-            // A member initializer list on the line after a constructor's parameters: without that
-            // line the constructor was named after the first base or member it initialises.
-            if (!isJs && (header.starts_with(',') || (header.starts_with(':') && !header.starts_with("::"))))
-                needMore = true;
-            if (!needMore && !isJs) {
-                // If '(' is at the very start of header or preceded only by name without return type, pull one more line
-                std::size_t op = header.find('(');
-                std::string_view before = trim(std::string_view(header).substr(0, op));
-                if (before.find(' ') == std::string_view::npos && before.find(':') == std::string_view::npos &&
-                    before.find('~') == std::string_view::npos)
-                    needMore = true;
+        std::string header, name;
+        if (isJs) {
+            // One to four lines ending right before the '{', as many as it takes to hold a '('.
+            header = std::string(trim(line.substr(0, bracePos)));
+            while (headerStart > 0 && headerStart + 3 > i && header.find('(') == std::string::npos) {
+                std::string_view prev = trim(cleanLines[headerStart - 1]);
+                if (prev.empty() || prev.ends_with(';') || prev.ends_with('{') || prev.ends_with('}') || prev.starts_with('#'))
+                    break;
+                --headerStart;
+                header = std::string(prev) + (header.empty() ? "" : " ") + header;
             }
-            if (!needMore)
-                break;
-            std::string_view prev = trim(cleanLines[headerStart - 1]);
-            if (prev.empty() || prev.ends_with(';') || prev.ends_with('{') || prev.ends_with('}') || prev.starts_with('#'))
-                break;
-            --headerStart;
-            header = std::string(prev) + (header.empty() ? "" : " ") + header;
+            if (header.find(';') == std::string::npos && !header.starts_with('#'))
+                name = jsFunctionName(header);
+        } else {
+            // The whole statement. Four lines before the body gave 3,241 of a library's 4,233
+            // out-of-class definitions, 170 more under the name of a base class or a member, and
+            // missed 822 (2026-12-09).
+            auto read = definition ? cppHeader(braceStatement, braceLine, braceScope.value_or(""))
+                                   : cppHeader(endedStatement, endedLine, *innermost());
+            if (read) {
+                header = std::move(read->text);
+                name = std::move(read->name);
+                headerStart = read->firstLine;
+            }
         }
-        if (header.empty() || header.find(';') != std::string::npos || header.starts_with('#'))
-            continue;
-        std::string name = extractFuncNameFromHeader(header, isJs);
         if (name.empty())
             continue;
         if (declaration) {
             // An object, not a function: initialised by a call (`int n = count(x)`), with literals
-            // (`Widget w(1, 2)`), or with string literals the cleaning blanked (`std::string s("x")`);
-            // or a call with no type before it (`std::filesystem::remove(path)`). After the list
-            // only `= 0`, `= default` and `= delete` may follow an '='.
+            // (`Widget w(1, 2)`), with a braced value (`Widget w(Options{})`), or with string
+            // literals the cleaning blanked (`std::string s("x")`); or a call with no type before
+            // it (`std::filesystem::remove(path)`). After the list an '=' is followed by `0`,
+            // `default` or `delete` and nothing else. Not an initializer: the '=' of a template
+            // parameter's default, inside angle brackets, and the brace of a default argument,
+            // after an '=' inside the list. A typedef names a function type, not a function.
             auto types = parameterTypes(header);
             auto span = parameterListSpan(header);
-            if (header.find_first_of("{}") != std::string::npos || !types || !span)
+            if (!types || !span || header.starts_with("typedef "))
                 continue;
             const std::string_view head = header;
+            bool initialised = false;
+            int angle = 0;
+            for (std::size_t j = 0; j < head.size(); ++j) {
+                if (j < span->first) {
+                    angle += head[j] == '<' ? 1 : head[j] == '>' && angle > 0 ? -1
+                                                                              : 0;
+                    initialised = initialised || (head[j] == '=' && angle == 0);
+                }
+                if (head[j] == '{')
+                    initialised = initialised || j < span->first || j > span->second || !trim(head.substr(0, j)).ends_with('=');
+            }
             bool quoted = false;
             for (std::size_t j = headerStart; j <= i; ++j)
                 quoted = quoted || rawLines[j].find_first_of("\"'") != std::string_view::npos;
@@ -5208,7 +5380,7 @@ std::vector<IndexedFunction> extractFileFunctions(std::string_view relPath, std:
             }
             const std::size_t assigned = head.find('=', span->second);
             const std::string_view assignedTo = assigned == std::string_view::npos ? "0" : trim(head.substr(assigned + 1));
-            if (head.substr(0, span->first).find('=') != std::string_view::npos ||
+            if (initialised ||
                 (quoted && trim(head.substr(span->first + 1, span->second - span->first - 1)).empty()) ||
                 (trim(returns).empty() && name != *innermost() && !name.starts_with('~')) ||
                 (assignedTo != "0" && assignedTo != "default" && assignedTo != "delete"))
@@ -5383,8 +5555,8 @@ std::vector<SimilarFindHit> searchFunctionsByIntent(std::span<const IndexedFunct
     if (notes)
         *notes = FindNotes{};
     // The query without whitespace, matched against each name the way seek matches file names.
-    // Names are ASCII (`extractFuncNameFromHeader` keeps ASCII letters, digits, '_', '~' and '$'),
-    // so folding ASCII case suffices, and a query with any other byte names nothing.
+    // Names are ASCII (`cppHeader` and `jsFunctionName` keep ASCII letters, digits, '_', '~' and
+    // '$'), so folding ASCII case suffices, and a query with any other byte names nothing.
     std::string squashed;
     for (char c : query)
         if (!std::isspace(static_cast<unsigned char>(c)))

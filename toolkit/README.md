@@ -1577,14 +1577,24 @@ and limits: [`docs/similar.md`](../docs/similar.md).
   turns on (`send` in `send an email`, answered by e-mail address scanners), the helper is
   probably not here.
 
-  **Definitions.** A definition is a header of up to four lines ending at the `{` of its body. A
-  body is read at file scope, one brace down (a function inside a JS function), and at any depth
-  where a declaration could stand: in a namespace inside a namespace, in a class body inside
-  both (`declarationScope` classes every `{`, as for declarations below). What a function body
-  holds further down is not read: a local class's method, a lambda two braces in. A header that
-  starts with a member initializer list (`: base(x)`, `, member(y)`) takes the line before it
-  too, so a constructor whose parameters fit one line is named by its class and not by the first
-  base or member it initialises.
+  **Definitions.** A body is read at file scope, one brace down (a function inside a JS
+  function), and at any depth where a declaration could stand: in a namespace inside a namespace,
+  in a class body inside both (`declarationScope` classes every `{`, as for declarations below).
+  What a function body holds further down is not read: a local class's method, a lambda two
+  braces in.
+
+  A C/C++ header is the statement before the body's `{`: the cleaned text since the last `;`,
+  `{` or `}`, however many lines (`cppHeader`). A brace inside parentheses ends no statement (a
+  `= {}` default argument, a lambda passed as one), and the lines of a preprocessor directive,
+  continuation lines included, are part of none and define nothing. Left out of the header,
+  being not the function's: the text before the last blank or comment line outside parentheses
+  (a macro on a line of its own; `declarationScope` drops the same, so a macro call above
+  `namespace x {` does not make the namespace a body), access labels, function-like macros in
+  front (`DEPRECATED("x")`), a requires-clause in parentheses, and the member initializer list.
+  The name is the word before the first `(` outside `<...>`. A name with nothing before it is a
+  macro call unless it is a destructor, the name of the class whose body it stands in, or
+  followed by a member initializer list. JS/TS keeps a header of one to four lines ending at the
+  `{`.
 
   Measured 2026-12-08 on a library written as `namespace A { namespace B {` (881 C/C++ files; one
   codebase, not a sample of codebases): reading only the first brace level gave 622 functions,
@@ -1598,13 +1608,36 @@ and limits: [`docs/similar.md`](../docs/similar.md).
   behind two destructors of test classes that are now indexed, and `find the root of the git
   repo` from sixth to seventh. The held-out requests gave 6/10/13 of 14 before and after.
 
-  Not handled: a header longer than four lines, and so a constructor whose parameters span
-  several lines. Of that library's 3,514 results for one query, 108 had an initializer line as
-  their signature before the rule above; after it 12 do, 16 are read whole, 47 are still cut
-  inside the parameter list and named wrongly, and 33 are no longer results (a constructor
-  written in its class body with no return type is refused as a macro call). Reading the header
-  from the statement the scanner already keeps for `declarationScope`, with no line limit, is
-  the fix; it is not built.
+  Until 2026-12-09 a header was at most four lines ending at the `{`. Measured that day
+  (i5-1035G4) against a separate script that lists out-of-class definitions (`Class::name(...)`
+  followed by a `{`; a regular expression, not a parser):
+
+  | Source | Files | Listed | Found, four lines | Under another name | Missed | Found, statement |
+  | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+  | The library above | 881 | 4,233 | 3,241 | 170 | 822 | 4,233 |
+  | Three other trees, one holding a copy of a test framework | 274 | 412 | 352 | 13 | 47 | 412 |
+
+  "Under another name" is a constructor named after a base class or a member. The whole index,
+  before and after: the library 5,853 and 7,238 definitions, 4,471 and 5,120 declarations (3,231
+  and 3,913 attached); the three trees 2,799 and 3,997, 1,163 and 1,593 (858 of the new
+  definitions from the macro call above `namespace testing {`, which had left 31 files unread);
+  this repository 3,439 and 3,488, 462 and 507 (329 and 337 attached). Definitions no longer
+  indexed: 2, 23 and 5, each read: macro bodies in `#define` continuation lines, statements in
+  a body (`fs::path dir = fs::temp_directory_path() / (...`), and one constructor now indexed
+  with its real body. Of 30 new definitions and 30 new declarations drawn at random from the
+  three trees, 30 and 28 are functions; the 2 were typedefs, since refused. The query sets ask
+  about this repository only and did not move: 28/35/39 of 41 and 6/10/13 of 14; 4 of 43 result
+  lists differ (`tmp dir` fourth, was fifth). Cold index, the minimum of five interleaved runs:
+  the library 492 ms and 683 ms, this repository 240 ms and 258 ms.
+
+  Not handled, each seen in those sources: a definition written `Class:: name`, with a space or
+  line break after the `::`, gets no class (20 in the library); a name a macro builds (`void
+  F77NAME(dgemv) (...)` is named `F77NAME`); a macro call directly above `namespace x {` with no
+  blank line between (1 of 34 scopes with a macro above them); a function whose parentheses do
+  not balance (one opened in each branch of an `#if`) is skipped, and the scan resumes after its
+  body. Raw string literals: the cleaning reads `R"(...)"` as an ordinary string, so a quote or
+  brace inside one unbalances the scan; in this repository's `tests.cpp` nothing between lines
+  6,692 and 7,062 is indexed, before and after. Not measured: JS/TS headers over four lines.
 
   **Declarations.** In C and C++ a shared helper's doc comment is usually on its declaration in a
   header, and its definition in a source file has none. So for C/C++ files `extractFileFunctions`
@@ -1613,8 +1646,11 @@ and limits: [`docs/similar.md`](../docs/similar.md).
   file scope or in a namespace, `extern "C"` block or class body. Every `{` is classed by the
   statement before it (`declarationScope`), so `std::string s(path);` in a function body or lambda
   is an object, not a declaration. Also refused: an object initialised by a call (`int n =
-  count(x)`), with literals (`Widget w(1, 2)`, `std::string s("x")`), a call with no type before
-  the name, and an `=` after the parameter list other than `= 0`, `= default` or `= delete`. Each
+  count(x)`), with literals (`Widget w(1, 2)`, `std::string s("x")`) or with a braced value
+  (`Widget w(Options{})`), a call with no type before the name, a `typedef` of a function type,
+  and an `=` after the parameter list other than `= 0`, `= default` or `= delete`. Not
+  initializers: the `=` of a template parameter's default (`template <typename T = int>`) and
+  the brace of a default argument (`Options options = {}`). Each
   declaration and definition carries `memberOf`: the class body a declaration is in (none for a
   `friend`), or the `X` of a definition written `X::name` (else the class body it is in).
 
@@ -1645,8 +1681,10 @@ and limits: [`docs/similar.md`](../docs/similar.md).
   fixtures, `forgeDbgHelpMutex` in two sources). Outcome: 328 attached, 19 refused (4 two
   definitions, 5 several declarations, 4 a second, uncommented declaration of an attached one, 3
   types differing, 3 types unreadable), 114 without a definition. No commented declaration with one
-  definition by name differed from it in types. Not checked: a definition the extractor misses (a
-  header over four lines) leaves its declarations "without a definition".
+  definition by name differed from it in types. With headers read from the statement
+  (2026-12-09): 507 declarations, 337 attached, 40 refused, 130 without a definition. 37 of the
+  45 new declarations are constructors and destructors declared in a class body, 32 of them
+  `= default` or `= delete`; the breakdown above was not redone.
 
   The declaration's comment is searched as comment text (weight 2, as the definition's own; not
   again when it is the same text) and counts in document frequency, but is left out of the

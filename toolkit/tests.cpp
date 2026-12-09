@@ -10835,6 +10835,225 @@ void findExtractsDefinitionsInNestedNamespacesAndClasses()
     CHECK(nested.size() == 2 && nested[0].name == "outer" && nested[1].name == "inner");
 }
 
+// A C/C++ header is read from its statement, the text since the last ';', '{' or '}', however many
+// lines that is: a parameter list of five lines; a constructor with five lines of member
+// initializers (a qualified base, a space before a '(', a cast to a const type), named by its own
+// name and without the list in its signature (the `::` of a trailing return type starts no list);
+// one whose list follows a comment line, and one whose list a preprocessor line splits after a
+// ','; a constructor in its class body with nothing before
+// its name, defined and declared, like a destructor, also in a specialisation (`class Stack<Item, Fixed>` is Stack)
+// and in a class a macro declares, where only the initializer list tells it from a macro. A brace
+// inside parentheses ends no statement: a `= {}` default argument, a lambda with a body, a braced
+// temporary in a member initializer with a member call after it.
+// What is not the header is left out: the continuation lines of a `#define` (which define no
+// function either), a function-like macro on the line above, what stands before a blank line, and
+// a requires-clause, whose template line stays the function's first. A `for (...) call(x);` where
+// the scan believes declarations stand declares nothing. Parentheses that do not balance (one
+// opened in each branch of an `#if`) cost that function and not the next. What a brace opens is
+// read the same way: a macro call two lines above `namespace outer {` does not make it a body.
+// In a declaration, the '=' of a template parameter's default and the brace of a `= {}` default
+// argument are not an object's initializer; a braced temporary is (`Widget spare(Options{})`), and
+// a typedef of a function type declares no function.
+// Measured on the library
+// of the test above, 2026-12-09, against 4,233 out-of-class definitions found by a separate
+// script: four lines before the body gave 3,241 of them, 170 under the name of a base class or a
+// member, and missed 822; the statement gives all 4,233.
+void findReadsACppHeaderFromItsWholeStatement()
+{
+    const std::string source = R"(#define DEFINE_GETTER(type, name) \
+    type get##name() const \
+    { \
+        return m_##name; \
+    }
+#define AS_INDEX(value) \
+    static_cast<int>(value) + offset(value)
+int clampIndex(int value)
+{
+    return AS_INDEX(value);
+}
+
+LIBRARY_BEGIN
+
+// Solves the system.
+template <typename Scalar>
+void Solver::solve(
+    const Matrix<Scalar>& matrix,
+    const Vector<Scalar>& rhs,
+    Vector<Scalar>& solution,
+    int maxIterations,
+    double tolerance = defaultTolerance())
+{
+    iterate(matrix, rhs);
+}
+
+Widget::Widget(int width, std::function<void(int)> notify)
+    : Base(width),
+      geometry::Shape(width, width),
+      m_notify(std::move(notify)),
+      m_width (width),
+      m_cache(static_cast<const Cache&>(sharedCache()))
+{
+    reset();
+}
+
+Probe::Probe(int id)
+    // The caller has checked the id.
+    : m_id(id)
+{
+}
+
+Sensor::Sensor(int port) :
+    m_port(port),
+#ifdef WITH_LOG
+    m_log(nullptr),
+#endif
+    m_ready(false)
+{
+}
+
+auto Solver::residual(int row) const -> std::vector<double>
+{
+    return {};
+}
+
+Lens::Lens(int focal)
+    : m_options(Options{}.withFocal(focal)), m_focal(focal)
+{
+}
+
+class Gauge
+{
+    int m_limit = 0;
+    Gauge(int limit) : m_limit(limit) {}
+    Gauge(const Gauge& other) = delete;
+    template <typename Scale,
+              typename = std::enable_if_t<std::is_arithmetic_v<Scale>>>
+    Scale scaled(Scale factor) const;
+    typedef void Visit(const Gauge& gauge);
+    void reset(Options options = {});
+    ~Gauge() { release(); }
+};
+Widget spare(Options{});
+
+template <typename Item>
+class Stack<Item, Fixed>
+{
+    Stack() { reset(); }
+};
+
+REGISTERED_CLASS(Meter)
+{
+    Meter(int unit) : m_unit(unit) {}
+};
+
+DEPRECATED("use Gauge")
+std::vector<int>
+legacyLimits(int count)
+{
+    return {};
+}
+
+// Halves a value.
+template <std::integral T>
+    requires(!std::same_as<T, bool>)
+T half(T value)
+{
+    return value / 2;
+}
+
+Report makeReport(std::string_view name, Options options = {})
+{
+    return {};
+}
+
+void forEachRow(const Table& table, const Visit& visit = [](const Row& row) { touch(row); })
+{
+    visit(table.front());
+}
+
+for (int row : rows)
+    total.add(weigh(row));
+
+#ifdef WIDE_API
+int openChannel(int port,
+#else
+int openChannel(
+#endif
+    int flags)
+{
+    return flags;
+}
+
+int closeChannel(int port)
+{
+    return port;
+}
+
+#if defined(_MSC_VER)
+DISABLE_WARNINGS_PUSH(4800)
+#endif
+
+namespace outer {
+namespace inner {
+
+int deepHelper(int value)
+{
+    return value;
+}
+
+} // namespace inner
+} // namespace outer
+)";
+    // The 1-based line that starts with marker.
+    auto lineOf = [&](std::string_view marker) {
+        std::size_t at = source.find("\n" + std::string(marker));
+        CHECK(at != std::string::npos);
+        return static_cast<int>(std::count(source.begin(), source.begin() + static_cast<std::ptrdiff_t>(std::min(at, source.size())), '\n')) + 2;
+    };
+    using Row = std::tuple<std::string, bool, std::string, int, int, std::string>; // name, declaration, memberOf, first, last, comment
+    std::vector<Row> got;
+    std::map<std::string, std::string> signatures;
+    for (const IndexedFunction& fn : extractFileFunctions("src/solver.cpp", source)) {
+        got.emplace_back(fn.name, fn.declaration, fn.memberOf, fn.first, fn.last, fn.comment);
+        signatures[fn.name + (fn.declaration ? " declared" : "")] = fn.signature;
+    }
+    const std::vector<Row> expected = {
+        { "clampIndex", false, "", lineOf("int clampIndex"), lineOf("int clampIndex") + 3, "" },
+        { "solve", false, "Solver", lineOf("template <typename Scalar>"), lineOf("template <typename Scalar>") + 9, "Solves the system." },
+        { "Widget", false, "Widget", lineOf("Widget::Widget"), lineOf("Widget::Widget") + 8, "" },
+        { "Probe", false, "Probe", lineOf("Probe::Probe"), lineOf("Probe::Probe") + 4, "" },
+        { "Sensor", false, "Sensor", lineOf("Sensor::Sensor"), lineOf("Sensor::Sensor") + 7, "" },
+        { "residual", false, "Solver", lineOf("auto Solver::residual"), lineOf("auto Solver::residual") + 3, "" },
+        { "Lens", false, "Lens", lineOf("Lens::Lens"), lineOf("Lens::Lens") + 3, "" },
+        { "Gauge", false, "Gauge", lineOf("    Gauge(int limit)"), lineOf("    Gauge(int limit)"), "" },
+        { "Gauge", true, "Gauge", lineOf("    Gauge(const Gauge& other)"), lineOf("    Gauge(const Gauge& other)"), "" },
+        { "scaled", true, "Gauge", lineOf("    template <typename Scale,"), lineOf("    template <typename Scale,") + 2, "" },
+        { "reset", true, "Gauge", lineOf("    void reset(Options"), lineOf("    void reset(Options"), "" },
+        { "~Gauge", false, "Gauge", lineOf("    ~Gauge()"), lineOf("    ~Gauge()"), "" },
+        { "Stack", false, "Stack", lineOf("    Stack()"), lineOf("    Stack()"), "" },
+        { "Meter", false, "", lineOf("    Meter(int unit)"), lineOf("    Meter(int unit)"), "" },
+        { "legacyLimits", false, "", lineOf("std::vector<int>"), lineOf("std::vector<int>") + 4, "" },
+        { "half", false, "", lineOf("template <std::integral T>"), lineOf("template <std::integral T>") + 5, "Halves a value." },
+        { "makeReport", false, "", lineOf("Report makeReport"), lineOf("Report makeReport") + 3, "" },
+        { "forEachRow", false, "", lineOf("void forEachRow"), lineOf("void forEachRow") + 3, "" },
+        { "closeChannel", false, "", lineOf("int closeChannel"), lineOf("int closeChannel") + 3, "" },
+        { "deepHelper", false, "", lineOf("int deepHelper"), lineOf("int deepHelper") + 3, "" },
+    };
+    CHECK(got == expected);
+    CHECK(signatures["solve"] == "template <typename Scalar> void Solver::solve( const Matrix<Scalar>& matrix, const Vector<Scalar>& rhs, "
+                                 "Vector<Scalar>& solution, int maxIterations, double tolerance = defaultTolerance())");
+    CHECK(signatures["Widget"] == "Widget::Widget(int width, std::function<void(int)> notify)");
+    CHECK(signatures["Probe"] == "Probe::Probe(int id)");
+    CHECK(signatures["Sensor"] == "Sensor::Sensor(int port)");
+    CHECK(signatures["residual"] == "auto Solver::residual(int row) const -> std::vector<double>");
+    CHECK(signatures["Gauge"] == "Gauge(int limit)");
+    CHECK(signatures["Gauge declared"] == "Gauge(const Gauge& other) = delete");
+    CHECK(signatures["legacyLimits"] == "std::vector<int> legacyLimits(int count)");
+    CHECK(signatures["half"] == "T half(T value)");
+    CHECK(signatures["makeReport"] == "Report makeReport(std::string_view name, Options options = {})");
+    CHECK(signatures["forEachRow"] == "void forEachRow(const Table& table, const Visit& visit = [](const Row& row) { touch(row); })");
+}
+
 // `attachDeclarations` gives a C/C++ definition the declaration with its name, class and parameter
 // types (names and default arguments left out) when it is the only definition with them and that
 // declaration the only commented one, or the only one; the definition keeps its own comment, and
@@ -11364,6 +11583,7 @@ int runSimilarTests()
     thesaurusParsesAndRejectsMalformedGroups();
     findExtractsDeclarationsOutsideFunctionBodies();
     findExtractsDefinitionsInNestedNamespacesAndClasses();
+    findReadsACppHeaderFromItsWholeStatement();
     findAttachesADeclarationToTheOneDefinitionItDeclares();
     findSearchesTheDeclarationsCommentAndRereadsAChangedHeader();
     findIndexReusesUnchangedFilesAndRereadsTheRest();
