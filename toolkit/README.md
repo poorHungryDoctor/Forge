@@ -2787,23 +2787,72 @@ forge headers --changed --heavy boost/asio.hpp --text
 ```
 
 Parses selected `compile_commands.json` translation units in parallel with runtime-loaded pinned
-`libclang` 23.1.1 (defaulting to `--all`) using `CXTranslationUnit_DetailedPreprocessingRecord`
-and `clang_getInclusions`:
-- **Unused direct `#include` audit:** flags directly included headers whose declarations, types,
-  and macros are never referenced by the TU (accounting for STL/Windows SDK implementation
-  sub-headers and C wrappers). Suppress an advisory finding on a specific line with
-  `// IWYU pragma: keep` or `// forge-headers: keep`.
-- **Heavy-header blast radius:** tracks heavy standard/platform headers (`<regex>`, `<iostream>`,
-  `<filesystem>`, `<chrono>`, `<windows.h>`, etc., plus repeatable `--heavy <name>`) pulled into
-  project headers, showing `includedByUnits`, `referencedByUnits`, `wastedUnits`, total transitive
-  bytes, and the exact `viaProjectHeaders` (`header:line`) introducing them.
-- **Heaviest translation units:** ranks TUs by transitive header files and bytes.
+`libclang` 23.1.1 (defaulting to `--all`), once each, and answers include questions exactly from
+the include graph and the names each file uses, without recompiling:
 
-Stdout is compact JSON (`unusedIncludes`, `heavyHeaders`, `heaviestUnits`) or a human-readable
-table with `--text`. Read-only and advisory (never edits source files). A unit that fails to parse
-does not stop the run: the others are analysed (`unitsAnalyzed` counts only those), each failure is
-named with its error on stderr and listed in a JSON `failed` array of `{file, error}`. Exit 0 when
-every unit parsed, 2 on invalid arguments or when any unit failed to parse.
+- **Removable `#include`s:** each project `#include` (in the unit or a project header) whose
+  deletion leaves every name the code uses declared before the use, in every unit that meets it
+  and, in a header, with the header standing alone. Each verdict is for that `#include` deleted
+  alone: two removable ones can be each other's replacement (two `#include`s of one header). A line
+  with `// IWYU pragma: keep` or `// forge-headers: keep` is never reported.
+- **Needed only by other files:** an `#include` whose own file needs nothing from it but other
+  files' code does, each named with its first use: a later header that does not include what it
+  uses, or a unit relying on a header's includes.
+- **Left unjudged:** an `#include` whose deletion would change what an `#if`, `#ifdef` or `#elif`
+  decides (its macro no longer defined before it), which the replay does not evaluate again;
+  `changesConditions` names each such line. It is neither removable nor shown as needed.
+- **Heavy-header blast radius:** heavy standard and platform headers (`<regex>`, `<iostream>`,
+  `<filesystem>`, `<chrono>`, `<windows.h>`, etc., plus repeatable `--heavy <name>`) pulled into
+  project headers: `includedByUnits`, `referencedByUnits` (project code uses a name only the
+  header brings in), `wastedUnits`, transitive bytes, and the `viaProjectHeaders` (`header:line`)
+  introducing them.
+- **Heaviest translation units:** ranked by transitive header files and bytes.
+
+How it works. The detailed preprocessing record lists every `#include` the preprocessor met,
+including one an include guard or `#pragma once` then skipped; `clang_getInclusions` lists each
+time a file was entered. Probe (libclang 23.1.1, Windows): a unit including a guarded `g.h` and a
+`#pragma once` `p.h` twice each, and `a.h`, which includes both, has 7 directives in the record
+and 3 entries. A walk of every cursor gives each file's uses: the declaration each name refers
+to, and whether the use needs a complete type (a member access, a value, a base class) or a
+declaration suffices (a pointer or reference). A macro expanded in a file is a use of its
+`#define`, and of the macros its body names, which libclang does not record. Deleting an
+`#include` is then replayed: a guarded or `#pragma once` file enters at the first remaining
+`#include` naming it, with the content it had, and any other file at each one.
+
+What it cannot see (reasoned from libclang's interface unless marked):
+
+- Names a template looks up when instantiated (dependent calls, argument-dependent lookup):
+  libclang shows template definitions, not instantiations. Of the overloads a dependent call in a
+  template sees, an operator needs none: the instantiation takes the operator built into a
+  fundamental type, or one argument-dependent lookup finds with the class or enum, so only an
+  operator declared outside its class's namespace is missed. Any other name needs each overload.
+- A name found through a `using` declaration or `using namespace`: libclang reports the declaration
+  it names, so the `using` is not counted as needed.
+- An `#if` is not evaluated again. A deletion that leaves a macro an `#if` tests undefined there
+  leaves the `#include` unjudged (above). This covers a file guarded in a way include guard
+  detection misses, entered at every `#include` but empty after the first: clang's wrappers of
+  MSVC headers (`yvals_core.h`), and `stddef.h`. Not seen: an `#if` testing a macro a deleted file
+  `#undef`s.
+- Only the configuration in `compile_commands.json` is judged; code under another configuration
+  (`#ifdef` a test or platform macro) is not seen.
+
+A unit where libclang's two lists disagree, a file entered at some but not all of its `#include`s,
+or code it cannot place is listed in `notReplayed` with the reason, and its `#include`s are not
+judged. Code in a file entered more than once is placed by the end of its extent, which libclang
+encodes relative to the file's entry (an end in a macro's body becomes the end of the expansion),
+or, when that end is a macro argument, by the expansion the record lists there; an unguarded file
+entered twice whose declaration ends in a macro argument at the same place in both cannot be
+placed (verified on a fixture and with a libclang probe of both kinds of end).
+
+`lateUses` counts uses met only by a declaration after them (a template's later specialization,
+say), which a replay only requires to stay declared somewhere.
+
+Stdout is compact JSON (`removable`, `neededOnlyBy`, `changesConditions`, `heavyHeaders`,
+`heaviestUnits`, `notReplayed`) or a human-readable table with `--text`. Read-only (never edits
+source files). A unit that fails to parse does not stop the run: the others are analysed
+(`unitsAnalyzed` counts only those), each failure is named with its error on stderr and listed in a
+JSON `failed` array of `{file, error}`. Exit 0 when every unit parsed, 2 on invalid arguments or
+when any unit failed to parse.
 
 ## forge traps
 

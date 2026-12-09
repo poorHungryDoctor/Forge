@@ -1,4 +1,5 @@
-// forge headers: audit C/C++ unused direct #includes and heavy header blast-radius via libclang.
+// forge headers: find removable C/C++ #includes exactly, by replaying them against what each file
+// uses.
 #include "forge.h"
 
 #include "libclang.h"
@@ -45,10 +46,12 @@ std::string headersHelp()
     return "usage: forge headers [--all | --changed | --base <rev> | <path>...]\n"
            "                     [--top <N>] [-j|--jobs <N>] [--heavy <name>...] [--text]\n"
            "\n"
-           "Audit C/C++ header weight, heavy-header blast radius, and possibly unused direct\n"
-           "#include directives using libclang " +
+           "Find the C/C++ #includes that can go, without recompiling: each unit is parsed\n"
+           "once with libclang " +
            std::string(clangFormatVersion) +
-           ". Findings are read-only and advisory.\n"
+           ", and deleting each project #include is replayed\n"
+           "against the names every file uses. Also reports #includes needed only by other\n"
+           "files, heavy-header blast radius and the heaviest units. Read-only.\n"
            "\n"
            "  --all            Analyze all units in compile_commands.json (default).\n"
            "  --changed        Analyze units changed from HEAD plus untracked units.\n"
@@ -64,8 +67,10 @@ std::string headersHelp()
            "  --text           Show a human-readable summary instead of compact JSON.\n"
            "  -h, --help       Show this help.\n"
            "\n"
-           "To suppress an advisory unused-include report for an #include line, add\n"
-           "    `// IWYU pragma: keep` or `// forge-headers: keep` on that line.\n"
+           "An #include line with `// IWYU pragma: keep` or `// forge-headers: keep` is\n"
+           "never reported. A unit whose #includes cannot be replayed exactly is listed in\n"
+           "JSON `notReplayed` with the reason, and its #includes are left unjudged. So is\n"
+           "an #include whose deletion changes what an #if decides (`changesConditions`).\n"
            "Needs compile_commands.json at the repository root (or working directory\n"
            "outside Git) and libclang " +
            std::string(clangFormatVersion) +
@@ -224,114 +229,6 @@ std::unordered_set<std::string> buildHeavyWatchlist(std::span<const std::string>
     return set;
 }
 
-// Whether `childKey` is a known standard-library, Windows SDK, or C-wrapper implementation header
-// owned by `parentKey`, so referencing a declaration in `childKey` counts as using `#include
-// <parent>`. `directEdge` is true when `childKey` was reached directly from `parentKey` in the
-// include graph (used for libstdc++/libc++ `bits/` internal headers).
-bool isImplementationChildOf(std::string_view parentKey, std::string_view childKey, bool directEdge = false)
-{
-    const std::string pLow = lowerAscii(parentKey);
-    const std::string cLow = lowerAscii(childKey);
-    const std::string pBase = headerBasename(pLow);
-    const std::string cBase = headerBasename(cLow);
-
-    // libstdc++ / libc++ internal subdirectories when directly included by this header, or named
-    // specifically for this header (e.g. __vector/*, __msvc_chrono.hpp).
-    if (directEdge && (cLow.find("/bits/") != std::string::npos || cLow.find("/detail/") != std::string::npos ||
-                       cLow.find("/internal/") != std::string::npos))
-        return true;
-    if (cLow.find("/__" + pBase + "/") != std::string::npos || cBase.starts_with("__" + pBase) ||
-        cBase.starts_with("__msvc_" + pBase))
-        return true;
-
-    // Windows umbrella header <windows.h> -> core Win32 API sub-headers in Windows Kits um/ or
-    // shared/.
-    if (pBase == "windows.h") {
-        const bool inWinSdk = cLow.find("/windows kits/") != std::string::npos ||
-                              cLow.find("/um/") != std::string::npos || cLow.starts_with("um/") ||
-                              cLow.find("/shared/") != std::string::npos || cLow.starts_with("shared/");
-        if (inWinSdk && (cBase.ends_with("api.h") || cBase.ends_with("api2.h") || cBase.ends_with("api3.h") ||
-                         cBase.ends_with("apiset.h") || cBase.starts_with("win") || cBase.starts_with("minwin") ||
-                         cBase == "basetsd.h" || cBase == "ntdef.h" || cBase == "guiddef.h" ||
-                         cBase == "excpt.h" || cBase == "rpc.h" || cBase == "rpcdce.h"))
-            return true;
-    }
-
-    // C++ `<c*>` wrapper -> `<*.h>` or corecrt/ucrt counterpart.
-    if (pBase.size() > 1 && pBase[0] == 'c' && pBase.find('.') == std::string::npos) {
-        const std::string stem = pBase.substr(1);
-        if (cBase == stem + ".h" || cBase == "corecrt_" + stem + ".h" || cBase == "vcruntime_" + stem + ".h")
-            return true;
-        if (pBase == "cstdint" && (cBase == "stdint.h" || cBase == "inttypes.h"))
-            return true;
-        if (pBase == "cstdio" && (cBase == "stdio.h" || cBase == "corecrt_stdio_config.h" || cBase == "corecrt_wstdio.h"))
-            return true;
-        if (pBase == "cstring" && (cBase == "string.h" || cBase == "corecrt_memory.h" || cBase == "corecrt_wstring.h"))
-            return true;
-        if (pBase == "cstdlib" && (cBase == "stdlib.h" || cBase == "corecrt_malloc.h" || cBase == "corecrt_search.h"))
-            return true;
-        if (pBase == "cmath" && (cBase == "math.h" || cBase == "corecrt_math.h" || cBase == "corecrt_math_defines.h"))
-            return true;
-        if (pBase == "cstddef" && (cBase == "stddef.h" || cBase == "vcruntime.h"))
-            return true;
-        if (pBase == "ctime" && (cBase == "time.h" || cBase == "corecrt_wtime.h"))
-            return true;
-        if (pBase == "cctype" && (cBase == "ctype.h" || cBase == "corecrt_wctype.h"))
-            return true;
-        if (pBase == "cwchar" && (cBase == "wchar.h" || cBase == "corecrt_wio.h" || cBase == "corecrt_wstdlib.h"))
-            return true;
-    }
-
-    // MSVC STL companion x* and __msvc_* headers.
-    if (cBase == "x" + pBase || cBase == "x" + pBase + ".h" || cBase == "x" + pBase + "_abi.h")
-        return true;
-    if (pBase == "string_view" && (cBase == "xstring" || cBase == "__msvc_string_view.hpp"))
-        return true;
-    if (pBase == "string" && (cBase == "xstring" || cBase == "__msvc_string_view.hpp"))
-        return true;
-    if (pBase == "filesystem" && cBase == "xfilesystem_abi.h")
-        return true;
-    if (pBase == "chrono" && cBase == "__msvc_chrono.hpp")
-        return true;
-    if (pBase == "charconv" && (cBase == "xcharconv.h" || cBase == "xcharconv_ryu.h" || cBase == "xcharconv_tables.h"))
-        return true;
-    if ((pBase == "map" || pBase == "set") && cBase == "xtree")
-        return true;
-    if ((pBase == "unordered_map" || pBase == "unordered_set") && cBase == "xhash")
-        return true;
-    if (pBase == "utility" && (cBase == "type_traits" || cBase == "xutility"))
-        return true;
-    if (pBase == "algorithm" && cBase == "xutility")
-        return true;
-    if (pBase == "iterator" && (cBase == "xutility" || cBase == "__msvc_iter_core.hpp"))
-        return true;
-    if (pBase == "vector" && (cBase == "xmemory" || cBase == "xutility"))
-        return true;
-    if ((pBase == "iostream" || pBase == "istream" || pBase == "ostream" || pBase == "sstream" ||
-         pBase == "fstream" || pBase == "iomanip" || pBase == "ios") &&
-        (cBase == "ios" || cBase == "istream" || cBase == "ostream" || cBase == "streambuf" ||
-         cBase == "xiosbase" || cBase == "xlocnum" || cBase == "xlocale" || cBase == "iosfwd" ||
-         cBase == "__msvc_ostream.hpp" || cBase == "__msvc_filebuf.hpp"))
-        return true;
-    if (pBase == "thread" && (cBase == "xthreads.h" || cBase == "xtimec.h"))
-        return true;
-    if (pBase == "mutex" && (cBase == "xthreads.h" || cBase == "xcall_once.h"))
-        return true;
-    if (pBase == "condition_variable" && (cBase == "mutex" || cBase == "xthreads.h"))
-        return true;
-    if (pBase == "atomic" && cBase == "xatomic.h")
-        return true;
-    if (pBase == "new" && cBase == "vcruntime_new.h")
-        return true;
-    if (pBase == "exception" && cBase == "vcruntime_exception.h")
-        return true;
-    if (pBase == "typeinfo" && cBase == "vcruntime_typeinfo.h")
-        return true;
-    if (pBase == "type_traits" && cBase == "xtr1common")
-        return true;
-    return false;
-}
-
 constexpr std::size_t noIndex = std::numeric_limits<std::size_t>::max();
 
 // A place in a file: the 1-based line and column of libclang's expansion location, so code a macro
@@ -400,12 +297,15 @@ struct UnitModel {
     };
     // A name the code in slot `slot` of entry `entry` refers to, first at `at`. complete: it needs
     // the entity's definition (a complete type, a macro's #define), not only a declaration.
+    // condition: a macro an #if, #ifdef, #ifndef or #elif tests, which decides what the
+    // preprocessor keeps rather than needing a declaration.
     struct Use {
         std::size_t entity = 0;
         std::size_t entry = 0;
         std::size_t slot = 0;
         Position at;
         bool complete = false;
+        bool condition = false;
     };
     std::vector<File> files;
     std::vector<Directive> directives;
@@ -418,23 +318,6 @@ struct UnitModel {
     std::string problem;
 };
 
-struct DirectInclude {
-    std::string spelling;
-    std::string resolvedPath;
-    std::string key;
-    unsigned line = 0;
-    bool isSystem = false;
-    bool keepPragma = false;
-};
-
-struct HeaderNodeMeta {
-    std::string resolvedPath;
-    std::string projectRelPath;
-    std::uint64_t bytes = 0;
-    bool isSystem = false;
-    bool isProject = false;
-};
-
 struct UnitHeaderReport {
     std::string unitFile;
     std::string error;
@@ -442,26 +325,31 @@ struct UnitHeaderReport {
     std::size_t transitiveFileCount = 0;
     std::uint64_t transitiveBytes = 0;
 
-    struct UnusedFinding {
-        std::string spelling;
-        std::string resolvedPath;
-        std::size_t transitiveFiles = 0;
-        std::uint64_t transitiveBytes = 0;
-        unsigned line = 0;
-        bool isSystem = false;
-    };
-    std::vector<UnusedFinding> unused;
-
     struct HeavyPresence {
         std::string name;
         std::string resolvedPath;
+        std::size_t entry = 0; // the unit's first entry of it
         std::size_t transitiveFiles = 0;
         std::uint64_t transitiveBytes = 0;
         std::vector<std::pair<std::string, unsigned>> viaProjectHeaders; // (relPath, line)
         bool isSystem = false;
-        bool referenced = false;
+        bool referenced = true; // project code needs it; left true when the unit cannot be judged
     };
     std::map<std::string, HeavyPresence> heavyHeaders; // keyed by matched heavy name
+
+    // A project #include as this unit judged it.
+    struct Verdict {
+        std::size_t directive = 0; // in model
+        std::string include;       // as written, with its delimiters
+        bool keep = false;         // a keep pragma on its line
+        bool neededHere = false;   // code in its own file needs it
+        std::map<std::size_t, unsigned> neededBy; // other file -> first line whose code needs it
+        // file -> first #if line whose decision deleting it would change, which the replay does not
+        // evaluate again: the #include is then left unjudged
+        std::map<std::size_t, unsigned> conditions;
+    };
+    std::vector<Verdict> verdicts; // empty when model.problem is set
+    std::size_t lateUses = 0;      // uses no declaration before them meets (judgeIncludes)
     UnitModel model;
 };
 
@@ -494,32 +382,18 @@ bool lineHasKeepPragma(std::span<const std::string_view> lines, unsigned lineNum
            low.find("forge: keep") != std::string::npos;
 }
 
-std::unordered_set<std::string> computeTransitiveClosure(
-    const std::string& startKey,
-    const std::unordered_map<std::string, std::unordered_set<std::string>>& edges)
-{
-    std::unordered_set<std::string> visited;
-    std::queue<std::string> queue;
-    visited.insert(startKey);
-    queue.push(startKey);
-    while (!queue.empty()) {
-        std::string cur = std::move(queue.front());
-        queue.pop();
-        auto it = edges.find(cur);
-        if (it == edges.end())
-            continue;
-        for (const std::string& next : it->second) {
-            if (visited.insert(next).second)
-                queue.push(next);
-        }
-    }
-    return visited;
-}
-
 // Whether kind declares a class, struct, union or class template: what its members belong to.
 bool isClassScopeKind(CXCursorKind kind)
 {
     return isRecordKind(kind) || kind == CXCursor_ClassTemplate || kind == CXCursor_ClassTemplatePartialSpecialization;
+}
+
+// Whether name is an operator function's: `operator` and then no identifier character (`operator<`,
+// `operator new`, but not `operators`).
+bool isOperatorName(std::string_view name)
+{
+    return name.size() > 8 && name.starts_with("operator") && std::isalnum(static_cast<unsigned char>(name[8])) == 0 &&
+           name[8] != '_';
 }
 
 // Whether a declaration of kind outside a class declares a name another file can use.
@@ -578,11 +452,13 @@ private:
         const LibClangApi* lib;
         bool operator()(const CXCursor& a, const CXCursor& b) const { return lib->clang_equalCursors(a, b) != 0; }
     };
-    // Where something is: its entry, the slot of that entry, and the line and column.
+    // Where something is: its entry, the slot of that entry, and the line and column; condition: in
+    // an #if, #ifdef, #ifndef or #elif line (UnitModel::Use).
     struct Located {
         std::size_t entry = 0;
         std::size_t slot = 0;
         Position at;
+        bool condition = false;
     };
     // An entry clang_getInclusions reports, in the order the parse made them: the file entered, the
     // file and line of the #include that entered it, and its depth (0: the unit's own file).
@@ -595,7 +471,7 @@ private:
     // A use's identity: the first use of each is kept.
     struct UseKey {
         std::size_t entity, entry, slot;
-        bool complete;
+        bool complete, condition;
         bool operator==(const UseKey&) const = default;
     };
     struct UseKeyHash {
@@ -604,7 +480,7 @@ private:
             std::size_t hash = key.entity * 0x9E3779B97F4A7C15ULL;
             hash ^= key.entry + 0x9E3779B97F4A7C15ULL + (hash << 6) + (hash >> 2);
             hash ^= key.slot + 0x9E3779B97F4A7C15ULL + (hash << 6) + (hash >> 2);
-            return hash ^ static_cast<std::size_t>(key.complete);
+            return hash ^ static_cast<std::size_t>(key.complete) ^ (static_cast<std::size_t>(key.condition) << 1);
         }
     };
 
@@ -677,8 +553,9 @@ private:
                 kind != CXCursor_MacroExpansion)
                 return CXChildVisit_Break;
             CXFile handle = nullptr;
-            unsigned line = 0, column = 0;
-            lib_.clang_getExpansionLocation(lib_.clang_getCursorLocation(cursor), &handle, &line, &column, nullptr);
+            unsigned line = 0, column = 0, offset = 0;
+            const CXSourceLocation location = lib_.clang_getCursorLocation(cursor);
+            lib_.clang_getExpansionLocation(location, &handle, &line, &column, &offset);
             const std::size_t file = fileOf(handle);
             if (file == noIndex) {
                 // The compiler's predefined text: macros only, unless the command line forces an
@@ -706,7 +583,15 @@ private:
             }
             const std::vector<std::size_t>& met = model_.entries[entry].instances;
             const bool onInclude = !met.empty() && model_.directives[model_.instances[met.back()].directive].line == line;
-            const Located where{ entry, met.size() - (onInclude ? 1 : 0), { line, column } };
+            const Located where{ entry, met.size() - (onInclude ? 1 : 0), { line, column }, kind == CXCursor_MacroExpansion && inCondition(handle, offset) };
+            // Record entries lie in files, not in macros' text, so each gives its entry's start
+            // (see entryHolding).
+            entryStart_.try_emplace(entry, location.int_data - offset);
+            if (kind == CXCursor_MacroExpansion) {
+                auto [expansion, added] = expansionEntry_.try_emplace(expansionKey(file, offset), entry);
+                if (!added && expansion->second != entry)
+                    expansion->second = noIndex;
+            }
             if (kind == CXCursor_MacroDefinition) {
                 const std::size_t entity = macroEntity(takeCxString(lib_, lib_.clang_getCursorSpelling(cursor)));
                 addPlace(entity, where, true);
@@ -839,25 +724,86 @@ private:
         }
     }
 
-    // Whether cursor lies in the first entry of file, which the parse entered more than once.
-    // libclang encodes a file location as the start of its file entry plus the offset in the file
-    // (`int_data`), and the end of a cursor's extent is a file location in the entry holding it,
-    // where its start may lie inside a macro's text; clang_getLocationForOffset gives the first
-    // entry's start. It scans every entry of the parse, so it runs once per file.
-    bool inFirstEntry(CXCursor cursor, std::size_t file, CXFile handle)
+    // Whether byte offset of file handle lies in an #if, #ifdef, #ifndef or #elif line, or a line a
+    // backslash continues from one: libclang records a macro such a line tests, when defined, as an
+    // expansion.
+    bool inCondition(CXFile handle, unsigned offset)
     {
-        auto [start, added] = firstEntryStart_.try_emplace(file, 0U);
-        if (added)
-            start->second = lib_.clang_getLocationForOffset(tu_, handle, 0).int_data;
+        auto [it, added] = text_.try_emplace(handle);
+        if (added) {
+            std::size_t size = 0;
+            const char* data = lib_.clang_getFileContents(tu_, handle, &size);
+            it->second = data != nullptr ? std::string_view(data, size) : std::string_view();
+        }
+        const std::string_view text = it->second;
+        std::size_t start = std::min<std::size_t>(offset, text.size());
+        for (;;) {
+            while (start > 0 && text[start - 1] != '\n')
+                --start;
+            std::size_t end = start == 0 ? 0 : start - 1; // the previous line's '\n'
+            if (end > 0 && text[end - 1] == '\r')
+                --end;
+            if (end == 0 || text[end - 1] != '\\')
+                break;
+            start = end - 1;
+        }
+        const auto blanks = [&](std::size_t i) {
+            while (i < text.size() && (text[i] == ' ' || text[i] == '\t'))
+                ++i;
+            return i;
+        };
+        std::size_t i = blanks(start);
+        if (i >= text.size() || text[i] != '#')
+            return false;
+        const std::size_t word = blanks(i + 1);
+        i = word;
+        while (i < text.size() && std::isalpha(static_cast<unsigned char>(text[i])) != 0)
+            ++i;
+        const std::string_view directive = text.substr(word, i - word);
+        return directive == "if" || directive == "ifdef" || directive == "ifndef" || directive == "elif" ||
+               directive == "elifdef" || directive == "elifndef";
+    }
+
+    // A key for a byte offset in a file.
+    static std::uint64_t expansionKey(std::size_t file, unsigned offset)
+    {
+        return (static_cast<std::uint64_t>(file) << 32) | offset;
+    }
+
+    // The entry of file, which the parse entered more than once, that holds cursor, or noIndex.
+    // libclang encodes a file location as the start of its file entry plus the offset in the file
+    // (`int_data`), and the end of a cursor's extent is such a location in the entry holding it
+    // unless it is a macro argument (libclang moves any other end in a macro to the end of the
+    // expansion); then the expansion's start, which the record lists at a file location of one
+    // entry, tells. An entry's start comes from a record entry in it or, for a file's first entry,
+    // from clang_getLocationForOffset, which scans every entry of the parse and so runs once per
+    // file.
+    // When every entry's start is known, an end that matches none lies in an expansion.
+    std::size_t entryHolding(CXCursor cursor, std::size_t file, CXFile handle)
+    {
+        const std::vector<std::size_t>& entries = model_.files[file].entries;
+        if (!entryStart_.contains(entries[0]))
+            entryStart_[entries[0]] = lib_.clang_getLocationForOffset(tu_, handle, 0).int_data;
         const CXSourceLocation end = lib_.clang_getRangeEnd(lib_.clang_getCursorExtent(cursor));
         CXFile endFile = nullptr;
         unsigned offset = 0;
         lib_.clang_getExpansionLocation(end, &endFile, nullptr, nullptr, &offset);
-        return endFile == handle && end.int_data == start->second + offset;
+        if (fileOf(endFile) != file)
+            return noIndex;
+        bool startsKnown = true;
+        for (std::size_t entry : entries) {
+            const auto start = entryStart_.find(entry);
+            if (start == entryStart_.end())
+                startsKnown = false;
+            else if (end.int_data == start->second + offset)
+                return entry;
+        }
+        const auto expansion = expansionEntry_.find(expansionKey(file, offset));
+        return startsKnown && expansion != expansionEntry_.end() ? expansion->second : noIndex;
     }
 
-    // Where cursor's expansion lies, or nothing for the compiler's own text. In a file the parse
-    // entered more than once, code in a later entry than the first is counted and skipped.
+    // Where cursor's expansion lies, or nothing for the compiler's own text. Code in a file entered
+    // more than once that entryHolding cannot place is counted and skipped.
     std::optional<Located> locate(CXCursor cursor)
     {
         CXFile handle = nullptr;
@@ -871,16 +817,17 @@ private:
             fail("code in " + model_.files[file].path + ", which the parse never entered");
             return std::nullopt;
         }
-        if (entries.size() > 1 && !inFirstEntry(cursor, file, handle)) {
+        const std::size_t entry = entries.size() == 1 ? entries[0] : entryHolding(cursor, file, handle);
+        if (entry == noIndex) {
             if (unplaced_++ == 0)
                 unplacedFile_ = file;
             return std::nullopt;
         }
-        const std::vector<std::size_t>& met = model_.entries[entries[0]].instances;
+        const std::vector<std::size_t>& met = model_.entries[entry].instances;
         const auto slot = std::partition_point(met.begin(), met.end(), [&](std::size_t instance) {
             return model_.directives[model_.instances[instance].directive].line < line;
         });
-        return Located{ entries[0], static_cast<std::size_t>(slot - met.begin()), { line, column } };
+        return Located{ entry, static_cast<std::size_t>(slot - met.begin()), { line, column } };
     }
 
     // The entity of cursor's canonical declaration, made on first sight.
@@ -905,9 +852,10 @@ private:
 
     void addUse(std::size_t entity, const Located& where, bool complete)
     {
-        auto [it, added] = useIndex_.emplace(UseKey{ entity, where.entry, where.slot, complete }, model_.uses.size());
+        auto [it, added] =
+            useIndex_.emplace(UseKey{ entity, where.entry, where.slot, complete, where.condition }, model_.uses.size());
         if (added)
-            model_.uses.push_back({ entity, where.entry, where.slot, where.at, complete });
+            model_.uses.push_back({ entity, where.entry, where.slot, where.at, complete, where.condition });
         else if (where.at < model_.uses[it->second].at)
             model_.uses[it->second].at = where.at;
     }
@@ -934,9 +882,11 @@ private:
         if (lib_.clang_Cursor_isNull(target) != 0 || depth > 16)
             return;
         const CXCursorKind kind = lib_.clang_getCursorKind(target);
+        // A name a template leaves to overload resolution refers to a set of declarations, which
+        // the walk meets as a cursor of its own (reference); the set itself declares nothing.
         if (kind == CXCursor_ParmDecl || kind == CXCursor_TemplateTypeParameter ||
             kind == CXCursor_NonTypeTemplateParameter || kind == CXCursor_TemplateTemplateParameter ||
-            kind == CXCursor_LabelStmt)
+            kind == CXCursor_LabelStmt || kind == CXCursor_OverloadedDeclRef)
             return;
         const CXCursor parent = lib_.clang_getCursorSemanticParent(target);
         const CXCursorKind parentKind = lib_.clang_getCursorKind(parent);
@@ -1015,7 +965,13 @@ private:
             return;
         }
         case CXCursor_OverloadedDeclRef: {
-            // Not knowing which overload the code will take, it needs each.
+            // An operator on operands whose type a template does not know is chosen when it is
+            // instantiated: the one built into a fundamental type, or one that argument-dependent
+            // lookup then finds with the class or enum. The operators the template sees are only
+            // some of the candidates, so it needs none. Any other name it needs each overload of,
+            // not knowing which the code will take; for a fundamental argument these are all.
+            if (isOperatorName(takeCxString(lib_, lib_.clang_getCursorSpelling(cursor))))
+                return;
             const unsigned count = lib_.clang_getNumOverloadedDecls(cursor);
             for (unsigned i = 0; i < count; ++i)
                 useOf(lib_.clang_getOverloadedDecl(cursor, i), where, false);
@@ -1069,8 +1025,8 @@ private:
         }
         std::erase_if(model_.uses, [&](const UnitModel::Use& use) { return model_.entities[use.entity].places.empty(); });
         if (unplaced_ > 0)
-            fail(std::to_string(unplaced_) + " declarations or uses lie in a later entry of " +
-                 model_.files[unplacedFile_].path + " or another file entered more than once, where libclang cannot place them");
+            fail(std::to_string(unplaced_) + " declarations or uses lie in an entry of " +
+                 model_.files[unplacedFile_].path + " or another file entered more than once that the record cannot tell");
     }
 
     const LibClangApi& lib_;
@@ -1079,6 +1035,7 @@ private:
     UnitModel model_;
     std::vector<Inclusion> inclusions_;
     std::unordered_map<CXFile, std::size_t> byHandle_;
+    std::unordered_map<CXFile, std::string_view> text_; // file -> its text as parsed (inCondition)
     std::unordered_map<std::string, std::size_t> byKey_;
     std::unordered_map<CXCursor, std::size_t, CursorHash, CursorEqual> entityIndex_;
     std::vector<CXCursor> cursors_; // each entity's canonical cursor; null for a macro
@@ -1088,7 +1045,8 @@ private:
     std::unordered_map<std::size_t, CXCursor> definitionCursors_;      // #define place -> its cursor
     std::unordered_map<std::size_t, std::vector<std::string>> bodies_; // #define place -> bodyNames
     std::unordered_map<UseKey, std::size_t, UseKeyHash> useIndex_;
-    std::unordered_map<std::size_t, unsigned> firstEntryStart_; // file -> inFirstEntry's start
+    std::unordered_map<std::size_t, unsigned> entryStart_;          // entry -> its start (entryHolding)
+    std::unordered_map<std::uint64_t, std::size_t> expansionEntry_; // expansionKey -> entry of the expansion there, noIndex if several
     std::size_t unplaced_ = 0;
     std::size_t unplacedFile_ = 0;
 };
@@ -1097,6 +1055,219 @@ private:
 UnitModel buildUnitModel(const LibClangApi& lib, CXTranslationUnit tu, std::string_view root)
 {
     return UnitModelBuilder(lib, tu, root).build();
+}
+
+// Replays a unit's includes after an edit, without recompiling: the order in which the preprocessor
+// would meet each slot with one #include line deleted, or with a header standing alone as the
+// unit's file. A file the parse entered once (include guard or #pragma once) enters at the first
+// remaining #include naming it, with the content it had in the parse; a file entered at every
+// #include enters at each remaining one. An #if is not evaluated again (README "forge headers").
+class Replayer
+{
+public:
+    explicit Replayer(const UnitModel& model) : model_(model), entered_(model.files.size(), 0)
+    {
+        firstSlot_.reserve(model.entries.size());
+        for (const UnitModel::Entry& entry : model.entries) {
+            firstSlot_.push_back(slots_);
+            slots_ += entry.instances.size() + 1;
+        }
+    }
+
+    // Fills order with the rank of each slot in the order the replay meets them, walking from entry
+    // root with the #include line removed (noIndex: none) deleted, and noIndex for a slot it never
+    // meets. moved() then lists the entries the walk entered under an instance of the #include line
+    // watch: what deleting watch moves or drops, since a file enters only later without it.
+    void walk(std::size_t root, std::size_t removed, std::vector<std::size_t>& order, std::size_t watch = noIndex)
+    {
+        order.assign(slots_, noIndex);
+        std::fill(entered_.begin(), entered_.end(), 0);
+        moved_.clear();
+        entered_[model_.entries[root].file] = 1;
+        std::size_t next = 0;
+        std::size_t watchDepth = noIndex; // the stack depth of an entry entered at watch, while open
+        stack_.assign(1, { root, 0 });
+        while (!stack_.empty()) {
+            const auto [entry, slot] = stack_.back();
+            const UnitModel::Entry& at = model_.entries[entry];
+            order[firstSlot_[entry] + slot] = next++;
+            if (slot == at.instances.size()) {
+                if (stack_.size() == watchDepth)
+                    watchDepth = noIndex;
+                stack_.pop_back();
+                continue;
+            }
+            ++stack_.back().second;
+            const UnitModel::Instance& instance = model_.instances[at.instances[slot]];
+            if (instance.directive == removed)
+                continue;
+            const std::size_t to = model_.directives[instance.directive].to;
+            const UnitModel::File& file = model_.files[to];
+            std::size_t child = noIndex;
+            if (file.entries.size() > 1) {
+                child = instance.child;
+            } else if (file.entries.size() == 1 && entered_[to] == 0) {
+                entered_[to] = 1;
+                child = file.entries[0];
+            }
+            if (child == noIndex)
+                continue;
+            stack_.push_back({ child, 0 });
+            if (watchDepth == noIndex && instance.directive == watch)
+                watchDepth = stack_.size();
+            if (watchDepth != noIndex)
+                moved_.push_back(child);
+        }
+    }
+
+    const std::vector<std::size_t>& moved() const { return moved_; }
+
+    // The rank order gives slot `slot` of entry `entry`; noIndex when the replay drops its code.
+    std::size_t at(const std::vector<std::size_t>& order, std::size_t entry, std::size_t slot) const
+    {
+        return order[firstSlot_[entry] + slot];
+    }
+
+    // Whether order meets use: a declaration of its entity (its definition when the use needs a
+    // complete type) comes before it, or comes anywhere for a use the parse met only through a
+    // later declaration (late). Declarations in entries [without.first, without.second) do not
+    // count.
+    bool met(const UnitModel::Use& use, const std::vector<std::size_t>& order, bool late,
+             std::pair<std::size_t, std::size_t> without = {}) const
+    {
+        const std::size_t useAt = at(order, use.entry, use.slot);
+        for (std::size_t p : model_.entities[use.entity].places) {
+            const UnitModel::Place& place = model_.places[p];
+            if ((use.complete && !place.definition) || (place.entry >= without.first && place.entry < without.second))
+                continue;
+            const std::size_t placeAt = at(order, place.entry, place.slot);
+            if (placeAt != noIndex && (late || placeAt < useAt || (placeAt == useAt && place.at < use.at)))
+                return true;
+        }
+        return false;
+    }
+
+private:
+    const UnitModel& model_;
+    std::size_t slots_ = 0;
+    std::vector<std::size_t> firstSlot_; // entry -> index of its slot 0 in an order
+    std::vector<char> entered_;          // file -> entered so far in this walk
+    std::vector<std::size_t> moved_;
+    std::vector<std::pair<std::size_t, std::size_t>> stack_; // (entry, next slot)
+};
+
+// Judges each project #include of a unit whose includes can be replayed, deleted alone: whether
+// code in its own file then misses a declaration, in the unit or, for a header, standing alone,
+// which other files' code misses one, and which #if would decide otherwise, which leaves it
+// unjudged. Fills report.verdicts, report.lateUses and each heavy header's `referenced`.
+void judgeIncludes(const UnitModel& model, UnitHeaderReport& report)
+{
+    Replayer replayer(model);
+    std::vector<std::size_t> baseline, base, order;
+    replayer.walk(0, noIndex, baseline);
+    // The parse made the entries in preorder, so the subtree of e is the entries [e, e + size[e]).
+    std::vector<std::size_t> size(model.entries.size(), 1);
+    for (std::size_t e = model.entries.size(); e-- > 1;)
+        size[model.entries[e].parent] += size[e];
+    std::vector<char> late(model.uses.size(), 0);
+    std::vector<std::vector<std::size_t>> usesIn(model.entries.size());
+    std::vector<std::vector<std::size_t>> usesOf(model.entities.size());
+    std::vector<std::size_t> projectUses;
+    for (std::size_t u = 0; u < model.uses.size(); ++u) {
+        const UnitModel::Use& use = model.uses[u];
+        late[u] = !replayer.met(use, baseline, false);
+        report.lateUses += late[u];
+        usesIn[use.entry].push_back(u);
+        usesOf[use.entity].push_back(u);
+        if (!model.files[model.entries[use.entry].file].rel.empty())
+            projectUses.push_back(u);
+    }
+    std::vector<std::vector<std::size_t>> placedIn(model.entries.size());
+    for (const UnitModel::Place& place : model.places)
+        placedIn[place.entry].push_back(place.entity);
+
+    // Project code needs a heavy header when some use of it is met only by declarations in what the
+    // header's entry brought in.
+    for (auto& [name, heavy] : report.heavyHeaders) {
+        const std::pair<std::size_t, std::size_t> subtree{ heavy.entry, heavy.entry + size[heavy.entry] };
+        heavy.referenced = std::any_of(projectUses.begin(), projectUses.end(), [&](std::size_t u) {
+            return replayer.met(model.uses[u], baseline, late[u]) &&
+                   !replayer.met(model.uses[u], baseline, late[u], subtree);
+        });
+    }
+
+    // The uses moving or dropping entries can reach: uses in them, and uses of what they declare.
+    std::vector<std::size_t> affected;
+    std::vector<std::size_t> useSeen(model.uses.size(), noIndex);
+    std::vector<std::size_t> entitySeen(model.entities.size(), noIndex);
+    std::size_t pass = 0;
+    const auto reach = [&](const std::vector<std::size_t>& entries) {
+        ++pass;
+        affected.clear();
+        const auto add = [&](std::size_t u) {
+            if (useSeen[u] != pass) {
+                useSeen[u] = pass;
+                affected.push_back(u);
+            }
+        };
+        for (std::size_t e : entries) {
+            for (std::size_t u : usesIn[e])
+                add(u);
+            for (std::size_t entity : placedIn[e]) {
+                if (entitySeen[entity] == pass)
+                    continue;
+                entitySeen[entity] = pass;
+                for (std::size_t u : usesOf[entity])
+                    add(u);
+            }
+        }
+    };
+
+    for (std::size_t d = 0; d < model.directives.size(); ++d) {
+        const UnitModel::Directive& directive = model.directives[d];
+        const UnitModel::File& from = model.files[directive.from];
+        if (from.rel.empty())
+            continue;
+        UnitHeaderReport::Verdict verdict;
+        verdict.directive = d;
+        // Deletes it in the walk from root: a use met before that is still there must still be met.
+        const auto judge = [&](std::size_t root) {
+            replayer.walk(root, noIndex, base, d);
+            reach(replayer.moved());
+            if (affected.empty())
+                return;
+            replayer.walk(root, d, order);
+            for (std::size_t u : affected) {
+                const UnitModel::Use& use = model.uses[u];
+                if (replayer.at(base, use.entry, use.slot) == noIndex || !replayer.met(use, base, late[u]) ||
+                    replayer.at(order, use.entry, use.slot) == noIndex || replayer.met(use, order, late[u]))
+                    continue;
+                const std::size_t file = model.entries[use.entry].file;
+                if (use.condition) {
+                    auto [it, added] = verdict.conditions.emplace(file, use.at.line);
+                    if (!added)
+                        it->second = std::min(it->second, use.at.line);
+                    continue;
+                }
+                if (file == directive.from) {
+                    verdict.neededHere = true;
+                    return;
+                }
+                auto [it, added] = verdict.neededBy.emplace(file, use.at.line);
+                if (!added)
+                    it->second = std::min(it->second, use.at.line);
+            }
+        };
+        judge(0);
+        // A header the parse entered once must also still compile standing alone.
+        if (!verdict.neededHere && directive.from != 0 && from.entries.size() == 1)
+            judge(from.entries[0]);
+        if (verdict.neededHere) {
+            verdict.neededBy.clear();
+            verdict.conditions.clear();
+        }
+        report.verdicts.push_back(std::move(verdict));
+    }
 }
 
 void analyzeHeaderUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit& unit, std::string_view root,
@@ -1140,31 +1311,71 @@ void analyzeHeaderUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit
 
     report.model = buildUnitModel(lib, tu, root);
     const UnitModel& model = report.model;
-    const std::string sourceText = readFile(source).value_or(std::string());
-    const std::vector<std::string_view> sourceLines = splitLines(sourceText);
 
     // The exact file graph: an edge for every #include, entered or skipped.
-    std::unordered_map<std::string, HeaderNodeMeta> fileMeta;
-    std::unordered_map<std::string, std::unordered_set<std::string>> edges;
-    for (const UnitModel::File& file : model.files)
-        fileMeta[file.key] = HeaderNodeMeta{ file.path, file.rel, file.bytes, file.rel.empty(), !file.rel.empty() };
-    for (const UnitModel::Directive& directive : model.directives)
-        edges[model.files[directive.from].key].insert(model.files[directive.to].key);
-
-    // Each watched heavy header -> the (project header, line) pairs whose #include, entered or
-    // skipped, leads to it: from each #include naming it, up its entries to the nearest project
-    // header other than the unit's file.
-    std::unordered_map<std::string, std::set<std::pair<std::string, unsigned>>> heavyViaInUnit;
-    for (const UnitModel::Instance& instance : model.instances) {
-        const std::string& childKey = model.files[model.directives[instance.directive].to].key;
+    std::vector<std::vector<std::size_t>> edges(model.files.size());
+    for (const UnitModel::Directive& directive : model.directives) {
+        edges[directive.from].push_back(directive.to);
+        report.directIncludeCount += directive.from == 0;
+    }
+    // The files a file's #includes lead to, itself included, and their bytes.
+    const auto closure = [&](std::size_t start) {
+        std::vector<char> seen(model.files.size(), 0);
+        std::vector<std::size_t> pending{ start };
+        seen[start] = 1;
+        std::pair<std::size_t, std::uint64_t> total{ 0, 0 };
+        while (!pending.empty()) {
+            const std::size_t f = pending.back();
+            pending.pop_back();
+            ++total.first;
+            total.second += model.files[f].bytes;
+            for (std::size_t to : edges[f]) {
+                if (seen[to] == 0) {
+                    seen[to] = 1;
+                    pending.push_back(to);
+                }
+            }
+        }
+        return total;
+    };
+    for (std::size_t f = 1; f < model.files.size(); ++f) {
+        const UnitModel::File& file = model.files[f];
+        if (file.entries.empty())
+            continue;
+        ++report.transitiveFileCount;
+        report.transitiveBytes += file.bytes;
         std::string matchedName;
-        if (!matchesHeavyHeader(childKey, heavyWatchlist, matchedName))
+        if (!matchesHeavyHeader(file.key, heavyWatchlist, matchedName))
+            continue;
+        const auto [files, bytes] = closure(f);
+        auto& heavy = report.heavyHeaders[matchedName];
+        if (heavy.name.empty()) {
+            heavy.name = matchedName;
+            heavy.resolvedPath = file.path;
+            heavy.isSystem = file.rel.empty();
+            heavy.entry = file.entries[0];
+        }
+        heavy.transitiveFiles = std::max(heavy.transitiveFiles, files);
+        heavy.transitiveBytes = std::max(heavy.transitiveBytes, bytes);
+    }
+    // The (project header, line) pairs whose #include, entered or skipped, leads to a watched heavy
+    // header: from each #include naming it, up its entries to the nearest project header other than
+    // the unit's file.
+    for (const UnitModel::Instance& instance : model.instances) {
+        std::string matchedName;
+        if (!matchesHeavyHeader(model.files[model.directives[instance.directive].to].key, heavyWatchlist, matchedName))
+            continue;
+        const auto heavy = report.heavyHeaders.find(matchedName);
+        if (heavy == report.heavyHeaders.end())
             continue;
         unsigned line = model.directives[instance.directive].line;
         for (std::size_t entry = instance.entry; entry != 0;) {
             const UnitModel::Entry& at = model.entries[entry];
             if (!model.files[at.file].rel.empty()) {
-                heavyViaInUnit[childKey].emplace(model.files[at.file].rel, line);
+                const std::pair<std::string, unsigned> via{ model.files[at.file].rel, line };
+                auto& list = heavy->second.viaProjectHeaders;
+                if (std::find(list.begin(), list.end(), via) == list.end())
+                    list.push_back(via);
                 break;
             }
             line = model.directives[model.instances[at.instance].directive].line;
@@ -1172,247 +1383,42 @@ void analyzeHeaderUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit
         }
     }
 
-    // 2. Walk the syntax tree for every file referenced from the main file.
-    std::vector<DirectInclude> directIncludes;
-    std::unordered_set<std::string> referencedFiles;
-    for (const UnitModel::Directive& directive : model.directives) {
-        if (directive.from != 0)
-            continue;
-        const UnitModel::File& to = model.files[directive.to];
-        const std::string spelling = extractIncludeSpelling(sourceLines, directive.line, to.path);
-        directIncludes.push_back(DirectInclude{ spelling, to.path, to.key, directive.line,
-                                                spelling.starts_with('<') || to.rel.empty(),
-                                                lineHasKeepPragma(sourceLines, directive.line) });
-    }
-
-    auto markLocationFile = [&](CXSourceLocation loc) {
-        CXFile expFile = nullptr;
-        lib.clang_getExpansionLocation(loc, &expFile, nullptr, nullptr, nullptr);
-        if (expFile) {
-            const std::string p = cxFileName(lib, expFile, false);
-            if (!p.empty())
-                referencedFiles.insert(normalizeHeaderKey(p));
+    if (!model.problem.empty())
+        return;
+    judgeIncludes(model, report);
+    // Each judged #include as written, and whether a keep pragma marks it, from its file's text.
+    std::map<std::size_t, std::pair<std::string, std::vector<std::string_view>>> texts;
+    for (UnitHeaderReport::Verdict& verdict : report.verdicts) {
+        const UnitModel::Directive& directive = model.directives[verdict.directive];
+        auto [text, added] = texts.try_emplace(directive.from);
+        if (added) {
+            text->second.first = readFile(model.files[directive.from].path).value_or(std::string());
+            text->second.second = splitLines(text->second.first);
         }
-        CXFile spellFile = nullptr;
-        lib.clang_getSpellingLocation(loc, &spellFile, nullptr, nullptr, nullptr);
-        if (spellFile && spellFile != expFile) {
-            const std::string p = cxFileName(lib, spellFile, false);
-            if (!p.empty())
-                referencedFiles.insert(normalizeHeaderKey(p));
-        }
-    };
-
-    auto markCursor = [&](CXCursor target) {
-        if (lib.clang_Cursor_isNull(target))
-            return;
-        markLocationFile(lib.clang_getCursorLocation(target));
-        const CXCursor canonical = lib.clang_getCanonicalCursor(target);
-        if (!lib.clang_Cursor_isNull(canonical))
-            markLocationFile(lib.clang_getCursorLocation(canonical));
-    };
-
-    auto markType = [&](CXType type) {
-        for (int hops = 0; hops < 8 && type.kind != CXType_Invalid; ++hops) {
-            const CXCursor decl = lib.clang_getTypeDeclaration(type);
-            if (!lib.clang_Cursor_isNull(decl))
-                markCursor(decl);
-            else if (type.kind == CXType_Unexposed || type.kind == CXType_Elaborated) {
-                // Clang 16+ represents `using ::uint64_t;` in <cstdint>/<cstddef> as UsingType,
-                // which libclang exposes as CXType_Unexposed with no declaration cursor.
-                const std::string sp = takeCxString(lib, lib.clang_getTypeSpelling(type));
-                auto hasStdIntType = [](std::string_view s) {
-                    static constexpr std::array<std::string_view, 12> names{
-                        "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t",
-                        "uint32_t", "uint64_t", "intptr_t", "uintptr_t", "intmax_t", "uintmax_t"
-                    };
-                    for (std::string_view n : names)
-                        if (s == n || s.ends_with("::" + std::string(n)))
-                            return true;
-                    return false;
-                };
-                if (hasStdIntType(sp)) {
-                    referencedFiles.insert("stdint.h");
-                } else if (sp == "size_t" || sp.ends_with("::size_t") || sp == "ptrdiff_t" ||
-                           sp.ends_with("::ptrdiff_t") || sp == "nullptr_t" || sp.ends_with("::nullptr_t")) {
-                    referencedFiles.insert("stddef.h");
-                }
-            }
-            const CXType canon = lib.clang_getCanonicalType(type);
-            if (canon.kind != CXType_Invalid) {
-                const CXCursor canonDecl = lib.clang_getTypeDeclaration(canon);
-                if (!lib.clang_Cursor_isNull(canonDecl))
-                    markCursor(canonDecl);
-            }
-            if (type.kind == CXType_Elaborated) {
-                type = lib.clang_Type_getNamedType(type);
-            } else if (type.kind == CXType_Pointer || type.kind == CXType_LValueReference ||
-                       type.kind == CXType_RValueReference || type.kind == CXType_MemberPointer) {
-                type = lib.clang_getPointeeType(type);
-            } else if (type.kind == CXType_ConstantArray || type.kind == CXType_IncompleteArray ||
-                       type.kind == CXType_VariableArray || type.kind == CXType_DependentSizedArray) {
-                type = lib.clang_getArrayElementType(type);
-            } else {
-                break;
-            }
-        }
-    };
-
-    struct WalkCtx {
-        const LibClangApi* lib;
-        std::function<void(CXCursor)> markCursor;
-        std::function<void(CXType)> markType;
-    };
-    WalkCtx walkCtx{ &lib, markCursor, markType };
-
-    visitCursorChildren(lib, lib.clang_getTranslationUnitCursor(tu), [&](CXCursor cursor) {
-        const WalkCtx* ctx = &walkCtx;
-        const CXSourceLocation loc = ctx->lib->clang_getCursorLocation(cursor);
-        if (ctx->lib->clang_Location_isFromMainFile(loc) == 0)
-            return CXChildVisit_Continue;
-
-        const CXCursorKind kind = ctx->lib->clang_getCursorKind(cursor);
-        if (kind == CXCursor_InclusionDirective)
-            return CXChildVisit_Continue;
-
-        if (kind == CXCursor_MacroExpansion) {
-            ctx->markCursor(ctx->lib->clang_getCursorReferenced(cursor));
-            return CXChildVisit_Continue;
-        }
-
-        if (kind == CXCursor_OverloadedDeclRef) {
-            const unsigned n = ctx->lib->clang_getNumOverloadedDecls(cursor);
-            for (unsigned i = 0; i < n; ++i)
-                ctx->markCursor(ctx->lib->clang_getOverloadedDecl(cursor, i));
-            return CXChildVisit_Recurse;
-        }
-
-        const CXCursor ref = ctx->lib->clang_getCursorReferenced(cursor);
-        if (!ctx->lib->clang_Cursor_isNull(ref))
-            ctx->markCursor(ref);
-
-        if (ctx->lib->clang_isDeclaration(kind) != 0)
-            ctx->markCursor(ctx->lib->clang_getCanonicalCursor(cursor));
-
-        const CXType type = ctx->lib->clang_getCursorType(cursor);
-        if (type.kind != CXType_Invalid)
-            ctx->markType(type);
-
-        return CXChildVisit_Recurse;
-    });
-
-    // 3. Compute transitive closures for the TU and each direct include.
-    std::vector<std::string> allIncluded;
-    for (std::size_t f = 1; f < model.files.size(); ++f) {
-        if (model.files[f].entries.empty())
-            continue;
-        allIncluded.push_back(model.files[f].key);
-        ++report.transitiveFileCount;
-        report.transitiveBytes += model.files[f].bytes;
-    }
-    report.directIncludeCount = directIncludes.size();
-
-    std::vector<std::unordered_set<std::string>> directClosures;
-    directClosures.reserve(directIncludes.size());
-    std::unordered_map<std::string, std::size_t> reachCount;
-    for (const DirectInclude& inc : directIncludes) {
-        auto closure = computeTransitiveClosure(inc.key, edges);
-        for (const std::string& f : closure)
-            ++reachCount[f];
-        directClosures.push_back(std::move(closure));
-    }
-
-    // Also check known implementation-header ownership even when #pragma once skipped an edge (e.g.
-    // <cstdint> -> stdint.h, <string_view> -> xstring, <windows.h> -> fileapi.h).
-    auto headerOwnsReferenced = [&](const std::string& headerKey,
-                                    const std::unordered_set<std::string>* exclusiveCheckClosure) -> bool {
-        if (referencedFiles.contains(headerKey))
-            return true;
-        for (const std::string& ref : referencedFiles) {
-            if (isImplementationChildOf(headerKey, ref, false))
-                return true;
-        }
-        // Direct implementation children of headerKey (e.g. libstdc++ <vector> ->
-        // bits/stl_vector.h).
-        if (auto edgeIt = edges.find(headerKey); edgeIt != edges.end()) {
-            for (const std::string& child : edgeIt->second) {
-                if (isImplementationChildOf(headerKey, child, true) && referencedFiles.contains(child))
-                    return true;
-                if (isImplementationChildOf(headerKey, child, true)) {
-                    if (auto grandIt = edges.find(child); grandIt != edges.end()) {
-                        for (const std::string& grand : grandIt->second) {
-                            if (isImplementationChildOf(headerKey, grand, true) && referencedFiles.contains(grand))
-                                return true;
-                        }
-                    }
-                }
-            }
-        }
-        // Any file reachable exclusively through this direct include (e.g. umbrella project
-        // headers).
-        if (exclusiveCheckClosure) {
-            for (const std::string& f : *exclusiveCheckClosure) {
-                if (reachCount[f] == 1 && referencedFiles.contains(f))
-                    return true;
-            }
-        }
-        return false;
-    };
-
-    for (std::size_t i = 0; i < directIncludes.size(); ++i) {
-        const DirectInclude& inc = directIncludes[i];
-        if (inc.keepPragma)
-            continue;
-        if (!headerOwnsReferenced(inc.key, &directClosures[i])) {
-            std::uint64_t bytes = 0;
-            for (const std::string& f : directClosures[i]) {
-                if (auto it = fileMeta.find(f); it != fileMeta.end())
-                    bytes += it->second.bytes;
-            }
-            report.unused.push_back(UnitHeaderReport::UnusedFinding{
-                inc.spelling, inc.resolvedPath, directClosures[i].size(), bytes, inc.line, inc.isSystem });
-        }
-    }
-
-    // 4. Heavy header blast-radius records for this TU.
-    for (const std::string& k : allIncluded) {
-        std::string matchedName;
-        if (!matchesHeavyHeader(k, heavyWatchlist, matchedName))
-            continue;
-        const auto closure = computeTransitiveClosure(k, edges);
-        std::uint64_t bytes = 0;
-        for (const std::string& f : closure) {
-            if (auto it = fileMeta.find(f); it != fileMeta.end())
-                bytes += it->second.bytes;
-        }
-        const bool isRef = headerOwnsReferenced(k, nullptr);
-        const auto metaIt = fileMeta.find(k);
-        auto& entry = report.heavyHeaders[matchedName];
-        if (entry.name.empty()) {
-            entry.name = matchedName;
-            entry.resolvedPath = metaIt != fileMeta.end() ? metaIt->second.resolvedPath : k;
-            entry.isSystem = metaIt != fileMeta.end() ? metaIt->second.isSystem : true;
-        }
-        entry.referenced = entry.referenced || isRef;
-        entry.transitiveFiles = std::max(entry.transitiveFiles, closure.size());
-        entry.transitiveBytes = std::max(entry.transitiveBytes, bytes);
-        if (auto viaIt = heavyViaInUnit.find(k); viaIt != heavyViaInUnit.end()) {
-            for (const auto& via : viaIt->second) {
-                if (std::find(entry.viaProjectHeaders.begin(), entry.viaProjectHeaders.end(), via) ==
-                    entry.viaProjectHeaders.end())
-                    entry.viaProjectHeaders.push_back(via);
-            }
-        }
+        verdict.include = extractIncludeSpelling(text->second.second, directive.line, model.files[directive.to].path);
+        verdict.keep = lineHasKeepPragma(text->second.second, directive.line);
     }
 }
 
-struct UnusedIncludeEntry {
-    std::string unit;
-    std::string spelling;
-    std::string resolvedPath;
-    std::size_t transitiveFiles = 0;
-    std::uint64_t transitiveBytes = 0;
+// A project #include over every unit that met it.
+struct IncludeSummary {
+    std::string file; // project-relative
     unsigned line = 0;
-    bool isSystem = false;
+    std::string include; // as written, with its delimiters
+    bool keep = false;   // a keep pragma on its line
+    std::size_t units = 0;    // units that met it
+    std::size_t unjudged = 0; // of those, units whose #includes cannot be replayed
+    std::size_t needed = 0;   // of those, units where code in its own file needs it
+    std::map<std::string, unsigned> neededBy; // other file -> first line whose code needs it
+    std::map<std::string, unsigned> conditions; // file -> first #if line whose decision deleting it changes
+
+    bool removable() const { return !keep && unjudged == 0 && needed == 0 && conditions.empty() && neededBy.empty(); }
+    bool neededOnlyByOthers() const
+    {
+        return !keep && unjudged == 0 && needed == 0 && conditions.empty() && !neededBy.empty();
+    }
+    // Deleting it would change what an #if decides, which the replay does not evaluate again.
+    bool changesConditions() const { return !keep && unjudged == 0 && needed == 0 && !conditions.empty(); }
 };
 
 struct HeavyViaSummary {
@@ -1439,13 +1445,14 @@ struct UnitWeightSummary {
     std::size_t directIncludes = 0;
     std::size_t transitiveFiles = 0;
     std::uint64_t transitiveBytes = 0;
-    std::size_t unusedDirectIncludes = 0;
+    std::size_t removableDirectIncludes = 0;
 };
 
 struct HeadersAnalysis {
     std::size_t unitsAnalyzed = 0;
     std::size_t directIncludesChecked = 0;
-    std::vector<UnusedIncludeEntry> unusedIncludes;
+    std::size_t lateUses = 0;
+    std::vector<IncludeSummary> includes; // every project #include met, by file and line
     std::vector<HeavyHeaderSummary> heavyHeaders;
     std::vector<UnitWeightSummary> heaviestUnits;
     std::vector<std::pair<std::string, std::string>> notReplayed; // (unit, why its #includes cannot be replayed)
@@ -1467,17 +1474,48 @@ HeadersAnalysis aggregateHeaderReports(const std::vector<UnitHeaderReport>& unit
         std::map<std::pair<std::string, unsigned>, std::size_t> viaCounts;
     };
     std::map<std::string, HeavyAccum> heavyMap;
+    std::map<std::pair<std::string, unsigned>, IncludeSummary> includes;
 
     for (const UnitHeaderReport& rep : unitReports) {
+        const UnitModel& model = rep.model;
         out.directIncludesChecked += rep.directIncludeCount;
-        if (!rep.model.problem.empty())
-            out.notReplayed.push_back({ rep.unitFile, rep.model.problem });
-        for (const auto& u : rep.unused) {
-            out.unusedIncludes.push_back(UnusedIncludeEntry{
-                rep.unitFile, u.spelling, u.resolvedPath, u.transitiveFiles, u.transitiveBytes, u.line, u.isSystem });
+        out.lateUses += rep.lateUses;
+        if (!model.problem.empty()) {
+            out.notReplayed.push_back({ rep.unitFile, model.problem });
+            for (const UnitModel::Directive& directive : model.directives) {
+                if (model.files[directive.from].rel.empty())
+                    continue;
+                IncludeSummary& summary = includes[{ model.files[directive.from].rel, directive.line }];
+                ++summary.units;
+                ++summary.unjudged;
+            }
         }
-        out.heaviestUnits.push_back(UnitWeightSummary{
-            rep.unitFile, rep.directIncludeCount, rep.transitiveFileCount, rep.transitiveBytes, rep.unused.size() });
+        std::size_t removableHere = 0;
+        for (const UnitHeaderReport::Verdict& verdict : rep.verdicts) {
+            const UnitModel::Directive& directive = model.directives[verdict.directive];
+            IncludeSummary& summary = includes[{ model.files[directive.from].rel, directive.line }];
+            summary.include = verdict.include;
+            summary.keep = verdict.keep;
+            ++summary.units;
+            summary.needed += verdict.neededHere ? 1 : 0;
+            for (const auto& [file, line] : verdict.neededBy) {
+                const UnitModel::File& by = model.files[file];
+                auto [it, added] = summary.neededBy.emplace(by.rel.empty() ? by.path : by.rel, line);
+                if (!added)
+                    it->second = std::min(it->second, line);
+            }
+            for (const auto& [file, line] : verdict.conditions) {
+                const UnitModel::File& in = model.files[file];
+                auto [it, added] = summary.conditions.emplace(in.rel.empty() ? in.path : in.rel, line);
+                if (!added)
+                    it->second = std::min(it->second, line);
+            }
+            if (directive.from == 0 && !verdict.keep && !verdict.neededHere && verdict.neededBy.empty() &&
+                verdict.conditions.empty())
+                ++removableHere;
+        }
+        out.heaviestUnits.push_back(UnitWeightSummary{ rep.unitFile, rep.directIncludeCount, rep.transitiveFileCount,
+                                                       rep.transitiveBytes, removableHere });
         for (const auto& [name, h] : rep.heavyHeaders) {
             auto& acc = heavyMap[name];
             if (acc.header.empty()) {
@@ -1494,15 +1532,11 @@ HeadersAnalysis aggregateHeaderReports(const std::vector<UnitHeaderReport>& unit
                 ++acc.viaCounts[via];
         }
     }
-
-    std::sort(out.unusedIncludes.begin(), out.unusedIncludes.end(),
-              [](const UnusedIncludeEntry& a, const UnusedIncludeEntry& b) {
-                  if (a.transitiveBytes != b.transitiveBytes)
-                      return a.transitiveBytes > b.transitiveBytes;
-                  if (a.unit != b.unit)
-                      return a.unit < b.unit;
-                  return a.line < b.line;
-              });
+    for (auto& [key, summary] : includes) {
+        summary.file = key.first;
+        summary.line = key.second;
+        out.includes.push_back(std::move(summary));
+    }
 
     for (auto& [name, acc] : heavyMap) {
         (void)name;
@@ -1512,7 +1546,7 @@ HeadersAnalysis aggregateHeaderReports(const std::vector<UnitHeaderReport>& unit
         s.isSystem = acc.isSystem;
         s.includedByUnits = acc.includedByUnits;
         s.referencedByUnits = acc.referencedByUnits;
-        s.wastedUnits = acc.includedByUnits >= acc.referencedByUnits ? (acc.includedByUnits - acc.referencedByUnits) : 0;
+        s.wastedUnits = acc.includedByUnits - acc.referencedByUnits;
         s.transitiveFiles = acc.transitiveFiles;
         s.transitiveBytes = acc.transitiveBytes;
         s.blastRadiusBytes = acc.transitiveBytes * acc.includedByUnits;
@@ -1560,6 +1594,9 @@ std::string formatBytesShort(std::uint64_t bytes)
 
 void writeHeadersJson(Sink out, const HeadersAnalysis& analysis, std::span<const FailedUnit> failed)
 {
+    std::size_t removable = 0;
+    for (const IncludeSummary& summary : analysis.includes)
+        removable += summary.removable() ? 1 : 0;
     JsonWriter json;
     json.beginObject()
         .key("tool")
@@ -1568,29 +1605,61 @@ void writeHeadersJson(Sink out, const HeadersAnalysis& analysis, std::span<const
         .integer(analysis.unitsAnalyzed)
         .key("directIncludesChecked")
         .integer(analysis.directIncludesChecked)
-        .key("unusedIncludeCount")
-        .integer(analysis.unusedIncludes.size())
+        .key("removableCount")
+        .integer(removable)
         .key("heavyHeaderCount")
         .integer(analysis.heavyHeaders.size())
-        .key("unusedIncludes")
+        .key("lateUses")
+        .integer(analysis.lateUses)
+        .key("removable")
         .beginArray();
-    for (const UnusedIncludeEntry& u : analysis.unusedIncludes) {
+    for (const IncludeSummary& summary : analysis.includes) {
+        if (!summary.removable())
+            continue;
         json.beginObject()
-            .key("unit")
-            .string(u.unit)
+            .key("file")
+            .string(summary.file)
             .key("line")
-            .integer(u.line)
-            .key("spelling")
-            .string(u.spelling)
-            .key("resolvedPath")
-            .string(u.resolvedPath)
-            .key("system")
-            .boolean(u.isSystem)
-            .key("transitiveFiles")
-            .integer(u.transitiveFiles)
-            .key("transitiveBytes")
-            .integer(u.transitiveBytes)
+            .integer(summary.line)
+            .key("include")
+            .string(summary.include)
+            .key("units")
+            .integer(summary.units)
             .endObject();
+    }
+    json.endArray().key("neededOnlyBy").beginArray();
+    for (const IncludeSummary& summary : analysis.includes) {
+        if (!summary.neededOnlyByOthers())
+            continue;
+        json.beginObject()
+            .key("file")
+            .string(summary.file)
+            .key("line")
+            .integer(summary.line)
+            .key("include")
+            .string(summary.include)
+            .key("by")
+            .beginArray();
+        for (const auto& [file, line] : summary.neededBy)
+            json.beginObject().key("file").string(file).key("line").integer(line).endObject();
+        json.endArray().endObject();
+    }
+    json.endArray().key("changesConditions").beginArray();
+    for (const IncludeSummary& summary : analysis.includes) {
+        if (!summary.changesConditions())
+            continue;
+        json.beginObject()
+            .key("file")
+            .string(summary.file)
+            .key("line")
+            .integer(summary.line)
+            .key("include")
+            .string(summary.include)
+            .key("conditions")
+            .beginArray();
+        for (const auto& [file, line] : summary.conditions)
+            json.beginObject().key("file").string(file).key("line").integer(line).endObject();
+        json.endArray().endObject();
     }
     json.endArray().key("heavyHeaders").beginArray();
     for (const HeavyHeaderSummary& h : analysis.heavyHeaders) {
@@ -1638,8 +1707,8 @@ void writeHeadersJson(Sink out, const HeadersAnalysis& analysis, std::span<const
             .integer(u.transitiveFiles)
             .key("transitiveBytes")
             .integer(u.transitiveBytes)
-            .key("unusedDirectIncludes")
-            .integer(u.unusedDirectIncludes)
+            .key("removableDirectIncludes")
+            .integer(u.removableDirectIncludes)
             .endObject();
     }
     json.endArray().key("notReplayed").beginArray();
@@ -1653,27 +1722,54 @@ void writeHeadersJson(Sink out, const HeadersAnalysis& analysis, std::span<const
 
 void writeHeadersText(Sink out, const HeadersAnalysis& analysis, std::size_t top, std::size_t failedUnits)
 {
+    std::vector<const IncludeSummary*> removable;
+    std::vector<const IncludeSummary*> neededOnlyBy;
+    std::vector<const IncludeSummary*> changesConditions;
+    for (const IncludeSummary& summary : analysis.includes) {
+        if (summary.removable())
+            removable.push_back(&summary);
+        else if (summary.neededOnlyByOthers())
+            neededOnlyBy.push_back(&summary);
+        else if (summary.changesConditions())
+            changesConditions.push_back(&summary);
+    }
     std::ostringstream text;
     text << "forge headers: " << analysis.unitsAnalyzed << " unit" << (analysis.unitsAnalyzed == 1 ? "" : "s") << ", "
-         << analysis.directIncludesChecked << " direct #includes, " << analysis.unusedIncludes.size()
-         << " possibly unused, " << analysis.heavyHeaders.size() << " heavy headers tracked (advisory)";
+         << analysis.directIncludesChecked << " direct #includes, " << removable.size() << " removable, "
+         << analysis.heavyHeaders.size() << " heavy headers tracked";
     if (failedUnits > 0)
         text << ", " << failedUnits << " failed to parse";
     text << "\n";
 
-    if (!analysis.unusedIncludes.empty()) {
-        text << "\nPossibly unused direct #includes (" << analysis.unusedIncludes.size() << "):\n";
-        const std::size_t limit = std::min(top, analysis.unusedIncludes.size());
+    const auto list = [&](std::string_view title, const std::vector<const IncludeSummary*>& rows, auto&& detail) {
+        if (rows.empty())
+            return;
+        text << "\n"
+             << title << " (" << rows.size() << "):\n";
+        const std::size_t limit = std::min(top, rows.size());
         for (std::size_t i = 0; i < limit; ++i) {
-            const UnusedIncludeEntry& u = analysis.unusedIncludes[i];
-            text << "  " << u.unit << ":" << u.line << "  " << u.spelling << "  (+" << u.transitiveFiles << " file"
-                 << (u.transitiveFiles == 1 ? "" : "s") << ", " << formatBytesShort(u.transitiveBytes) << ")\n";
+            text << "  " << rows[i]->file << ":" << rows[i]->line << "  " << rows[i]->include;
+            detail(*rows[i]);
+            text << "\n";
         }
-        if (analysis.unusedIncludes.size() > limit)
-            text << "  ... " << (analysis.unusedIncludes.size() - limit) << " more (pass --top N)\n";
-    } else {
-        text << "\nNo unused direct #includes flagged.\n";
-    }
+        if (rows.size() > limit)
+            text << "  ... " << (rows.size() - limit) << " more (pass --top N)\n";
+    };
+    list("Removable #includes", removable, [&](const IncludeSummary& row) {
+        text << "  (" << row.units << " unit" << (row.units == 1 ? "" : "s") << ")";
+    });
+    if (removable.empty())
+        text << "\nNo removable #includes.\n";
+    list("Needed only by other files", neededOnlyBy, [&](const IncludeSummary& row) {
+        text << "  needed by";
+        for (const auto& [file, line] : row.neededBy)
+            text << " " << file << ":" << line;
+    });
+    list("Left unjudged: deleting it changes what an #if decides", changesConditions, [&](const IncludeSummary& row) {
+        text << "  #if at";
+        for (const auto& [file, line] : row.conditions)
+            text << " " << file << ":" << line;
+    });
 
     if (!analysis.heavyHeaders.empty()) {
         text << "\nHeavy header blast-radius (" << analysis.heavyHeaders.size() << "):\n";
@@ -1702,22 +1798,22 @@ void writeHeadersText(Sink out, const HeadersAnalysis& analysis, std::size_t top
         }
     }
 
-    if (!analysis.notReplayed.empty()) {
-        text << "\nUnits whose #includes cannot be replayed (" << analysis.notReplayed.size() << "):\n";
-        for (const auto& [unit, problem] : analysis.notReplayed)
-            text << "  " << unit << ": " << problem << "\n";
-    }
-
     if (!analysis.heaviestUnits.empty()) {
         text << "\nHeaviest translation units:\n";
-        text << "  Unit                                    Direct   Files      Size  Unused\n";
+        text << "  Unit                                    Direct   Files      Size  Removable\n";
         const std::size_t limit = std::min(top, analysis.heaviestUnits.size());
         for (std::size_t i = 0; i < limit; ++i) {
             const UnitWeightSummary& u = analysis.heaviestUnits[i];
             text << "  " << std::left << std::setw(40) << u.unit << std::right << std::setw(6) << u.directIncludes
                  << std::setw(8) << u.transitiveFiles << std::setw(10) << formatBytesShort(u.transitiveBytes)
-                 << std::setw(8) << u.unusedDirectIncludes << "\n";
+                 << std::setw(11) << u.removableDirectIncludes << "\n";
         }
+    }
+
+    if (!analysis.notReplayed.empty()) {
+        text << "\nUnits whose #includes cannot be replayed, left unjudged (" << analysis.notReplayed.size() << "):\n";
+        for (const auto& [unit, problem] : analysis.notReplayed)
+            text << "  " << unit << ": " << problem << "\n";
     }
 
     say(out, text.str());
@@ -1875,6 +1971,19 @@ std::vector<UnitModel::Use> modelUses(const UnitModel& model, std::string_view f
     return found;
 }
 
+// The row of the JSON array `key` with this file and line, or null.
+const JsonValue* jsonRow(const JsonValue& doc, std::string_view key, std::string_view file, std::int64_t line)
+{
+    const JsonValue* rows = doc.get(key);
+    for (std::size_t i = 0; rows != nullptr && i < rows->arrVal.size(); ++i) {
+        const JsonValue& row = rows->arrVal[i];
+        if (row.get("file") != nullptr && row.get("file")->strOr("") == file && row.get("line") != nullptr &&
+            row.get("line")->intOr(0) == line)
+            return &row;
+    }
+    return nullptr;
+}
+
 // The instance of the #include at `file`:`line`, or null.
 const UnitModel::Instance* modelInstance(const UnitModel& model, std::string_view file, unsigned line)
 {
@@ -1922,15 +2031,8 @@ int runHeadersTests()
         CHECK_HEADERS(!unknown);
     }
 
-    // 2. Implementation-child and heavy-header watchlist rules.
+    // 2. Heavy-header watchlist rules.
     {
-        CHECK_HEADERS(isImplementationChildOf("include/cstdint", "include/stdint.h"));
-        CHECK_HEADERS(isImplementationChildOf("include/filesystem", "include/xfilesystem_abi.h"));
-        CHECK_HEADERS(isImplementationChildOf("include/string_view", "include/xstring"));
-        CHECK_HEADERS(isImplementationChildOf("um/windows.h", "um/fileapi.h"));
-        CHECK_HEADERS(isImplementationChildOf("/usr/include/c++/13/vector", "/usr/include/c++/13/bits/stl_vector.h", true));
-        CHECK_HEADERS(!isImplementationChildOf("include/filesystem", "include/vector"));
-
         const std::vector<std::string> extra{ "<my/heavy.hpp>" };
         const auto watch = buildHeavyWatchlist(extra);
         std::string matched;
@@ -2013,32 +2115,28 @@ int runHeadersTests()
             {
                 HeadersSinkBuffer out, err;
                 const std::array<std::string_view, 5> args{ "--all", "--jobs", "1", "--heavy", "heavy_dep.h" };
-                const int rc = headersCommand(args, out.sink(), err.sink());
-                CHECK_HEADERS(rc == 0);
-                CHECK_HEADERS(out.text.find("\"tool\":\"headers\"") != std::string::npos);
-                CHECK_HEADERS(out.text.find("\"unitsAnalyzed\":2") != std::string::npos);
-                CHECK_HEADERS(out.text.find("\"unusedIncludeCount\":1") != std::string::npos);
-                CHECK_HEADERS(out.text.find("\"spelling\":\"\\\"unused.h\\\"\"") != std::string::npos);
-                CHECK_HEADERS(out.text.find("used.h") == std::string::npos ||
-                              out.text.find("\"spelling\":\"\\\"used.h\\\"\"") == std::string::npos);
-                CHECK_HEADERS(out.text.find("\"spelling\":\"\\\"macro.h\\\"\"") == std::string::npos);
-                CHECK_HEADERS(out.text.find("\"spelling\":\"\\\"kept.h\\\"\"") == std::string::npos);
-                CHECK_HEADERS(out.text.find("\"header\":\"heavy_dep.h\"") != std::string::npos);
-                CHECK_HEADERS(out.text.find("\"includedByUnits\":2") != std::string::npos);
-                CHECK_HEADERS(out.text.find("\"referencedByUnits\":1") != std::string::npos);
-                CHECK_HEADERS(out.text.find("\"wastedUnits\":1") != std::string::npos);
-                CHECK_HEADERS(out.text.find("\"header\":\"common.h\"") != std::string::npos);
-
-                HeadersSinkBuffer textOut, textErr;
-                const std::array<std::string_view, 6> textArgs{
-                    "--all", "--jobs", "1", "--heavy", "heavy_dep.h", "--text"
-                };
-                CHECK_HEADERS(headersCommand(textArgs, textOut.sink(), textErr.sink()) == 0);
-                CHECK_HEADERS(textOut.text.find("Possibly unused direct #includes (1):") != std::string::npos);
-                CHECK_HEADERS(textOut.text.find("unused.h") != std::string::npos);
-                CHECK_HEADERS(textOut.text.find("Heavy header blast-radius") != std::string::npos);
-                CHECK_HEADERS(textOut.text.find("heavy_dep.h") != std::string::npos);
-                CHECK_HEADERS(textOut.text.find("common.h:2") != std::string::npos);
+                CHECK_HEADERS(headersCommand(args, out.sink(), err.sink()) == 0);
+                const auto doc = parseJson(out.text);
+                CHECK_HEADERS(doc.has_value());
+                if (doc) {
+                    // used.h declares what a.cpp defines, macro.h and common.h what it uses, and
+                    // kept.h carries a keep pragma: only unused.h goes.
+                    CHECK_HEADERS(doc->get("removableCount")->intOr(-1) == 1 && jsonRow(*doc, "removable", "a.cpp", 4));
+                    // Only b.cpp, through common.h, uses heavy_dep.h.
+                    const JsonValue* common = jsonRow(*doc, "neededOnlyBy", "common.h", 2);
+                    CHECK_HEADERS(common != nullptr && common->get("by")->arrVal.size() == 1 &&
+                                  common->get("by")->arrVal[0].get("file")->strOr("") == "b.cpp");
+                    const JsonValue* heavy = doc->get("heavyHeaders");
+                    CHECK_HEADERS(heavy != nullptr && heavy->arrVal.size() == 1);
+                    if (heavy != nullptr && heavy->arrVal.size() == 1) {
+                        const JsonValue& row = heavy->arrVal[0];
+                        CHECK_HEADERS(row.get("header")->strOr("") == "heavy_dep.h" &&
+                                      row.get("includedByUnits")->intOr(0) == 2 &&
+                                      row.get("referencedByUnits")->intOr(0) == 1 && row.get("wastedUnits")->intOr(0) == 1);
+                        CHECK_HEADERS(row.get("viaProjectHeaders")->arrVal.size() == 1 &&
+                                      row.get("viaProjectHeaders")->arrVal[0].get("header")->strOr("") == "common.h");
+                    }
+                }
             }
             fs::current_path(prevCwd, ec);
             fs::remove_all(tmpDir, ec);
@@ -2152,6 +2250,134 @@ int runHeadersTests()
             CHECK_HEADERS(header.size() == 1 && header[0].slot == 0);
             const auto made = modelUses(model, "computed.cpp", "Widget");
             CHECK_HEADERS(std::any_of(made.begin(), made.end(), [](const UnitModel::Use& use) { return use.complete; }));
+        }
+    }
+
+    // 7a. Code ending in a macro argument, in a file entered twice; libclang moves any other end in
+    //     a macro to the end of the expansion, a file location. back.h enters twice.h again, so the
+    //     typedef DECLARE_PAIR makes is placed by the expansion the record lists in the first entry.
+    //     fn.h, unguarded and entered twice, expands DECLARE_VAR at one place in both entries, so
+    //     its declarations cannot be placed and the unit is not replayed.
+    if (!libClangPath(toolchainCacheRoot()).empty()) {
+        LibClangFixture fixture(
+            { { "twice.cpp", "#include \"twice.h\"\nPair p;\n" },
+              { "unplaced.cpp", "#include \"fn.h\"\n#include \"fn.h\"\nint x = twiceVar;\n" } },
+            { { "twice.h", "#ifndef TWICE_H\n#define TWICE_H\n#define DECLARE_PAIR(name) typedef struct { int a, b; } name\n"
+                           "DECLARE_PAIR(Pair);\n#include \"back.h\"\n#endif\n" },
+              { "back.h", "#include \"twice.h\"\n" },
+              { "fn.h", "#define DECLARE_VAR(name) extern int name\nDECLARE_VAR(twiceVar);\n" } });
+        const std::vector<UnitHeaderReport> reports = analyzeFixtureUnits();
+        const UnitHeaderReport* twice = fixtureUnit(reports, "twice.cpp");
+        CHECK_HEADERS(twice != nullptr && twice->model.problem.empty());
+        if (twice != nullptr) {
+            const UnitModel& model = twice->model;
+            const std::size_t file = modelFile(model, "twice.h");
+            const auto pair = modelUses(model, "twice.cpp", "Pair");
+            CHECK_HEADERS(file != noIndex && model.files[file].entries.size() == 2 && !pair.empty());
+            for (std::size_t u = 0; file != noIndex && u < pair.size(); ++u) {
+                const std::vector<std::size_t>& places = model.entities[pair[u].entity].places;
+                CHECK_HEADERS(std::any_of(places.begin(), places.end(), [&](std::size_t p) {
+                    return model.places[p].definition && model.places[p].entry == model.files[file].entries[0];
+                }));
+            }
+        }
+        const UnitHeaderReport* unplaced = fixtureUnit(reports, "unplaced.cpp");
+        CHECK_HEADERS(unplaced != nullptr && unplaced->model.problem.find("fn.h") != std::string::npos);
+    }
+
+    // 8. Replayed deletions. b.h uses A without including a.h, so chain.cpp:1 is needed only by b.h.
+    //    b2.h includes a.h, so fine.cpp:1 can go, and so can its repeat at fine.cpp:3; b2.h:2,
+    //    skipped in the unit, is what b2.h needs standing alone. wrap.h:2, skipped in wrapped.cpp,
+    //    is what the b.h after it needs when wrap.h stands alone.
+    if (!libClangPath(toolchainCacheRoot()).empty()) {
+        LibClangFixture fixture(
+            { { "chain.cpp", "#include \"a.h\"\n#include \"b.h\"\nint use() { return bValue(); }\n" },
+              { "fine.cpp", "#include \"a.h\"\n#include \"b2.h\"\n#include \"a.h\"\nint use2() { return b2Value(); }\n" },
+              { "wrapped.cpp", "#include \"b2.h\"\n#include \"wrap.h\"\nint use3() { return b2Value() + bValue(); }\n" } },
+            { { "a.h", "#pragma once\nstruct A { int v; };\n" },
+              { "b.h", "#pragma once\ninline int bValue() { A a{ 1 }; return a.v; }\n" },
+              { "b2.h", "#pragma once\n#include \"a.h\"\ninline int b2Value() { A a{ 2 }; return a.v; }\n" },
+              { "wrap.h", "#pragma once\n#include \"a.h\"\n#include \"b.h\"\n" } });
+        HeadersSinkBuffer out, err;
+        CHECK_HEADERS(headersCommand(std::array<std::string_view, 1>{ "--all" }, out.sink(), err.sink()) == 0);
+        const auto doc = parseJson(out.text);
+        CHECK_HEADERS(doc.has_value());
+        if (doc) {
+            CHECK_HEADERS(doc->get("removableCount")->intOr(-1) == 2 && jsonRow(*doc, "removable", "fine.cpp", 1) &&
+                          jsonRow(*doc, "removable", "fine.cpp", 3));
+            const JsonValue* chain = jsonRow(*doc, "neededOnlyBy", "chain.cpp", 1);
+            CHECK_HEADERS(chain != nullptr && chain->get("by")->arrVal.size() == 1 &&
+                          chain->get("by")->arrVal[0].get("file")->strOr("") == "b.h" &&
+                          chain->get("by")->arrVal[0].get("line")->intOr(0) == 2);
+            const JsonValue* wrap = jsonRow(*doc, "neededOnlyBy", "wrap.h", 2);
+            CHECK_HEADERS(wrap != nullptr && wrap->get("by")->arrVal.size() == 1 &&
+                          wrap->get("by")->arrVal[0].get("file")->strOr("") == "b.h");
+            CHECK_HEADERS(doc->get("notReplayed")->arrVal.empty() && doc->get("lateUses")->intOr(-1) == 0);
+        }
+    }
+
+    // 8a. Overload sets a template leaves open. less() compares with an operator, chosen when it is
+    //     instantiated, so the operator< t.h sees needs ops.h nowhere and ops.cpp:1 can go. call()
+    //     calls f(), whose overloads t.h sees are all a fundamental argument has, so ops.cpp:2 is
+    //     needed by t.h:3. Neither set is a use met only after it.
+    if (!libClangPath(toolchainCacheRoot()).empty()) {
+        LibClangFixture fixture(
+            { { "ops.cpp", "#include \"ops.h\"\n#include \"f.h\"\n#include \"t.h\"\nbool use() { return less(1, 2); }\n" } },
+            { { "ops.h", "#pragma once\nstruct V { int v; };\ninline bool operator<(V a, V b) { return a.v < b.v; }\n" },
+              { "f.h", "#pragma once\nint f(int);\n" },
+              { "t.h", "#pragma once\ntemplate <class T> bool less(T a, T b) { return a < b; }\n"
+                       "template <class T> int call(T t) { return f(t); }\n" } });
+        HeadersSinkBuffer out, err;
+        CHECK_HEADERS(headersCommand(std::array<std::string_view, 1>{ "--all" }, out.sink(), err.sink()) == 0);
+        const auto doc = parseJson(out.text);
+        CHECK_HEADERS(doc.has_value());
+        if (doc) {
+            CHECK_HEADERS(jsonRow(*doc, "removable", "ops.cpp", 1) != nullptr);
+            const JsonValue* f = jsonRow(*doc, "neededOnlyBy", "ops.cpp", 2);
+            CHECK_HEADERS(f != nullptr && f->get("by")->arrVal.size() == 1 &&
+                          f->get("by")->arrVal[0].get("file")->strOr("") == "t.h" &&
+                          f->get("by")->arrVal[0].get("line")->intOr(0) == 3);
+            CHECK_HEADERS(doc->get("lateUses")->intOr(-1) == 0);
+        }
+    }
+
+    // 8b. Deletions that change what an #if decides. w.h is guarded only inside #ifdef ... #else,
+    //     which no include guard detection sees, so the parse enters it at both #includes, the
+    //     second time only to test W_DONE. Deleting soft.cpp:1 would make b.h's #include the first,
+    //     which defines W_DONE and brings in inner.h, but the replay keeps each entry as the parse
+    //     saw it: the tests at w.h:3 and b.h:4, a line the #if continues to, would decide
+    //     otherwise, so soft.cpp:1 is left unjudged, naming both. cfg.cpp tests FEATURE after two
+    //     #includes of cfg.h; deleting either leaves FEATURE defined there, so both can go. mac.cpp
+    //     uses M_VALUE in code, which needs m.h.
+    if (!libClangPath(toolchainCacheRoot()).empty()) {
+        LibClangFixture fixture(
+            { { "soft.cpp", "#include \"a.h\"\n#include \"b.h\"\nint x = bValue();\n" },
+              { "cfg.cpp", "#include \"cfg.h\"\n#include \"cfg.h\"\n#ifdef FEATURE\nint on;\n#endif\n" },
+              { "mac.cpp", "#include \"m.h\"\nint v = M_VALUE;\n" } },
+            { { "w.h", "#ifdef W_NEVER\n#else\n#ifndef W_DONE\n#define W_DONE\n#include \"inner.h\"\n#endif\n#endif\n" },
+              { "inner.h", "#pragma once\n#define INNER_READY 1\nstruct Inner { int v; };\n" },
+              { "a.h", "#pragma once\n#include \"w.h\"\n" },
+              { "b.h", "#pragma once\n#include \"w.h\"\n#if 1 && \\\n    INNER_READY\ninline int bValue() { Inner i{ 1 }; return i.v; }\n#endif\n" },
+              { "cfg.h", "#pragma once\n#define FEATURE\n" },
+              { "m.h", "#pragma once\n#define M_VALUE 3\n" } });
+        HeadersSinkBuffer out, err;
+        CHECK_HEADERS(headersCommand(std::array<std::string_view, 1>{ "--all" }, out.sink(), err.sink()) == 0);
+        const auto doc = parseJson(out.text);
+        CHECK_HEADERS(doc.has_value());
+        if (doc) {
+            const JsonValue* soft = jsonRow(*doc, "changesConditions", "soft.cpp", 1);
+            const JsonValue* conditions = soft != nullptr ? soft->get("conditions") : nullptr;
+            CHECK_HEADERS(conditions != nullptr && conditions->arrVal.size() == 2 &&
+                          conditions->arrVal[0].get("file")->strOr("") == "b.h" &&
+                          conditions->arrVal[0].get("line")->intOr(0) == 4 &&
+                          conditions->arrVal[1].get("file")->strOr("") == "w.h" &&
+                          conditions->arrVal[1].get("line")->intOr(0) == 3);
+            CHECK_HEADERS(jsonRow(*doc, "neededOnlyBy", "soft.cpp", 1) == nullptr &&
+                          jsonRow(*doc, "removable", "soft.cpp", 1) == nullptr);
+            CHECK_HEADERS(jsonRow(*doc, "removable", "cfg.cpp", 1) != nullptr &&
+                          jsonRow(*doc, "removable", "cfg.cpp", 2) != nullptr);
+            CHECK_HEADERS(jsonRow(*doc, "changesConditions", "mac.cpp", 1) == nullptr &&
+                          jsonRow(*doc, "removable", "mac.cpp", 1) == nullptr);
         }
     }
 

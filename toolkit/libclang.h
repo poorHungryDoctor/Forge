@@ -48,6 +48,7 @@
     X(clang_visitChildren)                       \
     X(clang_getInclusions)                       \
     X(clang_getIncludedFile)                     \
+    X(clang_getFileContents)                     \
     X(clang_getCursorKind)                       \
     X(clang_getCursorSpelling)                   \
     X(clang_getCursorUSR)                        \
