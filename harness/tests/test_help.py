@@ -254,4 +254,10 @@ def test_skill_table_names_exactly_the_commands_forge_help_lists(forge):
     table = skill.split("## Select the tool", 1)[1].split("\n## ", 1)[0]
     named = set(re.findall(r"`forge ([a-z]+)\b", table))
     assert listed - named == set(), "forge help lists commands the skill's table does not name"
-    assert named - listed == set(), "the skill's table names commands forge help does not list"
+    unlisted = named - listed
+    if os.name != "nt":
+        # The table is one file for every platform. Off Windows, forge help leaves out a command
+        # that has no usage to print there (forge memory); its row says "(Windows)", so the agent
+        # is told. Only such a row may name a command the help does not list.
+        unlisted -= {name for row in table.splitlines() if "(Windows)" in row for name in re.findall(r"`forge ([a-z]+)\b", row)}
+    assert unlisted == set(), "the skill's table names commands forge help does not list"
