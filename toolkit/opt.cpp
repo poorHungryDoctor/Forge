@@ -2090,10 +2090,17 @@ std::expected<StrippedCompileArgs, std::string> stripCompileOutputArgs(const Com
         if (original.starts_with('@'))
             return std::unexpected("response files are not supported; expand them in compile_commands.json");
         std::string_view arg = original;
-        if (stripped.clStyle && arg.starts_with("/clang:"))
+        // clang-cl reads a bare -MD, -MDd, -MT, -MTd or -LDd as the runtime library (the spelling
+        // CMake writes; -MD defines `_DLL`), takes no value after it, and ignores the other bare -M
+        // options; only the /clang: spelling reaches the dependency-file options (clang-cl 23.1.1,
+        // `clang-cl -###`). So in a clang-cl command an -M option is one only with /clang:.
+        bool dependencySpelling = !stripped.clStyle;
+        if (stripped.clStyle && arg.starts_with("/clang:")) {
             arg.remove_prefix(7);
-        const bool takesValue = arg == "-o" || arg == "-MF" || arg == "-MT" || arg == "-MQ" || arg == "-MJ" ||
-                                arg == "-serialize-diagnostics" ||
+            dependencySpelling = true;
+        }
+        const bool dependencyValue = dependencySpelling && (arg == "-MF" || arg == "-MT" || arg == "-MQ" || arg == "-MJ");
+        const bool takesValue = arg == "-o" || dependencyValue || arg == "-serialize-diagnostics" ||
                                 (stripped.clStyle && (arg == "/Fo" || arg == "/Fe" || arg == "/Fd" || arg == "/Fa" || arg == "/FA"));
         if (takesValue) {
             ++i;
@@ -2101,10 +2108,12 @@ std::expected<StrippedCompileArgs, std::string> stripCompileOutputArgs(const Com
                 return std::unexpected(std::string(arg) + " is missing its value in compile_commands.json");
             continue;
         }
-        if (arg == "-c" || arg == "-S" || arg == "-E" || arg == "-fsyntax-only" ||
-            arg.starts_with("-o") || arg == "-M" || arg == "-MM" || arg == "-MD" || arg == "-MMD" ||
-            arg == "-MP" || arg == "-MG" || arg.starts_with("-MF") || arg.starts_with("-MT") ||
-            arg.starts_with("-MQ") || arg.starts_with("-MJ") || arg.starts_with("-serialize-diagnostics=") ||
+        const bool dependencyFlag = dependencySpelling &&
+                                    (arg == "-M" || arg == "-MM" || arg == "-MD" || arg == "-MMD" || arg == "-MP" ||
+                                     arg == "-MG" || arg.starts_with("-MF") || arg.starts_with("-MT") ||
+                                     arg.starts_with("-MQ") || arg.starts_with("-MJ"));
+        if (arg == "-c" || arg == "-S" || arg == "-E" || arg == "-fsyntax-only" || arg.starts_with("-o") ||
+            dependencyFlag || arg.starts_with("-serialize-diagnostics=") ||
             arg.starts_with("-save-temps") || arg.starts_with("--save-temps") ||
             arg.starts_with("-ftime-trace") ||
             (stripOptRemarks && (arg.starts_with("-fsave-optimization-record") ||
@@ -2494,6 +2503,13 @@ int runOptTests()
     {
         auto cl = optCompileArguments(CompileCommand{ "C:/b", "a.c", { "clang-cl", "-openmp", "/clang:-openmp", "/c", "a.c" } }, "a.obj", "a.yaml");
         OPT_CHECK(cl && std::ranges::count(*cl, std::string("/openmp")) == 1 && std::ranges::count(*cl, std::string("/clang:-openmp")) == 0);
+        // A clang-cl command keeps its bare runtime-library options, and -MT takes no value; a
+        // clang command drops the same spellings as dependency-file options.
+        using Strings = std::vector<std::string>;
+        auto runtime = stripCompileOutputArgs(CompileCommand{ "C:/b", "a.c", { "clang-cl", "-MT", "-DFOO", "-MTd", "-MD", "/clang:-MD", "/clang:-MF", "/clang:x.d", "/c", "a.c" } });
+        OPT_CHECK(runtime && runtime->arguments == Strings({ "-MT", "-DFOO", "-MTd", "-MD", "a.c" }));
+        auto dependencies = stripCompileOutputArgs(CompileCommand{ "/b", "a.c", { "clang", "-MT", "target", "-MD", "-MF", "x.d", "-DFOO", "-c", "a.c" } });
+        OPT_CHECK(dependencies && dependencies->arguments == Strings({ "-DFOO", "a.c" }));
     }
 
     // 6. Natural loops, their nesting, cycles and trip counts, on hand-written IR: a sum over a
