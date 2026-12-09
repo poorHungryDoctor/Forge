@@ -431,10 +431,6 @@ std::string firstErrorLine(std::string_view stderrText)
 
 // --- Canonical form ---
 
-// What the text of one metadata record `!N = ...` leaves after the `!N = ` and an optional
-// `distinct `, by N; empty where the IR defines none.
-using MetadataTable = std::vector<std::string_view>;
-
 bool isDigit(char c)
 {
     return c >= '0' && c <= '9';
@@ -569,50 +565,21 @@ std::string normalizedPath(std::string path)
     return path;
 }
 
-namespace {
-
-// Every `!N = ...` record of ir by N, or a named error for an implausibly large N.
-std::expected<MetadataTable, std::string> metadataRecords(std::string_view ir)
-{
-    MetadataTable records;
-    for (std::string_view line : splitLines(ir)) {
-        long id = parseReference(line);
-        if (id < 0)
-            continue;
-        std::size_t equals = line.find(" = ");
-        if (equals == std::string_view::npos)
-            continue;
-        // Records live in a table indexed by id, so a corrupt id must not size it. retro.cpp's IR,
-        // the largest unit's, has 75,200 records, highest id 75,195; 2^26 is about 890 times that.
-        if (id > (1 << 26))
-            return std::unexpected("metadata id !" + std::to_string(id) + " is implausibly large");
-        std::string_view body = line.substr(equals + 3);
-        if (body.starts_with("distinct "))
-            body.remove_prefix(9);
-        while (!body.empty() && (body.back() == '\r' || body.back() == ' '))
-            body.remove_suffix(1);
-        if (records.size() <= static_cast<std::size_t>(id))
-            records.resize(static_cast<std::size_t>(id) + 1);
-        records[static_cast<std::size_t>(id)] = body;
-    }
-    return records;
-}
-
-// The record !id of records, or a named error when the IR defines none.
-std::expected<std::string_view, std::string> metadataRecord(const MetadataTable& records, long id)
+std::expected<std::string_view, std::string> metadataRecord(const std::vector<std::string_view>& records, long id)
 {
     if (id < 0 || static_cast<std::size_t>(id) >= records.size() || records[static_cast<std::size_t>(id)].empty())
         return std::unexpected("!" + std::to_string(id) + " refers to metadata that does not exist");
     return records[static_cast<std::size_t>(id)];
 }
 
-// The path a `!DIFile(...)` record names: its filename, joined to its directory unless absolute.
 std::string diFilePath(std::string_view record)
 {
     std::string filename = unquote(metadataField(record, "filename"));
     std::string directory = unquote(metadataField(record, "directory"));
     return isAbsolutePath(filename) ? filename : joinPath(directory, filename);
 }
+
+namespace {
 
 // What the IR's debug metadata says about the unit: its records, which DIFile is the unit itself,
 // and (memoised) what each location resolves to.
@@ -657,7 +624,7 @@ private:
     // The id of the DISubprogram that scope belongs to.
     std::expected<long, std::string> enclosingSubprogram(long scope) const;
 
-    MetadataTable records;
+    std::vector<std::string_view> records;
     std::unordered_map<long, bool> ownFiles;
     mutable std::unordered_map<long, Subprogram> subprograms;
     mutable std::unordered_map<long, Origin> origins;
@@ -667,7 +634,7 @@ std::expected<UnitMetadata, std::string> UnitMetadata::read(std::string_view ir,
 {
     UnitMetadata metadata;
     std::string unit = normalizedPath(std::string(unitPath));
-    auto records = metadataRecords(ir);
+    auto records = readMetadataRecords(ir);
     if (!records)
         return std::unexpected(records.error());
     metadata.records = std::move(*records);
@@ -2038,7 +2005,7 @@ std::expected<IrInstruction, std::string> irInstruction(std::string_view text, c
 
 // Resolves debug locations, scopes and files of one module's metadata, remembering each answer.
 struct IrMetadata {
-    const MetadataTable& records;
+    const std::vector<std::string_view>& records;
     std::unordered_map<long, IrLocation> locations;
 
     // The file of scope !id: the first DIFile its chain of `scope:` records names in a `file:`.
@@ -2136,7 +2103,7 @@ std::expected<IrSignature, std::string> irSignature(std::string_view line, const
 
 std::expected<IrModule, std::string> readIrModule(std::string_view ir)
 {
-    auto records = metadataRecords(ir);
+    auto records = readMetadataRecords(ir);
     if (!records)
         return std::unexpected(records.error());
     IrMetadata metadata{ *records, {} };

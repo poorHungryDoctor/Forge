@@ -976,8 +976,8 @@ std::string subprogramName(std::string_view subprogram, const std::vector<std::s
     std::string name = unquote(metadataField(subprogram, "name"));
     long scope = parseReference(metadataField(subprogram, "scope"));
     // Scopes nest a few levels; the bound stops a cycle in malformed IR.
-    for (int depth = 0; depth < 256 && scope >= 0 && static_cast<std::size_t>(scope) < records.size(); ++depth) {
-        const std::string_view record = records[static_cast<std::size_t>(scope)];
+    for (int depth = 0; depth < 256; ++depth) {
+        const std::string_view record = metadataRecord(records, scope).value_or(std::string_view());
         const bool isNamespace = record.starts_with("!DINamespace(");
         if (!isNamespace && !record.starts_with("!DICompositeType("))
             break;
@@ -997,20 +997,13 @@ GapFunction describeFunction(std::string_view define, const std::vector<std::str
     const std::string irName(at == std::string_view::npos ? std::string_view() : irGlobalName(define, at).first);
     const std::size_t dbg = define.find(" !dbg ");
     const long id = dbg == std::string_view::npos ? -1 : parseReference(define.substr(dbg + 6));
-    const std::string_view subprogram = id >= 0 && static_cast<std::size_t>(id) < records.size() ? records[static_cast<std::size_t>(id)]
-                                                                                                 : std::string_view();
+    const std::string_view subprogram = metadataRecord(records, id).value_or(std::string_view());
     if (subprogram.starts_with("!DISubprogram(")) {
         function.name = subprogramName(subprogram, records);
         function.line = parseUnsignedInt64(metadataField(subprogram, "line")).value_or(0);
-        const long file = parseReference(metadataField(subprogram, "file"));
-        const std::string_view record = file >= 0 && static_cast<std::size_t>(file) < records.size() ? records[static_cast<std::size_t>(file)]
-                                                                                                     : std::string_view();
+        const std::string_view record = metadataRecord(records, parseReference(metadataField(subprogram, "file"))).value_or(std::string_view());
         if (record.starts_with("!DIFile(")) {
-            // A DIFile's filename is relative to its directory unless it is absolute.
-            const std::string filename = unquote(metadataField(record, "filename"));
-            const std::string directory = unquote(metadataField(record, "directory"));
-            const std::string full =
-                pathToUtf8(pathFromUtf8(isAbsolutePath(filename) ? filename : joinPath(directory, filename)).lexically_normal());
+            const std::string full = pathToUtf8(pathFromUtf8(diFilePath(record)).lexically_normal());
             function.file = slashes(compilePathUnderRoot(full, root).value_or(full));
         }
     }

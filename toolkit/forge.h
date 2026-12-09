@@ -2303,6 +2303,11 @@ std::expected<void, std::string> runClang(std::string_view clang, const std::vec
 // empty where the IR defines none; the views point into ir. A named error for an implausibly large
 // N.
 std::expected<std::vector<std::string_view>, std::string> readMetadataRecords(std::string_view ir);
+// The record !id of records (readMetadataRecords' table), or a named error when the IR defines
+// none.
+std::expected<std::string_view, std::string> metadataRecord(const std::vector<std::string_view>& records, long id);
+// The path a `!DIFile(...)` record names: its filename, joined to its directory unless absolute.
+std::string diFilePath(std::string_view record);
 // The value of key in the field list of a record such as `!DILocation(line: 7, scope: !10)`, as
 // written (a string keeps its quotes), or empty when absent. Fields are read in order, so a quoted
 // string holding ", scope: " is not mistaken for a field.
