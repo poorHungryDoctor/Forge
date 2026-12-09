@@ -19104,9 +19104,79 @@ TestGraph randomGraph(std::mt19937& rng, std::size_t n, std::size_t edges, bool 
     return g;
 }
 
+// Checks immediateDominators against the definition: d dominates v iff v is unreachable from the
+// root once d is removed (a node dominates itself); the immediate dominator of v is the strict
+// dominator that every other strict dominator also dominates.
+void checkDominatorsAgainstDefinition(const TestGraph& g, std::size_t root)
+{
+    const std::size_t n = g.size();
+    std::vector<std::size_t> idom = immediateDominators(g, root);
+    CHECK(idom.size() == n);
+    if (idom.size() != n)
+        return;
+    std::vector<bool> reachable = graphReach(g, root, noNode);
+    std::vector<std::vector<bool>> without(n);
+    for (std::size_t d = 0; d < n; ++d)
+        without[d] = graphReach(g, root, d);
+    auto dominates = [&](std::size_t d, std::size_t v) { return reachable[v] && !without[d][v]; };
+    for (std::size_t v = 0; v < n; ++v) {
+        if (!reachable[v]) {
+            CHECK(idom[v] == dominatorUnreachable);
+            continue;
+        }
+        if (v == root) {
+            CHECK(idom[v] == root);
+            continue;
+        }
+        std::size_t expected = noNode;
+        for (std::size_t d = 0; d < n; ++d) {
+            if (d == v || !dominates(d, v))
+                continue;
+            bool closest = true;
+            for (std::size_t other = 0; other < n; ++other) {
+                if (other != v && other != d && dominates(other, v) && !dominates(other, d))
+                    closest = false;
+            }
+            if (closest)
+                expected = d;
+        }
+        CHECK(idom[v] == expected);
+    }
+}
+
+
 void graphAlgorithmTests()
 {
     std::mt19937 rng(20261209);
+
+    // Dominators: 400 graphs with cycles, self-loops, multi-edges and unreachable nodes, 200 DAGs.
+    for (int i = 0; i < 600; ++i) {
+        bool dag = i >= 400;
+        std::size_t n = 1 + rng() % 22;
+        TestGraph g = randomGraph(rng, n, rng() % (3 * n + 1), dag);
+        checkDominatorsAgainstDefinition(g, dag ? 0 : rng() % n);
+    }
+    {
+        // Hand-derived: the diamond 0->{1,2}->3 has idom(3) = 0; the loop 0->1->2->1, 2->3 has
+        // idom(1) = 0, idom(2) = 1, idom(3) = 2; node 4 is unreachable.
+        TestGraph diamond{ { 1, 2 }, { 3 }, { 3 }, {} };
+        CHECK((immediateDominators(diamond, 0) == std::vector<std::size_t>{ 0, 0, 0, 0 }));
+        TestGraph loop{ { 1 }, { 2 }, { 1, 3 }, {}, {} };
+        CHECK((immediateDominators(loop, 0) ==
+               std::vector<std::size_t>{ 0, 0, 1, 2, dominatorUnreachable }));
+    }
+    {
+        // A 100k-node chain: iterative, so no stack overflow; idom(i) = i - 1.
+        const std::size_t n = 100000;
+        TestGraph chain(n);
+        for (std::size_t i = 0; i + 1 < n; ++i)
+            chain[i].push_back(i + 1);
+        std::vector<std::size_t> idom = immediateDominators(chain, 0);
+        bool ok = idom.size() == n && idom[0] == 0;
+        for (std::size_t i = 1; ok && i < n; ++i)
+            ok = idom[i] == i - 1;
+        CHECK(ok);
+    }
 
     // Components: against mutual reachability, on random graphs; completion order checked too.
     for (int i = 0; i < 300; ++i) {

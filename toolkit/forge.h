@@ -3010,3 +3010,15 @@ struct Dinic {
     // after maxFlow.
     std::vector<bool> residualReachable(std::size_t s) const;
 };
+
+// immediateDominators' value for a node the root does not reach.
+inline constexpr std::size_t dominatorUnreachable = std::numeric_limits<std::size_t>::max();
+
+// The immediate dominator of every node of the flow graph `succs` (succs[u] lists u's successors;
+// cycles, self-loops and multi-edges allowed) from `root`, by Cooper, Harvey and Kennedy, "A Simple,
+// Fast Dominance Algorithm" (2001): iterate in reverse finishing order of an iterative depth-first
+// search (so a 100k-node chain cannot overflow the stack), intersecting predecessors' dominators
+// along the finishing order numbering. O(V + E) per pass; passes until nothing changes. result[root] is
+// root, result[v] is dominatorUnreachable when the root does not reach v. A root outside the graph
+// throws std::out_of_range.
+std::vector<std::size_t> immediateDominators(const std::vector<std::vector<std::size_t>>& succs, std::size_t root);

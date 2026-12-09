@@ -3639,6 +3639,70 @@ std::vector<bool> Dinic::residualReachable(std::size_t s) const
     return vis;
 }
 
+std::vector<std::size_t> immediateDominators(const std::vector<std::vector<std::size_t>>& succs, std::size_t root)
+{
+    const std::size_t n = succs.size();
+    if (root >= n)
+        throw std::out_of_range("immediateDominators: root is not a node of the graph");
+
+    // Iterative depth-first search from the root: `order` is the finishing order, `number` each
+    // node's place in it.
+    std::vector<std::size_t> order;
+    std::vector<std::size_t> number(n, dominatorUnreachable);
+    std::vector<bool> seen(n, false);
+    std::vector<std::pair<std::size_t, std::size_t>> stack{ { root, 0 } }; // node, next edge
+    seen[root] = true;
+    while (!stack.empty()) {
+        auto& [u, next] = stack.back();
+        if (next < succs[u].size()) {
+            std::size_t v = succs[u][next++];
+            if (!seen[v]) {
+                seen[v] = true;
+                stack.push_back({ v, 0 });
+            }
+        } else {
+            number[u] = order.size();
+            order.push_back(u);
+            stack.pop_back();
+        }
+    }
+
+    // Predecessors among the reached nodes (an unreached node never constrains a reached one).
+    std::vector<std::vector<std::size_t>> preds(n);
+    for (std::size_t u : order) {
+        for (std::size_t v : succs[u])
+            preds[v].push_back(u);
+    }
+
+    std::vector<std::size_t> idom(n, dominatorUnreachable);
+    idom[root] = root;
+    auto intersect = [&](std::size_t a, std::size_t b) {
+        while (a != b) {
+            while (number[a] < number[b])
+                a = idom[a];
+            while (number[b] < number[a])
+                b = idom[b];
+        }
+        return a;
+    };
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (std::size_t i = order.size() - 1; i-- > 0;) { // reverse finishing order, skipping the root
+            std::size_t v = order[i];
+            std::size_t best = dominatorUnreachable;
+            for (std::size_t p : preds[v]) {
+                if (idom[p] != dominatorUnreachable)
+                    best = best == dominatorUnreachable ? p : intersect(p, best);
+            }
+            if (idom[v] != best) {
+                idom[v] = best;
+                changed = true;
+            }
+        }
+    }
+    return idom;
+}
+
 #ifndef FORGE_TESTS
 namespace
 {

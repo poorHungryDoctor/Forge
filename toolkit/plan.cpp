@@ -1712,108 +1712,27 @@ std::expected<CpmResult, std::string> computeCpm(const PlanGraph& g, std::span<c
     return res;
 }
 
-// Computes exact DAG dominators of virtual T from virtual S via binary-lifting LCA on the dominator
-// tree. Returns real node indices dominating T (in topological start-to-end order).
+// The real nodes that dominate a virtual sink T from a virtual source S in a DAG whose edges are
+// adj, S -> each of sources and each of sinks -> T: every path from a source to a sink passes
+// through them. Returned in start-to-end order.
 std::vector<std::size_t> computeDagChokePoints(std::size_t n, const std::vector<std::vector<std::size_t>>& adj,
                                                const std::vector<std::size_t>& sources,
-                                               const std::vector<std::size_t>& sinks,
-                                               const std::vector<std::size_t>& topoOrder)
+                                               const std::vector<std::size_t>& sinks)
 {
     if (n == 0 || sources.empty() || sinks.empty())
         return {};
 
     const std::size_t S = n;
     const std::size_t T = n + 1;
-    const std::size_t total = n + 2;
+    std::vector<std::vector<std::size_t>> full(adj);
+    full.resize(n + 2);
+    full[S] = sources;
+    for (std::size_t t : sinks)
+        full[t].push_back(T);
 
-    std::vector<std::vector<std::size_t>> fullAdj(total);
-    std::vector<std::vector<std::size_t>> fullPred(total);
-    for (std::size_t s : sources) {
-        fullAdj[S].push_back(s);
-        fullPred[s].push_back(S);
-    }
-    for (std::size_t u = 0; u < n; ++u) {
-        for (std::size_t v : adj[u]) {
-            fullAdj[u].push_back(v);
-            fullPred[v].push_back(u);
-        }
-    }
-    for (std::size_t t : sinks) {
-        fullAdj[t].push_back(T);
-        fullPred[T].push_back(t);
-    }
-
-    // Reachable from S
-    std::vector<bool> reach(total, false);
-    std::queue<std::size_t> q;
-    reach[S] = true;
-    q.push(S);
-    while (!q.empty()) {
-        std::size_t u = q.front();
-        q.pop();
-        for (std::size_t v : fullAdj[u]) {
-            if (!reach[v]) {
-                reach[v] = true;
-                q.push(v);
-            }
-        }
-    }
-    if (!reach[T])
+    std::vector<std::size_t> idom = immediateDominators(full, S);
+    if (idom[T] == dominatorUnreachable)
         return {};
-
-    std::size_t logN = 1;
-    while ((std::size_t{ 1 } << logN) <= total)
-        ++logN;
-
-    std::vector<std::size_t> depth(total, 0);
-    std::vector<std::size_t> idom(total, S);
-    std::vector<std::vector<std::size_t>> up(total, std::vector<std::size_t>(logN, S));
-
-    auto lca = [&](std::size_t a, std::size_t b) {
-        if (depth[a] < depth[b])
-            std::swap(a, b);
-        std::size_t diff = depth[a] - depth[b];
-        for (std::size_t k = 0; k < logN; ++k) {
-            if ((diff >> k) & 1u)
-                a = up[a][k];
-        }
-        if (a == b)
-            return a;
-        for (std::size_t k = logN; k-- > 0;) {
-            if (up[a][k] != up[b][k]) {
-                a = up[a][k];
-                b = up[b][k];
-            }
-        }
-        return up[a][0];
-    };
-
-    auto processNode = [&](std::size_t v) {
-        if (!reach[v])
-            return;
-        bool first = true;
-        std::size_t dom = S;
-        for (std::size_t p : fullPred[v]) {
-            if (!reach[p])
-                continue;
-            if (first) {
-                dom = p;
-                first = false;
-            } else {
-                dom = lca(dom, p);
-            }
-        }
-        idom[v] = dom;
-        depth[v] = depth[dom] + 1;
-        up[v][0] = dom;
-        for (std::size_t k = 1; k < logN; ++k)
-            up[v][k] = up[up[v][k - 1]][k - 1];
-    };
-
-    for (std::size_t v : topoOrder)
-        processNode(v);
-    processNode(T);
-
     std::vector<std::size_t> chokes;
     for (std::size_t cur = idom[T]; cur != S; cur = idom[cur])
         chokes.push_back(cur);
@@ -2057,9 +1976,9 @@ int cmdCritical(std::span<const std::string_view> args, Sink out, Sink err, cons
             structSinks.push_back(v);
     }
     std::vector<std::size_t> structuralChokes =
-        computeDagChokePoints(g.n, g.succs, structSources, structSinks, g.topoOrder);
+        computeDagChokePoints(g.n, g.succs, structSources, structSinks);
     std::vector<std::size_t> criticalChokes =
-        computeDagChokePoints(g.n, tightSucc, critSources, critSinks, g.topoOrder);
+        computeDagChokePoints(g.n, tightSucc, critSources, critSinks);
 
     // Blast radius
     bool blastComputed = (g.n <= kAutoBitsetLimit || flagBlastRadius);
