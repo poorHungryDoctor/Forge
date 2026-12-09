@@ -83,7 +83,7 @@ std::string headersHelp()
            "JSON `notReplayed` with the reason, and its #includes are left unjudged. So is\n"
            "an #include whose deletion changes what an #if decides (`changesConditions`).\n"
            "A header where an #if would decide otherwise standing alone is not judged\n"
-           "alone (`unjudgedAlone`).\n"
+           "alone (`unjudgedAlone`), but keeps an #include it would miss a name without.\n"
            "Needs compile_commands.json at the repository root (or working directory\n"
            "outside Git) and libclang " +
            std::string(clangFormatVersion) +
@@ -1357,9 +1357,9 @@ private:
 // Judges each project header the replay enters once standing alone, then each project #include of a
 // unit whose includes can be replayed, deleted alone: whether code in its own file then misses a
 // declaration, in the unit or, for a header judged standing alone, there too; which other files'
-// code misses one; and which #if would decide otherwise, which leaves it unjudged. Fills
-// report.gaps, report.unjudgedAlone, report.verdicts, report.lateUses and each heavy header's
-// `referenced`.
+// code misses one; and which #if would decide otherwise, which leaves it unjudged. A header left
+// unjudged alone keeps an #include without which its replay alone misses a name. Fills report.gaps,
+// report.unjudgedAlone, report.verdicts, report.lateUses and each heavy header's `referenced`.
 void judgeIncludes(const UnitModel& model, UnitHeaderReport& report)
 {
     Replayer replayer(model);
@@ -1405,7 +1405,8 @@ void judgeIncludes(const UnitModel& model, UnitHeaderReport& report)
     // declaration that meets it in the unit, or rather by the outermost file a project file
     // includes to reach that declaration. A use the unit meets only through a declaration after it
     // (a friend class, a member type a source file defines) is none: nothing before it was needed.
-    std::vector<char> alone(model.files.size(), 0); // file -> a project header judged standing alone
+    // file -> 1 for a project header judged standing alone, 2 for one left unjudged alone
+    std::vector<char> alone(model.files.size(), 0);
     for (std::size_t f = 1; f < model.files.size(); ++f) {
         const UnitModel::File& file = model.files[f];
         if (file.rel.empty() || !replayer.once(f))
@@ -1423,6 +1424,7 @@ void judgeIncludes(const UnitModel& model, UnitHeaderReport& report)
         }
         if (!conditions.empty()) {
             report.unjudgedAlone.push_back({ f, std::move(conditions) });
+            alone[f] = 2;
             continue;
         }
         alone[f] = 1;
@@ -1485,7 +1487,8 @@ void judgeIncludes(const UnitModel& model, UnitHeaderReport& report)
         std::set<std::size_t> declare;
         bool forward = true;
         // Deletes it in the walk from root: a use met before that is still there must still be met.
-        const auto judge = [&](std::size_t root) {
+        // Without claims, a use it misses only keeps the #include.
+        const auto judge = [&](std::size_t root, bool claims) {
             replayer.walk(root, noIndex, base, d);
             reach(replayer.moved());
             if (affected.empty())
@@ -1496,6 +1499,11 @@ void judgeIncludes(const UnitModel& model, UnitHeaderReport& report)
                 if (replayer.at(base, use.entry, use.slot) == noIndex || !replayer.met(use, base, late[u]) ||
                     replayer.at(order, use.entry, use.slot) == noIndex || replayer.met(use, order, late[u]))
                     continue;
+                if (!claims) {
+                    verdict.neededHere = true;
+                    forward = false;
+                    return;
+                }
                 const std::size_t file = model.entries[use.entry].file;
                 if (use.condition) {
                     auto [it, added] = verdict.conditions.emplace(file, use.at.line);
@@ -1516,11 +1524,13 @@ void judgeIncludes(const UnitModel& model, UnitHeaderReport& report)
                     it->second = std::min(it->second, use.at.line);
             }
         };
-        judge(0);
+        judge(0, true);
         // A header judged standing alone must also still compile there, with declarations in place
-        // of the #include too.
+        // of the #include too. One left unjudged alone keeps an #include its replay alone misses a
+        // name without: that replay may not be what the header compiles alone, so it withholds a
+        // verdict but gives none.
         if (forward && alone[directive.from] != 0)
-            judge(from.entries[0]);
+            judge(from.entries[0], alone[directive.from] == 1);
         if (verdict.neededHere && forward && verdict.neededBy.empty() && verdict.conditions.empty()) {
             for (std::size_t entity : declare) {
                 verdict.forwardLeftOut = verdict.forwardLeftOut || model.entities[entity].forward.empty();
@@ -3275,10 +3285,12 @@ int runHeadersTests()
     //     W_DONE, which its first entry defines: the replay enters it once, at the first #include
     //     left, so soft.cpp:1 can go and b.h compiles alone. c.h tests D_READY, which only d.h
     //     defines, on a line its #if continues to: deleting two.cpp:1 would change what that #if
-    //     decides, which leaves two.cpp:1 unjudged, and c.h is left unjudged alone, so c.h:2, which
-    //     the unit does not need as d.h brought x.h in first, can go. cfg.cpp tests
-    //     FEATURE after two #includes of cfg.h; deleting either leaves FEATURE defined there, so
-    //     both can go. mac.cpp uses M_VALUE in code, which needs m.h.
+    //     decides, which leaves two.cpp:1 unjudged, and c.h is left unjudged alone. The unit does
+    //     not need c.h:2, as d.h brought x.h in first, but c.h alone uses X outside the #if, so it
+    //     stays; c.h:4 brings P, which c.h needs only declared, but a header left unjudged alone
+    //     keeps it whole; c.h:3 can go, as nothing uses m.h. cfg.cpp tests FEATURE after two
+    //     #includes of cfg.h; deleting either leaves FEATURE defined there, so both can go. mac.cpp
+    //     uses M_VALUE in code, which needs m.h.
     if (!libClangPath(toolchainCacheRoot()).empty()) {
         LibClangFixture fixture(
             { { "soft.cpp", "#include \"a.h\"\n#include \"b.h\"\nint x = bValue();\n" },
@@ -3291,8 +3303,10 @@ int runHeadersTests()
               { "b.h", "#pragma once\n#include \"w.h\"\n#if INNER_READY\ninline int bValue() { Inner i{ 1 }; return i.v; }\n#endif\n" },
               { "x.h", "#pragma once\nstruct X { int v; };\n" },
               { "d.h", "#pragma once\n#include \"x.h\"\n#define D_READY 1\n" },
-              { "c.h", "#pragma once\n#include \"x.h\"\n#if 1 && \\\n    D_READY\ninline int cValue() { X x{ 1 }; return x.v; }\n"
-                       "#else\ninline int cValue() { return 2; }\n#endif\n" },
+              { "c.h", "#pragma once\n#include \"x.h\"\n#include \"m.h\"\n#include \"p.h\"\n"
+                       "inline int cValue() { X x{ 1 }; return x.v; }\nint cPtr(P* p);\n"
+                       "#if 1 && \\\n    D_READY\ninline int cReady() { return 1; }\n#endif\n" },
+              { "p.h", "#pragma once\nstruct P { int v; };\n" },
               { "cfg.h", "#pragma once\n#define FEATURE\n" },
               { "m.h", "#pragma once\n#define M_VALUE 3\n" } });
         HeadersSinkBuffer out, err;
@@ -3305,15 +3319,18 @@ int runHeadersTests()
             const JsonValue* conditions = two != nullptr ? two->get("conditions") : nullptr;
             CHECK_HEADERS(conditions != nullptr && conditions->arrVal.size() == 1 &&
                           conditions->arrVal[0].get("file")->strOr("") == "c.h" &&
-                          conditions->arrVal[0].get("line")->intOr(0) == 4);
+                          conditions->arrVal[0].get("line")->intOr(0) == 8);
             CHECK_HEADERS(jsonRow(*doc, "neededOnlyBy", "two.cpp", 1) == nullptr &&
                           jsonRow(*doc, "removable", "two.cpp", 1) == nullptr);
             const JsonValue* alone = doc->get("unjudgedAlone");
             CHECK_HEADERS(alone != nullptr && alone->arrVal.size() == 1 &&
                           alone->arrVal[0].get("header")->strOr("") == "c.h" &&
                           alone->arrVal[0].get("conditions")->arrVal.size() == 1 &&
-                          alone->arrVal[0].get("conditions")->arrVal[0].get("line")->intOr(0) == 4);
-            CHECK_HEADERS(jsonRow(*doc, "removable", "c.h", 2) != nullptr);
+                          alone->arrVal[0].get("conditions")->arrVal[0].get("line")->intOr(0) == 8);
+            CHECK_HEADERS(jsonRow(*doc, "removable", "c.h", 2) == nullptr && jsonRow(*doc, "neededOnlyBy", "c.h", 2) == nullptr &&
+                          jsonRow(*doc, "removable", "c.h", 3) != nullptr);
+            CHECK_HEADERS(jsonRow(*doc, "forwardDeclarations", "c.h", 4) == nullptr &&
+                          jsonRow(*doc, "removable", "c.h", 4) == nullptr);
             CHECK_HEADERS(doc->get("notSelfContained")->arrVal.empty());
             CHECK_HEADERS(jsonRow(*doc, "removable", "cfg.cpp", 1) != nullptr &&
                           jsonRow(*doc, "removable", "cfg.cpp", 2) != nullptr);

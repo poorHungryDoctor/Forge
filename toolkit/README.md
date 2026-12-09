@@ -2795,8 +2795,11 @@ the include graph and the names each file uses, without recompiling:
 
 - **Removable `#include`s:** each project `#include` (in the unit or a project header) whose
   deletion leaves every name the code uses declared before the use, in every unit that meets it and,
-  in a header the replay judges standing alone, there too. Each verdict is for that `#include`
-  deleted alone: two removable ones can be each other's replacement (two `#include`s of one header).
+  in a header the replay judges standing alone, there too. A header left unjudged alone (below)
+  keeps an `#include` without which its replay alone misses a name: that replay may not be what the
+  header compiles alone, so it withholds a verdict but gives none. Each verdict is for that
+  `#include` deleted alone: two removable ones can be each other's replacement (two `#include`s of
+  one header).
   A line with `// IWYU pragma: keep` or `// forge-headers: keep` is never reported.
 - **Needed only by other files:** an `#include` whose own file needs nothing from it but other
   files' code does, each named with its first use: a later header that does not include what it
