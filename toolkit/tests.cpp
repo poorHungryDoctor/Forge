@@ -9874,6 +9874,55 @@ void irBpeCompressesFrequentIdiomsAndLeavesRareClonesIntact()
     CHECK(compressedRare.size() == 6); // 2-copy clone completely untouched
 }
 
+// The groups do not depend on how many threads score the repeats. The corpus is pseudo-random over
+// twelve token texts, so each pair of them occurs often enough for IR-BPE to merge (about 80 times
+// against its minimum of 8), four-token runs repeat by chance with two to a few occurrences, and a
+// fifth of the tokens carry no line; every part of the scoring is exercised. One worker, two and
+// seven must give the same groups in the same order, bits compared exactly.
+void theGroupsDoNotDependOnTheWorkerCount()
+{
+    std::uint64_t state = 0x9E3779B97F4A7C15ull;
+    auto next = [&] {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        return state;
+    };
+    auto corpus = [&] {
+        std::vector<SimilarUnit> units;
+        for (int u = 0; u < 6; ++u) {
+            std::vector<IrFunction> functions;
+            for (int f = 0; f < 40; ++f) {
+                IrFunction function{ "f" + std::to_string(f), {} };
+                const int length = 20 + static_cast<int>(next() % 60);
+                for (int t = 0; t < length; ++t) {
+                    std::string text = "t" + std::to_string(next() % 12);
+                    function.tokens.push_back(IrToken{ std::move(text), next() % 5 == 0 ? 0 : f * 100 + t / 3 + 1 });
+                }
+                functions.push_back(std::move(function));
+            }
+            units.push_back(makeUnit("u" + std::to_string(u) + ".cpp", std::move(functions)));
+        }
+        return units;
+    };
+    const std::vector<SimilarUnit> inlined = corpus();
+    const std::vector<SimilarUnit> separate = corpus();
+    auto same = [](const std::vector<SimilarGroup>& a, const std::vector<SimilarGroup>& b) {
+        return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](const SimilarGroup& x, const SimilarGroup& y) {
+            return x.bits == y.bits && x.tokens == y.tokens &&
+                   std::equal(x.occurrences.begin(), x.occurrences.end(), y.occurrences.begin(), y.occurrences.end(),
+                              [](const SimilarOccurrence& p, const SimilarOccurrence& q) {
+                                  return std::tie(p.file, p.first, p.last, p.lines) == std::tie(q.file, q.first, q.last, q.lines);
+                              });
+        });
+    };
+    const std::vector<SimilarGroup> one = findSimilarGroups(inlined, separate, 1);
+    CHECK(one.size() > 100);
+    CHECK(same(one, findSimilarGroups(inlined, separate, 2)));
+    CHECK(same(one, findSimilarGroups(inlined, separate, 7)));
+    CHECK(same(one, findSimilarGroups(inlined, separate)));
+}
+
 void dominantLineClusterPreventsGiantInlinedBoundingBoxes()
 {
     // Simulate a repeat with 5 tokens at lines 10-14 and 1 stray caller line at 700 (gap > 50).
@@ -10989,6 +11038,7 @@ int runSimilarTests()
     similarBaseOnlyMatchesBranchCodeAgainstExistingCode();
     floatAndHexConstantsAreNormalizedInCanonicalTokens();
     irBpeCompressesFrequentIdiomsAndLeavesRareClonesIntact();
+    theGroupsDoNotDependOnTheWorkerCount();
     dominantLineClusterPreventsGiantInlinedBoundingBoxes();
     dropNestedGroupsCollapsesOffByOneJitterOverlaps();
     dropNestedGroupsMidpointBucketMatchesNaiveOracle();
@@ -21313,18 +21363,7 @@ int runAllTests()
     aHeaderThatShadowsAnIncludedOneIsACacheMissForSimilar();
     repeatsOfAKnownSequenceAreTheLeftMaximalOnes();
     repeatsMatchABruteForceReferenceOnRandomSequences();
-    aGroupsBitsAreTheInformationOfItsTokens();
-    aRareTokenOutweighsACommonOne();
-    aOneLineLoweringDoesNotOutrankDistributedEvidence();
-    aRepeatDoesNotCrossFromOneFunctionToTheNext();
-    occurrencesSharingALineAreOnePlace();
-    tokensWithoutALineAddNoBits();
-    aGroupNeedsAtLeastFourTokensAndIsReportedOnce();
-    occurrencesWithTheSameFileAndLinesAreOne();
-    anOccurrenceIsTheNonZeroLinesOfItsTokens();
-    aRegionFoundByBothPassesIsOneGroupWithTheHigherBits();
-    coverageIsByTheLineSetNotTheSpan();
-    aNestedGroupIsDroppedFromTheAudit();
+    runSimilarTests();
     jsonNumbersAreParsedExactlyAndWithinTheirRanges();
     jsonNumbersRejectMalformedSyntaxAndDoubleRangeErrors();
     jsonNumberConversionsIgnoreTheNumericLocale();
@@ -21333,32 +21372,6 @@ int runAllTests()
     jsonWriterSeparatesAndNestsWithoutWhitespace();
     jsonWriterWritesNumbersInTheFormTheCallerChooses();
     jsonWriterRejectsMisuseByName();
-    similarArgumentsAreCheckedAndNamed();
-    similarNeedsACompileDatabaseAtTheRepositoryRoot();
-    thePinnedClangFindsTheLabelledPairsAndRanksNoControlAboveThem();
-    similarChangedExplicitFilesAndBrokenUnits();
-    similarExplainAlignsSourceAndIrForOnlyTheSelectedUnits();
-    similarBaseOnlyMatchesBranchCodeAgainstExistingCode();
-    floatAndHexConstantsAreNormalizedInCanonicalTokens();
-    irBpeCompressesFrequentIdiomsAndLeavesRareClonesIntact();
-    dominantLineClusterPreventsGiantInlinedBoundingBoxes();
-    dropNestedGroupsCollapsesOffByOneJitterOverlaps();
-    dropNestedGroupsMidpointBucketMatchesNaiveOracle();
-    relativeIncludeDirectoryAndBinaryTokenCacheWork();
-    entriesOfOneSourceHaveACacheSlotEach();
-    everyEntryOfASourceListedTwiceIsAnalyzed();
-    proactiveIntentSearchExtractsPolyglotFunctionsAndRanksByBm25();
-    findRanksNameMatchesBeforeBm25();
-    findScoresAQueryWordAndItsSynonymsAsOneConcept();
-    findReportsTheConceptsEachResultMatchesAndMisses();
-    findDropsFillerWordsAndRanksTestCodeAfterHelpers();
-    thesaurusParsesAndRejectsMalformedGroups();
-    findExtractsDeclarationsOutsideFunctionBodies();
-    findAttachesADeclarationToTheOneDefinitionItDeclares();
-    findSearchesTheDeclarationsCommentAndRereadsAChangedHeader();
-    findIndexReusesUnchangedFilesAndRereadsTheRest();
-    likeModeRanksEditedAndReorderedFunctionsByIrShingles();
-    persistentManifestAndShingleIndexHitRecoverAndInvalidate();
     runKeysTests();
     if (failures != 0) {
         std::fprintf(stderr, "%d of %d checks failed\n", failures, checks);

@@ -1880,6 +1880,28 @@ repository's 13 units (the toolkit and its tests, 26 compiles): 143,661 tokens a
 the minimum of 2 interleaved runs; the other took 55.5 s with 2) and 2.0 s with a full one (the
 minimum of 2); the output was identical in all four runs.
 
+Matching alone, as after an edit that changes one unit's tokens (every compile cached, the clone
+index deleted; this repository's 44 units, 657,131 tokens as built and 413,695 with `-fno-inline`,
+54,938 groups; i5-1035G4, 8 threads, 2026-12-08, three runs each, back to back): 6.48 to 6.57 s
+before, 2.77 to 2.82 s after the changes below, with the JSON of `--all`, of a range query and of
+`--like` and the `--text` triage byte-identical. What changed:
+
+- A repeat's tokens are the same at every occurrence, so it is compressed with IR-BPE once and not
+  once per occurrence (the as-built pass scores 2,791,432 occurrences of 82,516 repeats); only
+  which symbols carry a source line is read per occurrence.
+- Repeats are scored on every hardware thread, each group written to its repeat's own slot; the
+  two passes run side by side, and in each the idiom model is trained while the suffix array is
+  built. The groups do not depend on the thread count (`theGroupsDoNotDependOnTheWorkerCount`: a
+  mutant that shares one bigram counter between the scoring threads fails it; a mutant that
+  writes groups in completion order does not, because the merge and the sort make the output
+  independent of that order).
+- Dropping nested groups and merging the two passes compare a file's number, not its name: name
+  comparisons were half of the 1.2 s the first took and text keys 0.5 s of the second
+  (`forge cpu --sample-child`).
+
+What is left, by the same sampler: the comparison sort of the suffix arrays is the largest single
+function (330 of 2,596 samples, both passes); a linear-time construction is not built.
+
 Limits: the inline functions of headers are not read, only each unit's own; code that does not
 compile, templates nobody instantiates and branches of an inactive `#if` are invisible. The constant 4
 and the information weighting are the probe's choices, not tuned. Two loops with the same skeleton and

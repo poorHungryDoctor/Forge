@@ -116,6 +116,12 @@ wall time before the index is read, diffing the edited files against `HEAD`
 0.56 to 0.68 s); that is reasoned, not profiled. Monorepo scale is not
 measured.
 
+An edit that changes a unit's tokens costs that unit's two compiles and one
+matching of the whole corpus. On Forge's 44 units (1.07 million tokens,
+54,938 groups, i5-1035G4, 2026-12-08) the matching takes 2.8 s, and an
+edit to `similar.cpp`, one of its largest sources, 17.2 to 17.4 s in all
+(two runs).
+
 The compilation database defines coverage. Standalone headers, uninstantiated
 templates, inactive preprocessor paths, and code optimized away may be absent.
 The IR score is evidence of repetition, not a byte-size estimate or proof of

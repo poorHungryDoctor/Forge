@@ -1628,16 +1628,19 @@ std::unordered_map<std::uint64_t, int> irBpePairRanks(const IrBpeModel& model)
     return pairRanks;
 }
 
-std::vector<std::pair<int, bool>> applyIrBpeWithRanks(const std::unordered_map<std::uint64_t, int>& pairRanks,
-                                                      int baseVocab, std::span<const int> tokens, std::span<const int> lines)
+// tokens after the merges ranked by pairRanks, the lowest rank first, as (symbol, index of the
+// first token the symbol covers): a symbol covers the tokens up to the next symbol's first. The
+// symbols depend on the tokens alone, so every occurrence of a repeat has the same ones.
+std::vector<std::pair<int, std::uint32_t>> irBpeSymbols(const std::unordered_map<std::uint64_t, int>& pairRanks, int baseVocab,
+                                                        std::span<const int> tokens)
 {
-    std::vector<std::pair<int, bool>> cur;
+    std::vector<std::pair<int, std::uint32_t>> cur;
     cur.reserve(tokens.size());
     for (std::size_t i = 0; i < tokens.size(); ++i)
-        cur.emplace_back(tokens[i], i < lines.size() && lines[i] != 0);
+        cur.emplace_back(tokens[i], static_cast<std::uint32_t>(i));
     if (pairRanks.empty() || cur.size() < 2)
         return cur;
-    std::vector<std::pair<int, bool>> next;
+    std::vector<std::pair<int, std::uint32_t>> next;
     next.reserve(cur.size());
     while (cur.size() >= 2) {
         int bestRank = std::numeric_limits<int>::max();
@@ -1656,7 +1659,7 @@ std::vector<std::pair<int, bool>> applyIrBpeWithRanks(const std::unordered_map<s
         next.clear();
         for (std::size_t i = 0; i < cur.size();) {
             if (i + 1 < cur.size() && packPair(cur[i].first, cur[i + 1].first) == bestKey) {
-                next.emplace_back(mergedSym, cur[i].second || cur[i + 1].second);
+                next.emplace_back(mergedSym, cur[i].second);
                 i += 2;
             } else {
                 next.push_back(cur[i]);
@@ -1666,6 +1669,28 @@ std::vector<std::pair<int, bool>> applyIrBpeWithRanks(const std::unordered_map<s
         cur.swap(next);
     }
     return cur;
+}
+
+// Whether a token in [first, last) of an occurrence's lines carries a source line.
+bool anyLocated(std::span<const int> lines, std::size_t first, std::size_t last)
+{
+    for (std::size_t i = first; i < last && i < lines.size(); ++i)
+        if (lines[i] != 0)
+            return true;
+    return false;
+}
+
+std::vector<std::pair<int, bool>> applyIrBpeWithRanks(const std::unordered_map<std::uint64_t, int>& pairRanks,
+                                                      int baseVocab, std::span<const int> tokens, std::span<const int> lines)
+{
+    std::vector<std::pair<int, std::uint32_t>> symbols = irBpeSymbols(pairRanks, baseVocab, tokens);
+    std::vector<std::pair<int, bool>> located;
+    located.reserve(symbols.size());
+    for (std::size_t k = 0; k < symbols.size(); ++k) {
+        std::size_t last = k + 1 < symbols.size() ? symbols[k + 1].second : tokens.size();
+        located.emplace_back(symbols[k].first, anyLocated(lines, symbols[k].second, last));
+    }
+    return located;
 }
 
 // Maximum line gap inside a single contiguous occurrence before treating distant lines as an
@@ -1712,8 +1737,9 @@ std::vector<int> dominantLineCluster(std::vector<std::pair<int, double>>& weight
     return result;
 }
 
-// The groups of one pass's units.
-std::vector<SimilarGroup> passGroups(std::span<const SimilarUnit> units)
+// The groups of one pass's units. workers: the threads that score the repeats; each repeat's group
+// is written to its own slot, so the groups do not depend on it.
+std::vector<SimilarGroup> passGroups(std::span<const SimilarUnit> units, unsigned workers)
 {
     // One id per distinct token text; the tokens of every function in order, each function preceded
     // by a separator no other position has (so no repeat crosses a gap), and one at the end.
@@ -1754,18 +1780,39 @@ std::vector<SimilarGroup> passGroups(std::span<const SimilarUnit> units)
     // Deterministic corpus-wide IR-BPE idiom model (minFreq = 8, maxMerges = 1024): collapses
     // ubiquitous boilerplate (e.g. JsonWriter chains, error-return idioms) into low-weight single
     // idiom tokens while leaving 2-7 copy clones and small tests completely untouched.
+    // The repeats need only the sequence, so they are found on a second thread meanwhile (0.25 s of
+    // training beside 0.63 s of repeats on this repository's as-built pass, 2026-12-08).
+    std::vector<TokenRepeat> repeats;
+    std::jthread finding([&] { repeats = leftMaximalRepeats(sequence, similarMinTokens); });
     IrBpeModel bpe = trainIrBpe(sequence, static_cast<int>(counts.size()), 8, 1024);
+    finding.join();
     std::unordered_map<std::uint64_t, int> pairRanks = irBpePairRanks(bpe);
 
-    std::vector<SimilarGroup> groups;
-    for (const TokenRepeat& repeat : leftMaximalRepeats(sequence, similarMinTokens)) {
+    // No corpus idioms learned: every token is its own symbol at its base weight.
+    const std::vector<double>& symbolWeight = bpe.merges.empty() ? baseWeight : bpe.weight;
+
+    // The group of one repeat; fewer than two occurrences when its occurrences are one place.
+    auto groupOf = [&](const TokenRepeat& repeat) {
         // Bits count only located tokens after IR-BPE idiom compression, with a gentle diminishing
         // weight for repeated bigrams inside the same slice (prevents periodic fluent chains from
         // inflating linearly even when seen in only two files). A group carries the least any
         // occurrence has, the evidence they all share.
         SimilarGroup group{ std::numeric_limits<double>::infinity(), static_cast<int>(repeat.length), {} };
+        // Every occurrence has the same tokens, so the same symbols; only which of them carry a
+        // line differs. Compressing per occurrence was the largest cost of matching: this
+        // repository's as-built pass scores 2,791,432 occurrences of 82,516 repeats (2026-12-08).
+        const std::span<const int> slice(sequence.data() + repeat.positions.front(), repeat.length);
+        const std::vector<std::pair<int, std::uint32_t>> symbols = irBpeSymbols(pairRanks, bpe.baseVocab, slice);
+        // bigramOf[k]: one number per distinct (previous symbol, symbol k) pair of the slice.
+        std::vector<std::uint32_t> bigramOf(symbols.size(), 0);
+        std::unordered_map<std::uint64_t, std::uint32_t> bigramIds;
+        for (std::size_t k = 1; k < symbols.size(); ++k)
+            bigramOf[k] = bigramIds.try_emplace(packPair(symbols[k - 1].first, symbols[k].first), static_cast<std::uint32_t>(bigramIds.size()))
+                              .first->second;
+        std::vector<int> bigramSeen;
         std::vector<std::pair<int, double>> weightedLines;
         for (std::size_t at : repeat.positions) {
+            const std::span<const int> occurrenceLines(lines.data() + at, repeat.length);
             weightedLines.clear();
             for (std::size_t k = 0; k < repeat.length; ++k) {
                 if (lines[at + k] != 0)
@@ -1774,37 +1821,18 @@ std::vector<SimilarGroup> passGroups(std::span<const SimilarUnit> units)
             if (weightedLines.empty())
                 continue;
             double located = 0.0;
-            if (bpe.merges.empty()) {
-                // No corpus idioms learned: keep exact base weights, discounting only repeated
-                // bigrams inside this slice.
-                std::unordered_map<std::uint64_t, int> bigramSeen;
-                for (std::size_t k = 0; k < repeat.length; ++k) {
-                    if (lines[at + k] == 0)
-                        continue;
-                    double w = baseWeight[static_cast<std::size_t>(sequence[at + k])];
-                    if (k > 0) {
-                        int seen = ++bigramSeen[packPair(sequence[at + k - 1], sequence[at + k])];
-                        if (seen > 1)
-                            w /= std::sqrt(static_cast<double>(seen));
-                    }
-                    located += w;
+            bigramSeen.assign(bigramIds.size(), 0);
+            for (std::size_t k = 0; k < symbols.size(); ++k) {
+                const std::size_t last = k + 1 < symbols.size() ? symbols[k + 1].second : repeat.length;
+                if (!anyLocated(occurrenceLines, symbols[k].second, last))
+                    continue;
+                double w = symbolWeight[static_cast<std::size_t>(symbols[k].first)];
+                if (k > 0) {
+                    int seen = ++bigramSeen[bigramOf[k]];
+                    if (seen > 1)
+                        w /= std::sqrt(static_cast<double>(seen));
                 }
-            } else {
-                auto compressed = applyIrBpeWithRanks(pairRanks, bpe.baseVocab,
-                                                      std::span<const int>(sequence.data() + at, repeat.length),
-                                                      std::span<const int>(lines.data() + at, repeat.length));
-                std::unordered_map<std::uint64_t, int> bigramSeen;
-                for (std::size_t k = 0; k < compressed.size(); ++k) {
-                    if (!compressed[k].second)
-                        continue;
-                    double w = bpe.weight[static_cast<std::size_t>(compressed[k].first)];
-                    if (k > 0) {
-                        int seen = ++bigramSeen[packPair(compressed[k - 1].first, compressed[k].first)];
-                        if (seen > 1)
-                            w /= std::sqrt(static_cast<double>(seen));
-                    }
-                    located += w;
-                }
+                located += w;
             }
             SimilarOccurrence occurrence{ units[unitOf[at]].file, 0, 0, dominantLineCluster(weightedLines) };
             // Many instructions can come from one inlined expression. Keep that evidence, but
@@ -1854,9 +1882,15 @@ std::vector<SimilarGroup> passGroups(std::span<const SimilarUnit> units)
             return std::tie(a.file, a.first) < std::tie(b.file, b.first);
         });
         group.occurrences = std::move(places);
+        return group;
+    };
+
+    std::vector<SimilarGroup> scored(repeats.size());
+    forEachIndex(repeats.size(), std::max(1u, workers), [&](std::size_t r) { scored[r] = groupOf(repeats[r]); });
+    std::vector<SimilarGroup> groups;
+    for (SimilarGroup& group : scored)
         if (group.occurrences.size() >= 2)
             groups.push_back(std::move(group));
-    }
     return groups;
 }
 
@@ -2060,20 +2094,34 @@ std::vector<TokenRepeat> leftMaximalRepeats(std::span<const int> sequence, std::
     return repeats;
 }
 
-std::vector<SimilarGroup> findSimilarGroups(std::span<const SimilarUnit> inlined, std::span<const SimilarUnit> separate)
+std::vector<SimilarGroup> findSimilarGroups(std::span<const SimilarUnit> inlined, std::span<const SimilarUnit> separate, unsigned workers)
 {
-    std::vector<SimilarGroup> groups = passGroups(inlined);
-    std::vector<SimilarGroup> others = passGroups(separate);
+    if (workers == 0)
+        workers = std::max(1u, std::thread::hardware_concurrency());
+    // The passes share nothing, so they run at once; each is matched alone and they are joined in a
+    // fixed order. On this repository's 1.07 million tokens the two took 4.3 s one after the other
+    // with one scoring thread (i5-1035G4, 2026-12-08).
+    std::vector<SimilarGroup> others;
+    std::jthread second([&] { others = passGroups(separate, workers); });
+    std::vector<SimilarGroup> groups = passGroups(inlined, workers);
+    second.join();
     groups.insert(groups.end(), std::make_move_iterator(others.begin()), std::make_move_iterator(others.end()));
 
     // Groups with the same (file, first, last) occurrences are one finding, found by both passes or
     // by two repeats of one pass; the higher bits stay.
+    // The key is each occurrence's file number, first and last line: writing the names and the
+    // numbers as text was 0.5 s of this repository's 4 s of matching (2026-12-08).
+    std::unordered_map<std::string, std::uint32_t> fileIds;
     std::unordered_map<std::string, std::size_t> byPlaces;
     std::vector<SimilarGroup> merged;
+    std::string key;
     for (SimilarGroup& group : groups) {
-        std::string key;
-        for (const SimilarOccurrence& occurrence : group.occurrences)
-            key += occurrence.file + '\0' + std::to_string(occurrence.first) + ',' + std::to_string(occurrence.last) + ';';
+        key.clear();
+        for (const SimilarOccurrence& occurrence : group.occurrences) {
+            const std::uint32_t place[3] = { fileIds.try_emplace(occurrence.file, static_cast<std::uint32_t>(fileIds.size())).first->second,
+                                             static_cast<std::uint32_t>(occurrence.first), static_cast<std::uint32_t>(occurrence.last) };
+            key.append(reinterpret_cast<const char*>(place), sizeof place);
+        }
         auto [found, fresh] = byPlaces.try_emplace(key, merged.size());
         if (fresh)
             merged.push_back(std::move(group));
@@ -2105,6 +2153,13 @@ std::vector<SimilarGroup> dropNestedGroups(std::vector<SimilarGroup> groups)
         std::vector<std::vector<Span>> buckets;
         std::vector<Span> wide;
     };
+    // An occurrence with its file as a number. Comparing the names for every pair of occurrences
+    // was half of this function's 1.2 s on this repository's 54,938 groups (2026-12-08).
+    struct Place {
+        std::uint32_t file;
+        int first;
+        int last;
+    };
 
     std::unordered_map<std::string, std::uint32_t> fileIds;
     std::vector<FileIndex> byFile;
@@ -2117,10 +2172,18 @@ std::vector<SimilarGroup> dropNestedGroups(std::vector<SimilarGroup> groups)
 
     std::vector<SimilarGroup> kept;
     kept.reserve(groups.size());
+    // The places of kept group g are keptPlaces[keptStart[g]] up to keptPlaces[keptStart[g + 1]].
+    std::vector<Place> keptPlaces;
+    std::vector<std::size_t> keptStart = { 0 };
+    std::vector<Place> places;
     std::vector<std::uint32_t> seenStamp;
     std::uint32_t stamp = 0;
+    // The kept groups from tieStart on have the bits of the group in hand (the groups come in
+    // falling bits), and a group is nested only in one with more.
+    double tieBits = std::numeric_limits<double>::quiet_NaN();
+    std::uint32_t tieStart = 0;
 
-    auto holds = [](const SimilarOccurrence& big, const SimilarOccurrence& small) {
+    auto holds = [](const Place& big, const Place& small) {
         if (big.file != small.file)
             return false;
         if (big.first <= small.first && small.last <= big.last)
@@ -2135,60 +2198,62 @@ std::vector<SimilarGroup> dropNestedGroups(std::vector<SimilarGroup> groups)
     };
 
     for (SimilarGroup& group : groups) {
-        const SimilarOccurrence& probe = group.occurrences[0];
-        auto fidIt = fileIds.find(probe.file);
-        bool nested = false;
-        if (fidIt != fileIds.end()) {
-            const FileIndex& fi = byFile[fidIt->second];
-            if (++stamp == 0) {
-                std::fill(seenStamp.begin(), seenStamp.end(), 0u);
-                stamp = 1;
-            }
-            const int probeSpan = probe.last - probe.first + 1;
-            const int mid = probe.first + (probe.last - probe.first) / 2;
-            const int b0 = mid >= 0 ? (mid >> bucketShift) : 0;
-            const int b1 = ((probeSpan & 1) == 0 && mid + 1 >= 0) ? ((mid + 1) >> bucketShift) : b0;
-
-            auto checkList = [&](const std::vector<Span>& list) -> bool {
-                for (const Span& span : list) {
-                    if (seenStamp[span.group] == stamp)
-                        continue;
-                    if (kept[span.group].bits <= group.bits)
-                        continue;
-                    int overlapStart = std::max(span.first, probe.first);
-                    int overlapEnd = std::min(span.last, probe.last);
-                    if (!((span.first <= probe.first && probe.last <= span.last) ||
-                          (overlapEnd >= overlapStart && (overlapEnd - overlapStart + 1) * 2 >= probeSpan)))
-                        continue;
-                    seenStamp[span.group] = stamp;
-                    bool allHeld = std::all_of(group.occurrences.begin(), group.occurrences.end(),
-                                               [&](const SimilarOccurrence& occurrence) {
-                                                   return std::any_of(kept[span.group].occurrences.begin(),
-                                                                      kept[span.group].occurrences.end(),
-                                                                      [&](const SimilarOccurrence& big) { return holds(big, occurrence); });
-                                               });
-                    if (allHeld)
-                        return true;
-                }
-                return false;
-            };
-
-            if (static_cast<std::size_t>(b0) < fi.buckets.size() && checkList(fi.buckets[static_cast<std::size_t>(b0)]))
-                nested = true;
-            else if (b1 != b0 && static_cast<std::size_t>(b1) < fi.buckets.size() &&
-                     checkList(fi.buckets[static_cast<std::size_t>(b1)]))
-                nested = true;
-            else if (!fi.wide.empty() && checkList(fi.wide))
-                nested = true;
+        if (group.bits != tieBits) {
+            tieBits = group.bits;
+            tieStart = static_cast<std::uint32_t>(kept.size());
         }
+        places.clear();
+        for (const SimilarOccurrence& occurrence : group.occurrences)
+            places.push_back(Place{ fileIdOf(occurrence.file), occurrence.first, occurrence.last });
+        const Place probe = places[0];
+        bool nested = false;
+        const FileIndex& fi = byFile[probe.file];
+        if (++stamp == 0) {
+            std::fill(seenStamp.begin(), seenStamp.end(), 0u);
+            stamp = 1;
+        }
+        const int probeSpan = probe.last - probe.first + 1;
+        const int mid = probe.first + (probe.last - probe.first) / 2;
+        const int b0 = mid >= 0 ? (mid >> bucketShift) : 0;
+        const int b1 = ((probeSpan & 1) == 0 && mid + 1 >= 0) ? ((mid + 1) >> bucketShift) : b0;
+
+        auto checkList = [&](const std::vector<Span>& list) -> bool {
+            for (const Span& span : list) {
+                if (seenStamp[span.group] == stamp || span.group >= tieStart)
+                    continue;
+                int overlapStart = std::max(span.first, probe.first);
+                int overlapEnd = std::min(span.last, probe.last);
+                if (!((span.first <= probe.first && probe.last <= span.last) ||
+                      (overlapEnd >= overlapStart && (overlapEnd - overlapStart + 1) * 2 >= probeSpan)))
+                    continue;
+                seenStamp[span.group] = stamp;
+                const auto bigFirst = keptPlaces.begin() + static_cast<std::ptrdiff_t>(keptStart[span.group]);
+                const auto bigLast = keptPlaces.begin() + static_cast<std::ptrdiff_t>(keptStart[span.group + 1]);
+                bool allHeld = std::all_of(places.begin(), places.end(), [&](const Place& small) {
+                    return std::any_of(bigFirst, bigLast, [&](const Place& big) { return holds(big, small); });
+                });
+                if (allHeld)
+                    return true;
+            }
+            return false;
+        };
+
+        if (static_cast<std::size_t>(b0) < fi.buckets.size() && checkList(fi.buckets[static_cast<std::size_t>(b0)]))
+            nested = true;
+        else if (b1 != b0 && static_cast<std::size_t>(b1) < fi.buckets.size() &&
+                 checkList(fi.buckets[static_cast<std::size_t>(b1)]))
+            nested = true;
+        else if (!fi.wide.empty() && checkList(fi.wide))
+            nested = true;
         if (nested)
             continue;
         std::uint32_t gid = static_cast<std::uint32_t>(kept.size());
         kept.push_back(std::move(group));
         seenStamp.push_back(0u);
-        for (const SimilarOccurrence& occurrence : kept.back().occurrences) {
-            std::uint32_t fid = fileIdOf(occurrence.file);
-            FileIndex& fi = byFile[fid];
+        keptPlaces.insert(keptPlaces.end(), places.begin(), places.end());
+        keptStart.push_back(keptPlaces.size());
+        for (const Place& occurrence : places) {
+            FileIndex& fi = byFile[occurrence.file];
             int firstBucket = occurrence.first >= 0 ? (occurrence.first >> bucketShift) : 0;
             int lastBucket = occurrence.last >= 0 ? (occurrence.last >> bucketShift) : 0;
             if (lastBucket < firstBucket)

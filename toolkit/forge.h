@@ -2248,8 +2248,10 @@ struct SimilarUnit {
 // The groups of the repository: each pass's corpus is matched on its own (a token weighs -log2 of
 // its share of that corpus), and groups with equal occurrence sets are one, keeping the higher
 // bits. Ordered by bits descending. inlined, separate: the units of the pass compiled as built and
-// of the pass compiled with -fno-inline.
-std::vector<SimilarGroup> findSimilarGroups(std::span<const SimilarUnit> inlined, std::span<const SimilarUnit> separate);
+// of the pass compiled with -fno-inline. workers: the threads that score each pass's repeats, 0 for
+// one per hardware thread; the two passes run at once, and the groups do not depend on workers.
+std::vector<SimilarGroup> findSimilarGroups(std::span<const SimilarUnit> inlined, std::span<const SimilarUnit> separate,
+                                            unsigned workers = 0);
 
 // groups without any group all of whose occurrences lie inside occurrences of a group with more
 // bits (same file, line range within), ordered by bits descending.
