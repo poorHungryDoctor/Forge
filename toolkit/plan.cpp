@@ -799,26 +799,13 @@ PlanGraph buildGraph(const PlanDocument& doc)
     if (!g.cyclicSccs.empty())
         return g;
 
-    // Canonical Kahn topological order (min-heap by canonical index == lexicographic id)
-    std::vector<std::size_t> indeg(g.n, 0);
-    std::priority_queue<std::size_t, std::vector<std::size_t>, std::greater<std::size_t>> pq;
-    for (std::size_t v = 0; v < g.n; ++v) {
-        indeg[v] = g.preds[v].size();
-        if (indeg[v] == 0)
-            pq.push(v);
-    }
-    g.topoOrder.reserve(g.n);
+    // Canonical Kahn topological order: ready tasks by canonical index (lexicographic id).
+    std::vector<std::size_t> canonicalRank(g.n);
+    std::iota(canonicalRank.begin(), canonicalRank.end(), std::size_t{ 0 });
+    g.topoOrder = topologicalOrder(g.succs, canonicalRank);
     g.topoPos.assign(g.n, 0);
-    while (!pq.empty()) {
-        std::size_t u = pq.top();
-        pq.pop();
-        g.topoPos[u] = g.topoOrder.size();
-        g.topoOrder.push_back(u);
-        for (std::size_t v : g.succs[u]) {
-            if (--indeg[v] == 0)
-                pq.push(v);
-        }
-    }
+    for (std::size_t i = 0; i < g.n; ++i)
+        g.topoPos[g.topoOrder[i]] = i;
     return g;
 }
 

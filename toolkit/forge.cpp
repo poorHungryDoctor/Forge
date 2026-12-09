@@ -3689,6 +3689,35 @@ std::vector<bool> Dinic::residualReachable(std::size_t s) const
     return vis;
 }
 
+std::vector<std::size_t> topologicalOrder(const std::vector<std::vector<std::size_t>>& succs, std::span<const std::size_t> rank)
+{
+    const std::size_t n = succs.size();
+    if (rank.size() != n)
+        throw std::invalid_argument("topologicalOrder: one rank per node is required");
+    std::vector<std::size_t> indegree(n, 0);
+    for (const auto& next : succs)
+        for (std::size_t v : next)
+            ++indegree[v];
+    using Key = std::pair<std::size_t, std::size_t>; // rank, node
+    std::priority_queue<Key, std::vector<Key>, std::greater<Key>> ready;
+    for (std::size_t v = 0; v < n; ++v)
+        if (indegree[v] == 0)
+            ready.push({ rank[v], v });
+    std::vector<std::size_t> order;
+    order.reserve(n);
+    while (!ready.empty()) {
+        const std::size_t u = ready.top().second;
+        ready.pop();
+        order.push_back(u);
+        for (std::size_t v : succs[u])
+            if (--indegree[v] == 0)
+                ready.push({ rank[v], v });
+    }
+    if (order.size() != n)
+        throw std::invalid_argument("topologicalOrder: the graph has a cycle");
+    return order;
+}
+
 std::vector<std::size_t> immediateDominators(const std::vector<std::vector<std::size_t>>& succs, std::size_t root)
 {
     const std::size_t n = succs.size();

@@ -3314,6 +3314,12 @@ struct Dinic {
     std::vector<bool> residualReachable(std::size_t s) const;
 };
 
+// A topological order of the acyclic graph `succs` (succs[u] lists the nodes that must come after u;
+// multi-edges allowed) by Kahn's algorithm: of the nodes whose predecessors are all placed, the one
+// with the smallest rank (then the smallest index) comes next. rank: one key per node. O((V + E) log V).
+// Throws std::invalid_argument when succs has a cycle or rank's size differs from the node count.
+std::vector<std::size_t> topologicalOrder(const std::vector<std::vector<std::size_t>>& succs, std::span<const std::size_t> rank);
+
 // immediateDominators' value for a node the root does not reach.
 inline constexpr std::size_t dominatorUnreachable = std::numeric_limits<std::size_t>::max();
 

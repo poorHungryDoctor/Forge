@@ -42,6 +42,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <queue>
 #include <random>
@@ -20091,6 +20092,51 @@ void graphAlgorithmTests()
         ring[n - 1].clear();
         CHECK(stronglyConnectedComponents(ring).size() == n);
     }
+
+    // Topological order: taking the smallest (rank, node) among ready nodes gives the
+    // lexicographically smallest valid order, found here by trying every permutation of relabelled
+    // random DAGs with tied ranks; a cycle throws.
+    for (int i = 0; i < 200; ++i) {
+        const std::size_t n = 1 + rng() % 7;
+        const TestGraph g = randomGraph(rng, n, rng() % (2 * n + 1), true);
+        std::vector<std::size_t> label(n), rank(n);
+        std::iota(label.begin(), label.end(), std::size_t{ 0 });
+        for (std::size_t k = n; k > 1; --k)
+            std::swap(label[k - 1], label[rng() % k]);
+        TestGraph h(n);
+        for (std::size_t u = 0; u < n; ++u)
+            for (std::size_t v : g[u])
+                h[label[u]].push_back(label[v]);
+        for (std::size_t& r : rank)
+            r = rng() % 3;
+        auto key = [&](const std::vector<std::size_t>& order) {
+            std::vector<std::pair<std::size_t, std::size_t>> k;
+            for (std::size_t v : order)
+                k.push_back({ rank[v], v });
+            return k;
+        };
+        std::vector<std::size_t> perm(n), best;
+        std::iota(perm.begin(), perm.end(), std::size_t{ 0 });
+        do {
+            std::vector<std::size_t> pos(n);
+            for (std::size_t p = 0; p < n; ++p)
+                pos[perm[p]] = p;
+            bool valid = true;
+            for (std::size_t u = 0; u < n; ++u)
+                for (std::size_t v : h[u])
+                    valid = valid && pos[u] < pos[v];
+            if (valid && (best.empty() || key(perm) < key(best)))
+                best = perm;
+        } while (std::next_permutation(perm.begin(), perm.end()));
+        CHECK(topologicalOrder(h, rank) == best);
+    }
+    bool threw = false;
+    try {
+        (void)topologicalOrder(TestGraph{ { 1 }, { 0 } }, std::vector<std::size_t>{ 0, 0 });
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    CHECK(threw);
 }
 
 } // namespace
