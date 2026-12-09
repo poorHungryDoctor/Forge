@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <filesystem>
@@ -18,7 +17,6 @@
 #include <sstream>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -2752,32 +2750,27 @@ int headersCommand(std::span<const std::string_view> args, Sink out, Sink err)
     }
 
     const auto watchlist = buildHeavyWatchlist(opts.extraHeavy);
-    const std::vector<const DatabaseUnit*>& unitPointers = setup->units;
-    std::vector<UnitHeaderReport> reports(unitPointers.size());
-    std::atomic<std::size_t> next{ 0 };
-    std::vector<std::thread> threads;
-    threads.reserve(setup->jobs);
-    for (std::size_t worker = 0; worker < setup->jobs; ++worker) {
-        threads.emplace_back([&] {
-            CXIndex index = setup->lib->clang_createIndex(0, 0);
-            for (;;) {
-                const std::size_t current = next.fetch_add(1, std::memory_order_relaxed);
-                if (current >= unitPointers.size())
-                    break;
-                analyzeHeaderUnit(*setup->lib, index, *unitPointers[current], setup->position.root, watchlist,
-                                  reports[current]);
-                // The uses serve only while the unit is analysed; the aggregate keeps the include
-                // structure, a small part of the memory.
-                UnitModel& model = reports[current].model;
-                model.entities = {};
-                model.places = {};
-                model.uses = {};
-            }
-            setup->lib->clang_disposeIndex(index);
+    const std::size_t total = setup->units.size();
+    std::vector<UnitHeaderReport> reports(total);
+    runLibClangUnits(
+        *setup,
+        [&](const LibClangApi& lib, CXIndex index, std::size_t i) {
+            analyzeHeaderUnit(lib, index, *setup->units[i], setup->position.root, watchlist, reports[i]);
+            // The uses serve only while the unit is analysed; the aggregate keeps the include
+            // structure, a small part of the memory.
+            UnitModel& model = reports[i].model;
+            model.entities = {};
+            model.places = {};
+            model.uses = {};
+        },
+        [&](std::size_t doneCount, std::size_t i) {
+            say(err, "forge headers: [" + std::to_string(doneCount) + "/" + std::to_string(total) + "] " +
+                         setup->units[i]->file +
+                         (!reports[i].error.empty()           ? " (failed)"
+                          : !reports[i].model.problem.empty() ? " (not replayed)"
+                                                              : "") +
+                         "\n");
         });
-    }
-    for (std::thread& thread : threads)
-        thread.join();
 
     std::vector<FailedUnit> failed;
     std::vector<UnitHeaderReport> parsedReports;

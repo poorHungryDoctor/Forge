@@ -2916,10 +2916,11 @@ say), which a replay only requires to stay declared somewhere.
 Stdout is compact JSON (`forwardDeclarationsLeftOut`, `costUnit`, `removable`, `neededOnlyBy`,
 `changesConditions`, `forwardDeclarations`, `notSelfContained`, `unjudgedAlone`, `directiveCosts`,
 `heavyHeaders`, `heaviestUnits`, `notReplayed`, `cut` with `--cut`, `pch` with `--pch`) or a
-human-readable table with `--text`. Read-only (never edits source files). A unit that fails to parse
-does not stop the run: the others are analysed (`unitsAnalyzed` counts only those), each failure is
-named with its error on stderr and listed in a JSON `failed` array of `{file, error}`. Exit 0 when
-every unit parsed, 2 on invalid arguments or when any unit failed to parse.
+human-readable table with `--text`. Progress, a line per unit as it is analysed, goes to stderr.
+Read-only (never edits source files). A unit that fails to parse does not stop the run: the others
+are analysed (`unitsAnalyzed` counts only those), each failure is named with its error on stderr and
+listed in a JSON `failed` array of `{file, error}`. Exit 0 when every unit parsed, 2 on invalid
+arguments or when any unit failed to parse.
 
 ## forge traps
 
