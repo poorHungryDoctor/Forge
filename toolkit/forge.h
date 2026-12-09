@@ -1336,6 +1336,67 @@ struct LaplacianSpectrum {
 std::expected<LaplacianSpectrum, std::string> smallestLaplacianEigenpairs(std::size_t n, std::span<const UndirectedEdge> edges,
                                                                           std::span<const std::uint64_t> seeds, std::size_t count);
 
+// One dependency between DSM units: `from` depends on `to`, `count` times.
+struct DsmArc {
+    std::size_t from;
+    std::size_t to;
+    std::uint64_t count;
+};
+
+struct DsmComponent {
+    std::vector<std::size_t> units;   // in DSM order
+    std::vector<double> eigenvalues;  // the smallest min(dsmEigenvalueCount, units) of its Laplacian
+    std::vector<double> residuals;    // ||L v - lambda v|| of each
+    std::size_t k = 1;                // blocks
+    bool eigengap = true;             // k is the eigengap's choice, else set by the caller
+    double gap = 0;                   // eigenvalues[k] - eigenvalues[k - 1]; 0 when k is the last index
+    bool fiedlerUnique = true;        // lambda_1 is simple: lambda_2 - lambda_1 exceeds their residuals
+    std::size_t iterations = 0;       // Lanczos steps
+    std::size_t runs = 0;             // Lanczos runs
+    bool complete = false;            // Lanczos spanned the space: every eigenvalue was found
+};
+
+struct DsmBlock {
+    std::size_t component = 0;        // index into DsmResult::components
+    std::vector<std::size_t> members; // in DSM order
+    std::uint64_t internal = 0;       // dependencies with both ends in the block, self-loops included
+    std::uint64_t external = 0;       // dependencies with exactly one end in the block
+};
+
+// A group in which an order must put some dependency upward: a strongly connected set of units of
+// one block, or of blocks of one component.
+struct DsmCycle {
+    bool ofBlocks = false;            // members are block indices, else unit indices
+    std::vector<std::size_t> members; // in DSM order
+    bool exact = true;                // its order has the fewest upward dependencies, else heuristic
+    std::vector<DsmArc> upward;       // dependencies on a later unit, by `from` then `to` in DSM order
+};
+
+struct DsmResult {
+    std::vector<std::size_t> order;       // every unit: components largest first, then isolated units
+    std::vector<DsmComponent> components; // two or more units each, in DSM order
+    std::vector<DsmBlock> blocks;         // in DSM order
+    std::vector<DsmCycle> cycles;         // in DSM order
+    std::vector<std::size_t> isolated;    // units with no dependency on or from another unit
+};
+
+// The eigengap's block count: the number of eigenvalues below the largest gap between consecutive
+// `values` (ascending, at least two), where a gap within the four residual bounds of the largest
+// ties with it and the smaller count wins, so rounding cannot pick k for a symmetric spectrum (the
+// star's 0, 1, ..., 1, 2). residuals: one bound per value.
+std::size_t dsmEigengapBlocks(std::span<const double> values, std::span<const double> residuals);
+
+// The dependency-structure matrix of the units `labels` and their dependencies `arcs` (a self-loop
+// counts as its block's internal dependency and is otherwise ignored). Each connected component of
+// the undirected graph (edge weight: dependencies in either direction) is ordered by its Fiedler
+// vector, split into k contiguous blocks of least normalized cut (k from the eigengap, or `blocks`
+// capped by the component's units), and the blocks and each block's units are then put in
+// topological order of their strongly connected components, dependencies first, the spectral order
+// breaking ties. labels: unit names (start-vector seeds, ties). Errors: an arc naming no unit, the
+// eigensolver's.
+std::expected<DsmResult, std::string> analyzeDsm(std::span<const std::string> labels, std::span<const DsmArc> arcs,
+                                                 std::optional<std::size_t> blocks);
+
 // --- forge tidy, opt, layout, bloat, buildtime, odr & traits ---
 
 int tidyCommand(std::span<const std::string_view> args, Sink out, Sink err);

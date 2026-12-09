@@ -21127,6 +21127,348 @@ void dsmLanczosAgreesWithJacobi()
     }
 }
 
+std::vector<std::string> dsmLabels(std::initializer_list<std::string_view> names)
+{
+    return std::vector<std::string>(names.begin(), names.end());
+}
+
+// The units of `order` as labels.
+std::vector<std::string> dsmNames(const std::vector<std::string>& labels, const std::vector<std::size_t>& order)
+{
+    std::vector<std::string> out;
+    for (std::size_t u : order)
+        out.push_back(labels[u]);
+    return out;
+}
+
+// Upward dependencies of `arcs` in `order`: from comes before to.
+std::uint64_t dsmUpwardCount(const std::vector<DsmArc>& arcs, const std::vector<std::size_t>& order)
+{
+    std::vector<std::size_t> pos(order.size());
+    for (std::size_t i = 0; i < order.size(); ++i)
+        pos[order[i]] = i;
+    std::uint64_t up = 0;
+    for (const DsmArc& a : arcs)
+        up += a.from != a.to && pos[a.from] < pos[a.to] ? a.count : 0;
+    return up;
+}
+
+// Every upward dependency of the result's order is listed in exactly one cycle group, and the
+// groups list nothing else: everything else points one way.
+void checkUpwardDependenciesAreListed(const std::vector<DsmArc>& arcs, const DsmResult& r, int line)
+{
+    std::vector<std::size_t> pos(r.order.size());
+    for (std::size_t i = 0; i < r.order.size(); ++i)
+        pos[r.order[i]] = i;
+    std::map<std::pair<std::size_t, std::size_t>, std::uint64_t> upward, listed;
+    for (const DsmArc& a : arcs)
+        if (a.from != a.to && pos[a.from] < pos[a.to])
+            upward[{ a.from, a.to }] += a.count;
+    for (const DsmCycle& c : r.cycles)
+        for (const DsmArc& a : c.upward)
+            listed[{ a.from, a.to }] += a.count;
+    check(upward == listed, "upward dependencies are exactly the listed ones", __FILE__, line);
+}
+
+// Two 5-cliques joined by one dependency: the Fiedler order separates them, the eigengap picks two
+// blocks, and the least normalized cut splits at the bridge; the block depended on comes first.
+void dsmTwoCliques()
+{
+    auto labels = dsmLabels({ "a0", "a1", "a2", "a3", "a4", "b0", "b1", "b2", "b3", "b4" });
+    std::vector<DsmArc> arcs;
+    for (std::size_t base : { std::size_t{ 0 }, std::size_t{ 5 } })
+        for (std::size_t i = 0; i < 5; ++i)
+            for (std::size_t j = 0; j < i; ++j)
+                arcs.push_back({ base + i, base + j, 1 });
+    arcs.push_back({ 5, 4, 1 }); // b0 depends on a4
+    arcs.push_back({ 0, 0, 1 }); // a self-dependency: internal to a0's block, nothing else
+    auto r = analyzeDsm(labels, arcs, std::nullopt);
+    CHECK(r && r->components.size() == 1 && r->isolated.empty());
+    if (!r || r->components.size() != 1)
+        return;
+    CHECK(r->components[0].k == 2 && r->components[0].eigengap);
+    CHECK(r->blocks.size() == 2 && r->cycles.empty());
+    if (r->blocks.size() == 2) {
+        CHECK(dsmNames(labels, r->blocks[0].members) == dsmLabels({ "a0", "a1", "a2", "a3", "a4" }));
+        CHECK(dsmNames(labels, r->blocks[1].members) == dsmLabels({ "b0", "b1", "b2", "b3", "b4" }));
+        CHECK(r->blocks[0].internal == 11 && r->blocks[0].external == 1);
+        CHECK(r->blocks[1].internal == 10 && r->blocks[1].external == 1);
+    }
+    CHECK(dsmNames(labels, r->order) == dsmLabels({ "a0", "a1", "a2", "a3", "a4", "b0", "b1", "b2", "b3", "b4" }));
+
+    // Forced k: three blocks, the eigengap flag off.
+    auto three = analyzeDsm(labels, arcs, std::size_t{ 3 });
+    CHECK(three && three->blocks.size() == 3 && three->components[0].k == 3 && !three->components[0].eigengap);
+}
+
+// The star's eigenvalues 0, 1, 1, ..., 1, 2 have equal gaps 1 at both ends; within the residual
+// bounds they tie, and the tie goes to the smaller k. K_n's only gap is the first: one block.
+void dsmEigengapTies()
+{
+    std::vector<std::string> labels;
+    std::vector<DsmArc> starArcs, completeArcs;
+    for (std::size_t i = 0; i < 6; ++i)
+        labels.push_back("u" + std::to_string(i));
+    for (std::size_t i = 1; i < 6; ++i)
+        starArcs.push_back({ i, 0, 1 });
+    for (std::size_t i = 0; i < 6; ++i)
+        for (std::size_t j = 0; j < i; ++j)
+            completeArcs.push_back({ i, j, 1 });
+    auto star = analyzeDsm(labels, starArcs, std::nullopt);
+    CHECK(star && star->components.size() == 1 && star->components[0].k == 1 && star->blocks.size() == 1);
+    auto complete = analyzeDsm(labels, completeArcs, std::nullopt);
+    CHECK(complete && complete->components.size() == 1 && complete->components[0].k == 1);
+    // K_6's lambda_1 has multiplicity 5: its Fiedler vector is not unique, and the result says so.
+    CHECK(complete && !complete->components[0].fiedlerUnique);
+
+    // The rule itself, rounding taken out of it: a last gap wider by less than the four residual
+    // bounds ties with the first, a last gap wider by more wins.
+    const std::vector<double> bounds(6, 1e-12);
+    CHECK(dsmEigengapBlocks(std::vector<double>{ 0, 1, 1, 1, 1, 2 + 1e-12 }, bounds) == 1);
+    CHECK(dsmEigengapBlocks(std::vector<double>{ 0, 1, 1, 1, 1, 2 + 1e-11 }, bounds) == 5);
+}
+
+// Normalized cut of a partition: sum over parts of cut(part) / vol(part).
+double normalizedCut(const std::vector<std::vector<double>>& w, const std::vector<std::vector<std::size_t>>& parts)
+{
+    const std::size_t n = w.size();
+    std::vector<std::size_t> partOf(n);
+    for (std::size_t p = 0; p < parts.size(); ++p)
+        for (std::size_t u : parts[p])
+            partOf[u] = p;
+    double total = 0;
+    for (std::size_t p = 0; p < parts.size(); ++p) {
+        double cut = 0, vol = 0;
+        for (std::size_t u : parts[p])
+            for (std::size_t v = 0; v < n; ++v) {
+                vol += w[u][v];
+                cut += partOf[v] != p ? w[u][v] : 0.0;
+            }
+        total += cut / vol;
+    }
+    return total;
+}
+
+// The dynamic program's blocks against every split of the Fiedler order into three contiguous
+// parts.
+void dsmBlocksMinimizeNormalizedCut()
+{
+    std::mt19937_64 rng(77);
+    for (int trial = 0; trial < 12; ++trial) {
+        const std::size_t n = 9;
+        const auto edges = randomConnectedGraph(rng, n, 8);
+        std::vector<std::string> labels;
+        std::vector<DsmArc> arcs;
+        std::vector<std::vector<double>> w(n, std::vector<double>(n, 0.0));
+        for (std::size_t i = 0; i < n; ++i)
+            labels.push_back("v" + std::to_string(i));
+        for (const UndirectedEdge& e : edges) {
+            arcs.push_back({ e.a, e.b, static_cast<std::uint64_t>(e.weight) });
+            w[e.a][e.b] += e.weight;
+            w[e.b][e.a] += e.weight;
+        }
+        std::vector<std::uint64_t> seeds;
+        for (const std::string& l : labels)
+            seeds.push_back(fnv1a64(l));
+        std::vector<UndirectedEdge> undirected;
+        for (std::size_t a = 0; a < n; ++a)
+            for (std::size_t b = a + 1; b < n; ++b)
+                if (w[a][b] > 0)
+                    undirected.push_back({ a, b, w[a][b] });
+        // The same edges, seeds and count as analyzeDsm passes, so the same Fiedler vector bit for
+        // bit.
+        auto spectrum = smallestLaplacianEigenpairs(n, undirected, seeds, dsmEigenvalueCount);
+        auto r = analyzeDsm(labels, arcs, std::size_t{ 3 });
+        CHECK(spectrum && r && r->blocks.size() == 3);
+        if (!spectrum || !r || r->blocks.size() != 3)
+            continue;
+        // Fiedler order: y = D^-1/2 v_1 ascending (the sign does not change contiguous splits).
+        std::vector<std::pair<double, std::size_t>> y;
+        for (std::size_t u = 0; u < n; ++u) {
+            double d = 0;
+            for (double x : w[u])
+                d += x;
+            y.push_back({ spectrum->pairs[1].vector[u] / std::sqrt(d), u });
+        }
+        std::sort(y.begin(), y.end());
+        double best = std::numeric_limits<double>::infinity();
+        for (std::size_t a = 1; a < n; ++a)
+            for (std::size_t b = a + 1; b < n; ++b) {
+                std::vector<std::vector<std::size_t>> parts(3);
+                for (std::size_t i = 0; i < n; ++i) {
+                    const std::size_t part = i < a ? 0 : (i < b ? 1 : 2);
+                    parts[part].push_back(y[i].second);
+                }
+                best = std::min(best, normalizedCut(w, parts));
+            }
+        std::vector<std::vector<std::size_t>> found;
+        for (const DsmBlock& b : r->blocks)
+            found.push_back(b.members);
+        CHECK(std::fabs(normalizedCut(w, found) - best) <= 1e-12 * best);
+    }
+}
+
+// A disconnected graph: each component has eigenvalue 0 once, each isolated unit is a component of
+// its own, so the multiplicity of 0 is the component count. Components come largest first.
+void dsmDisconnected()
+{
+    auto labels = dsmLabels({ "i0", "i1", "k0", "k1", "k2", "p0", "p1", "p2", "p3", "s0" });
+    std::vector<DsmArc> arcs{ { 5, 6, 1 }, { 6, 7, 1 }, { 7, 8, 1 }, { 3, 2, 1 }, { 4, 2, 1 }, { 4, 3, 1 }, { 9, 9, 1 } };
+    auto r = analyzeDsm(labels, arcs, std::nullopt);
+    CHECK(r && r->components.size() == 2 && r->isolated.size() == 3);
+    if (!r || r->components.size() != 2)
+        return;
+    CHECK(r->components[0].units.size() == 4 && r->components[1].units.size() == 3);
+    std::size_t zeros = r->isolated.size();
+    for (const DsmComponent& c : r->components) {
+        CHECK(c.eigenvalues.size() >= 2 && c.eigenvalues[1] > dsmResidualTolerance);
+        for (double v : c.eigenvalues)
+            zeros += std::fabs(v) <= dsmResidualTolerance ? 1 : 0;
+    }
+    CHECK(zeros == 5);
+    CHECK(dsmNames(labels, r->isolated) == dsmLabels({ "i0", "i1", "s0" }));
+    CHECK(r->order.size() == labels.size());
+}
+
+// Three layers, each unit depending on every unit of the layer below, plus one back edge from the
+// bottom layer to the top: exactly that edge is upward (removing it is the only one-arc feedback
+// set).
+void dsmBackEdge()
+{
+    auto labels = dsmLabels({ "x0", "x1", "x2", "y0", "y1", "y2", "z0", "z1", "z2" });
+    std::vector<DsmArc> arcs;
+    for (std::size_t i = 0; i < 3; ++i)
+        for (std::size_t j = 0; j < 3; ++j) {
+            arcs.push_back({ 3 + i, j, 1 });
+            arcs.push_back({ 6 + i, 3 + j, 1 });
+        }
+    arcs.push_back({ 0, 6, 1 }); // x0 depends on z0
+    for (std::optional<std::size_t> blocks : { std::optional<std::size_t>{}, std::optional<std::size_t>{ 1 } }) {
+        auto r = analyzeDsm(labels, arcs, blocks);
+        CHECK(r && r->cycles.size() == 1);
+        if (!r || r->cycles.size() != 1)
+            continue;
+        CHECK(r->cycles[0].exact && r->cycles[0].upward.size() == 1);
+        CHECK(r->cycles[0].upward.size() == 1 && r->cycles[0].upward[0].from == 0 && r->cycles[0].upward[0].to == 6);
+        CHECK(dsmUpwardCount(arcs, r->order) == 1);
+        checkUpwardDependenciesAreListed(arcs, *r, __LINE__);
+    }
+}
+
+// The Fiedler vector's sign puts dependencies first. On the path x2 - x1 - x0 - u (x2 depends on
+// x1, x1 and u on x0) y = D^-1/2 v_1 is (1, 1/2, -1/2, -1) up to sign; the sign that gives
+// dependencies the smaller entries ranks u before x1, and the topological order takes the
+// better-ranked of the two once x0 is placed. One block, so nothing else decides.
+void dsmSpectralSign()
+{
+    auto labels = dsmLabels({ "u", "x0", "x1", "x2" });
+    std::vector<DsmArc> arcs{ { 3, 2, 1 }, { 2, 1, 1 }, { 0, 1, 1 } };
+    auto r = analyzeDsm(labels, arcs, std::size_t{ 1 });
+    CHECK(r && dsmNames(labels, r->order) == dsmLabels({ "x0", "u", "x1", "x2" }));
+}
+
+// Among units ready at once the earlier in the Fiedler order comes first, whatever order the
+// strongly connected components are listed in. A search over small graphs found this one, where the
+// two differ: numpy's `eigh` gives lambda_1 = 0.453, lambda_2 = 0.632 and, with the
+// dependencies-first sign, y = (-0.298, -0.041, -0.075, 0.312, -0.310, -0.017, 0.570) for n0..n6,
+// entries at least 0.011 apart, so the Fiedler order is n4 n0 n2 n1 n5 n3 n6. Once n4 and n1 are
+// placed, n2 and n5 are ready and n2 is earlier; Tarjan's completion order would place n5 first.
+void dsmReadyUnitsInFiedlerOrder()
+{
+    auto labels = dsmLabels({ "n0", "n1", "n2", "n3", "n4", "n5", "n6" });
+    std::vector<DsmArc> arcs{ { 0, 4, 1 }, { 0, 5, 1 }, { 1, 4, 1 }, { 2, 1, 1 }, { 3, 1, 1 }, { 3, 5, 1 }, { 5, 1, 1 }, { 6, 3, 1 } };
+    auto r = analyzeDsm(labels, arcs, std::size_t{ 1 });
+    CHECK(r && dsmNames(labels, r->order) == dsmLabels({ "n4", "n1", "n2", "n5", "n0", "n3", "n6" }));
+}
+
+// The least number of upward dependencies over all orders, by trying every permutation.
+std::uint64_t bruteForceFeedback(std::size_t n, const std::vector<DsmArc>& arcs)
+{
+    std::vector<std::size_t> order(n);
+    std::iota(order.begin(), order.end(), std::size_t{ 0 });
+    std::uint64_t best = std::numeric_limits<std::uint64_t>::max();
+    do
+        best = std::min(best, dsmUpwardCount(arcs, order));
+    while (std::next_permutation(order.begin(), order.end()));
+    return best;
+}
+
+// A strongly connected random digraph: the ring 0 -> 1 -> ... -> 0 plus random arcs, counts 1..3.
+std::vector<DsmArc> randomStrongDigraph(std::mt19937_64& rng, std::size_t n, std::size_t extra)
+{
+    std::vector<DsmArc> arcs;
+    for (std::size_t i = 0; i < n; ++i)
+        arcs.push_back({ i, (i + 1) % n, 1 + rng() % 3 });
+    for (std::size_t e = 0; e < extra; ++e) {
+        std::size_t a = static_cast<std::size_t>(rng() % n), b = static_cast<std::size_t>(rng() % n);
+        if (a != b)
+            arcs.push_back({ a, b, 1 + rng() % 3 });
+    }
+    return arcs;
+}
+
+// The exact order of a strongly connected block against brute force; above the dynamic program's
+// cost limit the heuristic is labelled, and on random digraphs every upward dependency is listed.
+void dsmFeedbackOrder()
+{
+    std::mt19937_64 rng(4242);
+    for (int trial = 0; trial < 20; ++trial) {
+        const std::size_t n = 3 + static_cast<std::size_t>(rng() % 5);
+        const auto arcs = randomStrongDigraph(rng, n, 2 * n);
+        std::vector<std::string> labels;
+        for (std::size_t i = 0; i < n; ++i)
+            labels.push_back("n" + std::to_string(i));
+        auto r = analyzeDsm(labels, arcs, std::size_t{ 1 });
+        CHECK(r && r->cycles.size() == 1);
+        if (!r || r->cycles.size() != 1)
+            continue;
+        CHECK(r->cycles[0].exact && !r->cycles[0].ofBlocks);
+        CHECK(dsmUpwardCount(arcs, r->order) == bruteForceFeedback(n, arcs));
+        checkUpwardDependenciesAreListed(arcs, *r, __LINE__);
+    }
+    {
+        const std::size_t n = 30; // 2^30 subsets: past the exact limit whatever the arc count
+        const auto arcs = randomStrongDigraph(rng, n, 60);
+        std::vector<std::string> labels;
+        for (std::size_t i = 0; i < n; ++i)
+            labels.push_back("h" + std::to_string(i));
+        auto r = analyzeDsm(labels, arcs, std::size_t{ 1 });
+        CHECK(r && r->cycles.size() == 1 && !r->cycles[0].exact);
+        if (r) {
+            checkUpwardDependenciesAreListed(arcs, *r, __LINE__);
+            // A local minimum: moving any one unit anywhere else does not lower the count.
+            const std::uint64_t upward = dsmUpwardCount(arcs, r->order);
+            bool minimal = true;
+            for (std::size_t i = 0; i < n; ++i)
+                for (std::size_t j = 0; j < n; ++j) {
+                    auto moved = r->order;
+                    const std::size_t unit = moved[i];
+                    moved.erase(moved.begin() + static_cast<std::ptrdiff_t>(i));
+                    moved.insert(moved.begin() + static_cast<std::ptrdiff_t>(j), unit);
+                    minimal = minimal && dsmUpwardCount(arcs, moved) >= upward;
+                }
+            CHECK(minimal);
+        }
+    }
+    for (int trial = 0; trial < 10; ++trial) {
+        const std::size_t n = 40;
+        std::vector<DsmArc> arcs;
+        for (std::size_t e = 0; e < 90; ++e) {
+            std::size_t a = static_cast<std::size_t>(rng() % n), b = static_cast<std::size_t>(rng() % n);
+            arcs.push_back({ a, b, 1 + rng() % 2 });
+        }
+        std::vector<std::string> labels;
+        for (std::size_t i = 0; i < n; ++i)
+            labels.push_back("r" + std::to_string(i));
+        auto r = analyzeDsm(labels, arcs, std::nullopt);
+        CHECK(r.has_value());
+        if (r)
+            checkUpwardDependenciesAreListed(arcs, *r, __LINE__);
+    }
+    std::vector<DsmArc> badArc{ { 0, 5, 1 } };
+    CHECK(!analyzeDsm(dsmLabels({ "a", "b" }), badArc, std::nullopt));
+}
+
 } // namespace
 
 int runDepsTests()
@@ -21139,6 +21481,14 @@ int runDepsTests()
     impactBlastRadiusGitAndEmitPlan();
     dsmKnownSpectra();
     dsmLanczosAgreesWithJacobi();
+    dsmTwoCliques();
+    dsmEigengapTies();
+    dsmBlocksMinimizeNormalizedCut();
+    dsmDisconnected();
+    dsmBackEdge();
+    dsmSpectralSign();
+    dsmReadyUnitsInFiedlerOrder();
+    dsmFeedbackOrder();
     std::fprintf(stderr, "deps: worst eigenvalue error %.3g\n", dsmWorstEigenvalueError);
     std::fprintf(stderr, "deps: %d checks, %d failures\n", checks - before, failures - failedBefore);
     return failures == failedBefore ? 0 : 1;
