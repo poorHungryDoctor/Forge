@@ -1155,20 +1155,14 @@ std::expected<StagedCompile, std::string> compileStaged(const std::string& drive
     const std::string optimized = pathToUtf8(directory / "unit.opt.ll");
     const std::string optimizerYaml = pathToUtf8(directory / "optimizer.yaml");
     const std::string backEndYaml = pathToUtf8(directory / "backend.yaml");
-    std::vector<std::string> arguments = stripped->arguments;
-    if (!stripped->hasOptLevel)
-        arguments.push_back(cl ? "/O2" : "-O2");
-    // Value names keep the source's parameter names for the counterfactuals' spelling; on the
-    // kernels of the README the optimized IR is the same with and without them but for names.
-    for (std::string_view flag : { "-S", "-emit-llvm", "-gline-tables-only", "-gcolumn-info", "-fno-discard-value-names" })
-        arguments.push_back((cl ? "/clang:" : "") + std::string(flag));
-    arguments.insert(arguments.end(), { "-Xclang", "-disable-llvm-passes" });
-    if (cl)
-        arguments.push_back("/Fo" + frontEnd);
-    else
-        arguments.insert(arguments.end(), { "-o", frontEnd });
-    arguments.insert(arguments.end(), command.arguments.begin() + static_cast<std::ptrdiff_t>(stripped->tailIndex), command.arguments.end());
-    if (auto ran = runClang(driver, arguments, command); !ran)
+    // The front end alone: IR before any LLVM pass. Value names keep the source's parameter names
+    // for the counterfactuals' spelling; on the kernels of the README the optimized IR is the same
+    // with and without them but for names.
+    const std::array<std::string, 4> frontEndFlags{ "-gcolumn-info", "-fno-discard-value-names", "-Xclang", "-disable-llvm-passes" };
+    auto arguments = unitCompileArguments(command, UnitOutput::textIr, frontEndFlags, frontEnd);
+    if (!arguments)
+        return std::unexpected(arguments.error());
+    if (auto ran = runClang(driver, *arguments, command); !ran)
         return std::unexpected(ran.error());
     if (auto ran = runClang(driver, stageArguments(*flags, cl, false, frontEnd, optimizerYaml, optimized), command); !ran)
         return std::unexpected("optimizer: " + ran.error());
