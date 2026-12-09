@@ -8413,6 +8413,16 @@ void irArgumentsDecideTheStyleFromTheCompilerName()
         CHECK(last(compiler) == "ir.ll");
 }
 
+// One run's drivers: each command gets the one findPinnedClang finds for it, whatever driver the
+// commands before it needed.
+void pinnedClangsGiveEachCommandItsOwnDriver()
+{
+    PinnedClangs pinned;
+    for (const CompileCommand& command : { CompileCommand{ "", "a.cpp", { "clang-cl", "a.cpp" } }, CompileCommand{ "", "a.c", { "clang", "a.c" } },
+                                           CompileCommand{ "", "b.c", { "cl", "b.c" } } })
+        CHECK(pinned.find(command) == findPinnedClang(command));
+}
+
 // Metadata every hand-written unit below shares. !1 is the unit itself, !2 a header, !3 a file of
 // the same name in another directory; !10 and !11 are the unit's own functions, !12 and !13
 // functions of the header and of the other directory, !14 a header function that gets inlined, !15
@@ -23184,6 +23194,7 @@ int runAllTests()
     irArgumentsForAClStyleCompiler();
     irArgumentsForAGccStyleCompiler();
     irArgumentsDecideTheStyleFromTheCompilerName();
+    pinnedClangsGiveEachCommandItsOwnDriver();
     blockOrderValueNumbersAndConstantsDoNotChangeTokens();
     aReversedComparisonIsADifferentToken();
     lifetimeMarkersAreNotTokens();

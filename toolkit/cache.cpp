@@ -1198,20 +1198,13 @@ int cacheGaps(std::span<const std::string_view> args, Sink out, Sink err)
     if (selected->empty())
         say(err, "forge cache gaps: no matching translation units\n");
 
-    // One pinned driver per kind of command: clang-cl, clang for C, clang++.
+    PinnedClangs pinned;
     std::vector<std::string> drivers(selected->size());
-    std::map<int, std::string> driverOfKind;
     for (std::size_t i = 0; i < selected->size(); ++i) {
-        const CompileCommand& command = (*selected)[i]->command;
-        const int kind = isClStyle(command) ? 0 : command.file.ends_with(".c") ? 1
-                                                                               : 2;
-        if (!driverOfKind.contains(kind)) {
-            auto clang = findPinnedClang(command);
-            if (!clang)
-                return cacheFail(err, clang.error());
-            driverOfKind[kind] = std::move(*clang);
-        }
-        drivers[i] = driverOfKind[kind];
+        auto clang = pinned.find((*selected)[i]->command);
+        if (!clang)
+            return cacheFail(err, clang.error());
+        drivers[i] = std::move(*clang);
     }
     auto directory = createTempDirectory("forge-cache-gaps");
     if (!directory)

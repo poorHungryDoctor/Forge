@@ -2247,18 +2247,13 @@ int optCommand(std::span<const std::string_view> args, Sink out, Sink err)
         const std::string objPath = pathToUtf8(tempDir->path / "unit.obj");
         const std::string yamlPath = pathToUtf8(yaml);
 
-        std::array<std::optional<std::string>, 3> drivers;
+        PinnedClangs drivers;
         for (std::size_t i = 0; i < selected->size(); ++i) {
             const auto& unit = *(*selected)[i];
             say(err, "forge opt: [" + std::to_string(i + 1) + "/" + std::to_string(selected->size()) + "] " + unit.file + "\n");
-            auto& driver = drivers[isClStyle(unit.command) ? 0 : unit.command.file.ends_with(".c") ? 1
-                                                                                                   : 2];
-            if (!driver) {
-                auto clang = findPinnedClang(unit.command);
-                if (!clang)
-                    return fail(clang.error());
-                driver = std::move(*clang);
-            }
+            auto driver = drivers.find(unit.command);
+            if (!driver)
+                return fail(driver.error());
             if (opts->loops) {
                 auto staged = compileStaged(*driver, unit.command, tempDir->path);
                 if (!staged)

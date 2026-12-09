@@ -662,7 +662,7 @@ compileTraces(std::span<const DatabaseUnit* const> selected, std::string_view ro
     TempDirectory guard = std::move(*temp);
     std::vector<CompilationPlan> plans(selected.size());
 
-    std::array<std::optional<std::string>, 3> drivers;
+    PinnedClangs drivers;
     for (std::size_t i = 0; i < selected.size(); ++i) {
         const DatabaseUnit& unit = *selected[i];
         CompilationPlan& plan = plans[i];
@@ -673,15 +673,10 @@ compileTraces(std::span<const DatabaseUnit* const> selected, std::string_view ro
         altTrace.replace_extension(".json");
         plan.tracePath = pathToUtf8(trace);
         plan.alternateTracePath = pathToUtf8(altTrace);
-        const std::size_t kind = isClStyle(unit.command) ? 0 : unit.command.file.ends_with(".c") ? 1 : 2;
-        auto& driver = drivers[kind];
-        if (!driver) {
-            auto pinned = findPinnedClang(unit.command);
-            if (!pinned)
-                return std::unexpected(pinned.error());
-            driver = std::move(*pinned);
-        }
-        plan.driver = *driver;
+        auto driver = drivers.find(unit.command);
+        if (!driver)
+            return std::unexpected(driver.error());
+        plan.driver = std::move(*driver);
         const std::array<std::string, 1> traceFlag{ "-ftime-trace=" + plan.tracePath };
         auto arguments = unitCompileArguments(unit.command, UnitOutput::object, UnitFlags::asBuilt, traceFlag, pathToUtf8(obj));
         if (!arguments)

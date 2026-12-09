@@ -2292,6 +2292,17 @@ std::expected<std::vector<std::string>, std::string> irArguments(const CompileCo
 // required to report clangFormatVersion. Returns its path, or a named error.
 std::expected<std::string, std::string> findPinnedClang(const CompileCommand& command);
 
+// The pinned clang drivers of one run over many units. find gives findPinnedClang's answer for
+// command, searching once for each driver: a search runs every candidate it finds with --version.
+class PinnedClangs
+{
+public:
+    std::expected<std::string, std::string> find(const CompileCommand& command);
+
+private:
+    std::map<std::string, std::string> found; // driver name (clang-cl, clang, clang++) to its path
+};
+
 // Runs clang (a driver from findPinnedClang) with arguments in unit's directory. A failure is a
 // named error that names unit.file and carries clang's first error line.
 std::expected<void, std::string> runClang(std::string_view clang, const std::vector<std::string>& arguments, const CompileCommand& unit);

@@ -1262,10 +1262,20 @@ std::expected<std::vector<std::string>, std::string> irArguments(const CompileCo
     return unitCompileArguments(command, output, UnitFlags::analysisAtO2, extra, irPath, depPath);
 }
 
+namespace {
+
+// The driver findPinnedClang searches for to compile command.
+std::string pinnedClangName(const CompileCommand& command)
+{
+    return isClStyle(command) ? "clang-cl" : command.file.ends_with(".c") ? "clang"
+                                                                          : "clang++";
+}
+
+} // namespace
+
 std::expected<std::string, std::string> findPinnedClang(const CompileCommand& command)
 {
-    std::string tool = isClStyle(command) ? "clang-cl" : command.file.ends_with(".c") ? "clang"
-                                                                                      : "clang++";
+    const std::string tool = pinnedClangName(command);
     auto driver = selectTool(tool, findToolCandidates(tool));
 #ifdef _WIN32
     // The pinned Windows archive ships clang.exe but not the clang++.exe alias.
@@ -1273,6 +1283,17 @@ std::expected<std::string, std::string> findPinnedClang(const CompileCommand& co
     if (!driver && tool == "clang++")
         return selectTool("clang", findToolCandidates("clang"));
 #endif
+    return driver;
+}
+
+std::expected<std::string, std::string> PinnedClangs::find(const CompileCommand& command)
+{
+    std::string name = pinnedClangName(command);
+    if (auto known = found.find(name); known != found.end())
+        return known->second;
+    auto driver = findPinnedClang(command);
+    if (driver)
+        found.emplace(std::move(name), *driver);
     return driver;
 }
 
@@ -6963,22 +6984,14 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
     // compact binary .tok cache and a shared per-run validation cache.
     std::int64_t validationStartTicks = currentFileTimeTicks();
     std::vector<std::string> clangs(units.size());
-    {
-        std::vector<std::pair<std::pair<bool, bool>, std::string>> found; // (cl-style, C source) -> driver
-        for (std::size_t u = 0; u < units.size(); ++u) {
-            std::pair<bool, bool> kind(isClStyle(units[u].command), units[u].command.file.ends_with(".c"));
-            auto known = std::find_if(found.begin(), found.end(), [&](const auto& entry) { return entry.first == kind; });
-            if (known == found.end()) {
-                auto clang = findPinnedClang(units[u].command);
-                if (!clang) {
-                    say(err, name + clang.error() + "\n");
-                    return 2;
-                }
-                found.emplace_back(kind, std::move(*clang));
-                known = found.end() - 1;
-            }
-            clangs[u] = known->second;
+    PinnedClangs pinned;
+    for (std::size_t u = 0; u < units.size(); ++u) {
+        auto clang = pinned.find(units[u].command);
+        if (!clang) {
+            say(err, name + clang.error() + "\n");
+            return 2;
         }
+        clangs[u] = std::move(*clang);
     }
     int workers = similarWorkers(jobs, availablePhysicalBytes());
     say(err, name + std::to_string(units.size()) + " units, " + std::to_string(jobs) + " IR compiles, " + std::to_string(workers) +
