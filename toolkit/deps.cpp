@@ -2833,10 +2833,18 @@ constexpr std::string_view depsHelpText =
     "  --mermaid                   Mermaid graph TD diagram\n"
     "  --emit-plan                 Emit a valid forge plan JSON DAG on stdout\n"
     "                              (pipe to forge plan)\n"
+    "  --dsm                       Dependency-structure matrix as JSON: units in\n"
+    "                              blocks found from the graph's spectrum,\n"
+    "                              dependencies first, each wrong-way (upward)\n"
+    "                              dependency listed with its cycle\n"
+    "  --svg <file>                Also draw the matrix to file as SVG, a row\n"
+    "                              depending on a column (implies --dsm)\n"
+    "  --blocks <k>                Blocks per connected component for --dsm\n"
+    "                              (default: from the largest eigengap)\n"
     "  --direction <bottom-up|top-down>\n"
     "                              Edge direction for --emit-plan\n"
     "                              (default: bottom-up)\n"
-    "  --group-by <file|dir>       Task granularity for --emit-plan (default: file)\n"
+    "  --group-by <file|dir>       Unit for --emit-plan and --dsm (default: file)\n"
     "  --lock-shared               Also lock direct shared dependencies in\n"
     "                              --emit-plan\n"
     "  --strict-acyclic            Exit 1 in --emit-plan if cycles exist instead of\n"
@@ -2856,6 +2864,9 @@ struct DepsArgs {
     bool mermaid = false;
     bool emitPlan = false;
     EmitPlanOptions planOpts;
+    bool dsm = false;                     // --dsm, or implied by --svg
+    std::string svgPath;                  // --svg: the picture's path; empty for none
+    std::optional<std::size_t> dsmBlocks; // --blocks: blocks per component instead of the eigengap's
 };
 
 std::expected<DepsArgs, std::string> parseDepsArgs(std::span<const std::string_view> args)
@@ -2983,6 +2994,23 @@ std::expected<DepsArgs, std::string> parseDepsArgs(std::span<const std::string_v
                     a.planOpts.groupBy = PlanGroupBy::dir;
                 else
                     return std::unexpected("forge deps: --group-by expects file or dir, got '" + std::string(*v) + "'");
+            } else if (name == "--dsm") {
+                if (auto e = rejectAttached()) return std::unexpected(*e);
+                a.dsm = true;
+            } else if (name == "--svg") {
+                auto v = needVal(i, name, attached, hasAttached);
+                if (!v) return std::unexpected(v.error());
+                if (v->empty())
+                    return std::unexpected(std::string("forge deps: --svg needs a file"));
+                a.svgPath = std::string(*v);
+                a.dsm = true;
+            } else if (name == "--blocks") {
+                auto v = needVal(i, name, attached, hasAttached);
+                if (!v) return std::unexpected(v.error());
+                auto n = parseNonNegNumber("forge deps", name, *v);
+                if (!n || *n == 0)
+                    return std::unexpected("forge deps: --blocks expects a count of 1 or more, got '" + std::string(*v) + "'");
+                a.dsmBlocks = *n;
             } else if (name == "--no-ignore") {
                 if (auto e = rejectAttached()) return std::unexpected(*e);
                 a.scan.noIgnore = true;
@@ -3024,9 +3052,11 @@ std::expected<DepsArgs, std::string> parseDepsArgs(std::span<const std::string_v
 
     if (a.help)
         return a;
-    int modeCount = static_cast<int>(a.text) + static_cast<int>(a.mermaid) + static_cast<int>(a.emitPlan);
+    int modeCount = static_cast<int>(a.text) + static_cast<int>(a.mermaid) + static_cast<int>(a.emitPlan) + static_cast<int>(a.dsm);
     if (modeCount > 1)
-        return std::unexpected("forge deps: --text, --mermaid, and --emit-plan are mutually exclusive");
+        return std::unexpected("forge deps: --text, --mermaid, --emit-plan, and --dsm (or --svg) are mutually exclusive");
+    if (a.dsmBlocks && !a.dsm)
+        return std::unexpected(std::string("forge deps: --blocks needs --dsm or --svg"));
     return a;
 }
 
@@ -3609,6 +3639,351 @@ void renderImpactText(const DepGraph& g, std::string_view sourceName,
     say(out, buf);
 }
 
+// --- forge deps --dsm: units, JSON and SVG ---
+
+// The matrix's units (files, or the directories holding them) and the dependencies between them.
+struct DsmUnits {
+    std::vector<std::string> labels;     // ascending
+    std::vector<std::vector<int>> files; // per unit: its graph nodes, ascending
+    std::vector<std::size_t> unitOf;     // per graph node: its unit; SIZE_MAX when not active
+    std::vector<DsmArc> arcs;            // merged, self-loops included
+};
+
+// The units of the active nodes: each file, or with byDirectory each directory ("." for the root,
+// as --emit-plan groups). activeNodes, activeSet: the nodes kept, ascending and as a set.
+DsmUnits buildDsmUnits(const DepGraph& g, const std::vector<int>& activeNodes, const std::unordered_set<int>& activeSet, bool byDirectory)
+{
+    DsmUnits u;
+    u.unitOf.assign(g.nodes.size(), std::numeric_limits<std::size_t>::max());
+    std::map<std::string, std::vector<int>> byName;
+    for (int f : activeNodes) {
+        const std::string& file = g.nodes[static_cast<std::size_t>(f)].file;
+        std::string name = byDirectory ? parentDirOf(file) : file;
+        byName[name.empty() ? std::string(".") : name].push_back(f);
+    }
+    for (auto& [name, files] : byName) {
+        for (int f : files)
+            u.unitOf[static_cast<std::size_t>(f)] = u.labels.size();
+        u.labels.push_back(name);
+        u.files.push_back(std::move(files));
+    }
+    std::map<std::pair<std::size_t, std::size_t>, std::uint64_t> merged;
+    for (int f : activeNodes)
+        for (int d : g.nodes[static_cast<std::size_t>(f)].deps)
+            if (activeSet.contains(d))
+                ++merged[{ u.unitOf[static_cast<std::size_t>(f)], u.unitOf[static_cast<std::size_t>(d)] }];
+    for (const auto& [pair, count] : merged)
+        u.arcs.push_back({ pair.first, pair.second, count });
+    return u;
+}
+
+// A block's name from its units' directories: when they share their first two levels, the longest
+// directory they share; otherwise the most common two-level directory and its share of the units.
+std::string dsmBlockLabel(const DsmUnits& u, const std::vector<std::size_t>& members, bool byDirectory)
+{
+    std::vector<std::vector<std::string_view>> dirs;
+    for (std::size_t m : members) {
+        std::string_view dir = u.labels[m];
+        if (!byDirectory) {
+            const std::size_t slash = dir.rfind('/');
+            dir = slash == std::string_view::npos ? std::string_view(".") : dir.substr(0, slash);
+        }
+        std::vector<std::string_view> parts;
+        for (std::size_t start = 0; start <= dir.size();) {
+            const std::size_t slash = std::min(dir.find('/', start), dir.size());
+            parts.push_back(dir.substr(start, slash - start));
+            start = slash + 1;
+        }
+        dirs.push_back(std::move(parts));
+    }
+    auto join = [](const std::vector<std::string_view>& parts, std::size_t count) {
+        std::string out;
+        for (std::size_t i = 0; i < count && i < parts.size(); ++i)
+            out.append(i > 0 ? "/" : "").append(parts[i]);
+        return out;
+    };
+    std::map<std::string, std::size_t> tally; // two-level directory -> units
+    for (const auto& parts : dirs)
+        ++tally[join(parts, 2)];
+    if (tally.size() == 1) {
+        std::size_t common = dirs.front().size();
+        for (const auto& parts : dirs) {
+            std::size_t i = 0;
+            while (i < common && i < parts.size() && parts[i] == dirs.front()[i])
+                ++i;
+            common = i;
+        }
+        return join(dirs.front(), common);
+    }
+    auto top = std::max_element(tally.begin(), tally.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+    return top->first + " " + std::to_string(top->second * 100 / members.size()) + "%";
+}
+
+// The matrix as JSON: summary counts, the order, each component's spectrum, the blocks, the cycles
+// with their upward dependencies (with the file pairs behind each when units are directories), and
+// the isolated units. blockLabels: one per block.
+void writeDsmJson(JsonWriter& w, const DepGraph& g, const DsmUnits& u, const DsmResult& r, const std::vector<std::string>& blockLabels,
+                  bool byDirectory)
+{
+    std::uint64_t dependencies = 0, upward = 0;
+    for (const DsmArc& a : u.arcs)
+        dependencies += a.from != a.to ? a.count : 0;
+    for (const DsmCycle& c : r.cycles)
+        for (const DsmArc& a : c.upward)
+            upward += a.count;
+    w.beginObject();
+    w.key("root").string(g.rootAbs);
+    w.key("unit").string(byDirectory ? "dir" : "file");
+    w.key("summary").beginObject();
+    w.key("units").integer(u.labels.size());
+    w.key("dependencies").integer(dependencies);
+    w.key("components").integer(r.components.size());
+    w.key("isolated").integer(r.isolated.size());
+    w.key("blocks").integer(r.blocks.size());
+    w.key("cycles").integer(r.cycles.size());
+    w.key("upward").integer(upward);
+    w.endObject();
+    w.key("order").beginArray();
+    for (std::size_t m : r.order)
+        w.string(u.labels[m]);
+    w.endArray();
+    w.key("components").beginArray();
+    for (std::size_t c = 0; c < r.components.size(); ++c) {
+        const DsmComponent& comp = r.components[c];
+        w.beginObject();
+        w.key("units").integer(comp.units.size());
+        w.key("k").integer(comp.k);
+        w.key("kFrom").string(comp.eigengap ? "eigengap" : "--blocks");
+        w.key("gap").number(comp.gap);
+        w.key("fiedlerUnique").boolean(comp.fiedlerUnique);
+        w.key("iterations").integer(comp.iterations);
+        w.key("runs").integer(comp.runs);
+        w.key("complete").boolean(comp.complete);
+        w.key("eigenvalues").beginArray();
+        for (std::size_t i = 0; i < comp.eigenvalues.size(); ++i)
+            w.beginObject().key("value").number(comp.eigenvalues[i]).key("residual").number(comp.residuals[i]).endObject();
+        w.endArray();
+        w.key("blocks").beginArray();
+        for (std::size_t b = 0; b < r.blocks.size(); ++b)
+            if (r.blocks[b].component == c)
+                w.integer(b);
+        w.endArray();
+        w.endObject();
+    }
+    w.endArray();
+    w.key("blocks").beginArray();
+    for (std::size_t b = 0; b < r.blocks.size(); ++b) {
+        const DsmBlock& block = r.blocks[b];
+        w.beginObject();
+        w.key("label").string(blockLabels[b]);
+        w.key("component").integer(block.component);
+        w.key("internal").integer(block.internal);
+        w.key("external").integer(block.external);
+        w.key("members").beginArray();
+        for (std::size_t m : block.members)
+            w.string(u.labels[m]);
+        w.endArray();
+        w.endObject();
+    }
+    w.endArray();
+    w.key("cycles").beginArray();
+    for (const DsmCycle& c : r.cycles) {
+        w.beginObject();
+        w.key("between").string(c.ofBlocks ? "blocks" : "units");
+        w.key("order").string(c.exact ? "exact" : "heuristic");
+        w.key("members").beginArray();
+        for (std::size_t m : c.members) {
+            if (c.ofBlocks)
+                w.integer(m);
+            else
+                w.string(u.labels[m]);
+        }
+        w.endArray();
+        w.key("upward").beginArray();
+        for (const DsmArc& a : c.upward) {
+            w.beginObject();
+            w.key("from").string(u.labels[a.from]);
+            w.key("to").string(u.labels[a.to]);
+            w.key("count").integer(a.count);
+            if (byDirectory) {
+                w.key("files").beginArray();
+                for (int f : u.files[a.from])
+                    for (int d : g.nodes[static_cast<std::size_t>(f)].deps)
+                        if (u.unitOf[static_cast<std::size_t>(d)] == a.to)
+                            w.beginArray().string(g.nodes[static_cast<std::size_t>(f)].file).string(g.nodes[static_cast<std::size_t>(d)].file).endArray();
+                w.endArray();
+            }
+            w.endObject();
+        }
+        w.endArray();
+        w.endObject();
+    }
+    w.endArray();
+    w.key("isolated").beginArray();
+    for (std::size_t m : r.isolated)
+        w.string(u.labels[m]);
+    w.endArray();
+    w.endObject();
+}
+
+std::string xmlEscape(std::string_view s)
+{
+    std::string out;
+    for (char c : s) {
+        if (c == '&')
+            out += "&amp;";
+        else if (c == '<')
+            out += "&lt;";
+        else if (c == '>')
+            out += "&gt;";
+        else if (c == '"')
+            out += "&quot;";
+        else
+            out += c;
+    }
+    return out;
+}
+
+// The matrix as SVG without script: the row depends on the column, the DSM order on both axes, so
+// upward dependencies sit above the diagonal. Above dsmSvgMaxRows drawn units, runs of consecutive
+// units of one block share a row and a column (a cell sums their dependencies; blocks never share
+// one); isolated units are left out. blockLabels: one per block.
+std::string renderDsmSvg(const DsmUnits& u, const DsmResult& r, const std::vector<std::string>& blockLabels, bool byDirectory)
+{
+    // 400 rows of at least 3 pixels fill a 1,400-pixel matrix (README: readable at 2,000 units).
+    constexpr std::size_t dsmSvgMaxRows = 400;
+    constexpr std::size_t matrixPixels = 1400;
+    const std::string unit = byDirectory ? "directory" : "file";
+    const std::string units = byDirectory ? "directories" : "files";
+    const std::size_t drawn = r.order.size() - r.isolated.size();
+    const std::size_t perBin = std::max<std::size_t>(1, (drawn + dsmSvgMaxRows - 1) / dsmSvgMaxRows);
+    const std::size_t none = std::numeric_limits<std::size_t>::max();
+    std::vector<std::size_t> binOf(u.labels.size(), none), pos(u.labels.size(), none);
+    std::vector<std::size_t> blockFirstBin, blockBins;
+    std::size_t bins = 0;
+    for (const DsmBlock& block : r.blocks) {
+        blockFirstBin.push_back(bins);
+        for (std::size_t i = 0; i < block.members.size(); ++i)
+            binOf[block.members[i]] = bins + i / perBin;
+        bins += (block.members.size() + perBin - 1) / perBin;
+        blockBins.push_back(bins - blockFirstBin.back());
+    }
+    for (std::size_t i = 0; i < r.order.size(); ++i)
+        pos[r.order[i]] = i;
+    const std::size_t cell = std::clamp<std::size_t>(bins == 0 ? 20 : matrixPixels / bins, 2, 20);
+    const bool perRow = perBin == 1 && cell >= 10; // a name on every row
+    const std::size_t font = perRow ? std::min<std::size_t>(cell - 2, 12) : 11;
+    auto textWidth = [](std::size_t chars, std::size_t size) { return chars * size * 6 / 10; }; // average glyph 0.6 em
+    std::size_t longestUnit = 0, longestBlock = 0;
+    for (std::size_t m : r.order)
+        longestUnit = std::max(longestUnit, u.labels[m].size());
+    for (std::size_t b = 0; b < r.blocks.size(); ++b)
+        longestBlock = std::max(longestBlock, blockLabels[b].size() + 12); // with "B12 " and " (123)"
+    const std::size_t leftWidth = std::min<std::size_t>(420, 16 + textWidth(perRow ? longestUnit : longestBlock, perRow ? font : 11));
+    const std::size_t rightWidth = perRow ? std::min<std::size_t>(420, 16 + textWidth(longestBlock, 11)) : 0;
+    const std::size_t top = 92, matrix = bins * cell;
+    const std::size_t width = std::max<std::size_t>(leftWidth + matrix + rightWidth + 24, 900), height = top + matrix + 24;
+    const std::size_t x0 = leftWidth, y0 = top;
+
+    std::uint64_t upwardTotal = 0;
+    for (const DsmCycle& c : r.cycles)
+        for (const DsmArc& a : c.upward)
+            upwardTotal += a.count;
+    std::map<std::pair<std::size_t, std::size_t>, std::uint64_t> cells;
+    std::set<std::pair<std::size_t, std::size_t>> upwardCells;
+    std::uint64_t most = 1;
+    for (const DsmArc& a : u.arcs) {
+        if (binOf[a.from] == none || binOf[a.to] == none)
+            continue;
+        const auto key = std::pair(binOf[a.from], binOf[a.to]);
+        most = std::max(most, cells[key] += a.count);
+        if (pos[a.from] < pos[a.to])
+            upwardCells.insert(key);
+    }
+
+    std::string s;
+    auto px = [](std::size_t v) { return std::to_string(v); };
+    auto counted = [](std::uint64_t n, const std::string& one, const std::string& many) { return std::to_string(n) + " " + (n == 1 ? one : many); };
+    s += "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" + px(width) + "\" height=\"" + px(height) + "\" viewBox=\"0 0 " + px(width) + " " +
+         px(height) + "\" font-family=\"Segoe UI, Helvetica, Arial, sans-serif\">\n";
+    s += "<rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/>\n";
+    const std::string line1 = "forge deps --dsm: " + counted(drawn, unit, units) + " in " + counted(r.blocks.size(), "block", "blocks") + " of " +
+                              counted(r.components.size(), "connected component", "connected components") + ", " +
+                              counted(upwardTotal, "upward dependency", "upward dependencies");
+    const std::string line2 = "Cell (row, column): the row depends on the column. Dependencies come first, so a dependency on a later " + unit +
+                              " lies above the diagonal, in red.";
+    std::string line3 = "Black boxes: blocks. Orange: cycles of " + units + " (shaded) and of blocks (dashed). Darker blue: more dependencies.";
+    if (perBin > 1)
+        line3 += " A cell sums up to " + std::to_string(perBin) + " x " + std::to_string(perBin) + " " + units + ".";
+    if (!r.isolated.empty())
+        line3 += " Not drawn: " + counted(r.isolated.size(), unit, units) + " with no dependency to or from another " + unit + ".";
+    s += "<text x=\"12\" y=\"22\" font-size=\"15\" font-weight=\"bold\">" + xmlEscape(line1) + "</text>\n";
+    s += "<text x=\"12\" y=\"42\" font-size=\"12\">" + xmlEscape(line2) + "</text>\n";
+    s += "<text x=\"12\" y=\"58\" font-size=\"12\">" + xmlEscape(line3) + "</text>\n";
+    s += "<rect x=\"" + px(x0) + "\" y=\"" + px(y0) + "\" width=\"" + px(matrix) + "\" height=\"" + px(matrix) + "\" fill=\"#fbfbfb\" stroke=\"#9a9a9a\"/>\n";
+
+    // Cycles of units shaded behind the cells; cycles of blocks only outlined over them, since one
+    // can span the whole matrix (seven forced blocks of nektar++ directories do) and a shade there
+    // would hide the cycles of units.
+    auto cycleBox = [&](const DsmCycle& c) {
+        const std::size_t first = c.ofBlocks ? blockFirstBin[c.members.front()] : binOf[c.members.front()];
+        const std::size_t last = c.ofBlocks ? blockFirstBin[c.members.back()] + blockBins[c.members.back()] - 1 : binOf[c.members.back()];
+        const std::size_t lo = std::min(first, last), side = (std::max(first, last) - lo + 1) * cell;
+        s += "<rect x=\"" + px(x0 + lo * cell) + "\" y=\"" + px(y0 + lo * cell) + "\" width=\"" + px(side) + "\" height=\"" + px(side) +
+             (c.ofBlocks ? "\" fill=\"none\" stroke=\"#ff7f0e\" stroke-width=\"2\" stroke-dasharray=\"6 3\"/>\n"
+                         : "\" fill=\"#ff7f0e\" fill-opacity=\"0.18\" stroke=\"#ff7f0e\"/>\n");
+    };
+    for (const DsmCycle& c : r.cycles)
+        if (!c.ofBlocks)
+            cycleBox(c);
+    // Cells: red where a dependency points upward, else blue, or gray on the diagonal. The shade
+    // grows with log(1 + count), so one heavy cell does not wash out the rest.
+    for (const auto& [key, count] : cells) {
+        const bool up = upwardCells.contains(key);
+        const double shade = 0.3 + 0.7 * std::log1p(static_cast<double>(count)) / std::log1p(static_cast<double>(most));
+        const std::string color = up ? "#d62728" : key.first == key.second ? "#6b6b6b"
+                                                                           : "#1f4e79";
+        char opacity[16];
+        std::snprintf(opacity, sizeof opacity, "%.2f", up ? 1.0 : shade);
+        s += "<rect x=\"" + px(x0 + key.second * cell) + "\" y=\"" + px(y0 + key.first * cell) + "\" width=\"" + px(cell) + "\" height=\"" + px(cell) +
+             "\" fill=\"" + color + "\" fill-opacity=\"" + opacity + "\"/>\n";
+    }
+    for (const DsmCycle& c : r.cycles)
+        if (c.ofBlocks)
+            cycleBox(c);
+    // Blocks: outlines with their counts as a tooltip, a number above, the name beside.
+    for (std::size_t b = 0; b < r.blocks.size(); ++b) {
+        const std::size_t start = blockFirstBin[b] * cell, side = blockBins[b] * cell;
+        const DsmBlock& block = r.blocks[b];
+        const std::string name = "B" + std::to_string(b + 1) + " " + blockLabels[b] + " (" + std::to_string(block.members.size()) + ")";
+        s += "<rect x=\"" + px(x0 + start) + "\" y=\"" + px(y0 + start) + "\" width=\"" + px(side) + "\" height=\"" + px(side) +
+             "\" fill=\"none\" stroke=\"#222222\" stroke-width=\"1.2\"><title>" +
+             xmlEscape(name + ": " + std::to_string(block.internal) + " internal, " + std::to_string(block.external) + " external dependencies") +
+             "</title></rect>\n";
+        if (side >= 16)
+            s += "<text x=\"" + px(x0 + start + side / 2) + "\" y=\"" + px(y0 - 6) + "\" font-size=\"10\" text-anchor=\"middle\">B" + std::to_string(b + 1) +
+                 "</text>\n";
+        if (side >= 11) {
+            const std::size_t x = perRow ? x0 + matrix + 8 : x0 - 6;
+            s += "<text x=\"" + px(x) + "\" y=\"" + px(y0 + start + side / 2 + 4) + "\" font-size=\"11\" text-anchor=\"" + (perRow ? "start" : "end") + "\">" +
+                 xmlEscape(name) + "</text>\n";
+        }
+    }
+    if (perRow) {
+        const std::size_t fit = std::max<std::size_t>(8, (leftWidth - 16) * 10 / (font * 6));
+        for (std::size_t m : r.order) {
+            if (binOf[m] == none)
+                continue;
+            const std::string& label = u.labels[m];
+            const std::string shown = label.size() <= fit ? label : "..." + label.substr(label.size() - (fit - 3));
+            s += "<text x=\"" + px(x0 - 6) + "\" y=\"" + px(y0 + binOf[m] * cell + cell - 2) + "\" font-size=\"" + px(font) + "\" text-anchor=\"end\"><title>" +
+                 xmlEscape(label) + "</title>" + xmlEscape(shown) + "</text>\n";
+        }
+    }
+    s += "</svg>\n";
+    return s;
+}
+
 } // namespace
 
 // --- Exported command entry points ---
@@ -3704,6 +4079,29 @@ int runDepsWithIo(std::span<const std::string_view> args, Sink out, Sink err, co
         }
         if (anyIn)
             activeLockGroups.push_back(lg);
+    }
+
+    if (opt.dsm) {
+        const bool byDirectory = opt.planOpts.groupBy == PlanGroupBy::dir;
+        const DsmUnits units = buildDsmUnits(g, activeNodes, activeSet, byDirectory);
+        auto dsm = analyzeDsm(units.labels, units.arcs, opt.dsmBlocks);
+        if (!dsm) {
+            say(err, "forge deps: " + dsm.error() + "\n");
+            return 1;
+        }
+        std::vector<std::string> blockLabels;
+        for (const DsmBlock& block : dsm->blocks)
+            blockLabels.push_back(dsmBlockLabel(units, block.members, byDirectory));
+        if (!opt.svgPath.empty()) {
+            if (auto written = writeFileAtomically(opt.svgPath, renderDsmSvg(units, *dsm, blockLabels, byDirectory)); !written) {
+                say(err, "forge deps: --svg: " + written.error() + "\n");
+                return 1;
+            }
+        }
+        JsonWriter w;
+        writeDsmJson(w, g, units, *dsm, blockLabels, byDirectory);
+        say(out, w.text() + "\n");
+        return (opt.failOnCycle && !activeCycles.empty()) ? 1 : 0;
     }
 
     if (opt.emitPlan) {

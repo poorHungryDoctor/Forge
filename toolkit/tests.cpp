@@ -21469,6 +21469,70 @@ void dsmFeedbackOrder()
     CHECK(!analyzeDsm(dsmLabels({ "a", "b" }), badArc, std::nullopt));
 }
 
+// forge deps --dsm and --svg on files: the JSON fields other tools read, the directory unit, the
+// picture written without script, and the option errors.
+void dsmCommandLine()
+{
+    std::string dir = makeTempDir();
+    std::string root = dir;
+    if (!root.empty() && (root.back() == '/' || root.back() == '\\'))
+        root.pop_back();
+    depsWriteFile(dir, "core/a.h", "#pragma once\n#include \"../app/c.h\"\n");
+    depsWriteFile(dir, "core/b.h", "#pragma once\n#include \"a.h\"\n");
+    depsWriteFile(dir, "app/c.h", "#pragma once\n#include \"../core/a.h\"\n");
+    depsWriteFile(dir, "app/main.cpp", "#include \"c.h\"\n#include \"../core/b.h\"\n");
+    depsWriteFile(dir, "lone.cpp", "int main() { return 0; }\n");
+
+    auto res = runDepsCmd({ "--root", root, "--dsm" });
+    auto doc = parseJson(res.out);
+    CHECK(res.code == 0 && doc.has_value());
+    if (doc) {
+        const JsonValue* order = doc->get("order");
+        CHECK(order != nullptr && order->arrVal.size() == 5);
+        const JsonValue* comps = doc->get("components");
+        CHECK(comps != nullptr && comps->arrVal.size() == 1);
+        if (comps != nullptr && comps->arrVal.size() == 1) {
+            const JsonValue* eig = comps->arrVal[0].get("eigenvalues");
+            CHECK(eig != nullptr && eig->arrVal.size() == 4 && eig->arrVal[0].get("value") != nullptr &&
+                  eig->arrVal[0].get("residual") != nullptr);
+        }
+        const JsonValue* blocks = doc->get("blocks");
+        CHECK(blocks != nullptr && !blocks->arrVal.empty() && blocks->arrVal[0].get("members") != nullptr &&
+              blocks->arrVal[0].get("internal") != nullptr && blocks->arrVal[0].get("external") != nullptr);
+        CHECK(depsArrayHas(doc->get("isolated"), "lone.cpp"));
+        const JsonValue* cycles = doc->get("cycles");
+        CHECK(cycles != nullptr && cycles->arrVal.size() == 1);
+        if (cycles != nullptr && cycles->arrVal.size() == 1) {
+            const JsonValue* up = cycles->arrVal[0].get("upward");
+            CHECK(up != nullptr && up->arrVal.size() == 1 && up->arrVal[0].get("from") != nullptr &&
+                  up->arrVal[0].get("to") != nullptr && up->arrVal[0].get("count") != nullptr);
+        }
+    }
+
+    auto byDir = runDepsCmd({ "--root", root, "--dsm", "--group-by", "dir" });
+    auto dirDoc = parseJson(byDir.out);
+    CHECK(byDir.code == 0 && dirDoc && depsArrayHas(dirDoc->get("order"), "core") && depsArrayHas(dirDoc->get("order"), "app"));
+    // core and app depend on each other, app twice: core comes first and its one dependency on app
+    // is the upward one, named by the files behind it.
+    const JsonValue* dirCycles = dirDoc ? dirDoc->get("cycles") : nullptr;
+    const JsonValue* dirUp = dirCycles != nullptr && dirCycles->arrVal.size() == 1 ? dirCycles->arrVal[0].get("upward") : nullptr;
+    const JsonValue* filePairs = dirUp != nullptr && dirUp->arrVal.size() == 1 ? dirUp->arrVal[0].get("files") : nullptr;
+    CHECK(filePairs != nullptr && filePairs->arrVal.size() == 1 && filePairs->arrVal[0].arrVal.size() == 2 &&
+          filePairs->arrVal[0].arrVal[0].strVal == "core/a.h" && filePairs->arrVal[0].arrVal[1].strVal == "app/c.h");
+
+    const std::string svg = dir + "dsm.svg";
+    auto pic = runDepsCmd({ "--root", root, "--svg", svg });
+    auto picture = readFile(svg);
+    CHECK(pic.code == 0 && parseJson(pic.out).has_value() && picture && picture->find("<svg") != std::string::npos &&
+          picture->find("<script") == std::string::npos);
+
+    CHECK(runDepsCmd({ "--root", root, "--dsm", "--blocks", "0" }).code == 2);
+    CHECK(runDepsCmd({ "--root", root, "--dsm", "--mermaid" }).code == 2);
+    CHECK(runDepsCmd({ "--root", root, "--svg" }).code == 2);
+    CHECK(runDepsCmd({ "--root", root, "--blocks", "2" }).code == 2);
+    removeAll(dir);
+}
+
 } // namespace
 
 int runDepsTests()
@@ -21489,6 +21553,7 @@ int runDepsTests()
     dsmSpectralSign();
     dsmReadyUnitsInFiedlerOrder();
     dsmFeedbackOrder();
+    dsmCommandLine();
     std::fprintf(stderr, "deps: worst eigenvalue error %.3g\n", dsmWorstEigenvalueError);
     std::fprintf(stderr, "deps: %d checks, %d failures\n", checks - before, failures - failedBefore);
     return failures == failedBefore ? 0 : 1;

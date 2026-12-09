@@ -417,7 +417,7 @@ import`, relative package imports, `src/` and `--python-path`). Emits compact JS
 default, with `--text`, `--mermaid`, and strict `forge plan`-compatible `--emit-plan`.
 
 ```
-forge deps   [--root DIR] [--lang cpp|js|ts|python]... [--of PATH]... [--rdeps-of PATH]... [--depth N] [-I DIR]... [--python-path DIR]... [--compile-commands FILE|--no-compile-commands] [--tsconfig FILE] [--exclude GLOB]... [--test-glob GLOB]... [--no-ignore] [--cycles] [--fail-on-cycle] [--locks] [--emit-plan] [--group-by file|dir] [--direction bottom-up|top-down] [--lock-shared] [--strict-acyclic] [-j|--jobs N] [--text|--mermaid] [root]
+forge deps   [--root DIR] [--lang cpp|js|ts|python]... [--of PATH]... [--rdeps-of PATH]... [--depth N] [-I DIR]... [--python-path DIR]... [--compile-commands FILE|--no-compile-commands] [--tsconfig FILE] [--exclude GLOB]... [--test-glob GLOB]... [--no-ignore] [--cycles] [--fail-on-cycle] [--locks] [--emit-plan] [--dsm] [--svg FILE] [--blocks K] [--group-by file|dir] [--direction bottom-up|top-down] [--lock-shared] [--strict-acyclic] [-j|--jobs N] [--text|--mermaid] [root]
 forge impact [--root DIR] [--diff | --base REV | --stdin | PATH...] [--depth N] [--top N] [--lang ...] [-I DIR]... [--python-path DIR]... [--compile-commands FILE|--no-compile-commands] [--tsconfig FILE] [--exclude GLOB]... [--test-glob GLOB]... [--target-glob GLOB]... [--no-ignore] [--emit-plan] [--group-by file|dir] [--direction bottom-up|top-down] [--lock-shared] [--strict-acyclic] [-j|--jobs N] [--text|--mermaid]
 ```
 
@@ -437,6 +437,113 @@ forge impact [--root DIR] [--diff | --base REV | --stdin | PATH...] [--depth N] 
 - Benchmark (Windows 11, 5 cold-spawn rounds, minima, 2026-11-29, Forge repo 116 files): `forge deps`
   58.6 ms, `forge deps --emit-plan` 60.1 ms, `forge impact toolkit/forge.h` 59.9 ms,
   `forge impact --emit-plan toolkit/forge.h` 70.3 ms. Test selector: `bash toolkit/build.sh --deps`.
+
+### Dependency-structure matrix: `--dsm`, `--svg FILE`, `--blocks K`
+
+`forge deps --dsm` orders the graph's units (files, or directories with `--group-by dir`) as a
+dependency-structure matrix: modules as blocks on the diagonal, dependencies before their
+dependents, every wrong-way dependency listed with its cycle. The row depends on the column; a
+dependency on a later unit is *upward* and lies above the diagonal. `--svg FILE` also draws the
+matrix and implies `--dsm`.
+
+How the order is found, and what is exact:
+
+- **Spectrum.** Units are joined by an undirected edge weighted by the number of dependencies
+  between them in either direction (a directory's dependencies on itself are left out). Per
+  connected component, the normalized Laplacian L = I - D^-1/2 A D^-1/2 (A the weights, D the
+  weighted degrees) has eigenvalues 0 = l_0 <= l_1 <= ... <= 2. Lanczos finds the smallest m = 16
+  eigenpairs (`dsmEigenvalueCount`) with full reorthogonalization (modified Gram-Schmidt, run
+  twice) against the exact null vector D^1/2 1, the pairs already found and the Lanczos basis;
+  the tridiagonal matrix is solved by implicit QL with Wilkinson's shift, and start vectors come
+  from SplitMix64 of a hash of each unit's name. A pair is accepted when its explicit residual
+  ||L v - l v|| is at most tau = 1e-10 (`dsmResidualTolerance`), so an eigenvalue lies within tau
+  of l (for symmetric L and unit v, the residual bounds the distance to the spectrum). Accepted
+  pairs are locked and Lanczos restarts orthogonal to them until a run finds nothing below the
+  16th value, which recovers each copy of a multiple eigenvalue: in Forge's largest file
+  component (47 files) the 13 places after 0, 0.191 and 0.409 are all eigenvalue 1, whose
+  multiplicity there is 41, found in 14 runs. That every copy is found rests on a random start
+  vector having a component along each missing eigenvector, true with probability 1 and not
+  proven; `complete` is true when the runs spanned the whole space, so every eigenvalue is known.
+  The Lanczos vectors may take 512 MiB (`dsmLanczosBytes`); a component needing more is an error.
+- **Order.** Each component is ordered by its Fiedler vector y = D^-1/2 v_1 (the relaxed
+  normalized-cut indicator of Shi and Malik), its sign chosen so that dependencies get the smaller
+  entries, weighted by count. When l_2 - l_1 is within their residuals the Fiedler vector is not
+  unique and `fiedlerUnique` is false. Components come largest first; units with no dependency to
+  or from another unit (`isolated`) come last.
+- **Blocks.** k is the number of eigenvalues below the largest gap among l_0..l_15, a gap within
+  the four residual bounds of the largest tying with it and the smaller k winning
+  (`dsmEigengapBlocks`); `--blocks K` sets k instead. The Fiedler order is cut into k contiguous
+  blocks of least normalized cut, the sum over blocks B of cut(B) / vol(B), exactly by dynamic
+  programming over the end of the last block: O(k n^2) time and O(k n) memory for n units.
+- **Direction.** Blocks, then the units of each block, go in topological order of their strongly
+  connected components (`stronglyConnectedComponents`, `topologicalOrder`), the earlier Fiedler
+  position first among those ready. Inside a cyclic component the order minimizes the count of
+  upward dependencies, a minimum weighted feedback arc set (NP-hard): exactly, by dynamic
+  programming over subsets, when 2^s (s + e) <= 2^26 for s units and e dependencies among them
+  (so s <= 20; at the limit, 20 headers with 44 includes, it adds 0.29 s to the run); otherwise
+  by the greedy of Eades, Lin and Smyth followed by single-unit moves to a local minimum, and the
+  cycle says `"order": "heuristic"`.
+
+JSON: `summary` (units, dependencies, components, isolated, blocks, cycles, upward), `order`,
+`components` (`k`, `kFrom` eigengap or `--blocks`, the `gap`, `fiedlerUnique`, Lanczos
+`iterations` and `runs`, `complete`, the smallest eigenvalues with their residuals, its block
+indices), `blocks` (`label`, `members`, `internal` and `external` dependency counts), `cycles`
+(between units or between blocks, exact or heuristic, `members` in order, and the `upward`
+dependencies with counts; with `--group-by dir` each lists its file pairs), and `isolated`.
+
+SVG, no script: units in the matrix order on both axes; a red cell holds an upward dependency, a
+blue one others, darker with log(1 + count); black boxes are blocks (named beside, counts as
+tooltips), orange shading marks cycles of units and dashed orange outlines cycles of blocks.
+Above 400 drawn units, runs of ceil(units / 400) consecutive units of one block share a row and a
+column, so 2,000 units draw as 400 rows of 3 pixels; isolated units are left out.
+
+Measured (i5-1035G4, 4 cores, Windows 11, clang-cl 23.1.1, 2026-12-09; time is the minimum of 5
+interleaved runs while another build compiled on the machine; memory is the peak working set):
+
+| input | units | dependencies | largest component | Lanczos steps / runs | k (gap) | cycles / upward | time: `--dsm`, plain | memory: `--dsm`, plain |
+|---|---|---|---|---|---|---|---|---|
+| Forge, files | 138 | 117 | 47 | 19 / 14 | 3 (0.591) | 1 / 1 | 185 ms, 184 ms | 11.3 MiB, 9.9 MiB |
+| Forge, directories | 15 | 20 | 3 | 2 / 1 | 1 (1.000) | 0 / 0 | 193 ms, 189 ms | 9.6 MiB, 11.5 MiB |
+| nektar++ 5.0.3, files | 1,323 | 3,578 | 1,279 | 328 / 2 | 1 (0.034) | 0 / 0 | 756 ms, 356 ms | 10.8 MiB, 9.7 MiB |
+| nektar++ 5.0.3, directories | 121 | 2,151 | 116 | 124 / 2 | 1 (0.258) | 4 / 38 | 397 ms, 407 ms | 7.2 MiB, 9.4 MiB |
+| synthetic, 2,000 headers | 2,000 | 5,960 | 2,000 | 568 / 2 | 2 (0.134) | 3 / 49 | 1,982 ms, 208 ms | 16.3 MiB, 9.5 MiB |
+
+The synthetic tree has 8 directories of 250 headers, each including 3 headers of its own layer
+or the two below, plus 12 includes from a lower layer to a higher one; its picture draws 5 x 5
+files per cell, and its 72-file cycle, ordered by the heuristic, has 1 upward dependency, the
+least any cycle allows. On nektar++ files, Lanczos takes 97% of the analysis's CPU samples and
+its reorthogonalization 78% of those (`forge cpu --sample-child`). Against numpy's dense `eigh` the eigenvalues found in
+the largest component agree to 1.7e-15 on all four inputs, and the blocks equal those of an
+independent normalized-cut DP over numpy's Fiedler order (Forge's files with the eigengap's k = 3,
+nektar++ with `--blocks 7` at both granularities).
+
+What the spectrum finds on nektar++, whose libraries are layered LibUtilities < StdRegions <
+SpatialDomains < LocalRegions < MultiRegions < SolverUtils < solvers:
+
+- The order recovers the layering: the libraries' median positions come in exactly that order at
+  both granularities. That is the topological order's doing; the spectrum only breaks its ties.
+  No file dependency points from a lower layer to a higher one, and the default matrix has no
+  upward dependency between layers: none between files, and the 38 between directories lie in 4
+  cycles among one library's subdirectories (LibUtilities 18, MultiRegions 13, SolverUtils 5,
+  NekMeshUtils 2).
+- The eigengap does not find the layers: the largest gap among the 16 smallest eigenvalues is the
+  first (files: l_1 = 0.034, later gaps at most 0.013; directories: 0.258, later at most 0.078),
+  so k = 1 and each component is one block.
+- Forced blocks do not find them either. With `--blocks 7`, 38% of files (57% of directories)
+  belong to their block's most common library, and because contiguous Fiedler ranges cut across
+  layers, the blocks depend on each other in a cycle: 295 upward dependencies between files (196
+  between directories), none of the file ones against the layering (no file dependency is), such
+  as 29 from MultiRegions to LocalRegions files, upward only because of the blocks. `--blocks` is
+  for exploring; the default is the eigengap's k.
+
+Rejected: a co-change mode. A timeboxed spike weighted each pair of graph files changed in the
+same commit by 1 / (s - 1) for a commit of s graph files, over Forge's 69 commits of 2026-11-30 to
+2026-12-09. Of 1,077 co-changing pairs, 1,026 (95%, 80% of the weight) have no dependency path,
+but every one changed together in 2 or more commits is explained by a test file, a shared
+directory or stem, or a shared dependency; of the 53 dependencies with both ends changed, 2 never
+changed together. Inconclusive: ten days of history, and most of Forge's `.cpp` files include
+only `forge.h`, so two of them never have a dependency path and "no path" is the norm, not a
+finding. No mode.
 
 ## forge sort
 
