@@ -2968,3 +2968,45 @@ inline constexpr std::size_t binarySniffBytes = 8192;
 int runLinesWithIo(std::span<const std::string_view> args, Sink out, Sink err, const JsonIo& io);
 int linesCommand(std::span<const std::string_view> args, Sink out, Sink err);
 int runLinesTests();
+
+// --- graph algorithms ---
+
+using i128 = __int128;
+
+// Strongly connected components of the directed graph `adj` (adj[u] lists u's successors; cycles,
+// self-loops and multi-edges allowed), by iterative Tarjan so a 100k-node chain cannot overflow the
+// stack. O(V + E). Every node is in exactly one component, singletons included. Components come in
+// Tarjan's completion order (a component before any component that reaches it); members ascend.
+std::vector<std::vector<std::size_t>> stronglyConnectedComponents(const std::vector<std::vector<std::size_t>>& adj);
+
+// Exact s-t maximum flow (Dinic) with 128-bit capacities and arcs of unlimited capacity. O(V^2 E)
+// worst case. Build with addEdge, test hasUnlimitedPath (maxFlow's precondition is that there is
+// none), run maxFlow, then read the minimum cut's source side with residualReachable.
+struct Dinic {
+    struct Arc {
+        std::size_t to;
+        std::size_t rev;
+        i128 cap;
+        bool unlimited;
+    };
+
+    std::size_t n;
+    std::vector<std::vector<Arc>> adj;
+    std::vector<int> level;
+    std::vector<std::size_t> ptr;
+
+    // nodes: node count; nodes are 0..nodes-1.
+    explicit Dinic(std::size_t nodes);
+    // Arc u->v of capacity cap (ignored when unlimited) plus its zero-capacity reverse arc.
+    void addEdge(std::size_t u, std::size_t v, i128 cap, bool unlimited);
+    // Whether t is reachable from s through unlimited arcs alone (then the flow is infinite).
+    bool hasUnlimitedPath(std::size_t s, std::size_t t) const;
+    bool bfs(std::size_t s, std::size_t t);
+    i128 pushFlow(std::size_t s, std::size_t t);
+    // Precondition: !hasUnlimitedPath(s, t). Returns the maximum flow; the residual graph is left
+    // in place.
+    i128 maxFlow(std::size_t s, std::size_t t);
+    // Nodes reachable from s through arcs with residual capacity: the source side of a minimum cut
+    // after maxFlow.
+    std::vector<bool> residualReachable(std::size_t s) const;
+};

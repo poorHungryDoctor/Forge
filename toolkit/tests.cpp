@@ -19059,9 +19059,105 @@ void planRunTests()
 
 } // namespace
 
+// --- shared graph algorithms (forge.h): components, dominators ---
+
+namespace {
+
+using TestGraph = std::vector<std::vector<std::size_t>>;
+constexpr std::size_t noNode = std::numeric_limits<std::size_t>::max();
+
+// Nodes reached from `root` by a plain search that never enters `removed` (noNode removes nothing).
+std::vector<bool> graphReach(const TestGraph& g, std::size_t root, std::size_t removed)
+{
+    std::vector<bool> seen(g.size(), false);
+    if (root == removed)
+        return seen;
+    std::vector<std::size_t> work{ root };
+    seen[root] = true;
+    while (!work.empty()) {
+        std::size_t u = work.back();
+        work.pop_back();
+        for (std::size_t v : g[u]) {
+            if (v != removed && !seen[v]) {
+                seen[v] = true;
+                work.push_back(v);
+            }
+        }
+    }
+    return seen;
+}
+
+// Random graph: `edges` pairs drawn uniformly (so self-loops and repeated pairs occur by chance);
+// `dag` keeps only forward pairs u < v.
+TestGraph randomGraph(std::mt19937& rng, std::size_t n, std::size_t edges, bool dag)
+{
+    TestGraph g(n);
+    for (std::size_t i = 0; i < edges; ++i) {
+        std::size_t u = rng() % n;
+        std::size_t v = rng() % n;
+        if (dag && u >= v)
+            continue;
+        g[u].push_back(v);
+        if (rng() % 8 == 0)
+            g[u].push_back(v); // a deliberate multi-edge
+    }
+    return g;
+}
+
+void graphAlgorithmTests()
+{
+    std::mt19937 rng(20261209);
+
+    // Components: against mutual reachability, on random graphs; completion order checked too.
+    for (int i = 0; i < 300; ++i) {
+        std::size_t n = 1 + rng() % 20;
+        TestGraph g = randomGraph(rng, n, rng() % (2 * n + 1), false);
+        std::vector<std::vector<bool>> reach(n);
+        for (std::size_t u = 0; u < n; ++u)
+            reach[u] = graphReach(g, u, noNode);
+        auto comps = stronglyConnectedComponents(g);
+        std::vector<std::size_t> componentOf(n, noNode);
+        bool wellFormed = true;
+        for (std::size_t c = 0; c < comps.size(); ++c) {
+            wellFormed = wellFormed && !comps[c].empty() && std::is_sorted(comps[c].begin(), comps[c].end());
+            for (std::size_t v : comps[c]) {
+                wellFormed = wellFormed && componentOf[v] == noNode;
+                componentOf[v] = c;
+            }
+        }
+        CHECK(wellFormed);
+        bool partition = true;
+        for (std::size_t u = 0; u < n; ++u) {
+            partition = partition && componentOf[u] != noNode;
+            for (std::size_t v = 0; v < n; ++v) {
+                bool mutual = reach[u][v] && reach[v][u];
+                partition = partition && (mutual == (componentOf[u] == componentOf[v]));
+                // A component comes before any component that reaches it.
+                if (reach[u][v] && componentOf[u] != componentOf[v])
+                    partition = partition && componentOf[v] < componentOf[u];
+            }
+        }
+        CHECK(partition);
+    }
+    {
+        // A 100k-node ring is one component; the same nodes as a chain are 100k singletons.
+        const std::size_t n = 100000;
+        TestGraph ring(n);
+        for (std::size_t i = 0; i < n; ++i)
+            ring[i].push_back((i + 1) % n);
+        auto ringComps = stronglyConnectedComponents(ring);
+        CHECK(ringComps.size() == 1 && ringComps[0].size() == n);
+        ring[n - 1].clear();
+        CHECK(stronglyConnectedComponents(ring).size() == n);
+    }
+}
+
+} // namespace
+
 int runPlanTests()
 {
     int before = checks, failedBefore = failures;
+    graphAlgorithmTests();
     planStrictSchemaAndArithmetic();
     planCheckWavesAndCriticalOracles();
     planCutOracleAndEdgeCases();

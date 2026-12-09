@@ -1869,69 +1869,15 @@ std::vector<DiscoveredFile> discoverWorkspaceFiles(const ScanConfig& cfg, ScanSt
     return files;
 }
 
-// Iterative Tarjan's strongly connected components algorithm (O(V + E), safe for deep chains).
+// Strongly connected components of an `int`-indexed graph, through the shared `size_t` routine.
 std::vector<std::vector<int>> computeTarjanSccs(int n, const std::vector<std::vector<int>>& adj)
 {
-    std::vector<int> index(static_cast<std::size_t>(n), -1);
-    std::vector<int> lowlink(static_cast<std::size_t>(n), 0);
-    std::vector<bool> onStack(static_cast<std::size_t>(n), false);
-    std::vector<int> tarjanStack;
-    tarjanStack.reserve(static_cast<std::size_t>(n));
-    int nextIndex = 0;
-
-    struct Frame {
-        int v;
-        std::size_t ei;
-    };
-    std::vector<Frame> callStack;
+    std::vector<std::vector<std::size_t>> wide(static_cast<std::size_t>(n));
+    for (std::size_t u = 0; u < wide.size(); ++u)
+        wide[u].assign(adj[u].begin(), adj[u].end());
     std::vector<std::vector<int>> sccs;
-
-    for (int start = 0; start < n; ++start) {
-        if (index[static_cast<std::size_t>(start)] != -1)
-            continue;
-        index[static_cast<std::size_t>(start)] = lowlink[static_cast<std::size_t>(start)] = nextIndex++;
-        tarjanStack.push_back(start);
-        onStack[static_cast<std::size_t>(start)] = true;
-        callStack.push_back({ start, 0 });
-
-        while (!callStack.empty()) {
-            Frame& top = callStack.back();
-            int v = top.v;
-            const auto& edges = adj[static_cast<std::size_t>(v)];
-            if (top.ei < edges.size()) {
-                int w = edges[top.ei++];
-                std::size_t wu = static_cast<std::size_t>(w);
-                if (index[wu] == -1) {
-                    index[wu] = lowlink[wu] = nextIndex++;
-                    tarjanStack.push_back(w);
-                    onStack[wu] = true;
-                    callStack.push_back({ w, 0 });
-                } else if (onStack[wu]) {
-                    lowlink[static_cast<std::size_t>(v)] = std::min(lowlink[static_cast<std::size_t>(v)], index[wu]);
-                }
-            } else {
-                callStack.pop_back();
-                if (!callStack.empty()) {
-                    int parent = callStack.back().v;
-                    lowlink[static_cast<std::size_t>(parent)] =
-                        std::min(lowlink[static_cast<std::size_t>(parent)], lowlink[static_cast<std::size_t>(v)]);
-                }
-                if (lowlink[static_cast<std::size_t>(v)] == index[static_cast<std::size_t>(v)]) {
-                    std::vector<int> scc;
-                    while (true) {
-                        int w = tarjanStack.back();
-                        tarjanStack.pop_back();
-                        onStack[static_cast<std::size_t>(w)] = false;
-                        scc.push_back(w);
-                        if (w == v)
-                            break;
-                    }
-                    std::sort(scc.begin(), scc.end());
-                    sccs.push_back(std::move(scc));
-                }
-            }
-        }
-    }
+    for (const auto& comp : stronglyConnectedComponents(wide))
+        sccs.emplace_back(comp.begin(), comp.end());
     return sccs;
 }
 

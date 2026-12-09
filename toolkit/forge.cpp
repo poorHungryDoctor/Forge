@@ -38,6 +38,7 @@
 #include <fstream>
 #include <mutex>
 #include <optional>
+#include <queue>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -3437,6 +3438,205 @@ std::expected<void, std::string> replaceFileContentsIfUnchanged(std::string_view
     if (*current != expected)
         return std::unexpected(std::string(path) + " changed on disk after it was read; not written");
     return replaceFileContents(path, bytes);
+}
+
+// --- graph algorithms ---
+
+std::vector<std::vector<std::size_t>> stronglyConnectedComponents(const std::vector<std::vector<std::size_t>>& adj)
+{
+    const std::size_t n = adj.size();
+    constexpr std::size_t unvisited = std::numeric_limits<std::size_t>::max();
+    std::vector<std::size_t> disc(n, unvisited), low(n, 0);
+    std::vector<bool> onStack(n, false);
+    std::vector<std::size_t> tarjanStack;
+    tarjanStack.reserve(n);
+    std::size_t timer = 0;
+
+    struct Frame {
+        std::size_t u;
+        std::size_t nextEdge;
+    };
+    std::vector<Frame> callStack;
+    callStack.reserve(n);
+
+    std::vector<std::vector<std::size_t>> components;
+    for (std::size_t root = 0; root < n; ++root) {
+        if (disc[root] != unvisited)
+            continue;
+        disc[root] = low[root] = timer++;
+        tarjanStack.push_back(root);
+        onStack[root] = true;
+        callStack.push_back({ root, 0 });
+
+        while (!callStack.empty()) {
+            Frame& f = callStack.back();
+            std::size_t u = f.u;
+            if (f.nextEdge < adj[u].size()) {
+                std::size_t v = adj[u][f.nextEdge++];
+                if (disc[v] == unvisited) {
+                    disc[v] = low[v] = timer++;
+                    tarjanStack.push_back(v);
+                    onStack[v] = true;
+                    callStack.push_back({ v, 0 });
+                } else if (onStack[v]) {
+                    low[u] = std::min(low[u], disc[v]);
+                }
+            } else {
+                callStack.pop_back();
+                if (!callStack.empty()) {
+                    std::size_t p = callStack.back().u;
+                    low[p] = std::min(low[p], low[u]);
+                }
+                if (low[u] == disc[u]) {
+                    std::vector<std::size_t> comp;
+                    while (true) {
+                        std::size_t w = tarjanStack.back();
+                        tarjanStack.pop_back();
+                        onStack[w] = false;
+                        comp.push_back(w);
+                        if (w == u)
+                            break;
+                    }
+                    std::sort(comp.begin(), comp.end());
+                    components.push_back(std::move(comp));
+                }
+            }
+        }
+    }
+    return components;
+}
+
+Dinic::Dinic(std::size_t nodes) : n(nodes), adj(nodes), level(nodes, -1), ptr(nodes, 0) {}
+
+void Dinic::addEdge(std::size_t u, std::size_t v, i128 cap, bool unlimited)
+{
+    std::size_t a = adj[u].size();
+    std::size_t b = adj[v].size();
+    adj[u].push_back({ v, b, unlimited ? 0 : cap, unlimited });
+    adj[v].push_back({ u, a, 0, false });
+}
+
+bool Dinic::hasUnlimitedPath(std::size_t s, std::size_t t) const
+{
+    std::vector<bool> vis(n, false);
+    std::queue<std::size_t> q;
+    vis[s] = true;
+    q.push(s);
+    while (!q.empty()) {
+        std::size_t u = q.front();
+        q.pop();
+        if (u == t)
+            return true;
+        for (const Arc& e : adj[u]) {
+            if (e.unlimited && !vis[e.to]) {
+                vis[e.to] = true;
+                q.push(e.to);
+            }
+        }
+    }
+    return false;
+}
+
+bool Dinic::bfs(std::size_t s, std::size_t t)
+{
+    std::fill(level.begin(), level.end(), -1);
+    std::queue<std::size_t> q;
+    level[s] = 0;
+    q.push(s);
+    while (!q.empty()) {
+        std::size_t u = q.front();
+        q.pop();
+        for (const Arc& e : adj[u]) {
+            if ((e.unlimited || e.cap > 0) && level[e.to] == -1) {
+                level[e.to] = level[u] + 1;
+                q.push(e.to);
+            }
+        }
+    }
+    return level[t] != -1;
+}
+
+// Iterative blocking-flow augmentation (avoids call-stack overflow on deep 10k+ chains).
+i128 Dinic::pushFlow(std::size_t s, std::size_t t)
+{
+    struct Frame {
+        std::size_t u;
+        std::size_t edgeIdx;
+        i128 pushed;
+        bool pushedUnlimited;
+    };
+    std::vector<Frame> st;
+    st.push_back({ s, 0, 0, true });
+    while (!st.empty()) {
+        std::size_t u = st.back().u;
+        if (u == t) {
+            i128 tr = st.back().pushed;
+            for (std::size_t k = 1; k < st.size(); ++k) {
+                std::size_t p = st[k - 1].u;
+                Arc& e = adj[p][st[k].edgeIdx];
+                if (!e.unlimited)
+                    e.cap -= tr;
+                adj[e.to][e.rev].cap += tr;
+            }
+            return tr;
+        }
+        bool advanced = false;
+        while (ptr[u] < adj[u].size()) {
+            std::size_t cid = ptr[u];
+            Arc& e = adj[u][cid];
+            if (level[e.to] != level[u] + 1 || (!e.unlimited && e.cap <= 0)) {
+                ++ptr[u];
+                continue;
+            }
+            bool nextUnlimited = st.back().pushedUnlimited && e.unlimited;
+            i128 nextCap = st.back().pushed;
+            if (!e.unlimited)
+                nextCap = st.back().pushedUnlimited ? e.cap : std::min(st.back().pushed, e.cap);
+            st.push_back({ e.to, cid, nextCap, nextUnlimited });
+            advanced = true;
+            break;
+        }
+        if (!advanced) {
+            st.pop_back();
+            if (!st.empty())
+                ++ptr[st.back().u];
+        }
+    }
+    return 0;
+}
+
+i128 Dinic::maxFlow(std::size_t s, std::size_t t)
+{
+    i128 flow = 0;
+    while (bfs(s, t)) {
+        std::fill(ptr.begin(), ptr.end(), 0);
+        while (true) {
+            i128 pushed = pushFlow(s, t);
+            if (pushed == 0)
+                break;
+            flow += pushed;
+        }
+    }
+    return flow;
+}
+
+std::vector<bool> Dinic::residualReachable(std::size_t s) const
+{
+    std::vector<bool> vis(n, false);
+    std::queue<std::size_t> q;
+    vis[s] = true;
+    q.push(s);
+    while (!q.empty()) {
+        std::size_t u = q.front();
+        q.pop();
+        for (const Arc& e : adj[u]) {
+            if ((e.unlimited || e.cap > 0) && !vis[e.to]) {
+                vis[e.to] = true;
+                q.push(e.to);
+            }
+        }
+    }
+    return vis;
 }
 
 #ifndef FORGE_TESTS
