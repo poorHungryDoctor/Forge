@@ -118,32 +118,66 @@ under a second) is for tests.
   reassociating the chains (clang-cl accepts it; the compiled listing shows `addsd` / `vdivpd` etc.
   with no extra instruction between the empty `#APP`/`#NO_APP` pairs; `fdiv` uses `c / x` so the
   operands stay full-mantissa).
-- `caches[]` and `load`: load-to-use latency is a pointer chase over one random cycle through every
-  64-byte line of a buffer (Sattolo's algorithm; a test walks the cycle), at a size at most half the
-  level and above the next smaller one. `load.latencyCycles` is the first data cache's latency.
-  Read bandwidth is sequential 256-bit (128-bit without AVX2) loads with 8 accumulators over the same
-  buffer. Instruction caches are listed without measured fields. Pages are 4 KiB, so large buffers
-  include TLB misses.
-- `memory`: the same two measurements over a buffer 16 times the last level (256 MiB at most); about
-  6% of the loads can still hit the last level. Bandwidth is one thread.
+- `caches[]` and `load`: load-to-use latency is a pointer chase at a size at most half the level and
+  above the next smaller one. `load.latencyCycles` is the first data cache's latency. Below 1 MiB the
+  chase is one random cycle through every 64-byte line (Sattolo's algorithm; a test walks the
+  cycle). From 1 MiB up it is a page-local walk: pages in random order, each page finished before the
+  next, one random line from each 128-byte pair in random order (the adjacent-line prefetcher fetches
+  the other line of a pair, so none of its fetches is used; the buffer spans twice its footprint). The
+  page-local figures therefore leave out address translation, the full random ones include it (A/B
+  below). Read bandwidth is sequential 256-bit (128-bit without AVX2) loads with 8 accumulators.
+  Instruction caches are listed without measured fields. Curve buffers are alive together (about 3.4
+  times the largest), so the top footprint is the smaller of 4 times the last level and 128 MiB.
+- `memory`: the full random cycle over a buffer 16 times the last level (256 MiB at most; a last level
+  too large for that is an error). It includes 4 KiB page walks, and about 6% of the loads can still
+  hit the last level. It is not page-local: the same walk gave 63 to 68 ns against 154 to 169 ns for
+  full random, a gap too large to tell address translation from a prefetcher or DRAM row hits, so
+  the figure that cannot be a prefetcher hit is kept. Bandwidth is one thread.
 - `coreToCore`: two threads pinned to logical processors i and j pass one atomic counter in its own
   cache line back and forth; one-way ns is elapsed over twice the round trips. The two directions are
   not told apart, so the matrix is symmetric by construction; the diagonal is 0 (same processor). Only
   the current processor group is measured on Windows.
 - `--help` lists the options. Exit 0, 1 on a measurement error, 2 on invalid arguments.
 
-Run on an i5-1035G4 (Ice Lake, 4 cores, 8 logical), Windows 11, while other builds used 4 of the 8
-logical processors (CPU 56 to 85% busy, so not idle): 9.7 and 10.3 s; verified. Latency in cycles
-against published Ice Lake figures: `fadd`/`fmul`/`fma` 4.0 to 4.3 (4), `fdiv` 13.5 to 14.6 (13 to 15),
-`iadd` 1.0 (1), `imul.scalar` 2.9 to 3.1 (3), `imul.v128/v256` 4.7 to 5.0 (`pmuludq` 5), L1 5.1 to 5.3
-(5, AnandTech's Ice Lake preview), L2 16.5 to 19.3 (13, same source). Disagreements: `fma.v256` 4.95 to
-5.04 (4; a lower clock under 256-bit FMA would do it; not tested), L2 (a 256 KiB buffer is 64 pages,
-the size of the L1 data TLB; reasoned, not tested), L3 180 to 204 cycles (30 to 36, same source; the
-other builds share the 6 MiB L3; not tested). The clock read 3.1 GHz in one run and 1.9 GHz in
-another under the same load, so absolute ns and cycle counts from a loaded machine are loose.
-Throughput: 2 per cycle for `fadd`/`fmul`/`fma` at every width (2 ports), 4 for scalar `iadd` and 3 for
-vector `iadd`, `fdiv.v256` 0.13 (one every 8 cycles), `fdiv.v128` 0.25. Core to core: logical
-processors 2k and 2k+1 (SMT siblings) 27 to 48 ns, all other pairs 95 to 240 ns.
+Page-local against full random latency (cycles), i5-1035G4, Windows 11, other builds running, both
+patterns interleaved in one run, the minimum of 5 rounds, footprint equal; three runs shown as
+run 1 / 2 / 3 (verified, ran it):
+
+| footprint | full random | page-local |
+|---|---|---|
+| 4 KiB | 5.04 / 4.62 / 4.87 | 4.79 / 4.78 / 4.99 |
+| 32 KiB | 5.23 / 4.72 / 5.08 | 5.14 / 5.15 / 5.37 |
+| 64 KiB | 14.4 / 13.9 / 14.1 | 12.7 / 13.1 / 14.5 |
+| 128 KiB | 16.2 / 14.2 / 15.0 | 14.7 / 15.5 / 17.5 |
+| 256 KiB | 16.5 / 16.2 / 15.8 | 18.2 / 18.8 / 25.0 |
+| 2 MiB | 200 / 152 / 178 | 125 / 117 / 125 |
+| 8 MiB | 223 / 212 / 239 | 125 / 124 / 125 |
+| 24 MiB | 253 / 243 / 256 | 130 / 121 / 133 |
+| memory (96 MiB), ns | 154 / 161 / 169 | 63 / 68 / 68 |
+
+Up to 128 KiB the two agree within the change from run to run, so a TLB cost at 256 KiB (64 pages, the
+size of the L1 data TLB) is not visible; at 256 KiB page-local is higher in all three runs. From
+2 MiB page-local is 1.5 to 2 times lower. That the gap is address translation is reasoned (nothing
+else differs but the page order), not isolated; the 1 MiB switch is a value from this machine.
+
+Run on the same machine while other builds used 4 of the 8 logical processors (CPU 56 to 85% busy,
+so not idle): 10.5 to 11.6 s for the whole run; verified. Latency in cycles against published Ice
+Lake figures: `fadd`/`fmul`/`fma` 4.0 to 4.4 (4), `fdiv` 13.8 to 14.9 (13 to 15), `iadd` 1.0 (1),
+`imul.scalar` 3.0 (3), `imul.v128/v256` 5.0 (`pmuludq` 5), L1 5.2 (5, AnandTech's Ice Lake preview),
+L2 16.5 to 19 (13, same source; spread over 100% at that size), L3 127 cycles page-local, 180 to 204
+full random (30 to 36, same source; the other builds share the 6 MiB L3; not tested). `fma.v256` reads
+4.3 to 5.0 where 4 is published. Hypothesis tested: a lower clock under 256-bit FMA. Probe: run the
+`fma.v256` latency kernel (or the scalar one, or nothing) for 3 ms, then time the add chain at once,
+20 times each, interleaved. The add step after `fma.v256`, after scalar FMA and after nothing was the
+the same to within 0.3 ps in each of three runs (303.9, 304.0, 303.7 ps; 417.7 all three; 501.4, 501.4, 501.3),
+while the `fma.v256` step was 4.28, 4.71 and 4.41 cycles at that clock against 4.02, 4.02 and 4.04 for
+scalar FMA. Refuted for a frequency drop inside the hysteresis window; the extra latency of the
+256-bit FMA chain is real on this machine and its cause is open. Cycle counts are counted at the
+clock the add chain measured. The clock read 3.1 GHz in one run and 1.9 GHz in another under the
+same load, so absolute ns and cycle counts from a loaded machine are loose. Throughput: 2 per cycle
+for `fadd`/`fmul`/`fma` at every width (2 ports), 4 for scalar `iadd` and 3 for vector `iadd`,
+`fdiv.v256` 0.12 (one every 8 cycles), `fdiv.v128` 0.24. Core to core: logical processors 2k and 2k+1
+(SMT siblings) 27 to 48 ns, all other pairs 95 to 240 ns.
 
 ## forge ps (Windows)
 
