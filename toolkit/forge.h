@@ -2159,10 +2159,12 @@ std::expected<std::vector<const DatabaseUnit*>, std::string> selectCompileUnits(
 // gcc-style: -O2 -S -emit-llvm -gline-tables-only -MD -MF <depPath> [-fno-inline] -o <irPath>
 // cl-style is decided from the database compiler's file name (cl, cl.exe, clang-cl, clang-cl.exe;
 // case-insensitive).
-// stage: Whole is the above. FrontEnd stops before the optimiser (-Xclang -disable-llvm-passes)
-// and writes bitcode to irPath, the same for both passes; Optimise takes no flag of the command,
-// reads bitcodePath and writes the IR text of one pass, !inlined by -mllvm
-// -force-attribute=noinline, which marks every function as -fno-inline does in the front end.
+// stage: Whole is the above, one compile for a pass: compileUnitIr's, and the reference the tokens
+// are tested against. forge similar's tokens come from the other two. FrontEnd stops before the
+// optimiser (-Xclang -disable-llvm-passes) and writes bitcode to irPath, the same for both passes;
+// Optimise takes no flag of the command, reads bitcodePath and writes the IR text of one pass,
+// !inlined by -mllvm -force-attribute=noinline, which marks every function as -fno-inline does in
+// the front end.
 enum class IrStage { Whole,
                      FrontEnd,
                      Optimise };
@@ -2180,12 +2182,14 @@ struct UnitIr {
     bool fromCache;
 };
 
-// Compiles command to IR with the pinned clang, or reuses build/similar/ under cacheRoot. The cache
-// key is a hash of the IR arguments (output paths excluded), of the contents of every file the
-// previous compile's dependency file lists and of the file names in each include directory and in the
-// directory of each listed file; any change to any of them is a miss. A unit that does not compile is a named error carrying clang's first error line. clang: the driver to run,
-// from findPinnedClang. command: the database entry; a relative file argument is resolved against
-// its directory, and other relative paths in its flags against forge's working directory. inlined:
+// Compiles command to IR with the pinned clang in one run (irArguments' Whole stage), or reuses
+// build/similar/ under cacheRoot. The cache key is a hash of the IR arguments (output paths
+// excluded), of the contents of every file the previous compile's dependency file lists and of the
+// file names in each include directory and in the directory of each listed file; any change to any
+// of them is a miss. A unit that does not compile is a named error carrying clang's first error
+// line. clang: the driver to run, from findPinnedClang. command: the database entry; a relative
+// file argument is resolved against its directory, and other relative paths in its flags against
+// forge's working directory. inlined:
 // as for irArguments. cacheRoot: the repository root, UTF-8.
 std::expected<UnitIr, std::string> compileUnitIr(std::string_view clang, const CompileCommand& command, bool inlined, std::string_view cacheRoot);
 
@@ -2286,8 +2290,9 @@ struct UnitTokens {
     bool fromCache;
 };
 
-// Compiles command to IR and parses its canonical tokens, or reuses the compact binary token cache
-// build/similar/<slot>.tok under cacheRoot (removing the intermediate .ll after caching).
+// The canonical tokens of one pass of command: runs its front end to bitcode and the optimiser on
+// that (irArguments' FrontEnd and Optimise stages), or reuses the compact binary token cache
+// build/similar/<slot>.tok under cacheRoot. The bitcode and the intermediate .ll are removed.
 std::expected<UnitTokens, std::string> compileUnitTokens(std::string_view clang, const CompileCommand& command, bool inlined,
                                                          std::string_view cacheRoot, std::string_view unitPath);
 

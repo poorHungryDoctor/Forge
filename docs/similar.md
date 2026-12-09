@@ -116,20 +116,18 @@ wall time before the index is read, diffing the edited files against `HEAD`
 0.56 to 0.68 s); that is reasoned, not profiled. Monorepo scale is not
 measured.
 
-An edit that changes a unit's tokens costs that unit's two compiles and one
+An edit that changes a unit's tokens costs that unit's compile and one
 matching of the whole corpus. On Forge's 44 units (1.07 million tokens,
 54,938 groups, i5-1035G4, 2026-12-08) the matching takes 2.8 s, and an
-edit to `similar.cpp`, one of its largest sources, 17.2 to 17.4 s in all
-(two runs).
+edit to `similar.cpp`, one of its largest sources, 17.5 to 18.2 s in all
+(six runs).
 
 A first run, or an edit to a header every unit includes, compiles
-everything. `--one-front-end` (experimental, off unless given) runs each
-unit's front end once and the optimiser on its bitcode for each pass, in
-place of two whole compiles. On those 44 units an empty cache took 142.3
-and 144.7 s with it against 177.9, 183.3 and 203.0 s without, the output
-byte-identical; the one-file edit above took 16.9 and 18.9 s, no faster. It
-keeps its own cache entries, so switching between the two compiles again.
-Its limits are in the command reference.
+everything: each unit's front end once, then the optimiser on its bitcode
+for each of the two passes. On those 44 units that took 105.8 to 144.7 s
+(five runs), where two whole compiles per unit took 167.3 to 203.0 s. What
+this means for a unit built with a sanitizer, a profile or LTO is in the
+command reference.
 
 The compilation database defines coverage. Standalone headers, uninstantiated
 templates, inactive preprocessor paths, and code optimized away may be absent.

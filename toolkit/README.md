@@ -1411,9 +1411,12 @@ It finds code that does the same work under other names (a helper written twice,
 edited) and lets agents search existing helpers *before* writing new code. For IR modes, each
 translation unit in `compile_commands.json` (found at the repository root, the working directory or
 `build/`, or named as a file or directory by `--compile-commands P`; both `"arguments"` arrays and
-quote-aware `"command"` strings) is compiled to LLVM IR with the pinned clang (`-O2 -gline-tables-only -S -emit-llvm`) in
-the database entry's `directory` (so relative `-I` flags resolve), twice: as built, and with
-`-fno-inline`. Vectorisation and unrolling are off (`-fno-vectorize -fno-slp-vectorize
+quote-aware `"command"` strings) is compiled to LLVM IR with the pinned clang (`-O2 -gline-tables-only -emit-llvm`) in
+the database entry's `directory` (so relative `-I` flags resolve). Its front end runs once, with
+the entry's flags, to bitcode (`-Xclang -disable-llvm-passes`); the optimiser then runs on that
+bitcode twice, as built and with every function marked `noinline` (`-mllvm
+-force-attribute=noinline`, which gives the IR of `-fno-inline`). Those are the two passes.
+Vectorisation and unrolling are off (`-fno-vectorize -fno-slp-vectorize
 -fno-unroll-loops`). Every entry of a source the database lists more than once (built with
 different `-D`, say) is compiled, so code only one configuration builds is compared too; a place
 several entries compile is one occurrence, as any two occurrences with the same file and lines are.
@@ -1453,30 +1456,6 @@ and limits: [`docs/similar.md`](../docs/similar.md).
   rows across the entire report (`0` for counts only). With triage options, the report includes
   `total` after filters, `returned`, and `truncated` to show whether the cap hid rows. Use
   `--text` for a compact ranked report.
-- `--one-front-end` (IR modes; experimental, off unless given): each unit's front end runs once,
-  to bitcode (`-Xclang -disable-llvm-passes`), and the optimiser runs on that bitcode for each
-  pass, the `-fno-inline` pass by `-mllvm -force-attribute=noinline`, which marks every function
-  as `-fno-inline` does in the front end. The as-built passes are queued first, so a
-  `-fno-inline` pass finds its unit's bitcode made; the bitcode is deleted when both passes are
-  done. The route is part of every cache key and of the manifest, so the two never read each
-  other's entries. Measured on this repository's 44 units (i5-1035G4, 8 workers, 2026-12-08,
-  empty cache, two interleaved runs each): 142.3 and 144.7 s against 183.3 and 203.0 s for two
-  whole compiles per unit (a third whole run took 177.9 s); `--all` byte-identical in every run
-  and all 88 token files identical between the routes. A one-file edit (two compiles and the
-  matching) took 16.9 and 18.9 s against 17.2 and 17.4 s: no gain there, because the two whole
-  compiles already run side by side. Outside forge, the same three clang runs per unit queued
-  as separate jobs took 115.8 s against 177.4 s (one run each); why forge's own run is slower
-  than that is not profiled. The optimiser run takes none of the unit's flags, so a pass that a
-  flag adds to the pipeline (a sanitizer, profile counters, a unit's own `-mllvm` options) does
-  not run and its code is not read. Measured on the ten test fixtures only, which give 618 and
-  658 tokens and 27 groups as plain builds: with `-fsanitize=address` in every command two whole
-  compiles read 1,642 and 1,793 tokens and report 55 groups, 12 of them at the places of the
-  plain build's 27, and this route reads 620 and 658 and reports 26, 25 of them at those places;
-  with `-fprofile-generate`, 992 and 1,059 tokens and 60 groups against this route's 618, 658
-  and 27. With `-flto` or `-flto=thin` in the commands the two whole compiles fail (`clang wrote
-  no IR`, exit 2) and this route gives the plain build's result. A gcc-style database has been
-  run on the same fixtures only (`clang++ -std=c++23 -O2 -g -c`): same `--all` output and the
-  same 20 token files from both routes.
 - `--like <file>:<first>-<last> ... [--top N]`: compares functions via IDF-weighted 4-token
   shingles over IR-BPE-compressed tokens across both passes, catching edited/reordered clones and
   shared loop skeletons even when exact contiguous runs break.
@@ -1954,6 +1933,29 @@ before, 2.77 to 2.82 s after the changes below, with the JSON of `--all`, of a r
 
 What is left, by the same sampler: the comparison sort of the suffix arrays is the largest single
 function (330 of 2,596 samples, both passes); a linear-time construction is not built.
+
+One front end per unit (2026-12-08). Before, each pass was a whole compile of the unit, the second
+with `-fno-inline`, so every front end ran twice. Same machine and 44 units, every unit recompiled,
+five pairs of runs taken back to back: 105.8 to 144.7 s with one front end against 167.3 to 203.0 s
+with two, 63% to 78% of the time within a pair (the spread between pairs is the laptop's, so one
+run of each is no measurement). `--all` was byte-identical and all 88 token files were identical.
+An edit to one source (`similar.cpp`: its two passes and the matching), six pairs with a cache
+directory for each route: 17.5 to 18.2 s against 17.6 to 18.4 s, no difference. That forcing
+`noinline` in the optimiser gives the IR of `-fno-inline` in the front end is LLVM's behaviour,
+checked on the pinned clang 23.1.1; `theTokensAreThoseOfAWholeCompile` compares the tokens of every
+fixture with a whole compile of each pass and is the test to watch at an upgrade (a mutant that
+does not force `noinline` fails it).
+
+The optimiser runs take none of a unit's flags, so a pass that a flag adds to the pipeline (a
+sanitizer, profile counters, the unit's own `-mllvm` options) does not run and its code is not
+read. Measured on the ten test fixtures only, which give 618 and 658 tokens and 27 groups as plain
+builds: with `-fsanitize=address` in every command, whole compiles read 1,642 and 1,793 tokens and
+reported 55 groups, 12 of them at the places of the plain build's 27; now it is 620 and 658 tokens
+and 26 groups, 25 of them at those places. With `-fprofile-generate`: 992 and 1,059 tokens and 60
+groups before, the plain build's 618, 658 and 27 now. With `-flto` or `-flto=thin` the whole
+compiles wrote no IR (exit 2); now the result is the plain build's. A build that uses a profile
+(`-fprofile-use`) inlines by it and these runs do not: not measured. A gcc-style database has been
+run on those fixtures only (`clang++ -std=c++23 -O2 -g -c` on Windows, and CI's Linux build).
 
 Limits: the inline functions of headers are not read, only each unit's own; code that does not
 compile, templates nobody instantiates and branches of an inactive `#if` are invisible. The constant 4

@@ -8124,9 +8124,9 @@ void irArgumentsForAClStyleCompiler()
     CHECK(irArguments(command, true, "ir.ll", "dep.d") == expected);
     expected.insert(expected.end() - 1, "/clang:-fno-inline");
     CHECK(irArguments(command, false, "ir.ll", "dep.d") == expected);
-    // `--one-front-end`: the front end keeps the command's flags and stops before the optimiser;
-    // an optimiser run has none of them, and forces noinline where the whole compile has
-    // -fno-inline.
+    // The two stages the tokens come from: the front end keeps the command's flags and stops before
+    // the optimiser; an optimiser run has none of them, and forces noinline where the whole compile
+    // has -fno-inline.
     const Strings frontEnd = { "/nologo", "/DFORGE_TESTS", "/openmp", "a.cpp", "/O2", "/clang:-fno-vectorize", "/clang:-fno-slp-vectorize",
                                "/clang:-fno-unroll-loops", "/clang:-emit-llvm", "/clang:-gline-tables-only", "/clang:-MD", "/clang:-MFdep.d",
                                "-Xclang", "-disable-llvm-passes", "/c", "/Foa.bc" };
@@ -8298,9 +8298,9 @@ define i32 @k(i32 %0) !dbg !10 {
 }
 
 // A value or block the optimiser named is a value however it is spelled. clang numbers them all
-// when it compiles a source file, but keeps the optimiser's names when its input is bitcode
-// (`--one-front-end`), some of them quoted because they hold a mangled name: f is g as the first
-// prints it, g as the second. Only a struct, class or union name is a type.
+// when it compiles a source file, but keeps the optimiser's names when its input is bitcode, as it
+// is for forge similar's optimiser runs, some of them quoted because they hold a mangled name: f is
+// g as the first prints it, g as the second. Only a struct, class or union name is a type.
 void namedValuesAndBlocksAreValuesNotTypes()
 {
     auto functions = readUnit(R"IR(
@@ -9093,8 +9093,9 @@ SimilarRepo makeSimilarRepo()
 }
 
 // Writes compile_commands.json at the repository root with one entry per .cpp file in it (and
-// extra, for a unit written after the first run), compiled the way build.sh compiles forge.
-void writeSimilarDatabase(const SimilarRepo& repo, const std::vector<std::string>& extra)
+// extra, for a unit written after the first run), compiled the way build.sh compiles forge. flag:
+// one more compiler flag for every entry, or empty.
+void writeSimilarDatabase(const SimilarRepo& repo, const std::vector<std::string>& extra, const std::string& flag = {})
 {
     std::vector<std::string> files = extra;
     for (const std::string& name : filesInDir(repo.dir))
@@ -9106,6 +9107,8 @@ void writeSimilarDatabase(const SimilarRepo& repo, const std::vector<std::string
 #else
     std::string flags = R"("clang++", "-std=c++23", "-O2", "-c")";
 #endif
+    if (!flag.empty())
+        flags += ", \"" + flag + "\"";
     std::string json = "[";
     for (std::size_t i = 0; i < files.size(); ++i)
         json += std::string(i == 0 ? "" : ",") + "\n  {\"directory\": \"" + repo.root + "\", \"file\": \"" + files[i] +
@@ -9937,35 +9940,73 @@ void irBpeCompressesFrequentIdiomsAndLeavesRareClonesIntact()
     CHECK(compressedRare.size() == 6); // 2-copy clone completely untouched
 }
 
-// `--one-front-end` gives the tokens and groups of two whole compiles per unit from one front-end
-// run and an optimiser run on its bitcode for each pass, the -fno-inline pass by forcing noinline.
-// Its cache entries are its own (it compiles again after a whole-compile run, then reuses what it
-// wrote) and it leaves no bitcode. (On this repository's 44 units the IR of the two routes differed
-// in nothing but the number ending ten references to global names, 2026-12-08.)
-void oneFrontEndGivesTheTokensOfTwoWholeCompiles()
+// forge similar's tokens come from one front-end run per unit and an optimiser run on its bitcode
+// for each pass, the -fno-inline pass by forcing noinline in the optimiser. They must be the tokens
+// of a whole compile of each pass (compileUnitIr: the command's flags, and -fno-inline in the front
+// end); that the two agree is LLVM's behaviour, which an upgrade of the pinned clang could change.
+// Every fixture, both passes; the two use separate cache roots because their slots have the same
+// names. (On this repository's 44 units the IR of the two differed in nothing but the number ending
+// ten references to global names, and all 88 token files were identical, 2026-12-08.)
+void theTokensAreThoseOfAWholeCompile()
 {
     SimilarRepo repo = makeSimilarRepo();
     writeSimilarDatabase(repo, {});
+    auto json = readFile(repo.root + "/compile_commands.json");
+    CHECK(json.has_value());
+    auto commands = parseCompileCommands(json ? *json : std::string(), repo.root);
+    CHECK(commands.has_value());
+    std::size_t compared = 0;
+    for (std::size_t c = 0; commands && c < commands->size(); ++c) {
+        const CompileCommand& command = (*commands)[c];
+        auto clang = findPinnedClang(command);
+        CHECK(clang.has_value());
+        if (!clang)
+            break;
+        const std::string unitPath = repo.root + "/" + command.file;
+        for (bool inlined : { true, false }) {
+            auto whole = compileUnitIr(*clang, command, inlined, repo.dir + "whole/");
+            auto tokens = compileUnitTokens(*clang, command, inlined, repo.dir + "tokens/", unitPath);
+            CHECK(whole.has_value() && tokens.has_value());
+            if (!whole || !tokens)
+                continue;
+            auto reference = readIrFunctions(whole->ir, unitPath);
+            bool same = reference.has_value() && reference->size() == tokens->functions.size();
+            for (std::size_t f = 0; same && f < reference->size(); ++f) {
+                const IrFunction& a = (*reference)[f];
+                const IrFunction& b = tokens->functions[f];
+                same = a.name == b.name && tokenTexts(a) == tokenTexts(b) && tokenLines(a) == tokenLines(b);
+                compared += a.tokens.size();
+            }
+            CHECK(same);
+        }
+    }
+    CHECK(compared > 500); // 618 as built and 658 with -fno-inline on Windows: the loop read real units
+    bool bitcodeLeft = false;
+    for (const std::string& name : filesInDir(repo.dir + "tokens/build/similar/"))
+        bitcodeLeft = bitcodeLeft || name.ends_with(".bc");
+    CHECK(!bitcodeLeft);
+    removeAll(repo.dir);
+}
+
+// A unit built for link-time optimisation is read like any other: -flto picks another pipeline in
+// the real build, and the optimiser runs here take no flag of the unit. (A whole compile of such a
+// unit wrote no IR, so a database with -flto could not be scanned at all.) The flag is still part
+// of the key, so the units compile again.
+void aUnitBuiltForLtoIsScanned()
+{
+    SimilarRepo repo = makeSimilarRepo();
     withCurrentDirectory(repo.dir, [&] {
-        // "<n> tokens as built and <m>" of the summary line.
-        auto tokens = [](const std::string& err) {
-            const std::size_t first = err.find("the cache, ");
-            const std::size_t last = err.find(" with -fno-inline", first);
-            return first == std::string::npos || last == std::string::npos ? std::string("no summary") : err.substr(first, last - first);
-        };
-        Result whole = runForge({ "similar", "--all" });
-        Result once = runForge({ "similar", "--all", "--one-front-end" });
-        CHECK(whole.code == 0 && once.code == 0);
-        CHECK(!whole.out.empty() && once.out == whole.out);
-        CHECK(tokens(whole.err) != "no summary" && tokens(once.err) == tokens(whole.err));
-        CHECK(once.err.find(": 0 of ") != std::string::npos);
-        Result again = runForge({ "similar", "--all", "--one-front-end" });
-        CHECK(again.code == 0 && again.out == whole.out && again.err.find(": 0 of ") == std::string::npos);
+        writeSimilarDatabase(repo, {});
+        Result plain = runForge({ "similar", "--all" });
+        writeSimilarDatabase(repo, {}, "-flto");
+        Result lto = runForge({ "similar", "--all" });
+        CHECK(plain.code == 0 && lto.code == 0);
+        CHECK(!plain.out.empty() && lto.out == plain.out);
+        CHECK(lto.err.find(": 0 of ") != std::string::npos);
         bool bitcodeLeft = false;
         for (const std::string& name : filesInDir(repo.dir + "build/similar/"))
-            bitcodeLeft = bitcodeLeft || name.find(".bc") != std::string::npos;
+            bitcodeLeft = bitcodeLeft || name.ends_with(".bc");
         CHECK(!bitcodeLeft);
-        CHECK(runForge({ "similar", "--find", "helper", "--one-front-end" }).code == 2);
     });
     removeAll(repo.dir);
 }
@@ -11202,7 +11243,8 @@ int runSimilarTests()
     floatAndHexConstantsAreNormalizedInCanonicalTokens();
     irBpeCompressesFrequentIdiomsAndLeavesRareClonesIntact();
     namedValuesAndBlocksAreValuesNotTypes();
-    oneFrontEndGivesTheTokensOfTwoWholeCompiles();
+    theTokensAreThoseOfAWholeCompile();
+    aUnitBuiltForLtoIsScanned();
     theGroupsDoNotDependOnTheWorkerCount();
     dominantLineClusterPreventsGiantInlinedBoundingBoxes();
     dropNestedGroupsCollapsesOffByOneJitterOverlaps();

@@ -369,32 +369,26 @@ std::vector<std::string> dependencyPaths(std::string_view text)
 // Version of the canonicalizer + binary token cache format. Bumping this invalidates stale
 // build/similar/ entries automatically, so tokens from an older canonicalizer are never mixed in.
 // 3: a quoted name is a type only when it is a struct, class or union (`isTypeName`).
-constexpr std::uint32_t similarTokenFormatVersion = 3;
+// 4: the tokens come from one front-end run per unit and an optimiser run on its bitcode for each
+// pass, so the code of a pass that a flag of the unit adds (a sanitizer, profile counters) is gone.
+constexpr std::uint32_t similarTokenFormatVersion = 4;
 
-// `--one-front-end`: each unit's front end runs once and the optimiser runs on its bitcode for each
-// pass, in place of two whole compiles. similarCommand sets it before any compile. Every cache key
-// and the manifest carry it, so the two routes never read each other's entries.
-bool oneFrontEnd = false;
-
-std::uint32_t tokenFormat()
-{
-    return similarTokenFormatVersion + (oneFrontEnd ? 0x10000u : 0u);
-}
-
-// The cache key of a unit: its format version, IR arguments (output paths left out), the contents
-// of each file in the dependency list (resolved against command.directory when relative), the
-// entries of each include directory and of each dependency's directory, or a named error when a
-// listed file cannot be read.
+// The cache key of a unit: its format version, the arguments of the clang runs that make the entry
+// (output paths left out), the contents of each file in the dependency list (resolved against
+// command.directory when relative), the entries of each include directory and of each dependency's
+// directory, or a named error when a listed file cannot be read. whole: the entry is
+// compileUnitIr's one whole compile; otherwise it is the token cache's, made by the front end and
+// an optimiser run.
 std::expected<std::string, std::string> cacheKey(const CompileCommand& command, bool inlined,
                                                  const std::vector<std::string>& dependencies,
                                                  ValidationCache* cache = nullptr,
-                                                 std::vector<std::string>* outResolvedDeps = nullptr)
+                                                 std::vector<std::string>* outResolvedDeps = nullptr, bool whole = false)
 {
     Hasher hasher;
-    hasher.add(static_cast<std::uint64_t>(tokenFormat()));
+    hasher.add(static_cast<std::uint64_t>(similarTokenFormatVersion));
     hasher.add(command.directory);
     for (IrStage stage : { IrStage::Whole, IrStage::FrontEnd, IrStage::Optimise })
-        if ((stage == IrStage::Whole) != oneFrontEnd)
+        if ((stage == IrStage::Whole) == whole)
             for (const std::string& argument : irArguments(command, inlined, "", "", stage))
                 hasher.add(argument);
     std::vector<std::string> resolvedDeps;
@@ -846,8 +840,8 @@ std::string_view sigilName(std::string_view text, std::size_t at, std::size_t& a
 // Whether the '%' at text[at] starts a named type (`%"class.X"`, `%struct.X`) rather than a value.
 // A quoted name is not always a type: for bitcode input clang keeps the names the optimiser gives
 // values and blocks, and one made from a mangled name is quoted (`%"?f@@YAHXZ.exit"`). Counting
-// every quoted name as a type gave the `--one-front-end` route other tokens for the same
-// instructions (fixtures, 2026-12-08).
+// every quoted name as a type gave an optimiser run on bitcode other tokens than a whole compile
+// for the same instructions (fixtures, 2026-12-08).
 bool isTypeName(std::string_view text, std::size_t at)
 {
     std::string_view rest = text.substr(at + 1);
@@ -1396,9 +1390,9 @@ std::expected<void, std::string> runClang(std::string_view clang, const std::vec
     return {};
 }
 
-// One unit's bitcode as the front end leaves it, under `--one-front-end`: made by whichever of the
-// unit's two passes misses its cache first, read by the optimiser run of each pass that misses, and
-// deleted when both passes are done.
+// One unit's bitcode as the front end leaves it: made by whichever of the unit's two passes misses
+// its cache first, read by the optimiser run of each pass that misses, and deleted when both passes
+// are done.
 struct UnitFrontEnd {
     std::mutex lock;
     bool attempted = false; // the front end has run
@@ -1420,7 +1414,7 @@ std::expected<UnitIr, std::string> compileUnitIr(std::string_view clang, const C
     auto cachedIr = readFile(irPath);
     auto cachedDeps = readFile(depPath);
     if (cachedKey && cachedIr && cachedDeps) {
-        auto key = cacheKey(unit, inlined, dependencyPaths(*cachedDeps));
+        auto key = cacheKey(unit, inlined, dependencyPaths(*cachedDeps), nullptr, nullptr, true);
         if (key && *key == *cachedKey)
             return UnitIr{ std::move(*cachedIr), true };
     }
@@ -1439,7 +1433,7 @@ std::expected<UnitIr, std::string> compileUnitIr(std::string_view clang, const C
     auto deps = readFile(depPath);
     if (!deps)
         return std::unexpected(unit.file + ": clang wrote no dependency file: " + deps.error());
-    auto key = cacheKey(unit, inlined, dependencyPaths(*deps));
+    auto key = cacheKey(unit, inlined, dependencyPaths(*deps), nullptr, nullptr, true);
     if (!key)
         return std::unexpected(unit.file + ": " + key.error());
     std::ofstream keyFile(pathFromUtf8(keyPath), std::ios::binary);
@@ -1460,16 +1454,19 @@ std::expected<UnitTokens, std::string> compileUnitTokensCached(std::string_view 
     std::string irPath = slot + ".ll";
     std::string depPath = slot + ".d";
     std::string keyPath = slot + ".key";
-    // shared: under `--one-front-end` the state both passes of the unit are called with, once each;
-    // null for a whole compile. The bitcode goes when the second pass returns.
-    const std::string bitcodePath = shared != nullptr ? cacheSlotPrefix(unit, true, cacheRoot) + ".bc" : std::string();
+    // shared: the state both passes of the unit are called with, once each, so that its front end
+    // runs once and the bitcode goes when the second returns. Null when this pass is compiled on
+    // its own (`--explain`): it then runs the front end itself, to bitcode named by its own slot.
+    UnitFrontEnd alone;
+    alone.done = 1;
+    const std::string bitcodePath = cacheSlotPrefix(unit, shared != nullptr || inlined, cacheRoot) + ".bc";
+    if (shared == nullptr)
+        shared = &alone;
     struct PassDone {
         UnitFrontEnd* shared;
         const std::string& bitcodePath;
         ~PassDone()
         {
-            if (shared == nullptr)
-                return;
             std::lock_guard<std::mutex> guard(shared->lock);
             std::error_code ignored;
             if (++shared->done == 2 && shared->attempted)
@@ -1497,31 +1494,27 @@ std::expected<UnitTokens, std::string> compileUnitTokensCached(std::string_view 
     std::filesystem::remove(pathFromUtf8(keyPath), ec);
     std::filesystem::remove(pathFromUtf8(tokPath), ec);
 
-    if (shared != nullptr) {
-        {
-            // The unit's other pass waits here while the front end runs, then reads its result.
-            std::lock_guard<std::mutex> guard(shared->lock);
-            if (!shared->attempted) {
-                shared->attempted = true;
-                const std::string bitcodeDeps = bitcodePath + ".d";
-                if (auto ran = runClang(clang, irArguments(unit, true, bitcodePath, bitcodeDeps, IrStage::FrontEnd), unit); !ran)
-                    shared->error = ran.error();
-                else if (auto made = readFile(bitcodeDeps); !made)
-                    shared->error = unit.file + ": clang wrote no dependency file: " + made.error();
-                else
-                    shared->deps = std::move(*made);
-                std::filesystem::remove(pathFromUtf8(bitcodeDeps), ec);
-            }
-            if (!shared->error.empty())
-                return std::unexpected(shared->error);
+    {
+        // The unit's other pass waits here while the front end runs, then reads its result.
+        std::lock_guard<std::mutex> guard(shared->lock);
+        if (!shared->attempted) {
+            shared->attempted = true;
+            const std::string bitcodeDeps = bitcodePath + ".d";
+            if (auto ran = runClang(clang, irArguments(unit, true, bitcodePath, bitcodeDeps, IrStage::FrontEnd), unit); !ran)
+                shared->error = ran.error();
+            else if (auto made = readFile(bitcodeDeps); !made)
+                shared->error = unit.file + ": clang wrote no dependency file: " + made.error();
+            else
+                shared->deps = std::move(*made);
+            std::filesystem::remove(pathFromUtf8(bitcodeDeps), ec);
         }
-        // The pass's own dependency file, which the next run's validation reads.
-        if (auto wrote = writeFileAtomically(depPath, shared->deps); !wrote)
-            return std::unexpected(wrote.error());
+        if (!shared->error.empty())
+            return std::unexpected(shared->error);
     }
-    const std::vector<std::string> arguments = shared != nullptr ? irArguments(unit, inlined, irPath, "", IrStage::Optimise, bitcodePath)
-                                                                 : irArguments(unit, inlined, irPath, depPath);
-    if (auto ran = runClang(clang, arguments, unit); !ran) {
+    // The pass's own dependency file, which the next run's validation reads.
+    if (auto wrote = writeFileAtomically(depPath, shared->deps); !wrote)
+        return std::unexpected(wrote.error());
+    if (auto ran = runClang(clang, irArguments(unit, inlined, irPath, "", IrStage::Optimise, bitcodePath), unit); !ran) {
         std::filesystem::remove(pathFromUtf8(irPath), ec);
         return std::unexpected(ran.error());
     }
@@ -2538,10 +2531,6 @@ std::string similarHelp()
            "                         <signature>  [<match> <coverage> missing <words>].\n"
            "  --compile-commands P   explicit compile_commands.json path or directory\n"
            "                         (otherwise checks repo root, cwd, and build/).\n"
-           "  --one-front-end        IR modes, experimental: run each unit's front end\n"
-           "                         once and the optimiser on its bitcode for each\n"
-           "                         pass, in place of two whole compiles. Its cache\n"
-           "                         entries are its own (README, forge similar).\n"
            "\n"
            "triage options (exact clone modes only):\n"
            "  --top N         show at most N rows across the whole run (0 for counts only).\n"
@@ -2976,7 +2965,7 @@ std::optional<CorpusManifestResult> validateCorpusManifest(std::string_view path
     std::size_t pos = 4;
     std::uint32_t tokVersion = 0;
     std::uint64_t savedTimeU = 0, racyWindowU = 0;
-    if (!readU32(bytes, pos, tokVersion) || tokVersion != tokenFormat() ||
+    if (!readU32(bytes, pos, tokVersion) || tokVersion != similarTokenFormatVersion ||
         !readU64(bytes, pos, savedTimeU) || !readU64(bytes, pos, racyWindowU))
         return std::nullopt;
     const std::int64_t savedTimeTicks = static_cast<std::int64_t>(savedTimeU);
@@ -3161,7 +3150,7 @@ void saveCorpusManifest(std::string_view path, std::string_view root, std::int64
     std::string bytes;
     bytes.reserve(65536);
     bytes.append(manifestTag);
-    appendU32(bytes, tokenFormat());
+    appendU32(bytes, similarTokenFormatVersion);
     appendU64(bytes, static_cast<std::uint64_t>(savedTimeTicks));
     appendU64(bytes, static_cast<std::uint64_t>(racyGuardWindowTicks()));
 
@@ -5672,13 +5661,10 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
     }
     if (!args.empty() && args.front() == "--explain")
         return similarExplainCommand(args.subspan(1), out, err);
-    oneFrontEnd = false;
     for (std::size_t i = 0; i < args.size(); ++i) {
         std::string_view argument = args[i];
         if (argument == "--all")
             all = true;
-        else if (argument == "--one-front-end")
-            oneFrontEnd = true;
         else if (argument == "--changed")
             changed = true;
         else if (argument == "--like")
@@ -5789,10 +5775,6 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
     }
     if (!exclusions.empty() && !findQuery) {
         say(err, name + "--exclude is only for --find\n");
-        return 2;
-    }
-    if (oneFrontEnd && findQuery) {
-        say(err, name + "--one-front-end is only for the IR modes: --find compiles nothing\n");
         return 2;
     }
 
@@ -6215,18 +6197,18 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
     ValidationCache validationCache;
     std::vector<PassResult> results(jobs);
     std::atomic<std::size_t> nextJob{ 0 };
-    // Whole compiles: a unit's two passes are neighbours. One front end: every unit's as-built pass
-    // comes first, so a -fno-inline pass finds its unit's bitcode made or being made; it holds a
-    // worker waiting only when few units compile, when a worker is free anyway.
-    std::vector<UnitFrontEnd> frontEnds(oneFrontEnd ? units.size() : 0);
+    // Every unit's as-built pass comes first, so a -fno-inline pass finds its unit's bitcode made
+    // or being made; it holds a worker waiting only when few units compile, when a worker is free
+    // anyway.
+    std::vector<UnitFrontEnd> frontEnds(units.size());
     auto work = [&] {
         for (std::size_t job = nextJob++; job < jobs; job = nextJob++) {
-            const std::size_t u = oneFrontEnd ? job % units.size() : job / 2;
-            const std::size_t pass = oneFrontEnd ? job / units.size() : job % 2;
+            const std::size_t u = job % units.size();
+            const std::size_t pass = job / units.size();
             const DatabaseUnit& unit = units[u];
             PassResult& result = results[2 * u + pass];
             auto tok = compileUnitTokensCached(clangs[u], unit.command, pass == 0, root, unit.absolute, &validationCache,
-                                               &result.resolvedDeps, oneFrontEnd ? &frontEnds[u] : nullptr);
+                                               &result.resolvedDeps, &frontEnds[u]);
             if (!tok) {
                 result.error = tok.error();
                 continue;
