@@ -749,7 +749,7 @@ struct OpCost {
 // `<class>.<width>`, class one of fadd fmul fma fdiv iadd imul, width one of scalar v128 v256.
 // loadLatency: cycles from an address to its data on an L1 hit. l1ReadBytesPerCycle: the L1 data
 // cache's read bandwidth. Each is 0 when the file has no measurement.
-struct MachineModel {
+struct MachineCosts {
     std::map<std::string, OpCost, std::less<>> ops;
     double loadLatency = 0;
     double l1ReadBytesPerCycle = 0;
@@ -1341,15 +1341,15 @@ std::vector<LoopReport> sourceLoops(const IrModule& module, std::vector<LoopVers
 
 // --- Bounds from a machine file (--machine) ---
 
-// text, a forge-machine-1 file, as a MachineModel; a named error for any other text or for an
+// text, a forge-machine-1 file, as a MachineCosts; a named error for any other text or for an
 // operation without a positive latency and perCycle.
-std::expected<MachineModel, std::string> readMachineModel(std::string_view text)
+std::expected<MachineCosts, std::string> readMachineCosts(std::string_view text)
 {
     auto json = parseJson(text);
     const JsonValue* schema = json ? json->get("schema") : nullptr;
     if (schema == nullptr || schema->strOr() != "forge-machine-1")
         return std::unexpected(std::string("not a forge-machine-1 file: its \"schema\" is not \"forge-machine-1\""));
-    MachineModel model;
+    MachineCosts model;
     if (const JsonValue* ops = json->get("ops"); ops != nullptr && ops->isObject())
         for (std::size_t i = 0; i < ops->objKeys.size(); ++i) {
             const JsonValue* latency = ops->objVals[i].get("latency");
@@ -1463,7 +1463,7 @@ std::vector<ResourceUse> resourceUses(const IrInstruction& instruction, const st
 // integer add; fmuladd without `+fma` only its fadd when the path enters through the addend).
 // Nothing when the cycle has more than one header phi or runs through an inner loop, whose period
 // is not one path.
-std::optional<CycleLatency> cycleLatency(const IrDefinition& function, const NaturalLoop& loop, const LoopCycle& cycle, const MachineModel& model,
+std::optional<CycleLatency> cycleLatency(const IrDefinition& function, const NaturalLoop& loop, const LoopCycle& cycle, const MachineCosts& model,
                                          const std::set<std::string, std::less<>>& features)
 {
     if (cycle.headerPhis != 1 || cycle.throughInnerLoop)
@@ -1532,7 +1532,7 @@ std::optional<CycleLatency> cycleLatency(const IrDefinition& function, const Nat
 }
 
 // version's bounds on model; function: the function version is in.
-VersionBounds versionBounds(const LoopVersion& version, const IrDefinition& function, const MachineModel& model)
+VersionBounds versionBounds(const LoopVersion& version, const IrDefinition& function, const MachineCosts& model)
 {
     const auto features = targetFeatures(function.attributes);
     VersionBounds bounds;
@@ -2181,12 +2181,12 @@ int optCommand(std::span<const std::string_view> args, Sink out, Sink err)
     auto selected = selectCompileUnits(*database, *position, opts->targets, "forge opt", err);
     if (!selected)
         return fail(selected.error());
-    std::optional<MachineModel> machine;
+    std::optional<MachineCosts> machine;
     if (opts->machine) {
         auto text = readFile(*opts->machine);
         if (!text)
             return fail(text.error());
-        auto model = readMachineModel(*text);
+        auto model = readMachineCosts(*text);
         if (!model)
             return fail(*opts->machine + ": " + model.error());
         machine = std::move(*model);
@@ -2641,10 +2641,10 @@ int runOptTests()
             R"({"schema":"forge-machine-1","ops":{"fadd.scalar":{"latency":4.25,"perCycle":2},"fmul.scalar":{"latency":4,"perCycle":2},)"
             R"("fma.scalar":{"latency":5,"perCycle":2},"iadd.scalar":{"latency":1,"perCycle":4}},"load":{"latencyCycles":5},)"
             R"("caches":[{"level":1,"kind":"data","bytes":49152,"readBytesPerCycle":64}]})";
-        auto machine = readMachineModel(machineText);
+        auto machine = readMachineCosts(machineText);
         OPT_CHECK(machine && machine->loadLatency == 5 && machine->l1ReadBytesPerCycle == 64 && machine->ops.size() == 4);
-        OPT_CHECK(!readMachineModel(R"({"schema":"forge-machine-2"})"));
-        OPT_CHECK(!readMachineModel(R"({"schema":"forge-machine-1","ops":{"fadd.scalar":{"latency":4}}})"));
+        OPT_CHECK(!readMachineCosts(R"({"schema":"forge-machine-2"})"));
+        OPT_CHECK(!readMachineCosts(R"({"schema":"forge-machine-1","ops":{"fadd.scalar":{"latency":4}}})"));
         std::string ir;
         for (std::string_view name : { "dot", "dotFma" })
             ir += "define float @" + std::string(name) + "(ptr %x, ptr %y, i64 %n) " + (name == "dot" ? "#0" : "#1") +
