@@ -1363,10 +1363,9 @@ struct DsmBlock {
     std::uint64_t external = 0;       // dependencies with exactly one end in the block
 };
 
-// A group in which an order must put some dependency upward: a strongly connected set of units of
-// one block, or of blocks of one component.
+// A strongly connected set of two or more units, so any order puts some dependency among them
+// upward. Its members are consecutive in the DSM order; a block boundary may fall among them.
 struct DsmCycle {
-    bool ofBlocks = false;            // members are block indices, else unit indices
     std::vector<std::size_t> members; // in DSM order
     bool exact = true;                // its order has the fewest upward dependencies, else heuristic
     std::vector<DsmArc> upward;       // dependencies on a later unit, by `from` then `to` in DSM order
@@ -1388,11 +1387,11 @@ std::size_t dsmEigengapBlocks(std::span<const double> values, std::span<const do
 
 // The dependency-structure matrix of the units `labels` and their dependencies `arcs` (a self-loop
 // counts as its block's internal dependency and is otherwise ignored). Each connected component of
-// the undirected graph (edge weight: dependencies in either direction) is ordered by its Fiedler
-// vector, split into k contiguous blocks of least normalized cut (k from the eigengap, or `blocks`
-// capped by the component's units), and the blocks and each block's units are then put in
-// topological order of their strongly connected components, dependencies first, the spectral order
-// breaking ties. labels: unit names (start-vector seeds, ties). Errors: an arc naming no unit, the
+// the undirected graph (edge weight: dependencies in either direction) is put in topological order
+// of its strongly connected components, dependencies first, its Fiedler vector breaking ties, and
+// that order is cut into k contiguous blocks of least normalized cut (k from the eigengap, or
+// `blocks` capped by the component's units). So a dependency points upward only inside a cycle,
+// whatever k. labels: unit names (start-vector seeds, ties). Errors: an arc naming no unit, the
 // eigensolver's.
 std::expected<DsmResult, std::string> analyzeDsm(std::span<const std::string> labels, std::span<const DsmArc> arcs,
                                                  std::optional<std::size_t> blocks);

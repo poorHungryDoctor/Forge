@@ -2833,10 +2833,10 @@ constexpr std::string_view depsHelpText =
     "  --mermaid                   Mermaid graph TD diagram\n"
     "  --emit-plan                 Emit a valid forge plan JSON DAG on stdout\n"
     "                              (pipe to forge plan)\n"
-    "  --dsm                       Dependency-structure matrix as JSON: units in\n"
-    "                              blocks found from the graph's spectrum,\n"
-    "                              dependencies first, each wrong-way (upward)\n"
-    "                              dependency listed with its cycle\n"
+    "  --dsm                       Dependency-structure matrix as JSON: units\n"
+    "                              dependencies first, ties broken by the graph's\n"
+    "                              spectrum, cut into blocks; each wrong-way\n"
+    "                              (upward) dependency listed with its cycle\n"
     "  --svg <file>                Also draw the matrix to file as SVG, a row\n"
     "                              depending on a column (implies --dsm)\n"
     "  --blocks <k>                Blocks per connected component for --dsm\n"
@@ -3789,15 +3789,10 @@ void writeDsmJson(JsonWriter& w, const DepGraph& g, const DsmUnits& u, const Dsm
     w.key("cycles").beginArray();
     for (const DsmCycle& c : r.cycles) {
         w.beginObject();
-        w.key("between").string(c.ofBlocks ? "blocks" : "units");
         w.key("order").string(c.exact ? "exact" : "heuristic");
         w.key("members").beginArray();
-        for (std::size_t m : c.members) {
-            if (c.ofBlocks)
-                w.integer(m);
-            else
-                w.string(u.labels[m]);
-        }
+        for (std::size_t m : c.members)
+            w.string(u.labels[m]);
         w.endArray();
         w.key("upward").beginArray();
         for (const DsmArc& a : c.upward) {
@@ -3912,7 +3907,7 @@ std::string renderDsmSvg(const DsmUnits& u, const DsmResult& r, const std::vecto
                               counted(upwardTotal, "upward dependency", "upward dependencies");
     const std::string line2 = "Cell (row, column): the row depends on the column. Dependencies come first, so a dependency on a later " + unit +
                               " lies above the diagonal, in red.";
-    std::string line3 = "Black boxes: blocks. Orange: cycles of " + units + " (shaded) and of blocks (dashed). Darker blue: more dependencies.";
+    std::string line3 = "Black boxes: blocks. Orange: cycles of " + units + ". Darker blue: more dependencies.";
     if (perBin > 1)
         line3 += " A cell sums up to " + std::to_string(perBin) + " x " + std::to_string(perBin) + " " + units + ".";
     if (!r.isolated.empty())
@@ -3922,20 +3917,12 @@ std::string renderDsmSvg(const DsmUnits& u, const DsmResult& r, const std::vecto
     s += "<text x=\"12\" y=\"58\" font-size=\"12\">" + xmlEscape(line3) + "</text>\n";
     s += "<rect x=\"" + px(x0) + "\" y=\"" + px(y0) + "\" width=\"" + px(matrix) + "\" height=\"" + px(matrix) + "\" fill=\"#fbfbfb\" stroke=\"#9a9a9a\"/>\n";
 
-    // Cycles of units shaded behind the cells; cycles of blocks only outlined over them, since one
-    // can span the whole matrix (seven forced blocks of nektar++ directories do) and a shade there
-    // would hide the cycles of units.
-    auto cycleBox = [&](const DsmCycle& c) {
-        const std::size_t first = c.ofBlocks ? blockFirstBin[c.members.front()] : binOf[c.members.front()];
-        const std::size_t last = c.ofBlocks ? blockFirstBin[c.members.back()] + blockBins[c.members.back()] - 1 : binOf[c.members.back()];
-        const std::size_t lo = std::min(first, last), side = (std::max(first, last) - lo + 1) * cell;
-        s += "<rect x=\"" + px(x0 + lo * cell) + "\" y=\"" + px(y0 + lo * cell) + "\" width=\"" + px(side) + "\" height=\"" + px(side) +
-             (c.ofBlocks ? "\" fill=\"none\" stroke=\"#ff7f0e\" stroke-width=\"2\" stroke-dasharray=\"6 3\"/>\n"
-                         : "\" fill=\"#ff7f0e\" fill-opacity=\"0.18\" stroke=\"#ff7f0e\"/>\n");
-    };
-    for (const DsmCycle& c : r.cycles)
-        if (!c.ofBlocks)
-            cycleBox(c);
+    // Cycles shaded behind the cells; a cycle's members are consecutive in the order.
+    for (const DsmCycle& c : r.cycles) {
+        const std::size_t first = binOf[c.members.front()], side = (binOf[c.members.back()] - first + 1) * cell;
+        s += "<rect x=\"" + px(x0 + first * cell) + "\" y=\"" + px(y0 + first * cell) + "\" width=\"" + px(side) + "\" height=\"" + px(side) +
+             "\" fill=\"#ff7f0e\" fill-opacity=\"0.18\" stroke=\"#ff7f0e\"/>\n";
+    }
     // Cells: red where a dependency points upward, else blue, or gray on the diagonal. The shade
     // grows with log(1 + count), so one heavy cell does not wash out the rest.
     for (const auto& [key, count] : cells) {
@@ -3948,9 +3935,6 @@ std::string renderDsmSvg(const DsmUnits& u, const DsmResult& r, const std::vecto
         s += "<rect x=\"" + px(x0 + key.second * cell) + "\" y=\"" + px(y0 + key.first * cell) + "\" width=\"" + px(cell) + "\" height=\"" + px(cell) +
              "\" fill=\"" + color + "\" fill-opacity=\"" + opacity + "\"/>\n";
     }
-    for (const DsmCycle& c : r.cycles)
-        if (c.ofBlocks)
-            cycleBox(c);
     // Blocks: outlines with their counts as a tooltip, a number above, the name beside.
     for (std::size_t b = 0; b < r.blocks.size(); ++b) {
         const std::size_t start = blockFirstBin[b] * cell, side = blockBins[b] * cell;
@@ -5363,6 +5347,14 @@ std::expected<DsmResult, std::string> analyzeDsm(std::span<const std::string> la
         comp.gap = comp.k < count ? value[comp.k] - value[comp.k - 1] : 0.0;
         comp.fiedlerUnique = count < 3 || value[2] - value[1] > residual[1] + residual[2];
 
+        // The component's dependencies, by local index, in the order of `directed`.
+        std::vector<DsmArc> inside;
+        for (const auto& [pair, count2] : directed) {
+            auto a = local.find(pair.first), b = local.find(pair.second);
+            if (a != local.end() && b != local.end())
+                inside.push_back({ a->second, b->second, count2 });
+        }
+
         // Fiedler order: y = D^-1/2 v_1 (the relaxed normalized-cut indicator, Shi and Malik 2000),
         // its sign chosen so that, weighted by count, dependencies get smaller entries than their
         // dependents and come first. The sign only breaks ties of the topological order below;
@@ -5372,11 +5364,8 @@ std::expected<DsmResult, std::string> analyzeDsm(std::span<const std::string> la
         for (std::size_t i = 0; i < nc; ++i)
             y[i] = spectrum->pairs[1].vector[i] / std::sqrt(static_cast<double>(degree[i]));
         double balance = 0;
-        for (const auto& [pair, count2] : directed) {
-            auto a = local.find(pair.first), b = local.find(pair.second);
-            if (a != local.end() && b != local.end())
-                balance += static_cast<double>(count2) * (y[a->second] - y[b->second]);
-        }
+        for (const DsmArc& a : inside)
+            balance += static_cast<double>(a.count) * (y[a.from] - y[a.to]);
         if (balance < 0)
             for (double& x : y)
                 x = -x;
@@ -5387,21 +5376,36 @@ std::expected<DsmResult, std::string> analyzeDsm(std::span<const std::string> la
         for (std::size_t i = 0; i < nc; ++i)
             position[spectral[i]] = i;
 
-        // Blocks: k contiguous ranges of the Fiedler order with the least normalized cut, the sum
-        // over blocks B of cut(B) / vol(B), by dynamic programming over the end of the last block.
-        // With blocks ending at b, inner[a] is the weight inside [a, b), updated from the new
-        // unit's edges in O(b) by suffix sums; cut = vol - 2 inner. O(k n^2) time, O(k n) memory.
+        // Order: the units in topological order of their strongly connected components,
+        // dependencies first, the earlier Fiedler position first among those ready (units are
+        // numbered by Fiedler position for that). So every dependency between two strongly
+        // connected sets points to an earlier unit, and the order does not depend on k.
+        std::vector<DsmArc> byPosition;
+        for (const DsmArc& a : inside)
+            byPosition.push_back({ position[a.from], position[a.to], a.count });
+        const DirectedOrder directedOrder = orderByDirection(nc, byPosition);
+        std::vector<std::size_t> order(nc), place(nc); // order: local indices in DSM order; place: its inverse
+        for (std::size_t i = 0; i < nc; ++i) {
+            order[i] = spectral[directedOrder.order[i]];
+            place[order[i]] = i;
+        }
+
+        // Blocks: k contiguous ranges of that order with the least normalized cut, the sum over
+        // blocks B of cut(B) / vol(B), by dynamic programming over the end of the last block. With
+        // blocks ending at b, inner[a] is the weight inside [a, b), updated from the new unit's
+        // edges in O(b) by suffix sums; cut = vol - 2 inner. O(k n^2) time, O(k n) memory. A block
+        // may begin inside a cycle; the cycle stays one, with all its upward dependencies.
         const std::size_t k = comp.k;
         std::vector<std::uint64_t> volume(nc + 1, 0), inner(nc + 1, 0), added(nc, 0);
         for (std::size_t i = 0; i < nc; ++i)
-            volume[i + 1] = volume[i] + degree[spectral[i]];
+            volume[i + 1] = volume[i] + degree[order[i]];
         const double infinity = std::numeric_limits<double>::infinity();
         std::vector<double> best((k + 1) * (nc + 1), infinity);
         std::vector<std::size_t> cutAt((k + 1) * (nc + 1), 0);
         best[0] = 0;
         for (std::size_t b = 0; b < nc; ++b) {
-            for (const auto& [v, w] : neighbors[units[spectral[b]]]) {
-                const std::size_t t = position[local.at(v)];
+            for (const auto& [v, w] : neighbors[units[order[b]]]) {
+                const std::size_t t = place[local.at(v)];
                 if (t < b)
                     added[t] += w;
             }
@@ -5427,74 +5431,26 @@ std::expected<DsmResult, std::string> analyzeDsm(std::span<const std::string> la
                 }
             }
         }
-        std::vector<std::pair<std::size_t, std::size_t>> ranges(k); // [first, end) in spectral order
+        std::vector<DsmBlock> componentBlocks(k);
         for (std::size_t j = k, b = nc; j > 0; --j) {
             const std::size_t a = cutAt[j * (nc + 1) + b];
-            ranges[j - 1] = { a, b };
+            componentBlocks[j - 1].component = result.components.size();
+            for (std::size_t i = a; i < b; ++i)
+                componentBlocks[j - 1].members.push_back(units[order[i]]);
             b = a;
         }
-        std::vector<std::size_t> blockOf(nc);
-        for (std::size_t t = 0; t < k; ++t)
-            for (std::size_t i = ranges[t].first; i < ranges[t].second; ++i)
-                blockOf[spectral[i]] = t;
-
-        // Direction: blocks, then each block's units, in topological order of their strongly
-        // connected components, dependencies first, ties to the spectral order.
-        std::map<std::pair<std::size_t, std::size_t>, std::uint64_t> blockArcs;
-        std::vector<std::map<std::pair<std::size_t, std::size_t>, std::uint64_t>> insideArcs(k);
-        for (const auto& [pair, count2] : directed) {
-            auto a = local.find(pair.first), b = local.find(pair.second);
-            if (a == local.end() || b == local.end())
-                continue;
-            const std::size_t ta = blockOf[a->second], tb = blockOf[b->second];
-            if (ta != tb)
-                blockArcs[{ ta, tb }] += count2;
-            else
-                insideArcs[ta][{ position[a->second] - ranges[ta].first, position[b->second] - ranges[ta].first }] += count2;
-        }
-        std::vector<DsmArc> blockArcList;
-        for (const auto& [pair, count2] : blockArcs)
-            blockArcList.push_back({ pair.first, pair.second, count2 });
-        const DirectedOrder blockOrder = orderByDirection(k, blockArcList);
-
-        const std::size_t componentIndex = result.components.size();
-        const std::size_t firstBlock = result.blocks.size();
-        std::vector<std::size_t> globalBlock(k);
-        for (std::size_t i = 0; i < k; ++i)
-            globalBlock[blockOrder.order[i]] = firstBlock + i;
-        std::vector<std::size_t> componentOrder;
-        std::vector<DsmCycle> unitCycles;
-        for (std::size_t t : blockOrder.order) {
-            const std::size_t size = ranges[t].second - ranges[t].first;
-            std::vector<DsmArc> inside;
-            for (const auto& [pair, count2] : insideArcs[t])
-                inside.push_back({ pair.first, pair.second, count2 });
-            const DirectedOrder unitOrder = orderByDirection(size, inside);
-            DsmBlock block;
-            block.component = componentIndex;
-            for (std::size_t i : unitOrder.order)
-                block.members.push_back(units[spectral[ranges[t].first + i]]);
-            componentOrder.insert(componentOrder.end(), block.members.begin(), block.members.end());
-            for (const auto& [members, exact] : unitOrder.cycles) {
-                DsmCycle cycle;
-                cycle.exact = exact;
-                for (std::size_t i : members)
-                    cycle.members.push_back(units[spectral[ranges[t].first + i]]);
-                unitCycles.push_back(std::move(cycle));
-            }
-            result.blocks.push_back(std::move(block));
-        }
-        for (const auto& [members, exact] : blockOrder.cycles) {
+        result.blocks.insert(result.blocks.end(), std::make_move_iterator(componentBlocks.begin()), std::make_move_iterator(componentBlocks.end()));
+        // Cycles in DSM order, as orderByDirection placed them.
+        for (const auto& [members, exact] : directedOrder.cycles) {
             DsmCycle cycle;
-            cycle.ofBlocks = true;
             cycle.exact = exact;
-            for (std::size_t t : members)
-                cycle.members.push_back(globalBlock[t]);
+            for (std::size_t p : members)
+                cycle.members.push_back(units[spectral[p]]);
             result.cycles.push_back(std::move(cycle));
         }
-        result.cycles.insert(result.cycles.end(), unitCycles.begin(), unitCycles.end());
-        comp.units = componentOrder;
-        result.order.insert(result.order.end(), componentOrder.begin(), componentOrder.end());
+        for (std::size_t i : order)
+            comp.units.push_back(units[i]);
+        result.order.insert(result.order.end(), comp.units.begin(), comp.units.end());
         result.components.push_back(std::move(comp));
     }
     result.order.insert(result.order.end(), result.isolated.begin(), result.isolated.end());
@@ -5517,16 +5473,16 @@ std::expected<DsmResult, std::string> analyzeDsm(std::span<const std::string> la
             result.blocks[bb].external += count;
         }
     }
-    std::vector<std::size_t> cycleOfUnit(n, std::numeric_limits<std::size_t>::max()), cycleOfBlock(result.blocks.size(), std::numeric_limits<std::size_t>::max());
+    // An upward dependency joins two units of one cycle; anything else is a broken order.
+    std::vector<std::size_t> cycleOf(n, std::numeric_limits<std::size_t>::max());
     for (std::size_t c = 0; c < result.cycles.size(); ++c)
         for (std::size_t m : result.cycles[c].members)
-            (result.cycles[c].ofBlocks ? cycleOfBlock[m] : cycleOfUnit[m]) = c;
+            cycleOf[m] = c;
     for (const auto& [pair, count] : directed) {
         if (pos[pair.first] > pos[pair.second])
             continue;
-        const std::size_t ba = blockIndex[pair.first], bb = blockIndex[pair.second];
-        const std::size_t c = ba == bb ? cycleOfUnit[pair.first] : cycleOfBlock[ba];
-        if (c >= result.cycles.size())
+        const std::size_t c = cycleOf[pair.first];
+        if (c >= result.cycles.size() || cycleOf[pair.second] != c)
             return std::unexpected(std::string("dsm: an upward dependency outside every cycle (internal error)"));
         result.cycles[c].upward.push_back({ pair.first, pair.second, count });
     }
@@ -5534,13 +5490,5 @@ std::expected<DsmResult, std::string> analyzeDsm(std::span<const std::string> la
         std::sort(c.upward.begin(), c.upward.end(), [&](const DsmArc& a, const DsmArc& b) {
             return std::pair(pos[a.from], pos[a.to]) < std::pair(pos[b.from], pos[b.to]);
         });
-    // Cycles in DSM order of their first unit; a block cycle before the unit cycles of its first
-    // block.
-    auto firstPosition = [&](const DsmCycle& c) {
-        return c.ofBlocks ? pos[result.blocks[c.members.front()].members.front()] : pos[c.members.front()];
-    };
-    std::stable_sort(result.cycles.begin(), result.cycles.end(), [&](const DsmCycle& a, const DsmCycle& b) {
-        return std::pair(firstPosition(a), !a.ofBlocks) < std::pair(firstPosition(b), !b.ofBlocks);
-    });
     return result;
 }
