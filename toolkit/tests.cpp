@@ -21080,26 +21080,28 @@ std::vector<UndirectedEdge> randomConnectedGraph(std::mt19937_64& rng, std::size
     return edges;
 }
 
-// A random graph of 20 dense clusters of 6 to 9 nodes (a path through each, the other pairs with
-// probability 3/4, weights 1..3) joined by a random tree of single bridges and 5 more bridges. Its
-// 20 smallest eigenvalues sit far below the rest, so Lanczos converges long before spanning the
-// space.
-std::vector<UndirectedEdge> randomClusteredGraph(std::mt19937_64& rng, std::size_t& n)
+// A random graph of `clusters` dense clusters of 6 to 9 nodes, numbered cluster by cluster (a path
+// through each, the other pairs with probability 3/4, weights 1..3) joined by a random tree of
+// single bridges and 5 more bridges. Its `clusters` smallest eigenvalues sit far below the rest, so
+// Lanczos converges long before spanning the space, and the eigengap finds the clusters (for 2 and
+// 3 clusters, in 1,996 and 1,998 of 2,000 graphs of this shape drawn in Python, eigenvalues by
+// numpy). n: set to the node count.
+std::vector<UndirectedEdge> randomClusteredGraph(std::mt19937_64& rng, std::size_t clusters, std::size_t& n)
 {
     std::vector<std::size_t> start{ 0 };
-    for (int c = 0; c < 20; ++c)
+    for (std::size_t c = 0; c < clusters; ++c)
         start.push_back(start.back() + 6 + static_cast<std::size_t>(rng() % 4));
     n = start.back();
     std::vector<UndirectedEdge> edges;
-    for (std::size_t c = 0; c < 20; ++c)
+    for (std::size_t c = 0; c < clusters; ++c)
         for (std::size_t i = start[c]; i < start[c + 1]; ++i)
             for (std::size_t j = i + 1; j < start[c + 1]; ++j)
                 if (j == i + 1 || rng() % 4 != 0)
                     edges.push_back({ i, j, static_cast<double>(1 + rng() % 3) });
     auto member = [&](std::size_t c) { return start[c] + static_cast<std::size_t>(rng() % (start[c + 1] - start[c])); };
-    for (std::size_t c = 1; c < 25; ++c) {
-        const std::size_t to = c < 20 ? c : static_cast<std::size_t>(rng() % 20);
-        const std::size_t from = static_cast<std::size_t>(rng() % (c < 20 ? c : 20));
+    for (std::size_t c = 1; c < clusters + 5; ++c) {
+        const std::size_t to = c < clusters ? c : static_cast<std::size_t>(rng() % clusters);
+        const std::size_t from = static_cast<std::size_t>(rng() % (c < clusters ? c : clusters));
         const std::size_t a = member(from);
         const std::size_t b = member(to);
         if (a != b)
@@ -21120,7 +21122,7 @@ void dsmLanczosAgreesWithJacobi()
     }
     for (int trial = 0; trial < 6; ++trial) {
         std::size_t n = 0;
-        const auto edges = randomClusteredGraph(rng, n);
+        const auto edges = randomClusteredGraph(rng, 20, n);
         auto got = smallestLaplacianEigenpairs(n, edges, dsmSeeds(n), dsmEigenvalueCount);
         CHECK(got && !got->complete);
         checkLaplacianSpectrum(n, edges, jacobiEigenvalues(denseNormalizedLaplacian(n, edges), n), dsmEigenvalueCount, __LINE__);
@@ -21182,11 +21184,11 @@ void dsmTwoCliques()
                 arcs.push_back({ base + i, base + j, 1 });
     arcs.push_back({ 5, 4, 1 }); // b0 depends on a4
     arcs.push_back({ 0, 0, 1 }); // a self-dependency: internal to a0's block, nothing else
-    auto r = analyzeDsm(labels, arcs, std::nullopt);
+    auto r = analyzeDsm(labels, arcs);
     CHECK(r && r->components.size() == 1 && r->isolated.empty());
     if (!r || r->components.size() != 1)
         return;
-    CHECK(r->components[0].k == 2 && r->components[0].eigengap);
+    CHECK(r->components[0].k == 2);
     CHECK(r->blocks.size() == 2 && r->cycles.empty());
     if (r->blocks.size() == 2) {
         CHECK(dsmNames(labels, r->blocks[0].members) == dsmLabels({ "a0", "a1", "a2", "a3", "a4" }));
@@ -21195,10 +21197,6 @@ void dsmTwoCliques()
         CHECK(r->blocks[1].internal == 10 && r->blocks[1].external == 1);
     }
     CHECK(dsmNames(labels, r->order) == dsmLabels({ "a0", "a1", "a2", "a3", "a4", "b0", "b1", "b2", "b3", "b4" }));
-
-    // Forced k: three blocks, the eigengap flag off.
-    auto three = analyzeDsm(labels, arcs, std::size_t{ 3 });
-    CHECK(three && three->blocks.size() == 3 && three->components[0].k == 3 && !three->components[0].eigengap);
 }
 
 // The star's eigenvalues 0, 1, 1, ..., 1, 2 have equal gaps 1 at both ends; within the residual
@@ -21214,9 +21212,9 @@ void dsmEigengapTies()
     for (std::size_t i = 0; i < 6; ++i)
         for (std::size_t j = 0; j < i; ++j)
             completeArcs.push_back({ i, j, 1 });
-    auto star = analyzeDsm(labels, starArcs, std::nullopt);
+    auto star = analyzeDsm(labels, starArcs);
     CHECK(star && star->components.size() == 1 && star->components[0].k == 1 && star->blocks.size() == 1);
-    auto complete = analyzeDsm(labels, completeArcs, std::nullopt);
+    auto complete = analyzeDsm(labels, completeArcs);
     CHECK(complete && complete->components.size() == 1 && complete->components[0].k == 1);
     // K_6's lambda_1 has multiplicity 5: its Fiedler vector is not unique, and the result says so.
     CHECK(complete && !complete->components[0].fiedlerUnique);
@@ -21249,13 +21247,14 @@ double normalizedCut(const std::vector<std::vector<double>>& w, const std::vecto
     return total;
 }
 
-// The dynamic program's blocks against every split of the DSM order into three contiguous parts.
+// The dynamic program's blocks against every split of the DSM order into three contiguous parts, on
+// graphs of three planted clusters, for which the eigengap picks three blocks.
 void dsmBlocksMinimizeNormalizedCut()
 {
     std::mt19937_64 rng(77);
     for (int trial = 0; trial < 12; ++trial) {
-        const std::size_t n = 9;
-        const auto edges = randomConnectedGraph(rng, n, 8);
+        std::size_t n = 0;
+        const auto edges = randomClusteredGraph(rng, 3, n);
         std::vector<std::string> labels;
         std::vector<DsmArc> arcs;
         std::vector<std::vector<double>> w(n, std::vector<double>(n, 0.0));
@@ -21266,7 +21265,7 @@ void dsmBlocksMinimizeNormalizedCut()
             w[e.a][e.b] += e.weight;
             w[e.b][e.a] += e.weight;
         }
-        auto r = analyzeDsm(labels, arcs, std::size_t{ 3 });
+        auto r = analyzeDsm(labels, arcs);
         CHECK(r && r->blocks.size() == 3 && r->order.size() == n);
         if (!r || r->blocks.size() != 3 || r->order.size() != n)
             continue;
@@ -21293,7 +21292,7 @@ void dsmDisconnected()
 {
     auto labels = dsmLabels({ "i0", "i1", "k0", "k1", "k2", "p0", "p1", "p2", "p3", "s0" });
     std::vector<DsmArc> arcs{ { 5, 6, 1 }, { 6, 7, 1 }, { 7, 8, 1 }, { 3, 2, 1 }, { 4, 2, 1 }, { 4, 3, 1 }, { 9, 9, 1 } };
-    auto r = analyzeDsm(labels, arcs, std::nullopt);
+    auto r = analyzeDsm(labels, arcs);
     CHECK(r && r->components.size() == 2 && r->isolated.size() == 3);
     if (!r || r->components.size() != 2)
         return;
@@ -21322,16 +21321,14 @@ void dsmBackEdge()
             arcs.push_back({ 6 + i, 3 + j, 1 });
         }
     arcs.push_back({ 0, 6, 1 }); // x0 depends on z0
-    for (std::optional<std::size_t> blocks : { std::optional<std::size_t>{}, std::optional<std::size_t>{ 1 } }) {
-        auto r = analyzeDsm(labels, arcs, blocks);
-        CHECK(r && r->cycles.size() == 1);
-        if (!r || r->cycles.size() != 1)
-            continue;
-        CHECK(r->cycles[0].exact && r->cycles[0].upward.size() == 1);
-        CHECK(r->cycles[0].upward.size() == 1 && r->cycles[0].upward[0].from == 0 && r->cycles[0].upward[0].to == 6);
-        CHECK(dsmUpwardCount(arcs, r->order) == 1);
-        checkUpwardDependenciesAreListed(arcs, *r, __LINE__);
-    }
+    auto r = analyzeDsm(labels, arcs);
+    CHECK(r && r->cycles.size() == 1);
+    if (!r || r->cycles.size() != 1)
+        return;
+    CHECK(r->cycles[0].exact && r->cycles[0].upward.size() == 1);
+    CHECK(r->cycles[0].upward.size() == 1 && r->cycles[0].upward[0].from == 0 && r->cycles[0].upward[0].to == 6);
+    CHECK(dsmUpwardCount(arcs, r->order) == 1);
+    checkUpwardDependenciesAreListed(arcs, *r, __LINE__);
 }
 
 // The Fiedler vector's sign puts dependencies first, and it, not the names, breaks ties. On the
@@ -21343,7 +21340,7 @@ void dsmSpectralSign()
 {
     auto labels = dsmLabels({ "z", "x0", "x1", "x2" });
     std::vector<DsmArc> arcs{ { 3, 2, 1 }, { 2, 1, 1 }, { 0, 1, 1 } };
-    auto r = analyzeDsm(labels, arcs, std::size_t{ 1 });
+    auto r = analyzeDsm(labels, arcs);
     CHECK(r && dsmNames(labels, r->order) == dsmLabels({ "x0", "z", "x1", "x2" }));
 }
 
@@ -21357,7 +21354,7 @@ void dsmReadyUnitsInFiedlerOrder()
 {
     auto labels = dsmLabels({ "n0", "n1", "n2", "n3", "n4", "n5", "n6" });
     std::vector<DsmArc> arcs{ { 0, 4, 1 }, { 0, 5, 1 }, { 1, 4, 1 }, { 2, 1, 1 }, { 3, 1, 1 }, { 3, 5, 1 }, { 5, 1, 1 }, { 6, 3, 1 } };
-    auto r = analyzeDsm(labels, arcs, std::size_t{ 1 });
+    auto r = analyzeDsm(labels, arcs);
     CHECK(r && dsmNames(labels, r->order) == dsmLabels({ "n4", "n1", "n2", "n5", "n0", "n3", "n6" }));
 }
 
@@ -21398,7 +21395,7 @@ void dsmFeedbackOrder()
         std::vector<std::string> labels;
         for (std::size_t i = 0; i < n; ++i)
             labels.push_back("n" + std::to_string(i));
-        auto r = analyzeDsm(labels, arcs, std::size_t{ 1 });
+        auto r = analyzeDsm(labels, arcs);
         CHECK(r && r->cycles.size() == 1);
         if (!r || r->cycles.size() != 1)
             continue;
@@ -21412,7 +21409,7 @@ void dsmFeedbackOrder()
         std::vector<std::string> labels;
         for (std::size_t i = 0; i < n; ++i)
             labels.push_back("h" + std::to_string(i));
-        auto r = analyzeDsm(labels, arcs, std::size_t{ 1 });
+        auto r = analyzeDsm(labels, arcs);
         CHECK(r && r->cycles.size() == 1 && !r->cycles[0].exact);
         if (r) {
             checkUpwardDependenciesAreListed(arcs, *r, __LINE__);
@@ -21440,40 +21437,50 @@ void dsmFeedbackOrder()
         std::vector<std::string> labels;
         for (std::size_t i = 0; i < n; ++i)
             labels.push_back("r" + std::to_string(i));
-        auto r = analyzeDsm(labels, arcs, std::nullopt);
+        auto r = analyzeDsm(labels, arcs);
         CHECK(r.has_value());
         if (r)
             checkUpwardDependenciesAreListed(arcs, *r, __LINE__);
     }
     std::vector<DsmArc> badArc{ { 0, 5, 1 } };
-    CHECK(!analyzeDsm(dsmLabels({ "a", "b" }), badArc, std::nullopt));
+    CHECK(!analyzeDsm(dsmLabels({ "a", "b" }), badArc));
 }
 
-// The order's contract on random graphs, for the eigengap's k and forced ones: every dependency
-// between two strongly connected sets points to an earlier unit, so an acyclic graph has no upward
-// dependency and no cycle; each strongly connected set of two or more units is one cycle,
-// consecutive in the order, listing the upward dependencies inside it; the blocks tile the order;
-// and k moves only the block boundaries, never the order.
+// The order's contract on random graphs, sparse ones and ones of two or three planted clusters
+// (whose blocks the eigengap finds, so block boundaries fall inside the cycles that span clusters):
+// every dependency between two strongly connected sets points to an earlier unit, so an acyclic
+// graph has no upward dependency and no cycle; each strongly connected set of two or more units is
+// one cycle, consecutive in the order, listing the upward dependencies inside it; and the blocks
+// tile the order.
 void dsmUpwardOnlyInsideCycles()
 {
     std::mt19937_64 rng(2026);
     std::uint64_t cyclesSeen = 0, upwardSeen = 0, cutCycles = 0;
     for (int trial = 0; trial < 40; ++trial) {
         const bool acyclic = trial % 2 == 0;
-        const std::size_t n = 10 + static_cast<std::size_t>(rng() % 11);
-        // Acyclic: a unit depends only on units of a lower layer. Fisher-Yates by hand, since
-        // std::shuffle's draws differ between standard libraries.
+        std::size_t n = 0;
+        std::vector<UndirectedEdge> edges;
+        if (trial % 4 < 2) {
+            n = 10 + static_cast<std::size_t>(rng() % 11);
+            for (std::size_t e = 0; e < 3 * n / 2; ++e) {
+                const std::size_t a = static_cast<std::size_t>(rng() % n), b = static_cast<std::size_t>(rng() % n);
+                if (a != b)
+                    edges.push_back({ a, b, static_cast<double>(1 + rng() % 3) });
+            }
+        } else {
+            edges = randomClusteredGraph(rng, 2 + static_cast<std::size_t>(rng() % 2), n);
+        }
+        // Acyclic: a unit depends only on units of a lower layer; otherwise a coin flip gives each
+        // dependency its direction. Fisher-Yates by hand, since std::shuffle's draws differ between
+        // standard libraries.
         std::vector<std::size_t> layer(n);
         std::iota(layer.begin(), layer.end(), std::size_t{ 0 });
         for (std::size_t i = n; i-- > 1;)
             std::swap(layer[i], layer[static_cast<std::size_t>(rng() % (i + 1))]);
         std::vector<DsmArc> arcs;
-        for (std::size_t e = 0; e < 3 * n / 2; ++e) {
-            std::size_t a = static_cast<std::size_t>(rng() % n), b = static_cast<std::size_t>(rng() % n);
-            if (acyclic && layer[a] < layer[b])
-                std::swap(a, b);
-            if (a != b)
-                arcs.push_back({ a, b, 1 + rng() % 3 });
+        for (const UndirectedEdge& e : edges) {
+            const bool flip = acyclic ? layer[e.a] < layer[e.b] : rng() % 2 == 0;
+            arcs.push_back({ flip ? e.b : e.a, flip ? e.a : e.b, static_cast<std::uint64_t>(e.weight) });
         }
         std::vector<std::string> labels;
         for (std::size_t i = 0; i < n; ++i)
@@ -21490,54 +21497,46 @@ void dsmUpwardOnlyInsideCycles()
             if (sccs[c].size() > 1)
                 cyclic.insert(sccs[c]);
         }
-        std::optional<std::vector<std::size_t>> firstOrder;
-        const std::size_t ks[] = { 0, 1, 2, 3, n }; // 0: the eigengap's
-        for (std::size_t k : ks) {
-            auto r = analyzeDsm(labels, arcs, k == 0 ? std::nullopt : std::optional<std::size_t>{ k });
-            CHECK(r && r->order.size() == n);
-            if (!r || r->order.size() != n)
-                continue;
-            std::vector<std::size_t> pos(n), blockOf(n);
-            for (std::size_t i = 0; i < n; ++i)
-                pos[r->order[i]] = i;
-            bool downward = true;
-            for (const DsmArc& a : arcs)
-                downward = downward && (sccOf[a.from] == sccOf[a.to] || pos[a.from] > pos[a.to]);
-            CHECK(downward);
-            if (acyclic)
-                CHECK(r->cycles.empty() && dsmUpwardCount(arcs, r->order) == 0);
-            checkUpwardDependenciesAreListed(arcs, *r, __LINE__);
+        auto r = analyzeDsm(labels, arcs);
+        CHECK(r && r->order.size() == n);
+        if (!r || r->order.size() != n)
+            continue;
+        std::vector<std::size_t> pos(n), blockOf(n);
+        for (std::size_t i = 0; i < n; ++i)
+            pos[r->order[i]] = i;
+        bool downward = true;
+        for (const DsmArc& a : arcs)
+            downward = downward && (sccOf[a.from] == sccOf[a.to] || pos[a.from] > pos[a.to]);
+        CHECK(downward);
+        if (acyclic)
+            CHECK(r->cycles.empty() && dsmUpwardCount(arcs, r->order) == 0);
+        checkUpwardDependenciesAreListed(arcs, *r, __LINE__);
 
-            std::vector<std::size_t> tiled;
-            for (std::size_t b = 0; b < r->blocks.size(); ++b)
-                for (std::size_t u : r->blocks[b].members) {
-                    tiled.push_back(u);
-                    blockOf[u] = b;
-                }
-            tiled.insert(tiled.end(), r->isolated.begin(), r->isolated.end());
-            CHECK(tiled == r->order);
-
-            std::set<std::vector<std::size_t>> found;
-            bool consecutive = true, inside = true;
-            for (const DsmCycle& c : r->cycles) {
-                for (std::size_t i = 0; i < c.members.size(); ++i)
-                    consecutive = consecutive && pos[c.members[i]] == pos[c.members[0]] + i;
-                auto members = c.members;
-                std::sort(members.begin(), members.end());
-                for (const DsmArc& a : c.upward)
-                    inside = inside && std::binary_search(members.begin(), members.end(), a.from) &&
-                             std::binary_search(members.begin(), members.end(), a.to);
-                found.insert(members);
-                cutCycles += blockOf[c.members.front()] != blockOf[c.members.back()] ? 1 : 0;
-                upwardSeen += c.upward.size();
+        std::vector<std::size_t> tiled;
+        for (std::size_t b = 0; b < r->blocks.size(); ++b)
+            for (std::size_t u : r->blocks[b].members) {
+                tiled.push_back(u);
+                blockOf[u] = b;
             }
-            CHECK(found == cyclic && found.size() == r->cycles.size() && consecutive && inside);
-            cyclesSeen += r->cycles.size();
-            if (firstOrder)
-                CHECK(r->order == *firstOrder);
-            else
-                firstOrder = r->order;
+        tiled.insert(tiled.end(), r->isolated.begin(), r->isolated.end());
+        CHECK(tiled == r->order);
+
+        std::set<std::vector<std::size_t>> found;
+        bool consecutive = true, inside = true;
+        for (const DsmCycle& c : r->cycles) {
+            for (std::size_t i = 0; i < c.members.size(); ++i)
+                consecutive = consecutive && pos[c.members[i]] == pos[c.members[0]] + i;
+            auto members = c.members;
+            std::sort(members.begin(), members.end());
+            for (const DsmArc& a : c.upward)
+                inside = inside && std::binary_search(members.begin(), members.end(), a.from) &&
+                         std::binary_search(members.begin(), members.end(), a.to);
+            found.insert(members);
+            cutCycles += blockOf[c.members.front()] != blockOf[c.members.back()] ? 1 : 0;
+            upwardSeen += c.upward.size();
         }
+        CHECK(found == cyclic && found.size() == r->cycles.size() && consecutive && inside);
+        cyclesSeen += r->cycles.size();
     }
     // The checks saw cycles, upward dependencies and blocks beginning inside a cycle.
     CHECK(cyclesSeen > 0 && upwardSeen > 0 && cutCycles > 0);
@@ -21600,10 +21599,8 @@ void dsmCommandLine()
     CHECK(pic.code == 0 && parseJson(pic.out).has_value() && picture && picture->find("<svg") != std::string::npos &&
           picture->find("<script") == std::string::npos);
 
-    CHECK(runDepsCmd({ "--root", root, "--dsm", "--blocks", "0" }).code == 2);
     CHECK(runDepsCmd({ "--root", root, "--dsm", "--mermaid" }).code == 2);
     CHECK(runDepsCmd({ "--root", root, "--svg" }).code == 2);
-    CHECK(runDepsCmd({ "--root", root, "--blocks", "2" }).code == 2);
     removeAll(dir);
 }
 

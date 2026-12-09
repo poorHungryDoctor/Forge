@@ -2839,8 +2839,6 @@ constexpr std::string_view depsHelpText =
     "                              (upward) dependency listed with its cycle\n"
     "  --svg <file>                Also draw the matrix to file as SVG, a row\n"
     "                              depending on a column (implies --dsm)\n"
-    "  --blocks <k>                Blocks per connected component for --dsm\n"
-    "                              (default: from the largest eigengap)\n"
     "  --direction <bottom-up|top-down>\n"
     "                              Edge direction for --emit-plan\n"
     "                              (default: bottom-up)\n"
@@ -2866,7 +2864,6 @@ struct DepsArgs {
     EmitPlanOptions planOpts;
     bool dsm = false;                     // --dsm, or implied by --svg
     std::string svgPath;                  // --svg: the picture's path; empty for none
-    std::optional<std::size_t> dsmBlocks; // --blocks: blocks per component instead of the eigengap's
 };
 
 std::expected<DepsArgs, std::string> parseDepsArgs(std::span<const std::string_view> args)
@@ -3004,13 +3001,6 @@ std::expected<DepsArgs, std::string> parseDepsArgs(std::span<const std::string_v
                     return std::unexpected(std::string("forge deps: --svg needs a file"));
                 a.svgPath = std::string(*v);
                 a.dsm = true;
-            } else if (name == "--blocks") {
-                auto v = needVal(i, name, attached, hasAttached);
-                if (!v) return std::unexpected(v.error());
-                auto n = parseNonNegNumber("forge deps", name, *v);
-                if (!n || *n == 0)
-                    return std::unexpected("forge deps: --blocks expects a count of 1 or more, got '" + std::string(*v) + "'");
-                a.dsmBlocks = *n;
             } else if (name == "--no-ignore") {
                 if (auto e = rejectAttached()) return std::unexpected(*e);
                 a.scan.noIgnore = true;
@@ -3055,8 +3045,6 @@ std::expected<DepsArgs, std::string> parseDepsArgs(std::span<const std::string_v
     int modeCount = static_cast<int>(a.text) + static_cast<int>(a.mermaid) + static_cast<int>(a.emitPlan) + static_cast<int>(a.dsm);
     if (modeCount > 1)
         return std::unexpected("forge deps: --text, --mermaid, --emit-plan, and --dsm (or --svg) are mutually exclusive");
-    if (a.dsmBlocks && !a.dsm)
-        return std::unexpected(std::string("forge deps: --blocks needs --dsm or --svg"));
     return a;
 }
 
@@ -3753,7 +3741,6 @@ void writeDsmJson(JsonWriter& w, const DepGraph& g, const DsmUnits& u, const Dsm
         w.beginObject();
         w.key("units").integer(comp.units.size());
         w.key("k").integer(comp.k);
-        w.key("kFrom").string(comp.eigengap ? "eigengap" : "--blocks");
         w.key("gap").number(comp.gap);
         w.key("fiedlerUnique").boolean(comp.fiedlerUnique);
         w.key("iterations").integer(comp.iterations);
@@ -4068,7 +4055,7 @@ int runDepsWithIo(std::span<const std::string_view> args, Sink out, Sink err, co
     if (opt.dsm) {
         const bool byDirectory = opt.planOpts.groupBy == PlanGroupBy::dir;
         const DsmUnits units = buildDsmUnits(g, activeNodes, activeSet, byDirectory);
-        auto dsm = analyzeDsm(units.labels, units.arcs, opt.dsmBlocks);
+        auto dsm = analyzeDsm(units.labels, units.arcs);
         if (!dsm) {
             say(err, "forge deps: " + dsm.error() + "\n");
             return 1;
@@ -5243,12 +5230,9 @@ std::size_t dsmEigengapBlocks(std::span<const double> values, std::span<const do
     return top;
 }
 
-std::expected<DsmResult, std::string> analyzeDsm(std::span<const std::string> labels, std::span<const DsmArc> arcs,
-                                                 std::optional<std::size_t> blocks)
+std::expected<DsmResult, std::string> analyzeDsm(std::span<const std::string> labels, std::span<const DsmArc> arcs)
 {
     const std::size_t n = labels.size();
-    if (blocks && *blocks == 0)
-        return std::unexpected(std::string("dsm: the block count must be at least 1"));
     std::map<std::pair<std::size_t, std::size_t>, std::uint64_t> directed;
     std::vector<std::uint64_t> selfCount(n, 0);
     for (const DsmArc& a : arcs) {
@@ -5338,12 +5322,7 @@ std::expected<DsmResult, std::string> analyzeDsm(std::span<const std::string> la
         const auto& value = comp.eigenvalues;
         const auto& residual = comp.residuals;
         const std::size_t count = value.size();
-        if (blocks) {
-            comp.k = std::min(*blocks, nc);
-            comp.eigengap = false;
-        } else {
-            comp.k = dsmEigengapBlocks(value, residual);
-        }
+        comp.k = dsmEigengapBlocks(value, residual);
         comp.gap = comp.k < count ? value[comp.k] - value[comp.k - 1] : 0.0;
         comp.fiedlerUnique = count < 3 || value[2] - value[1] > residual[1] + residual[2];
 

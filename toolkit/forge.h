@@ -1347,8 +1347,7 @@ struct DsmComponent {
     std::vector<std::size_t> units;   // in DSM order
     std::vector<double> eigenvalues;  // the smallest min(dsmEigenvalueCount, units) of its Laplacian
     std::vector<double> residuals;    // ||L v - lambda v|| of each
-    std::size_t k = 1;                // blocks
-    bool eigengap = true;             // k is the eigengap's choice, else set by the caller
+    std::size_t k = 1;                // blocks, the eigengap's choice
     double gap = 0;                   // eigenvalues[k] - eigenvalues[k - 1]; 0 when k is the last index
     bool fiedlerUnique = true;        // lambda_1 is simple: lambda_2 - lambda_1 exceeds their residuals
     std::size_t iterations = 0;       // Lanczos steps
@@ -1389,12 +1388,10 @@ std::size_t dsmEigengapBlocks(std::span<const double> values, std::span<const do
 // counts as its block's internal dependency and is otherwise ignored). Each connected component of
 // the undirected graph (edge weight: dependencies in either direction) is put in topological order
 // of its strongly connected components, dependencies first, its Fiedler vector breaking ties, and
-// that order is cut into k contiguous blocks of least normalized cut (k from the eigengap, or
-// `blocks` capped by the component's units). So a dependency points upward only inside a cycle,
-// whatever k. labels: unit names (start-vector seeds, ties). Errors: an arc naming no unit, the
-// eigensolver's.
-std::expected<DsmResult, std::string> analyzeDsm(std::span<const std::string> labels, std::span<const DsmArc> arcs,
-                                                 std::optional<std::size_t> blocks);
+// that order is cut into k contiguous blocks of least normalized cut, k from the eigengap. So a
+// dependency points upward only inside a cycle. labels: unit names (start-vector seeds, ties).
+// Errors: an arc naming no unit, the eigensolver's.
+std::expected<DsmResult, std::string> analyzeDsm(std::span<const std::string> labels, std::span<const DsmArc> arcs);
 
 // --- forge tidy, opt, layout, bloat, buildtime, odr & traits ---
 
