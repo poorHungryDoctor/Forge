@@ -1466,53 +1466,37 @@ std::optional<std::uint64_t> relativeAddress(std::string_view text)
 
 void resolveSourceLocations(CpuData& data, const std::wstring& target)
 {
-    HANDLE process = GetCurrentProcess();
-    const DWORD oldOptions = SymGetOptions();
-    bool initialized = false;
-    auto cleanup = [&] {
-        if (initialized) {
-            SymCleanup(process);
-            initialized = false;
-        }
-        SymSetOptions(oldOptions);
-    };
-    try {
-        SymSetOptions(SYMOPT_UNDNAME | SYMOPT_FAIL_CRITICAL_ERRORS | SYMOPT_NO_PROMPTS |
-                      SYMOPT_IGNORE_NT_SYMPATH | SYMOPT_EXACT_SYMBOLS | SYMOPT_DISABLE_SYMSRV_AUTODETECT |
-                      SYMOPT_IGNORE_CVREC | SYMOPT_NO_IMAGE_SEARCH | SYMOPT_LOAD_LINES);
-        const auto directory = target.substr(0, target.find_last_of(L"\\/"));
-        if (!SymInitializeW(process, directory.c_str(), FALSE)) throw winError("SymInitializeW for source locations");
-        initialized = true;
-        const auto base = SymLoadModuleExW(process, nullptr, target.c_str(), nullptr, 0, 0, nullptr, 0);
-        if (!base) throw winError("SymLoadModuleExW for source locations");
-        std::size_t lookedUp = 0, foundLines = 0;
-        auto resolve = [&](std::vector<Function>& functions) {
-            for (Function& function : functions) {
-                const auto rva = relativeAddress(function.address);
-                if (!rva || *rva > std::numeric_limits<DWORD64>::max() - base) continue;
-                ++lookedUp;
-                IMAGEHLP_LINEW64 line{};
-                line.SizeOfStruct = sizeof(line);
-                DWORD displacement = 0;
-                if (SymGetLineFromAddrW64(process, base + *rva, &displacement, &line) && line.FileName &&
-                    line.LineNumber > 0) {
-                    function.sourcePath = utf16ToUtf8(line.FileName);
-                    function.sourceLine = line.LineNumber;
-                    ++foundLines;
-                }
+    std::vector<Function*> functions;
+    std::vector<std::uint64_t> offsets;
+    auto collect = [&](std::vector<Function>& list) {
+        for (Function& function : list) {
+            if (const auto rva = relativeAddress(function.address)) {
+                functions.push_back(&function);
+                offsets.push_back(*rva);
             }
-        };
-        resolve(data.functions);
-        for (ThreadProfile& thread : data.threads) resolve(thread.functions);
-        cleanup();
-        if (!lookedUp)
-            data.sourceError = "No sampled function-entry addresses could be mapped.";
-        else if (!foundLines)
-            data.sourceError = "The matching PDB did not provide source lines for sampled function entries.";
-    } catch (const std::exception& error) {
-        cleanup();
-        data.sourceError = error.what();
+        }
+    };
+    collect(data.functions);
+    for (ThreadProfile& thread : data.threads) collect(thread.functions);
+    if (offsets.empty()) {
+        data.sourceError = "No sampled function-entry addresses could be mapped.";
+        return;
     }
+    const auto located = locateCode(utf16ToUtf8(target), offsets);
+    if (!located) {
+        data.sourceError = located.error();
+        return;
+    }
+    std::size_t foundLines = 0;
+    for (std::size_t i = 0; i < functions.size(); ++i) {
+        const CodeLocation& location = (*located)[i];
+        if (location.file.empty()) continue;
+        functions[i]->sourcePath = location.file;
+        functions[i]->sourceLine = location.line;
+        ++foundLines;
+    }
+    if (!foundLines)
+        data.sourceError = "The matching PDB did not provide source lines for sampled function entries.";
 }
 
 constexpr std::string_view wprProfile =
@@ -2695,6 +2679,16 @@ ElfSymbolCacheEntry loadElfSymbols(const std::string& path)
     return entry;
 }
 
+// The function symbol of elf whose code holds the virtual address vaddr, or null when none does.
+const ElfFuncSym* elfSymbolAt(const ElfSymbolCacheEntry& elf, std::uint64_t vaddr)
+{
+    auto it = std::upper_bound(elf.symbols.begin(), elf.symbols.end(), vaddr,
+                               [](std::uint64_t addr, const ElfFuncSym& sym) { return addr < sym.vaddr; });
+    if (it == elf.symbols.begin()) return nullptr;
+    --it;
+    return it->size == 0 || vaddr < it->vaddr + it->size ? &(*it) : nullptr;
+}
+
 bool readLinuxThreadStat(pid_t pid, pid_t tid, char& stateOut, std::uint64_t& cpuTicksOut)
 {
     std::ifstream in("/proc/" + std::to_string(pid) + "/task/" + std::to_string(tid) + "/stat");
@@ -2855,16 +2849,7 @@ int sampleChildLinux(const SampleChildOptions& options, Sink out, Sink err)
                 }
             }
 
-            const ElfFuncSym* matched = nullptr;
-            if (!elf.symbols.empty()) {
-                auto it = std::upper_bound(elf.symbols.begin(), elf.symbols.end(), vaddr,
-                                           [](std::uint64_t addr, const ElfFuncSym& sym) { return addr < sym.vaddr; });
-                if (it != elf.symbols.begin()) {
-                    --it;
-                    if (it->size == 0 || vaddr < it->vaddr + it->size) matched = &(*it);
-                }
-            }
-
+            const ElfFuncSym* matched = elfSymbolAt(elf, vaddr);
             if (matched) {
                 frame.name = boundCpuText(modName + "!" + matched->name);
                 frame.address = formatHexAddress(matched->vaddr);
@@ -3053,6 +3038,93 @@ int sampleChildLinux(const SampleChildOptions& options, Sink out, Sink err)
     if (!failure.empty()) say(err, "forge cpu: " + failure + "\n");
     return analysisComplete && failure.empty() ? 0 : 1;
 }
+#endif
+}
+
+std::expected<std::vector<CodeLocation>, std::string> locateCode(std::string_view modulePath,
+                                                                 std::span<const std::uint64_t> offsets)
+{
+    std::vector<CodeLocation> located(offsets.size());
+#ifdef _WIN32
+    std::lock_guard<std::mutex> lock(forgeDbgHelpMutex());
+    // dbghelp keys a session by a handle; this one names no process, so the session reads files
+    // only.
+    static const char sessionTag = 0;
+    const HANDLE session = const_cast<char*>(&sessionTag);
+    const DWORD oldOptions = SymGetOptions();
+    // Without SYMOPT_NO_IMAGE_SEARCH: with it, dbghelp 10.0.26100.9818 loaded the PDB of an
+    // lld-linked executable but mapped no address to a symbol or line.
+    SymSetOptions(SYMOPT_UNDNAME | SYMOPT_FAIL_CRITICAL_ERRORS | SYMOPT_NO_PROMPTS | SYMOPT_IGNORE_NT_SYMPATH |
+                  SYMOPT_EXACT_SYMBOLS | SYMOPT_DISABLE_SYMSRV_AUTODETECT | SYMOPT_IGNORE_CVREC | SYMOPT_LOAD_LINES);
+    const std::wstring path = utf8ToUtf16(modulePath);
+    const std::wstring directory = path.substr(0, path.find_last_of(L"\\/"));
+    if (!SymInitializeW(session, directory.c_str(), FALSE)) {
+        const DWORD error = GetLastError();
+        SymSetOptions(oldOptions);
+        return std::unexpected("cannot start dbghelp for " + std::string(modulePath) + ": Windows error " + std::to_string(error));
+    }
+    struct Session {
+        HANDLE handle;
+        DWORD options;
+        ~Session()
+        {
+            SymCleanup(handle);
+            SymSetOptions(options);
+        }
+    } cleanup{ session, oldOptions };
+    // Loaded at a fixed address, so offset o is address base + o whatever the image's preferred
+    // base.
+    constexpr DWORD64 base = 0x10000000;
+    if (!SymLoadModuleExW(session, nullptr, path.c_str(), nullptr, base, 0, nullptr, 0))
+        return std::unexpected("cannot load " + std::string(modulePath) + ": Windows error " + std::to_string(GetLastError()));
+    IMAGEHLP_MODULEW64 module{};
+    module.SizeOfStruct = sizeof(module);
+    if (!SymGetModuleInfoW64(session, base, &module) || module.SymType == SymNone || module.SymType == SymExport)
+        return std::unexpected("no symbols for " + std::string(modulePath) + ": no matching PDB beside it");
+    for (std::size_t i = 0; i < offsets.size(); ++i) {
+        if (offsets[i] > std::numeric_limits<DWORD64>::max() - base) continue;
+        const DWORD64 address = base + offsets[i];
+        alignas(SYMBOL_INFOW) unsigned char buffer[sizeof(SYMBOL_INFOW) + 1024 * sizeof(wchar_t)]{};
+        auto* symbol = reinterpret_cast<SYMBOL_INFOW*>(buffer);
+        symbol->SizeOfStruct = sizeof(SYMBOL_INFOW);
+        symbol->MaxNameLen = 1024;
+        DWORD64 displacement = 0;
+        IMAGEHLP_LINEW64 line{};
+        line.SizeOfStruct = sizeof(line);
+        DWORD lineDisplacement = 0;
+        // The line table proper gives an inlined call's site in its caller; the innermost inline
+        // frame gives the inlined code's own function and line.
+        DWORD context = 0, frame = 0;
+        bool named = false, lined = false;
+        if (SymAddrIncludeInlineTrace(session, address) > 0 &&
+            SymQueryInlineTrace(session, address, INLINE_FRAME_CONTEXT_INIT, address, address, &context, &frame)) {
+            named = SymFromInlineContextW(session, address, context, &displacement, symbol);
+            lined = SymGetLineFromInlineContextW(session, address, context, 0, &lineDisplacement, &line);
+        } else {
+            named = SymFromAddrW(session, address, &displacement, symbol);
+            lined = SymGetLineFromAddrW64(session, address, &lineDisplacement, &line);
+        }
+        if (named) {
+            std::wstring_view name(symbol->Name, std::min<ULONG>(symbol->NameLen, symbol->MaxNameLen));
+            while (!name.empty() && name.back() == L'\0') name.remove_suffix(1);
+            located[i].function = utf16ToUtf8(name);
+        }
+        if (lined && line.FileName && line.LineNumber > 0) {
+            located[i].file = utf16ToUtf8(line.FileName);
+            located[i].line = line.LineNumber;
+        }
+    }
+    return located;
+#elif defined(__linux__)
+    const ElfSymbolCacheEntry elf = loadElfSymbols(std::string(modulePath));
+    if (elf.symbols.empty())
+        return std::unexpected("no ELF function symbols in " + std::string(modulePath));
+    for (std::size_t i = 0; i < offsets.size(); ++i)
+        if (const ElfFuncSym* symbol = elfSymbolAt(elf, offsets[i])) located[i].function = symbol->name;
+    return located;
+#else
+    (void)modulePath;
+    return std::unexpected("reading code locations is supported on Windows and Linux");
 #endif
 }
 

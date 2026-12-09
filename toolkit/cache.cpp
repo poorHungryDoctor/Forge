@@ -1,0 +1,836 @@
+// forge cache (toolkit/README.md, "forge cache"): simulated caches for a program compiled with
+// clang's load and store hooks. The simulation runs inside the program, in cacheRuntime.c, which
+// forge embeds and compiles with the pinned clang on first use. This file prints the flags, runs
+// the program, and merges and symbolises the runtime's reports.
+#include "forge.h"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <charconv>
+#include <cstdio>
+#include <filesystem>
+#include <map>
+#include <optional>
+#include <set>
+#include <string>
+#include <tuple>
+#include <vector>
+
+namespace {
+
+// The clang options that make each load and store of 1, 2, 4, 8 or 16 bytes call the runtime's
+// `__sanitizer_cov_load<N>` or `__sanitizer_cov_store<N>` just before it. clang inserts no hook
+// unless a coverage kind is named, and func without a trace-pc option inserts nothing else (clang
+// 23.1.1's IR shows only the hook calls). An access of another size calls no hook;
+// prefer-vector-width=128 keeps vectorised loops at 16-byte accesses, which do.
+constexpr std::array<std::string_view, 2> hookFlags{ "-fsanitize-coverage=func,trace-loads,trace-stores",
+                                                     "-mprefer-vector-width=128" };
+
+// The runtime's reuse-distance buckets: [0] distance 0; [b] 2^(b-1) <= d < 2^b for b = 1..18;
+// [19] a first access, or one after the line left the runtime's window of 2^18 lines.
+constexpr std::size_t reuseBuckets = 20;
+// The numbers ahead of the reuse counts in each site of a report: pc, loads, stores, bytes, misses
+// at L1, L2 and the last level, fills, used bytes.
+constexpr std::size_t siteFields = 9;
+
+std::string cacheHelp()
+{
+    return "usage: forge cache flags [--text]\n"
+           "       forge cache run [--geometry <spec>] [--top N] [--text]\n"
+           "                       -- <program> [args...]\n"
+           "\n"
+           "Simulate a program's caches: misses per level and per access site, reuse\n"
+           "distances, how much of each fetched line is used, and memory lines that\n"
+           "threads write in turn (false sharing). Compile the program with clang's\n"
+           "load and store hooks and link forge's runtime into it:\n"
+           "\n"
+           "  flags    Print the compile and linker flags and the runtime object.\n"
+           "  run      Run the program and report what the simulated caches saw.\n"
+           "\n"
+           "  --geometry <spec>  Caches to simulate: L1=48K/12,L2=512K/8,L3=6M/12,line=64\n"
+           "                     (bytes/ways; K, M and G are powers of 1024).\n"
+           "                     Default: this machine's, as the OS reports them.\n"
+           "  --top N            Sites or sharing lines to list (default 20).\n"
+           "  --text             Print a summary for people instead of JSON.\n"
+           "  -h, --help         Show this help.\n"
+           "\n"
+           "Each thread has its own L1 and L2; all threads share the last level.\n"
+           "Example: forge cache run --text -- ./matmul 512\n"
+           "Exit 0 with a report; 2 on invalid input, or when the program writes no\n"
+           "report or runs no hooked load or store.\n";
+}
+
+int cacheFail(Sink err, std::string_view message)
+{
+    say(err, "forge cache: ");
+    say(err, message);
+    say(err, "\n");
+    return 2;
+}
+
+// --top N at args[index], leaving index on N. nullopt when args[index] is not --top.
+std::optional<std::expected<std::size_t, std::string>> parseTop(std::span<const std::string_view> args, std::size_t& index)
+{
+    if (args[index] != "--top")
+        return std::nullopt;
+    auto count = index + 1 < args.size() ? parseUnsignedInt64(args[++index]) : std::nullopt;
+    if (!count || *count == 0)
+        return std::unexpected("--top takes a positive whole number");
+    return static_cast<std::size_t>(*count);
+}
+
+// --- Geometry ---
+
+// The caches the runtime simulates. lineBytes: one line size for every level. bytes, ways: L1, L2
+// and the last level.
+struct Geometry {
+    std::uint64_t lineBytes = 0;
+    std::array<std::uint64_t, 3> bytes{};
+    std::array<std::uint64_t, 3> ways{};
+    std::string source; // "option": from --geometry; "os": this machine's, as the OS reports them
+};
+
+std::uint64_t setsOf(const Geometry& geometry, std::size_t level)
+{
+    return geometry.bytes[level] / geometry.lineBytes / geometry.ways[level];
+}
+
+// Why the runtime cannot simulate geometry, or nullopt when it can: the rules of the runtime's
+// `cacheSetGeometry`, checked before the program runs.
+std::optional<std::string> geometryProblem(const Geometry& geometry)
+{
+    // The runtime records which bytes of a line were used in one 64-bit mask.
+    if (geometry.lineBytes != 16 && geometry.lineBytes != 32 && geometry.lineBytes != 64)
+        return "the line size must be 16, 32 or 64 bytes, not " + std::to_string(geometry.lineBytes);
+    for (std::size_t level = 0; level < 3; ++level) {
+        const std::string name = "L" + std::to_string(level + 1);
+        const std::uint64_t bytes = geometry.bytes[level], ways = geometry.ways[level], lines = bytes / geometry.lineBytes;
+        if (ways == 0 || bytes % geometry.lineBytes != 0 || lines % ways != 0 || lines < ways)
+            return name + " (" + std::to_string(bytes) + " bytes, " + std::to_string(ways) + " ways) is not a whole number of sets of " +
+                   std::to_string(geometry.lineBytes) + "-byte lines";
+        // L1 and L2 pick a set with a mask, which needs a power-of-two count; the last level takes
+        // any.
+        if (level < 2 && !std::has_single_bit(lines / ways))
+            return name + " has " + std::to_string(lines / ways) + " sets; L1 and L2 need a power of two";
+    }
+    return std::nullopt;
+}
+
+// The geometry --geometry spells:
+// L1=<bytes>/<ways>,L2=<bytes>/<ways>,L3=<bytes>/<ways>,line=<bytes> in any order, each size as
+// parseSysfsCacheSize reads it (48K, 6M, 4096).
+std::expected<Geometry, std::string> parseGeometry(std::string_view spec)
+{
+    const std::string form = "--geometry takes L1=<bytes>/<ways>,L2=<bytes>/<ways>,L3=<bytes>/<ways>,line=<bytes>";
+    Geometry geometry;
+    geometry.source = "option";
+    std::array<bool, 4> seen{};
+    for (std::size_t start = 0; start <= spec.size();) {
+        const std::size_t comma = std::min(spec.find(',', start), spec.size());
+        const std::string_view item = spec.substr(start, comma - start);
+        start = comma + 1;
+        const std::size_t equals = item.find('=');
+        const std::string_view key = item.substr(0, equals == std::string_view::npos ? 0 : equals);
+        const int index = key == "L1" ? 0 : key == "L2" ? 1
+                                        : key == "L3"   ? 2
+                                        : key == "line" ? 3
+                                                        : -1;
+        if (index < 0 || seen[static_cast<std::size_t>(index)])
+            return std::unexpected(form + ", not '" + std::string(item) + "'");
+        seen[static_cast<std::size_t>(index)] = true;
+        const std::string_view value = item.substr(equals + 1);
+        if (index == 3) {
+            auto bytes = parseUnsignedInt64(value);
+            if (!bytes)
+                return std::unexpected(form + ", not '" + std::string(item) + "'");
+            geometry.lineBytes = *bytes;
+            continue;
+        }
+        const std::size_t slash = value.find('/');
+        auto bytes = slash == std::string_view::npos ? std::nullopt : parseSysfsCacheSize(value.substr(0, slash));
+        auto ways = slash == std::string_view::npos ? std::nullopt : parseUnsignedInt64(value.substr(slash + 1));
+        if (!bytes || !ways)
+            return std::unexpected(form + ", not '" + std::string(item) + "'");
+        geometry.bytes[static_cast<std::size_t>(index)] = *bytes;
+        geometry.ways[static_cast<std::size_t>(index)] = *ways;
+    }
+    if (!std::ranges::all_of(seen, [](bool found) { return found; }))
+        return std::unexpected(form);
+    if (auto problem = geometryProblem(geometry))
+        return std::unexpected(*problem);
+    return geometry;
+}
+
+// This machine's L1 data cache, L2 and L3, as the operating system reports them.
+std::expected<Geometry, std::string> machineGeometry()
+{
+    auto caches = hardwareCaches();
+    if (!caches)
+        return std::unexpected("cannot read this machine's caches (" + caches.error() + "); give --geometry");
+    Geometry geometry;
+    geometry.source = "os";
+    for (unsigned level = 1; level <= 3; ++level) {
+        // hardwareCaches sorts a level's data cache ahead of its unified one.
+        const MachineCache* chosen = nullptr;
+        for (const MachineCache& cache : *caches)
+            if (cache.level == level && cache.kind != "instruction" && !chosen)
+                chosen = &cache;
+        const std::string name = "L" + std::to_string(level);
+        if (!chosen)
+            return std::unexpected("this machine reports no " + name + " data cache; give --geometry");
+        if (chosen->ways == 0)
+            return std::unexpected("the operating system gives no associativity for " + name + "; give --geometry");
+        if (level > 1 && chosen->lineBytes != geometry.lineBytes)
+            return std::unexpected("this machine's caches report different line sizes; give --geometry");
+        geometry.lineBytes = chosen->lineBytes;
+        geometry.bytes[level - 1] = chosen->bytes;
+        geometry.ways[level - 1] = chosen->ways;
+    }
+    if (auto problem = geometryProblem(geometry))
+        return std::unexpected("this machine's caches cannot be simulated: " + *problem + "; give --geometry");
+    return geometry;
+}
+
+// --- flags ---
+
+// The runtime's object file, compiled from the source forge embeds on first use, then cached.
+std::expected<std::string, std::string> runtimeObject(Sink err)
+{
+#ifdef _WIN32
+    // /Zl: no default-library record, so the object links into /MT and /MD programs alike. /GS-: no
+    // stack-cookie check, whose helper would tie it to one C runtime.
+    const std::array<std::string, 6> flags{ "--no-default-config", "/nologo", "/O2", "/Zl", "/GS-", "/clang:-std=c17" };
+#else
+    // -fPIC: the object links into position-independent executables and shared libraries alike.
+    const std::array<std::string, 4> flags{ "--no-default-config", "-O2", "-fPIC", "-std=c17" };
+#endif
+    return cachedObject(std::string_view(cacheRuntimeText, cacheRuntimeSize), flags, "the forge cache runtime", err);
+}
+
+int cacheFlags(std::span<const std::string_view> args, Sink out, Sink err)
+{
+    bool text = false;
+    for (std::string_view arg : args) {
+        if (arg == "--help" || arg == "-h") {
+            sayHelp(out, cacheHelp());
+            return 0;
+        }
+        if (arg != "--text")
+            return cacheFail(err, "unknown option " + std::string(arg));
+        text = true;
+    }
+    auto runtime = runtimeObject(err);
+    if (!runtime)
+        return cacheFail(err, runtime.error());
+    // Line tables let forge cache run name each site's file and line (Windows: through the PDB that
+    // /DEBUG makes).
+    std::vector<std::string> clCompile{ "/clang:-gline-tables-only" }, compile{ "-gline-tables-only" };
+    for (std::string_view flag : hookFlags) {
+        clCompile.push_back("/clang:" + std::string(flag));
+        compile.emplace_back(flag);
+    }
+    const std::vector<std::string> clLinker{ "/DEBUG" };
+    if (text) {
+        auto joined = [](const std::vector<std::string>& flags) {
+            std::string line;
+            for (const std::string& flag : flags)
+                line += (line.empty() ? "" : " ") + flag;
+            return line;
+        };
+        say(out, "runtime (link it into the program): " + *runtime + "\n"
+                                                                     "clang-cl compile: " +
+                     joined(clCompile) + "\n"
+                                         "clang-cl linker (after /link): " +
+                     joined(clLinker) + "\n"
+                                        "clang, clang++ compile: " +
+                     joined(compile) + "\n");
+        return 0;
+    }
+    JsonWriter json;
+    json.beginObject().key("runtime").string(*runtime);
+    auto writeDriver = [&](std::string_view driver, const std::vector<std::string>& compileFlags, std::span<const std::string> linker) {
+        json.key(driver).beginObject().key("compile").beginArray();
+        for (const std::string& flag : compileFlags)
+            json.string(flag);
+        json.endArray().key("linker").beginArray();
+        for (const std::string& flag : linker)
+            json.string(flag);
+        json.endArray().endObject();
+    };
+    writeDriver("clang-cl", clCompile, clLinker);
+    writeDriver("clang", compile, {});
+    json.endObject();
+    say(out, json.text() + "\n");
+    return 0;
+}
+
+// --- run ---
+
+struct RunOptions {
+    std::optional<Geometry> geometry;
+    std::size_t top = 20;
+    bool text = false;
+    bool help = false;
+    std::string program;
+    std::vector<std::string> arguments;
+};
+
+std::expected<RunOptions, std::string> parseRunArgs(std::span<const std::string_view> args)
+{
+    RunOptions options;
+    std::size_t i = 0;
+    for (; i < args.size() && args[i] != "--"; ++i) {
+        if (args[i] == "--help" || args[i] == "-h") {
+            options.help = true;
+            return options;
+        }
+        if (auto top = parseTop(args, i)) {
+            if (!*top)
+                return std::unexpected(top->error());
+            options.top = **top;
+        } else if (args[i] == "--geometry") {
+            if (i + 1 == args.size() || args[i + 1] == "--")
+                return std::unexpected("--geometry takes a value such as L1=48K/12,L2=512K/8,L3=6M/12,line=64");
+            auto geometry = parseGeometry(args[++i]);
+            if (!geometry)
+                return std::unexpected(geometry.error());
+            options.geometry = std::move(*geometry);
+        } else if (args[i] == "--text") {
+            options.text = true;
+        } else if (args[i].starts_with('-')) {
+            return std::unexpected("unknown option " + std::string(args[i]));
+        } else {
+            return std::unexpected("give the program after --: forge cache run [options] -- " + std::string(args[i]));
+        }
+    }
+    if (i + 1 >= args.size())
+        return std::unexpected("give the program to run after --");
+    options.program = std::string(args[i + 1]);
+    for (std::size_t k = i + 2; k < args.size(); ++k)
+        options.arguments.emplace_back(args[k]);
+    return options;
+}
+
+// One access site's counts, summed over threads and processes.
+struct SiteCounts {
+    std::uint64_t loads = 0;
+    std::uint64_t stores = 0;
+    std::uint64_t bytes = 0;
+    std::array<std::uint64_t, 3> misses{};
+    std::uint64_t fills = 0;     // L1 lines its misses brought in
+    std::uint64_t usedBytes = 0; // the bytes of those lines used before they left L1
+    std::array<std::uint64_t, reuseBuckets> reuse{};
+};
+
+// Where code is: its module's path and its offset there (the module's load address subtracted on
+// Windows, its load bias on Linux). A hook's return address gives the offset of the instruction
+// after the hook call. The runtime's unattributed site has an empty module and offset 0; an address
+// in no module has an empty module and the address itself.
+using CodeKey = std::pair<std::string, std::uint64_t>;
+
+// A memory line written by more than one thread of one process.
+struct SharedLine {
+    std::uint64_t process = 0;
+    std::uint64_t address = 0;
+    std::uint64_t transfers = 0; // stores by a thread other than the line's last writer
+    std::uint64_t untracked = 0; // stores by threads beyond the writers the runtime records
+    struct Writer {
+        std::uint64_t thread = 0;
+        std::uint64_t mask = 0; // the bytes of the line it stored to
+        CodeKey code;           // its first store
+    };
+    std::vector<Writer> writers;
+    bool trueSharing = false; // two writers stored to a common byte
+};
+
+// The runtime's reports of one run, merged.
+struct RunReport {
+    // Ids of the processes that wrote reports: one report per copy of the runtime, so a process
+    // whose DLL or shared library links a copy of its own writes two.
+    std::set<std::uint64_t> processes;
+    std::uint64_t threads = 0; // summed over copies of the runtime
+    std::uint64_t lostThreads = 0;
+    std::uint64_t lostAccesses = 0;
+    std::uint64_t windowEvictions = 0;
+    std::uint64_t sharingUntracked = 0;
+    std::array<std::uint64_t, 5> loadsBySize{}; // 1, 2, 4, 8, 16 bytes
+    std::array<std::uint64_t, 5> storesBySize{};
+    std::map<CodeKey, SiteCounts> sites;
+    std::vector<SharedLine> sharing;
+    std::array<std::uint64_t, 5> limits{}; // threads, sites, reuseWindow, sharingLines, writersPerLine
+};
+
+std::uint64_t unsignedOf(JsonRef value)
+{
+    return static_cast<std::uint64_t>(std::max<std::int64_t>(0, value.intOr(0)));
+}
+
+// Adds one report file of the runtime to report. text: the file's contents; name: its path, for
+// messages; geometry: what forge asked the runtime to simulate.
+std::expected<void, std::string> addReport(RunReport& report, std::string_view text, const std::string& name, const Geometry& geometry)
+{
+    JsonDocument document;
+    auto root = document.parse(text);
+    if (!root || !root->isObject() || root->get("schema").strOr() != "forge-cache-run-1")
+        return std::unexpected(name + " is not a forge cache report");
+    if (!root->get("complete").boolOr(false)) {
+        if (JsonRef error = root->get("error"); error.isString())
+            return std::unexpected("the runtime could not start: " + std::string(error.str()));
+        return std::unexpected("a process of the run wrote no report: it ended without running its exit handlers (a crash, _exit "
+                               "or TerminateProcess), or was still running when the program ended");
+    }
+    JsonRef reported = root->get("geometry");
+    bool sameGeometry = unsignedOf(reported.get("lineBytes")) == geometry.lineBytes && reported.get("levels").size() == 3;
+    std::size_t level = 0;
+    for (JsonRef entry : reported.get("levels").items()) {
+        sameGeometry = sameGeometry && level < 3 && unsignedOf(entry.get("bytes")) == geometry.bytes[level] &&
+                       unsignedOf(entry.get("ways")) == geometry.ways[level];
+        ++level;
+    }
+    if (!sameGeometry)
+        return std::unexpected(name + " simulated other caches than forge asked for");
+
+    const std::uint64_t process = unsignedOf(root->get("pid"));
+    report.processes.insert(process);
+    report.threads += unsignedOf(root->get("threads"));
+    report.lostThreads += unsignedOf(root->get("lostThreads"));
+    report.lostAccesses += unsignedOf(root->get("lostAccesses"));
+    report.windowEvictions += unsignedOf(root->get("windowEvictions"));
+    report.sharingUntracked += unsignedOf(root->get("sharingUntracked"));
+    for (auto [key, sizes] : { std::pair{ "loadsBySize", &report.loadsBySize }, std::pair{ "storesBySize", &report.storesBySize } }) {
+        std::size_t k = 0;
+        for (JsonRef count : root->get(key).items())
+            if (k < 5)
+                (*sizes)[k++] += unsignedOf(count);
+    }
+    std::size_t limit = 0;
+    for (std::string_view key : { "threads", "sites", "reuseWindow", "sharingLines", "writersPerLine" })
+        report.limits[limit++] = unsignedOf(root->get("limits").get(key));
+
+    struct Module {
+        std::string path;
+        std::uint64_t base, start, end;
+    };
+    std::vector<Module> modules;
+    for (JsonRef module : root->get("modules").items())
+        modules.push_back(Module{ std::string(module.get("path").str()), unsignedOf(module.get("base")), unsignedOf(module.get("start")),
+                                  unsignedOf(module.get("end")) });
+    auto codeOf = [&](std::uint64_t pc) -> CodeKey {
+        if (pc != 0)
+            for (const Module& module : modules)
+                if (pc >= module.start && pc < module.end)
+                    return { module.path, pc - module.base };
+        return { std::string(), pc };
+    };
+
+    for (JsonRef site : root->get("sites").items()) {
+        std::array<std::uint64_t, siteFields + reuseBuckets> values{};
+        std::size_t k = 0;
+        for (JsonRef value : site.items())
+            if (k < values.size())
+                values[k++] = unsignedOf(value);
+        if (k != values.size() || site.size() != values.size())
+            return std::unexpected(name + " has a site with " + std::to_string(site.size()) + " numbers, not " + std::to_string(values.size()));
+        SiteCounts& counts = report.sites[codeOf(values[0])];
+        counts.loads += values[1];
+        counts.stores += values[2];
+        counts.bytes += values[3];
+        for (std::size_t m = 0; m < 3; ++m)
+            counts.misses[m] += values[4 + m];
+        counts.fills += values[7];
+        counts.usedBytes += values[8];
+        for (std::size_t b = 0; b < reuseBuckets; ++b)
+            counts.reuse[b] += values[siteFields + b];
+    }
+
+    for (JsonRef entry : root->get("sharing").items()) {
+        SharedLine line;
+        line.process = process;
+        line.address = unsignedOf(entry.get("line"));
+        line.transfers = unsignedOf(entry.get("transfers"));
+        line.untracked = unsignedOf(entry.get("untracked"));
+        for (JsonRef writer : entry.get("writers").items()) {
+            // The mask is a string, "0x" and hexadecimal digits: 64 bits do not fit a JSON number
+            // exactly.
+            const std::string_view hex = writer.get("mask").str();
+            std::uint64_t mask = 0;
+            if (!hex.starts_with("0x") || std::from_chars(hex.data() + 2, hex.data() + hex.size(), mask, 16).ptr != hex.data() + hex.size())
+                return std::unexpected(name + " has a writer mask that is not hexadecimal: " + std::string(hex));
+            line.writers.push_back(SharedLine::Writer{ unsignedOf(writer.get("thread")), mask, codeOf(unsignedOf(writer.get("pc"))) });
+        }
+        for (std::size_t a = 0; a < line.writers.size(); ++a)
+            for (std::size_t b = a + 1; b < line.writers.size(); ++b)
+                line.trueSharing = line.trueSharing || (line.writers[a].mask & line.writers[b].mask) != 0;
+        report.sharing.push_back(std::move(line));
+    }
+    return {};
+}
+
+// The function, file and line of each code key, from its module's symbols; modules whose symbols
+// could not be read go to failures with the reason.
+std::map<CodeKey, CodeLocation> locate(const std::set<CodeKey>& codes, std::vector<std::pair<std::string, std::string>>& failures)
+{
+    std::map<std::string, std::vector<std::uint64_t>> byModule;
+    for (const CodeKey& code : codes)
+        if (!code.first.empty())
+            byModule[code.first].push_back(code.second);
+    std::map<CodeKey, CodeLocation> found;
+    for (const auto& [module, offsets] : byModule) {
+        // An offset is a hook's return address; the byte before it belongs to the hook call, which
+        // carries the line of the load or store it reports.
+        std::vector<std::uint64_t> calls;
+        for (std::uint64_t offset : offsets)
+            calls.push_back(offset - 1);
+        auto located = locateCode(module, calls);
+        if (!located) {
+            failures.emplace_back(module, located.error());
+            continue;
+        }
+        for (std::size_t k = 0; k < offsets.size(); ++k)
+            found[{ module, offsets[k] }] = (*located)[k];
+    }
+    return found;
+}
+
+std::uint64_t missTotal(const SiteCounts& counts)
+{
+    return counts.misses[0] + counts.misses[1] + counts.misses[2];
+}
+
+// "48 KiB", "6 MiB" or "4096 B".
+std::string sizeText(std::uint64_t bytes)
+{
+    if (bytes != 0 && bytes % (1u << 20) == 0)
+        return std::to_string(bytes >> 20) + " MiB";
+    if (bytes != 0 && bytes % (1u << 10) == 0)
+        return std::to_string(bytes >> 10) + " KiB";
+    return std::to_string(bytes) + " B";
+}
+
+std::string percentText(std::uint64_t part, std::uint64_t whole)
+{
+    char text[32];
+    std::snprintf(text, sizeof text, "%.1f%%", whole == 0 ? 0.0 : 100.0 * static_cast<double>(part) / static_cast<double>(whole));
+    return text;
+}
+
+std::string hexText(std::uint64_t value)
+{
+    char text[24];
+    std::snprintf(text, sizeof text, "0x%llx", static_cast<unsigned long long>(value));
+    return text;
+}
+
+// One merged run, ranked and symbolised, as forge cache run prints it.
+struct RunResult {
+    const RunOptions* options = nullptr;
+    int exitCode = 0;
+    Geometry geometry;
+    RunReport report;
+    SiteCounts total;
+    std::vector<std::pair<CodeKey, const SiteCounts*>> sites; // ranked, the unattributed site left out
+    std::vector<const SharedLine*> sharing;                    // ranked
+    std::map<CodeKey, CodeLocation> locations;
+    std::vector<std::pair<std::string, std::string>> unsymbolised; // module, why
+};
+
+// "fixture.c:12 stream", or the module and offset when the symbols do not say.
+std::string locationText(const RunResult& result, const CodeKey& code)
+{
+    auto found = result.locations.find(code);
+    if (found != result.locations.end() && !found->second.function.empty()) {
+        const CodeLocation& location = found->second;
+        if (location.file.empty())
+            return location.function;
+        return pathToUtf8(pathFromUtf8(location.file).filename()) + ":" + std::to_string(location.line) + " " + location.function;
+    }
+    return (code.first.empty() ? std::string("?") : pathToUtf8(pathFromUtf8(code.first).filename())) + "+" + hexText(code.second);
+}
+
+void writeCode(JsonWriter& json, const RunResult& result, const CodeKey& code)
+{
+    json.key("module");
+    code.first.empty() ? json.null() : json.string(code.first);
+    json.key("offset").integer(code.second);
+    auto found = result.locations.find(code);
+    const CodeLocation* location = found == result.locations.end() ? nullptr : &found->second;
+    json.key("function");
+    location && !location->function.empty() ? json.string(location->function) : json.null();
+    json.key("file");
+    location && !location->file.empty() ? json.string(location->file) : json.null();
+    json.key("line");
+    location && location->line != 0 ? json.integer(location->line) : json.null();
+}
+
+void writeCounts(JsonWriter& json, const SiteCounts& counts)
+{
+    json.key("loads").integer(counts.loads).key("stores").integer(counts.stores).key("bytes").integer(counts.bytes);
+    json.key("misses").beginArray();
+    for (std::uint64_t misses : counts.misses)
+        json.integer(misses);
+    json.endArray().key("fills").integer(counts.fills).key("usedBytes").integer(counts.usedBytes).key("reuse").beginArray();
+    for (std::uint64_t count : counts.reuse)
+        json.integer(count);
+    json.endArray();
+}
+
+std::string runJson(const RunResult& result)
+{
+    const RunReport& report = result.report;
+    JsonWriter json;
+    json.beginObject().key("program").string(result.options->program).key("exitCode").integer(result.exitCode);
+    json.key("geometry").beginObject().key("source").string(result.geometry.source).key("lineBytes").integer(result.geometry.lineBytes);
+    json.key("levels").beginArray();
+    for (std::size_t level = 0; level < 3; ++level)
+        json.beginObject()
+            .key("level")
+            .integer(level + 1)
+            .key("bytes")
+            .integer(result.geometry.bytes[level])
+            .key("ways")
+            .integer(result.geometry.ways[level])
+            .key("sets")
+            .integer(setsOf(result.geometry, level))
+            .endObject();
+    json.endArray().endObject();
+    json.key("processes").integer(report.processes.size()).key("threads").integer(report.threads);
+    writeCounts(json, result.total);
+    json.key("loadsBySize").beginArray();
+    for (std::uint64_t count : report.loadsBySize)
+        json.integer(count);
+    json.endArray().key("storesBySize").beginArray();
+    for (std::uint64_t count : report.storesBySize)
+        json.integer(count);
+    json.endArray();
+    json.key("siteCount").integer(result.sites.size()).key("sites").beginArray();
+    for (std::size_t k = 0; k < result.sites.size() && k < result.options->top; ++k) {
+        json.beginObject();
+        writeCode(json, result, result.sites[k].first);
+        writeCounts(json, *result.sites[k].second);
+        json.endObject();
+    }
+    json.endArray();
+    json.key("sharingCount").integer(result.sharing.size()).key("sharing").beginArray();
+    for (std::size_t k = 0; k < result.sharing.size() && k < result.options->top; ++k) {
+        const SharedLine& line = *result.sharing[k];
+        json.beginObject().key("kind").string(line.trueSharing ? "true" : "false").key("process").integer(line.process);
+        json.key("address").integer(line.address).key("transfers").integer(line.transfers).key("untracked").integer(line.untracked);
+        json.key("writers").beginArray();
+        for (const SharedLine::Writer& writer : line.writers) {
+            json.beginObject().key("thread").integer(writer.thread).key("mask").string(hexText(writer.mask));
+            writeCode(json, result, writer.code);
+            json.endObject();
+        }
+        json.endArray().endObject();
+    }
+    json.endArray();
+    const auto unattributed = report.sites.find(CodeKey{});
+    json.key("overflow")
+        .beginObject()
+        .key("lostThreads")
+        .integer(report.lostThreads)
+        .key("lostAccesses")
+        .integer(report.lostAccesses)
+        .key("unattributedAccesses")
+        .integer(unattributed == report.sites.end() ? 0 : unattributed->second.loads + unattributed->second.stores)
+        .key("reuseWindowEvictions")
+        .integer(report.windowEvictions)
+        .key("sharingUntracked")
+        .integer(report.sharingUntracked)
+        .endObject();
+    json.key("limits").beginObject();
+    std::size_t limit = 0;
+    for (std::string_view key : { "threads", "sites", "reuseWindow", "sharingLines", "writersPerLine" })
+        json.key(key).integer(report.limits[limit++]);
+    json.endObject().key("unsymbolised").beginArray();
+    for (const auto& [module, why] : result.unsymbolised)
+        json.beginObject().key("module").string(module).key("error").string(why).endObject();
+    json.endArray().endObject();
+    return json.text() + "\n";
+}
+
+std::string runText(const RunResult& result)
+{
+    const RunReport& report = result.report;
+    const SiteCounts& total = result.total;
+    const std::uint64_t accesses = total.loads + total.stores;
+    std::string text = "forge cache: " + result.options->program + " exited " + std::to_string(result.exitCode) + "; " +
+                       std::to_string(report.processes.size()) + (report.processes.size() == 1 ? " process, " : " processes, ") +
+                       std::to_string(report.threads) + (report.threads == 1 ? " thread\n" : " threads\n");
+    text += "caches (" + result.geometry.source + "): " + std::to_string(result.geometry.lineBytes) + "-byte lines";
+    for (std::size_t level = 0; level < 3; ++level)
+        text += ", L" + std::to_string(level + 1) + " " + sizeText(result.geometry.bytes[level]) + " " +
+                std::to_string(result.geometry.ways[level]) + "-way";
+    text += "\nhooked: " + std::to_string(total.loads) + " loads, " + std::to_string(total.stores) + " stores, " +
+            std::to_string(total.bytes) + " bytes\nmisses:";
+    for (std::size_t level = 0; level < 3; ++level)
+        text += " L" + std::to_string(level + 1) + " " + std::to_string(total.misses[level]) + " (" +
+                percentText(total.misses[level], accesses) + ")";
+    text += "\nline use: " + percentText(total.usedBytes, total.fills * result.geometry.lineBytes) +
+            " of the bytes L1 fetched were used before eviction\n";
+    text += "reuse distance in lines:";
+    std::uint64_t references = 0;
+    for (std::uint64_t count : total.reuse)
+        references += count;
+    for (std::size_t b = 0; b < reuseBuckets; ++b) {
+        if (total.reuse[b] == 0)
+            continue;
+        const std::string range = b == 0                  ? "0"
+                                  : b == reuseBuckets - 1 ? "first"
+                                                          : std::to_string(1ull << (b - 1)) + "-" + std::to_string((1ull << b) - 1);
+        text += " " + range + " " + percentText(total.reuse[b], references);
+    }
+    text += "\n\ntop sites by misses (L1 + L2 + L3):\n         L1         L2         L3   accesses   use  location\n";
+    for (std::size_t k = 0; k < result.sites.size() && k < result.options->top; ++k) {
+        const SiteCounts& site = *result.sites[k].second;
+        char row[96];
+        std::snprintf(row, sizeof row, "%11llu%11llu%11llu%11llu %6s  ", static_cast<unsigned long long>(site.misses[0]),
+                      static_cast<unsigned long long>(site.misses[1]), static_cast<unsigned long long>(site.misses[2]),
+                      static_cast<unsigned long long>(site.loads + site.stores),
+                      percentText(site.usedBytes, site.fills * result.geometry.lineBytes).c_str());
+        text += row + locationText(result, result.sites[k].first) + "\n";
+    }
+    if (result.sharing.empty()) {
+        text += "\nsharing: no memory line was written by more than one thread\n";
+    } else {
+        text += "\nsharing: " + std::to_string(result.sharing.size()) + (result.sharing.size() == 1 ? " line" : " lines") +
+                " written by more than one thread, by transfers:\n";
+        for (std::size_t k = 0; k < result.sharing.size() && k < result.options->top; ++k) {
+            const SharedLine& line = *result.sharing[k];
+            text += std::string(line.trueSharing ? "  true " : "  false") + " transfers " + std::to_string(line.transfers) + " at " +
+                    hexText(line.address) + ":";
+            for (const SharedLine::Writer& writer : line.writers)
+                text += " thread " + std::to_string(writer.thread) + " bytes " + hexText(writer.mask) + " (" +
+                        locationText(result, writer.code) + ");";
+            text += line.untracked != 0 ? " " + std::to_string(line.untracked) + " stores by other threads\n" : "\n";
+        }
+    }
+#ifndef _WIN32
+    text += "\nLine numbers are not read on Linux: the ELF symbol tables name functions only.\n";
+#endif
+    for (const auto& [module, why] : result.unsymbolised)
+        text += "no symbols for " + module + ": " + why + "\n";
+    if (report.lostThreads + report.lostAccesses + report.windowEvictions + report.sharingUntracked != 0)
+        text += "overflow: " + std::to_string(report.lostThreads) + " threads and " + std::to_string(report.lostAccesses) +
+                " accesses not simulated; " + std::to_string(report.windowEvictions) + " lines left the reuse window; " +
+                std::to_string(report.sharingUntracked) + " stores to lines the sharing table had no room for\n";
+    return text;
+}
+
+int cacheRun(std::span<const std::string_view> args, Sink out, Sink err)
+{
+    auto options = parseRunArgs(args);
+    if (!options)
+        return cacheFail(err, options.error());
+    if (options->help) {
+        sayHelp(out, cacheHelp());
+        return 0;
+    }
+    RunResult result;
+    result.options = &*options;
+    if (options->geometry) {
+        result.geometry = *options->geometry;
+    } else {
+        auto machine = machineGeometry();
+        if (!machine)
+            return cacheFail(err, machine.error());
+        result.geometry = std::move(*machine);
+    }
+    auto directory = createTempDirectory("forge-cache");
+    if (!directory)
+        return cacheFail(err, directory.error());
+    const Geometry& g = result.geometry;
+    std::string geometryText = std::to_string(g.lineBytes);
+    for (std::size_t level = 0; level < 3; ++level)
+        geometryText += "," + std::to_string(g.bytes[level]) + "," + std::to_string(g.ways[level]);
+    const std::array<std::pair<std::string, std::string>, 2> environment{ std::pair<std::string, std::string>{ "FORGE_CACHE_OUT", pathToUtf8(directory->path) },
+                                                                          std::pair<std::string, std::string>{ "FORGE_CACHE_GEOMETRY", geometryText } };
+    say(err, "forge cache: running " + options->program + "\n");
+    // The program's output goes to stderr, so stdout carries only the report.
+    auto exited = runProcessInherited(options->program, options->arguments, environment, true);
+    if (!exited)
+        return cacheFail(err, exited.error());
+    result.exitCode = *exited;
+
+    std::vector<std::filesystem::path> files;
+    std::error_code error;
+    for (const auto& entry : std::filesystem::directory_iterator(directory->path, error))
+        if (entry.path().extension() == ".json")
+            files.push_back(entry.path());
+    if (error)
+        return cacheFail(err, "cannot read " + pathToUtf8(directory->path) + ": " + error.message());
+    std::ranges::sort(files);
+    for (const std::filesystem::path& file : files) {
+        auto text = readFile(pathToUtf8(file));
+        if (!text)
+            return cacheFail(err, text.error());
+        if (auto added = addReport(result.report, *text, pathToUtf8(file), result.geometry); !added)
+            return cacheFail(err, added.error());
+    }
+    if (result.report.processes.empty())
+        return cacheFail(err, options->program + " wrote no report: it does not link the forge cache runtime (forge cache flags names "
+                                                 "it and the flags to compile with)");
+    for (const auto& [code, counts] : result.report.sites) {
+        result.total.loads += counts.loads;
+        result.total.stores += counts.stores;
+        result.total.bytes += counts.bytes;
+        for (std::size_t level = 0; level < 3; ++level)
+            result.total.misses[level] += counts.misses[level];
+        result.total.fills += counts.fills;
+        result.total.usedBytes += counts.usedBytes;
+        for (std::size_t b = 0; b < reuseBuckets; ++b)
+            result.total.reuse[b] += counts.reuse[b];
+        if (code != CodeKey{})
+            result.sites.emplace_back(code, &counts);
+    }
+    if (result.total.loads + result.total.stores == 0)
+        return cacheFail(err, options->program + " ran no hooked load or store: compile it with the flags forge cache flags prints");
+    if (result.exitCode != 0)
+        say(err, "forge cache: " + options->program + " exited " + std::to_string(result.exitCode) + "\n");
+
+    // Sites by misses summed over the levels (a last-level miss counts three times), then by
+    // accesses; sharing lines by transfers. Ties fall back to the key, so the order is stable.
+    std::ranges::sort(result.sites, [](const auto& a, const auto& b) {
+        const std::uint64_t missesA = missTotal(*a.second), missesB = missTotal(*b.second);
+        if (missesA != missesB)
+            return missesA > missesB;
+        if (a.second->loads + a.second->stores != b.second->loads + b.second->stores)
+            return a.second->loads + a.second->stores > b.second->loads + b.second->stores;
+        return a.first < b.first;
+    });
+    for (const SharedLine& line : result.report.sharing)
+        result.sharing.push_back(&line);
+    std::ranges::sort(result.sharing, [](const SharedLine* a, const SharedLine* b) {
+        return std::tuple(b->transfers, a->process, a->address) < std::tuple(a->transfers, b->process, b->address);
+    });
+    std::set<CodeKey> wanted;
+    for (std::size_t k = 0; k < result.sites.size() && k < options->top; ++k)
+        wanted.insert(result.sites[k].first);
+    for (std::size_t k = 0; k < result.sharing.size() && k < options->top; ++k)
+        for (const SharedLine::Writer& writer : result.sharing[k]->writers)
+            wanted.insert(writer.code);
+    result.locations = locate(wanted, result.unsymbolised);
+    if (!options->text) // the text report lists them itself
+        for (const auto& [module, why] : result.unsymbolised)
+            say(err, "forge cache: no symbols for " + module + ": " + why + "\n");
+    say(out, options->text ? runText(result) : runJson(result));
+    return 0;
+}
+
+} // namespace
+
+int cacheCommand(std::span<const std::string_view> args, Sink out, Sink err)
+{
+    if (!args.empty() && (args[0] == "--help" || args[0] == "-h")) {
+        sayHelp(out, cacheHelp());
+        return 0;
+    }
+    if (args.empty())
+        return cacheFail(err, "give flags or run (forge cache --help)");
+    if (args[0] == "flags")
+        return cacheFlags(args.subspan(1), out, err);
+    if (args[0] == "run")
+        return cacheRun(args.subspan(1), out, err);
+    return cacheFail(err, "unknown subcommand " + std::string(args[0]) + "; give flags or run");
+}

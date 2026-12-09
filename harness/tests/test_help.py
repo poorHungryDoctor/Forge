@@ -156,7 +156,7 @@ def versionBuild(tmp_path):
     toolkit.mkdir(parents=True)
     shutil.copy2(Path(__file__).parents[2] / "toolkit/build.sh", toolkit / "build.sh")
     (toolkit / "forge.h").write_text('inline constexpr auto clangFormatVersion = "23.1.1";\n')
-    for name in ("english.txt", "words.txt", "synonyms.txt"):
+    for name in ("english.txt", "words.txt", "synonyms.txt", "cacheRuntime.c"):
         (toolkit / name).write_text("fixture\n")
     (root / ".gitignore").write_text("build/\n")
     mocks = root / "mocks"

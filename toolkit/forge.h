@@ -200,15 +200,15 @@ std::expected<std::vector<HardwareThermalZone>, std::string> parseThermalPerfDat
 // Implements `forge hardware`. args: arguments after "hardware".
 int hardwareCommand(std::span<const std::string_view> args, Sink out, Sink err);
 
-// --- forge hardware measure: constants measured on this machine ---
-
-// One cache level of this machine; the measured fields stay empty until measured, and an
-// instruction cache has none.
+// One cache level of this machine: its geometry as the OS reports it (hardwareCaches), and the
+// fields `forge hardware measure` measures, which stay empty until measured (an instruction cache
+// has none).
 struct MachineCache {
     unsigned level = 0;
     std::string kind; // "data", "unified" or "instruction"
     std::uint64_t bytes = 0;
     unsigned lineBytes = 0;
+    unsigned ways = 0; // a fully associative cache has bytes / lineBytes; 0 when the OS says none
     std::optional<double> latencyCycles; // load-to-use, pointer chase well inside the cache
     std::optional<double> readBytesPerCycle;
     double spread = 0.0; // worst (max / min - 1) over the repetitions of the two measurements
@@ -218,8 +218,12 @@ struct MachineCache {
 // GetLogicalProcessorInformationEx; Linux: /sys/devices/system/cpu/cpu0/cache). Sorted by level,
 // then kind. Returns a named error when none is found.
 std::expected<std::vector<MachineCache>, std::string> hardwareCaches();
-// A sysfs cache size ("48K", "6144K", "32M", "1G") in bytes, or nullopt for anything else.
+// A cache size in bytes: digits with an optional K, M or G (powers of 1024), as sysfs writes it
+// ("48K", "6144K", "32M") and `forge cache run --geometry` takes it; nullopt for anything else,
+// including a size that does not fit 64 bits.
 std::optional<std::uint64_t> parseSysfsCacheSize(std::string_view text);
+
+// --- forge hardware measure: constants measured on this machine ---
 
 // One class and width, e.g. "fma.v256": results per operand-to-result latency and per cycle.
 struct MachineOp {
@@ -424,6 +428,23 @@ std::optional<TextScore> scoreText(std::string_view text, std::string_view query
 // callers to the native CLI entry, whose streaming JSON and fixture protocol use OS handles.
 int memoryCommand(std::span<const std::string_view> args, Sink out, Sink err);
 int cpuCommand(std::span<const std::string_view> args, Sink out, Sink err);
+
+// Where an address in a module's code is: the function and source line it belongs to, the innermost
+// inlined frame when the address is inlined code. Each is empty (line 0) when the symbols do not
+// say.
+struct CodeLocation {
+    std::string function; // UTF-8
+    std::string file;     // UTF-8
+    std::uint32_t line = 0;
+};
+
+// The locations of addresses in one module, read offline from its symbols: on Windows through
+// dbghelp from the matching PDB beside the module; on Linux from the ELF symbol tables, which name
+// functions but carry no lines. modulePath: the module's file, UTF-8. offsets: each address minus
+// the module's load address (Windows) or load bias (Linux). Returns one location per offset, or a
+// named error when the module's symbols cannot be read.
+std::expected<std::vector<CodeLocation>, std::string> locateCode(std::string_view modulePath,
+                                                                 std::span<const std::uint64_t> offsets);
 int retroCommand(std::span<const std::string_view> args, Sink out, Sink err);
 int boundsCommand(std::span<const std::string_view> args, Sink out, Sink err);
 
@@ -567,8 +588,12 @@ std::expected<int, std::string> runProcessQuiet(std::string_view program, std::s
 // directory is searched on PATH. Forge ignores Ctrl+C (and Ctrl+Break, SIGQUIT) while it waits, so
 // the child alone decides what that does; on POSIX the child starts with SIGINT, SIGQUIT and
 // SIGPIPE at their defaults, though forge itself ignores SIGPIPE. Returns a launch or wait error
-// otherwise.
-std::expected<int, std::string> runProcessInherited(std::string_view program, std::span<const std::string> arguments);
+// otherwise. envOverrides: (NAME, VALUE) pairs layered onto forge's environment for the child.
+// outputToStderr: the child writes its stdout to forge's stderr too, so forge's stdout carries only
+// what forge itself writes.
+std::expected<int, std::string> runProcessInherited(std::string_view program, std::span<const std::string> arguments,
+                                                    std::span<const std::pair<std::string, std::string>> envOverrides = {},
+                                                    bool outputToStderr = false);
 
 // Appends Unicode code point cp encoded as UTF-8 to out (ignores values above U+10FFFF).
 void appendUtf8(std::string& out, std::uint32_t cp);
@@ -1272,6 +1297,15 @@ int traitsCommand(std::span<const std::string_view> args, Sink out, Sink err);
 int headersCommand(std::span<const std::string_view> args, Sink out, Sink err);
 int trapsCommand(std::span<const std::string_view> args, Sink out, Sink err);
 int runCommand(std::span<const std::string_view> args, Sink out, Sink err);
+// The object file of C source compiled by forge run's compiler (the pinned clang) into forge run's
+// per-user cache: compiled on the first call with these inputs, then reused. flags: compiler
+// options ahead of the source, without the compile-only and output options. name: what messages
+// call the source. The compiler's own output goes to err. Returns the object's absolute path, or a
+// named error.
+std::expected<std::string, std::string> cachedObject(std::string_view source, std::span<const std::string> flags,
+                                                     std::string_view name, Sink err);
+// Implements `forge cache` (README "forge cache"). args: the arguments after "cache".
+int cacheCommand(std::span<const std::string_view> args, Sink out, Sink err);
 int runTidyTests();
 int runOptTests();
 int runLayoutTests();
@@ -1720,13 +1754,16 @@ std::expected<std::vector<FormatTarget>, std::string> listChangedFiles(std::stri
 // The word lists compiled into forge, one word per line: english.txt, SCOWL's English Speller
 // Database at size 85 with US, GB, CA and AU spellings (its header holds the licence), and
 // words.txt, forge's own words. synonymWordsText is synonyms.txt, `forge similar --find`'s
-// thesaurus, one group per line (`parseThesaurus`). build.sh generates their definitions.
+// thesaurus, one group per line (`parseThesaurus`). cacheRuntimeText is cacheRuntime.c, the C
+// source of the runtime `forge cache flags` compiles. build.sh generates their definitions.
 extern const char englishWordsText[];
 extern const std::size_t englishWordsSize;
 extern const char addedWordsText[];
 extern const std::size_t addedWordsSize;
 extern const char synonymWordsText[];
 extern const std::size_t synonymWordsSize;
+extern const char cacheRuntimeText[];
+extern const std::size_t cacheRuntimeSize;
 
 // Hashes std::string and std::string_view alike, so a set of strings can be searched with a view.
 struct TextHash

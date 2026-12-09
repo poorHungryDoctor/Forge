@@ -810,6 +810,7 @@ constexpr std::string_view usage =
     "  headers     unused direct #includes and heavy header blast radius\n"
     "  traps       noexcept-throw, slicing, dangling views, boundary narrowing\n"
     "  bounds      bound roundoff in scalar LLVM IR\n"
+    "  cache       simulated cache misses, reuse and false sharing of a run\n"
     "  buildtime   compile time and template/header costs via -ftime-trace\n"
     "\n"
     "binaries:\n"
@@ -1373,6 +1374,8 @@ int run(std::span<const std::string_view> args, Sink out, Sink err)
         return trapsCommand(args.subspan(1), out, err);
     if (args[0] == "bounds")
         return boundsCommand(args.subspan(1), out, err);
+    if (args[0] == "cache")
+        return cacheCommand(args.subspan(1), out, err);
     if (args[0] == "hardware")
         return hardwareCommand(args.subspan(1), out, err);
     say(err, "forge: unknown command '");
@@ -1533,6 +1536,67 @@ void closePipe(const PipeEnds& pipe)
 std::string startError(std::string_view program, DWORD code)
 {
     return "cannot start " + std::string(program) + ": Windows error " + std::to_string(code);
+}
+
+// forge's environment with envOverrides' (NAME, VALUE) pairs layered on, a name matching
+// case-insensitively as Windows names do, as the sorted block CreateProcessW takes with
+// CREATE_UNICODE_ENVIRONMENT.
+std::wstring environmentBlock(std::span<const std::pair<std::string, std::string>> envOverrides)
+{
+    std::vector<std::wstring> entries;
+    if (LPWCH rawEnv = GetEnvironmentStringsW()) {
+        const wchar_t* cur = rawEnv;
+        while (*cur != L'\0') {
+            std::size_t len = std::wcslen(cur);
+            entries.emplace_back(cur, len);
+            cur += len + 1;
+        }
+        FreeEnvironmentStringsW(rawEnv);
+    }
+    auto keyEqualsCi = [](std::wstring_view entry, std::wstring_view key) {
+        if (entry.size() <= key.size() || entry[key.size()] != L'=')
+            return false;
+        for (std::size_t i = 0; i < key.size(); ++i) {
+            if (std::towlower(entry[i]) != std::towlower(key[i]))
+                return false;
+        }
+        return true;
+    };
+    for (const auto& [k, v] : envOverrides) {
+        std::wstring wk = utf8ToUtf16(k);
+        std::wstring wEntry = wk + L"=" + utf8ToUtf16(v);
+        bool replaced = false;
+        for (std::wstring& existing : entries) {
+            if (!existing.empty() && existing[0] != L'=' && keyEqualsCi(existing, wk)) {
+                existing = wEntry;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced)
+            entries.push_back(std::move(wEntry));
+    }
+    std::sort(entries.begin(), entries.end(), [](const std::wstring& a, const std::wstring& b) {
+        std::size_t eqA = a.find(L'=', 1);
+        std::size_t eqB = b.find(L'=', 1);
+        std::wstring_view ka = eqA == std::wstring::npos ? std::wstring_view(a) : std::wstring_view(a).substr(0, eqA);
+        std::wstring_view kb = eqB == std::wstring::npos ? std::wstring_view(b) : std::wstring_view(b).substr(0, eqB);
+        const std::size_t minLen = std::min(ka.size(), kb.size());
+        for (std::size_t i = 0; i < minLen; ++i) {
+            wchar_t ca = static_cast<wchar_t>(std::towlower(ka[i]));
+            wchar_t cb = static_cast<wchar_t>(std::towlower(kb[i]));
+            if (ca != cb)
+                return ca < cb;
+        }
+        return ka.size() < kb.size();
+    });
+    std::wstring envBlock;
+    for (const std::wstring& e : entries) {
+        envBlock += e;
+        envBlock.push_back(L'\0');
+    }
+    envBlock.push_back(L'\0');
+    return envBlock;
 }
 
 // Reads handle to end of file, appending every byte read to out. Runs on its own thread for
@@ -1948,58 +2012,7 @@ runProcess(std::string_view program, std::span<const std::string> arguments, std
     std::wstring envBlock;
     DWORD creationFlags = CREATE_NO_WINDOW;
     if (!envOverrides.empty()) {
-        std::vector<std::wstring> entries;
-        if (LPWCH rawEnv = GetEnvironmentStringsW()) {
-            const wchar_t* cur = rawEnv;
-            while (*cur != L'\0') {
-                std::size_t len = std::wcslen(cur);
-                entries.emplace_back(cur, len);
-                cur += len + 1;
-            }
-            FreeEnvironmentStringsW(rawEnv);
-        }
-        auto keyEqualsCi = [](std::wstring_view entry, std::wstring_view key) {
-            if (entry.size() <= key.size() || entry[key.size()] != L'=')
-                return false;
-            for (std::size_t i = 0; i < key.size(); ++i) {
-                if (std::towlower(entry[i]) != std::towlower(key[i]))
-                    return false;
-            }
-            return true;
-        };
-        for (const auto& [k, v] : envOverrides) {
-            std::wstring wk = utf8ToUtf16(k);
-            std::wstring wEntry = wk + L"=" + utf8ToUtf16(v);
-            bool replaced = false;
-            for (std::wstring& existing : entries) {
-                if (!existing.empty() && existing[0] != L'=' && keyEqualsCi(existing, wk)) {
-                    existing = wEntry;
-                    replaced = true;
-                    break;
-                }
-            }
-            if (!replaced)
-                entries.push_back(std::move(wEntry));
-        }
-        std::sort(entries.begin(), entries.end(), [](const std::wstring& a, const std::wstring& b) {
-            std::size_t eqA = a.find(L'=', 1);
-            std::size_t eqB = b.find(L'=', 1);
-            std::wstring_view ka = eqA == std::wstring::npos ? std::wstring_view(a) : std::wstring_view(a).substr(0, eqA);
-            std::wstring_view kb = eqB == std::wstring::npos ? std::wstring_view(b) : std::wstring_view(b).substr(0, eqB);
-            const std::size_t minLen = std::min(ka.size(), kb.size());
-            for (std::size_t i = 0; i < minLen; ++i) {
-                wchar_t ca = static_cast<wchar_t>(std::towlower(ka[i]));
-                wchar_t cb = static_cast<wchar_t>(std::towlower(kb[i]));
-                if (ca != cb)
-                    return ca < cb;
-            }
-            return ka.size() < kb.size();
-        });
-        for (const std::wstring& e : entries) {
-            envBlock += e;
-            envBlock.push_back(L'\0');
-        }
-        envBlock.push_back(L'\0');
+        envBlock = environmentBlock(envOverrides);
         creationFlags |= CREATE_UNICODE_ENVIRONMENT;
     }
 
@@ -2356,19 +2369,42 @@ BOOL WINAPI ignoreConsoleBreak(DWORD event)
 } // namespace
 #endif
 
-std::expected<int, std::string> runProcessInherited(std::string_view program, std::span<const std::string> arguments)
+std::expected<int, std::string> runProcessInherited(std::string_view program, std::span<const std::string> arguments,
+                                                    std::span<const std::pair<std::string, std::string>> envOverrides,
+                                                    bool outputToStderr)
 {
     std::fflush(stdout);
     std::fflush(stderr);
 #ifdef _WIN32
     // Without STARTF_USESTDHANDLES a console child takes the parent's standard handles, whether
-    // they are the console, a file or a pipe.
+    // they are the console, a file or a pipe. With it the child gets the handles named, which must
+    // be inheritable: inheritable copies of forge's own.
     std::wstring commandLine = buildCommandLine(utf8ToUtf16(program), arguments);
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
+    auto inheritableCopy = [](DWORD which) {
+        HANDLE own = GetStdHandle(which);
+        HANDLE copy = nullptr;
+        if (own != nullptr && own != INVALID_HANDLE_VALUE)
+            DuplicateHandle(GetCurrentProcess(), own, GetCurrentProcess(), &copy, 0, TRUE, DUPLICATE_SAME_ACCESS);
+        return Handle(copy);
+    };
+    Handle childInput, childError;
+    if (outputToStderr) {
+        childInput = inheritableCopy(STD_INPUT_HANDLE);
+        childError = inheritableCopy(STD_ERROR_HANDLE);
+        startup.dwFlags = STARTF_USESTDHANDLES;
+        startup.hStdInput = childInput.value;
+        startup.hStdOutput = childError.value;
+        startup.hStdError = childError.value;
+    }
+    std::wstring envBlock = envOverrides.empty() ? std::wstring() : environmentBlock(envOverrides);
     PROCESS_INFORMATION process{};
-    if (!CreateProcessW(nullptr, commandLine.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &startup, &process))
+    if (!CreateProcessW(nullptr, commandLine.data(), nullptr, nullptr, TRUE, envOverrides.empty() ? 0 : CREATE_UNICODE_ENVIRONMENT,
+                        envOverrides.empty() ? nullptr : envBlock.data(), nullptr, &startup, &process))
         return std::unexpected(startError(program, GetLastError()));
+    childInput.reset();
+    childError.reset();
     Handle child(process.hProcess);
     Handle thread(process.hThread);
     SetConsoleCtrlHandler(ignoreConsoleBreak, TRUE);
@@ -2393,6 +2429,8 @@ std::expected<int, std::string> runProcessInherited(std::string_view program, st
     posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGDEF);
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
+    if (outputToStderr)
+        posix_spawn_file_actions_adddup2(&actions, STDERR_FILENO, STDOUT_FILENO);
     struct sigaction ignore{};
     ignore.sa_handler = SIG_IGN;
     sigemptyset(&ignore.sa_mask);
@@ -2400,7 +2438,7 @@ std::expected<int, std::string> runProcessInherited(std::string_view program, st
     struct sigaction oldQuit{};
     sigaction(SIGINT, &ignore, &oldInterrupt);
     sigaction(SIGQUIT, &ignore, &oldQuit);
-    auto started = spawnProgram(program, arguments, actions, {}, &attributes);
+    auto started = spawnProgram(program, arguments, actions, envOverrides, &attributes);
     posix_spawn_file_actions_destroy(&actions);
     posix_spawnattr_destroy(&attributes);
     int status = 0;

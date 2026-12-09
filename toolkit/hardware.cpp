@@ -960,6 +960,7 @@ struct Cache {
     const char* type;
     DWORD sizeBytes;
     unsigned int lineBytes;
+    unsigned int ways; // a fully associative cache has sizeBytes / lineBytes; 0 when Windows says none
     Masks masks;
 };
 
@@ -1081,12 +1082,15 @@ bool readTopology(Topology& topology, std::string& error)
                 error = "Invalid processor cache group masks";
                 return false;
             }
+            const unsigned int ways = cache.Associativity != CACHE_FULLY_ASSOCIATIVE ? cache.Associativity
+                                      : cache.LineSize != 0                          ? cache.CacheSize / cache.LineSize
+                                                                                     : 0;
             topology.caches.push_back(Cache{ cache.Level,
                                              cache.Type == CacheData          ? "data"
                                              : cache.Type == CacheInstruction ? "instruction"
                                              : cache.Type == CacheUnified     ? "unified"
                                                                               : "other",
-                                             cache.CacheSize, cache.LineSize, copyMasks(cache.GroupMasks, count) });
+                                             cache.CacheSize, cache.LineSize, ways, copyMasks(cache.GroupMasks, count) });
             break;
         }
         case RelationGroup:
@@ -1150,7 +1154,8 @@ void writeTopology(JsonWriter& json, const Topology& topology)
     json.key("caches").beginArray();
     for (const Cache& cache : topology.caches) {
         json.beginObject().key("level").integer(cache.level).key("type").string(cache.type);
-        json.key("sizeBytes").integer(cache.sizeBytes).key("lineBytes").integer(cache.lineBytes).key("masks");
+        json.key("sizeBytes").integer(cache.sizeBytes).key("lineBytes").integer(cache.lineBytes).key("ways").integer(cache.ways);
+        json.key("masks");
         writeMasks(json, cache.masks);
         json.endObject();
     }
@@ -2998,12 +3003,14 @@ std::optional<std::uint64_t> parseSysfsCacheSize(std::string_view text)
 {
     while (!text.empty() && (text.back() == '\n' || text.back() == ' '))
         text.remove_suffix(1);
-    if (text.size() < 2) return std::nullopt;
-    std::uint64_t unit = text.back() == 'K' ? 1ull << 10 : text.back() == 'M' ? 1ull << 20
-                                                       : text.back() == 'G'   ? 1ull << 30
-                                                                              : 0;
-    auto count = parseUnsignedInt64(text.substr(0, text.size() - 1));
-    if (unit == 0 || !count) return std::nullopt;
+    const std::uint64_t unit = text.ends_with('K') ? 1ull << 10 : text.ends_with('M') ? 1ull << 20
+                                                              : text.ends_with('G')   ? 1ull << 30
+                                                                                      : 1;
+    if (unit != 1)
+        text.remove_suffix(1);
+    auto count = parseUnsignedInt64(text);
+    if (!count || *count > UINT64_MAX / unit)
+        return std::nullopt;
     return *count * unit;
 }
 
@@ -3011,7 +3018,7 @@ std::expected<std::vector<MachineCache>, std::string> hardwareCaches()
 {
     std::vector<MachineCache> caches;
     // One entry per level and kind: the first the OS lists (per-core caches repeat once per core).
-    auto add = [&](unsigned level, std::string_view kind, std::uint64_t bytes, unsigned lineBytes) {
+    auto add = [&](unsigned level, std::string_view kind, std::uint64_t bytes, unsigned lineBytes, unsigned ways) {
         for (const MachineCache& known : caches)
             if (known.level == level && known.kind == kind) return;
         MachineCache cache;
@@ -3019,6 +3026,7 @@ std::expected<std::vector<MachineCache>, std::string> hardwareCaches()
         cache.kind = kind;
         cache.bytes = bytes;
         cache.lineBytes = lineBytes;
+        cache.ways = ways;
         caches.push_back(cache);
     };
 #ifdef _WIN32
@@ -3026,7 +3034,7 @@ std::expected<std::vector<MachineCache>, std::string> hardwareCaches()
     std::string error;
     if (!readTopology(topology, error)) return std::unexpected(error);
     for (const Cache& cache : topology.caches)
-        if (std::string_view(cache.type) != "other") add(cache.level, cache.type, cache.sizeBytes, cache.lineBytes);
+        if (std::string_view(cache.type) != "other") add(cache.level, cache.type, cache.sizeBytes, cache.lineBytes, cache.ways);
 #else
     for (int index = 0;; ++index) {
         std::string directory = "/sys/devices/system/cpu/cpu0/cache/index" + std::to_string(index) + "/";
@@ -3035,15 +3043,17 @@ std::expected<std::vector<MachineCache>, std::string> hardwareCaches()
         auto level = readFile(directory + "level");
         auto size = readFile(directory + "size");
         auto line = readFile(directory + "coherency_line_size");
+        auto ways = readFile(directory + "ways_of_associativity");
         auto bytes = size ? parseSysfsCacheSize(*size) : std::nullopt;
         auto levelNumber = level ? parseUnsignedInt64(trimCopy(*level)) : std::nullopt;
         auto lineNumber = line ? parseUnsignedInt64(trimCopy(*line)) : std::nullopt;
+        auto waysNumber = ways ? parseUnsignedInt64(trimCopy(*ways)) : std::nullopt;
         if (!bytes || !levelNumber || !lineNumber) return std::unexpected("cannot read " + directory);
         std::string kind = trimCopy(*type);
         add(static_cast<unsigned>(*levelNumber), kind == "Data" ? "data" : kind == "Instruction" ? "instruction"
                                                                                                  : "unified",
             *bytes,
-            static_cast<unsigned>(*lineNumber));
+            static_cast<unsigned>(*lineNumber), waysNumber ? static_cast<unsigned>(*waysNumber) : 0);
     }
 #endif
     if (caches.empty()) return std::unexpected("no cache information found");

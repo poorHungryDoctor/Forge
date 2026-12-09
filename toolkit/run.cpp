@@ -298,8 +298,10 @@ std::string translationUnit(std::string_view body, std::string_view name, Langua
 
 #ifdef _WIN32
 constexpr std::string_view executableSuffix = ".exe";
+constexpr std::string_view objectSuffix = ".obj";
 #else
 constexpr std::string_view executableSuffix = "";
+constexpr std::string_view objectSuffix = ".o";
 #endif
 
 // Where the pinned compiler would be, else the first clangFormatVersion one selectTool finds, else
@@ -416,18 +418,23 @@ std::string uniqueSuffix()
     return buffer;
 }
 
-// Compiles unit into binary, the cache path for key. The source and binary are written under
-// temporary names in directory, and the binary is renamed into place, so a concurrent run sees no
-// binary or a whole one. A rename that fails because another run already put the same key's binary
-// there (Windows cannot replace a running executable) keeps that one: equal keys mean equal inputs.
-// Returns 0, or compileFailed or runFailed with the reason written to err.
-int compileScript(const Compiler& compiler, const CompilerArguments& arguments, std::string_view unit, Language language,
-                  const std::string& directory, std::string_view key, const std::string& binary, std::string_view name, Sink err)
+// Why a compile failed: the exit code forge run gives for it (compileFailed or runFailed) and the
+// reason.
+struct CompileFailure {
+    int code;
+    std::string message;
+};
+
+// Compiles unit into binary, the cache path for key: an executable, or with object an object file.
+// The source and binary are written under temporary names in directory, and the binary is renamed
+// into place, so a concurrent run sees no binary or a whole one. A rename that fails because
+// another run already put the same key's binary there (Windows cannot replace a running executable)
+// keeps that one: equal keys mean equal inputs. The compiler's own output goes to err.
+std::expected<void, CompileFailure> compileScript(const Compiler& compiler, const CompilerArguments& arguments, std::string_view unit,
+                                                  Language language, const std::string& directory, std::string_view key,
+                                                  const std::string& binary, bool object, std::string_view name, Sink err)
 {
-    auto fail = [&](int code, const std::string& message) {
-        say(err, "forge run: " + message + "\n");
-        return code;
-    };
+    auto fail = [](int code, std::string message) { return std::unexpected(CompileFailure{ code, std::move(message) }); };
     if (!compiler.checked) {
         auto version = runProcess(compiler.path, std::vector<std::string>{ "--version" }, "");
         if (!version)
@@ -445,7 +452,7 @@ int compileScript(const Compiler& compiler, const CompilerArguments& arguments, 
         return fail(runFailed, "cannot create " + directory + ": " + error.message());
     const std::string stem = joinPath(directory, std::string(key) + "." + uniqueSuffix());
     const std::string source = stem + (language == Language::c ? ".c" : ".cpp");
-    const std::string temporary = stem + ".tmp" + std::string(executableSuffix);
+    const std::string temporary = stem + ".tmp" + std::string(object ? objectSuffix : executableSuffix);
     {
         std::ofstream file(pathFromUtf8(source), std::ios::binary);
         file.write(unit.data(), static_cast<std::streamsize>(unit.size()));
@@ -456,8 +463,12 @@ int compileScript(const Compiler& compiler, const CompilerArguments& arguments, 
     std::vector<std::string> command = arguments.before;
     command.push_back(source);
 #ifdef _WIN32
-    command.push_back("/Fe" + temporary);
+    if (object)
+        command.push_back("/c");
+    command.push_back((object ? "/Fo" : "/Fe") + temporary);
 #else
+    if (object)
+        command.push_back("-c");
     command.push_back("-o");
     command.push_back(temporary);
 #endif
@@ -480,7 +491,7 @@ int compileScript(const Compiler& compiler, const CompilerArguments& arguments, 
         if (!std::filesystem::is_regular_file(pathFromUtf8(binary), ignored))
             return fail(runFailed, "cannot move the binary to " + binary + ": " + error.message());
     }
-    return 0;
+    return {};
 }
 
 // forge run with its cache in scriptsDirectory (the tests pass their own).
@@ -542,9 +553,13 @@ int runScript(std::span<const std::string_view> args, Sink out, Sink err, std::e
         return fail(key.error());
     const std::string binary = slashes(joinPath(*scriptsDirectory, *key + std::string(executableSuffix)));
     std::error_code error;
-    if (options->rebuild || !std::filesystem::is_regular_file(pathFromUtf8(binary), error))
-        if (int code = compileScript(*compiler, arguments, unit, options->language, *scriptsDirectory, *key, binary, name, err))
-            return code;
+    if (options->rebuild || !std::filesystem::is_regular_file(pathFromUtf8(binary), error)) {
+        if (auto compiled = compileScript(*compiler, arguments, unit, options->language, *scriptsDirectory, *key, binary, false, name, err);
+            !compiled) {
+            say(err, "forge run: " + compiled.error().message + "\n");
+            return compiled.error().code;
+        }
+    }
     if (options->printCache) {
         say(out, binary + "\n");
         return 0;
@@ -560,6 +575,28 @@ int runScript(std::span<const std::string_view> args, Sink out, Sink err, std::e
 int runCommand(std::span<const std::string_view> args, Sink out, Sink err)
 {
     return runScript(args, out, err, defaultScriptsDirectory());
+}
+
+std::expected<std::string, std::string> cachedObject(std::string_view source, std::span<const std::string> flags, std::string_view name,
+                                                     Sink err)
+{
+    auto compiler = findCompiler(Language::c);
+    if (!compiler)
+        return std::unexpected(compiler.error());
+    auto directory = defaultScriptsDirectory();
+    if (!directory)
+        return std::unexpected(directory.error());
+    const CompilerArguments arguments{ std::vector<std::string>(flags.begin(), flags.end()), {} };
+    auto key = cacheKey(*compiler, arguments, source);
+    if (!key)
+        return std::unexpected(key.error());
+    const std::string object = slashes(joinPath(*directory, *key + std::string(objectSuffix)));
+    std::error_code error;
+    if (std::filesystem::is_regular_file(pathFromUtf8(object), error))
+        return object;
+    if (auto compiled = compileScript(*compiler, arguments, source, Language::c, *directory, *key, object, true, name, err); !compiled)
+        return std::unexpected(compiled.error().message);
+    return object;
 }
 
 #ifdef FORGE_TESTS

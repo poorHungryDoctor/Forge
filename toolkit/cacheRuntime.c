@@ -1,0 +1,1222 @@
+// The forge cache runtime (toolkit/README.md, "forge cache"). forge compiles it with the pinned
+// clang, without instrumentation; a program compiled with clang's SanitizerCoverage load and store
+// hooks (`forge cache flags`) links it. Every hooked load and store then runs through a simulation
+// of the machine's caches, attributed to its access site (the hook's return address): each thread
+// has a private L1 and L2, all threads share the last level. At exit one JSON file holds what was
+// seen. `forge cache run` sets the environment this reads:
+//   FORGE_CACHE_OUT       a directory; the report is <pid>-<runtime address>.json in it
+//   FORGE_CACHE_GEOMETRY  line,l1Bytes,l1Ways,l2Bytes,l2Ways,l3Bytes,l3Ways (decimal)
+// Without FORGE_CACHE_OUT the hooks return at once and nothing is written.
+//
+// Every table is bounded; what does not fit is counted in the report, never dropped silently. An
+// access to the line the thread referenced last takes no lock and calls no operating-system
+// function: it reads a thread-local pointer and updates that thread's tables.
+#ifndef _WIN32
+#define _GNU_SOURCE // dl_iterate_phdr
+#endif
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h> // atexit, from the C runtime the program links
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#pragma comment(lib, "kernel32")
+#define CACHE_THREAD_LOCAL __declspec(thread)
+#else
+#include <fcntl.h>
+#include <link.h>
+#include <sched.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#define CACHE_THREAD_LOCAL __thread __attribute__((tls_model("initial-exec")))
+#endif
+
+enum {
+    // Threads with their own caches and tables; a later thread's accesses are only counted. A
+    // thread's tables (below) take about 19 MB, committed at its first access (Windows charges all
+    // of it to the commit limit then) and given memory page by page as they fill.
+    CACHE_THREADS = 256,
+    // Access sites per thread (232 bytes each). Accesses at sites beyond these are counted at one
+    // unattributed site.
+    CACHE_SITES = 16384,
+    CACHE_SITE_SLOTS = 2 * CACHE_SITES,
+    // Distinct lines whose reuse distance is exact, per thread: 2^18 lines are 16 MiB of 64-byte
+    // lines, more than the last-level cache of the machine this was written on (6 MiB). A line not
+    // touched while 2^18 others were leaves the window (counted), and its next access counts as a
+    // first.
+    CACHE_WINDOW = 1 << 18,
+    // Access times in the Fenwick tree; when they run out the live times are renumbered 1..live.
+    CACHE_TIMES = 2 * CACHE_WINDOW,
+    CACHE_LINE_SLOTS = 2 * CACHE_WINDOW,
+    // Reuse distance d in log2 buckets: [0] d = 0; [b] 2^(b-1) <= d < 2^b for b = 1..18 (d is at
+    // most CACHE_WINDOW - 1); [19] a first access, or one after the line left the window.
+    CACHE_BUCKETS = 20,
+    // Memory lines whose writers are recorded: stripes of entries, each stripe behind its own lock,
+    // 160 bytes an entry. An entry is never freed; a stripe takes no new line once three quarters
+    // full, so a lookup always ends at an empty entry. Up to 196,608 lines: 12 MiB of 64-byte
+    // lines.
+    CACHE_SHARED_STRIPES = 1024,
+    CACHE_SHARED_PER_STRIPE = 256,
+    CACHE_SHARED_FULL = CACHE_SHARED_PER_STRIPE / 4 * 3,
+    // Writer threads recorded per line: eight, so eight threads each writing its own 8-byte slot of
+    // one 64-byte line are all seen. Stores by others are counted as untracked.
+    CACHE_WRITERS = 8,
+    CACHE_LLC_STRIPES = 256,
+};
+
+// One L1 way. tag: line + 1, 0 when empty. stamp: when last used; the least in a set is the least
+// recently used way. used: the bytes of the line read or written since it was filled. site: whose
+// miss filled it.
+typedef struct {
+    uint64_t tag;
+    uint64_t stamp;
+    uint64_t used;
+    uint32_t site;
+    uint32_t unused;
+} CacheL1Way;
+
+// One L2 or last-level way.
+typedef struct {
+    uint64_t tag;
+    uint64_t stamp;
+} CacheWay;
+
+// One access site's statistics. misses[k]: accesses that missed level k + 1. fills: L1 lines its
+// misses brought in; usedBytes: how many bytes of them were used before they left L1.
+typedef struct {
+    uint64_t pc;
+    uint64_t loads;
+    uint64_t stores;
+    uint64_t bytes;
+    uint64_t misses[3];
+    uint64_t fills;
+    uint64_t usedBytes;
+    uint64_t reuse[CACHE_BUCKETS];
+} CacheSite;
+
+typedef struct {
+    uint64_t pc;
+    uint64_t index;
+} CacheSiteSlot;
+
+// A line in the reuse window and the time of its last access.
+typedef struct {
+    uint64_t tag;
+    uint64_t time;
+} CacheLineSlot;
+
+// The writers of one memory line. tag: line + 1, 0 while free. lastWriter: the thread that stored
+// last; transfers: how often that changed. A writer's mask: the bytes it stored to; site: its first
+// store's site, in that thread's table.
+typedef struct {
+    uint64_t tag;
+    uint64_t transfers;
+    uint64_t untracked;
+    uint32_t lastWriter;
+    uint32_t writers;
+    struct {
+        uint64_t mask;
+        uint32_t thread;
+        uint32_t site;
+    } writer[CACHE_WRITERS];
+} CacheShared;
+
+typedef struct {
+    uint32_t id;           // 1, 2, ... in order of first access
+    uint64_t hooked[2][5]; // [store][size 1, 2, 4, 8, 16]
+    uint64_t clock;
+    uint64_t lastTag; // tag of the line referenced last, whose L1 way is lastWay
+    CacheL1Way* lastWay;
+    uint64_t now;  // reuse: the last access time given out
+    uint64_t live; // lines in the window
+    uint64_t windowEvictions;
+    uint64_t sharingUntracked; // stores to lines the sharing table had no room for
+    uint64_t siteCount;
+    uint64_t lastStoreTag; // the line of the last store, its sharing entry and writer slot
+    CacheShared* lastShared;
+    int lastSlot;
+    int lastUntracked;
+    CacheL1Way* l1;
+    CacheWay* l2;
+    CacheSite* sites; // CACHE_SITES + 1: the last is the unattributed site
+    CacheSiteSlot* siteSlots;
+    int32_t* fenwick; // 1..CACHE_TIMES
+    uint64_t* lineAt; // the line tag at each time
+    CacheLineSlot* lineSlots;
+} CacheThread;
+
+enum { CACHE_UNTOUCHED,
+       CACHE_STARTING,
+       CACHE_READY,
+       CACHE_OFF,
+       CACHE_FAILED };
+
+static struct {
+    volatile int state;
+    volatile int stopped;
+    uint64_t line;
+    uint32_t lineShift;
+    uint64_t bytes[3];
+    uint64_t ways[3];
+    uint64_t sets[3];
+    CacheWay* llc;
+    uint64_t* llcClock;
+    CacheShared* shared;
+    uint32_t sharedFill[CACHE_SHARED_STRIPES];
+    volatile int llcLocks[CACHE_LLC_STRIPES][16]; // one lock per 64-byte line
+    volatile int sharedLocks[CACHE_SHARED_STRIPES][16];
+    volatile uint32_t nextThread;
+    CacheThread* volatile threads[CACHE_THREADS + 1];
+    volatile uint64_t lostAccesses;
+    volatile uint32_t lostThreads;
+    char error[200];
+#ifdef _WIN32
+    wchar_t path[4096];
+#else
+    char path[4096];
+#endif
+} cache;
+
+static CACHE_THREAD_LOCAL CacheThread* cacheTls;
+static CacheThread cacheIdle; // what a thread that is not simulated points at: no tables
+
+static void* cacheAllocate(uint64_t bytes)
+{
+#ifdef _WIN32
+    return VirtualAlloc(NULL, (SIZE_T)bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    void* memory = mmap(NULL, (size_t)bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return memory == MAP_FAILED ? NULL : memory;
+#endif
+}
+
+// Waits a little: spins first, then gives the processor away.
+static void cachePause(unsigned spins)
+{
+    if (spins < 64) {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+        __builtin_ia32_pause();
+#endif
+    } else {
+#ifdef _WIN32
+        SwitchToThread();
+#else
+        sched_yield();
+#endif
+    }
+}
+
+static void cacheLock(volatile int* lock)
+{
+    for (unsigned spins = 0; __atomic_exchange_n(lock, 1, __ATOMIC_ACQUIRE); ++spins)
+        while (__atomic_load_n(lock, __ATOMIC_RELAXED))
+            cachePause(spins++);
+}
+
+static void cacheUnlock(volatile int* lock)
+{
+    __atomic_store_n(lock, 0, __ATOMIC_RELEASE);
+}
+
+static void cacheFail(const char* message)
+{
+    size_t n = 0;
+    for (; message[n] && n + 1 < sizeof cache.error; ++n)
+        cache.error[n] = message[n];
+    cache.error[n] = 0;
+}
+
+// --- The report file: a buffered writer over the operating system's file calls ---
+
+typedef struct {
+    char buffer[1 << 16];
+    size_t used;
+    int failed;
+#ifdef _WIN32
+    HANDLE file;
+#else
+    int file;
+#endif
+} CacheOut;
+
+static CacheOut cacheOut;
+
+static void cacheFlush(CacheOut* out)
+{
+    size_t done = 0;
+    while (done < out->used && !out->failed) {
+#ifdef _WIN32
+        DWORD written = 0;
+        if (!WriteFile(out->file, out->buffer + done, (DWORD)(out->used - done), &written, NULL) || written == 0)
+            out->failed = 1;
+#else
+        ssize_t written = write(out->file, out->buffer + done, out->used - done);
+        if (written <= 0)
+            out->failed = 1;
+#endif
+        else
+            done += (size_t)written;
+    }
+    out->used = 0;
+}
+
+static void cachePut(CacheOut* out, const char* text, size_t n)
+{
+    for (size_t i = 0; i < n; ++i) {
+        if (out->used == sizeof out->buffer)
+            cacheFlush(out);
+        out->buffer[out->used++] = text[i];
+    }
+}
+
+static void cacheText(CacheOut* out, const char* text)
+{
+    size_t n = 0;
+    while (text[n])
+        ++n;
+    cachePut(out, text, n);
+}
+
+static void cacheNumber(CacheOut* out, uint64_t value)
+{
+    char digits[20];
+    int n = 0;
+    do {
+        digits[n++] = (char)('0' + value % 10);
+        value /= 10;
+    } while (value);
+    while (n)
+        cachePut(out, &digits[--n], 1);
+}
+
+// name, then value in decimal.
+static void cacheField(CacheOut* out, const char* name, uint64_t value)
+{
+    cacheText(out, name);
+    cacheNumber(out, value);
+}
+
+// value as a JSON string "0x...": a 64-bit mask does not fit a double exactly.
+static void cacheHex(CacheOut* out, uint64_t value)
+{
+    char digits[16];
+    int n = 0;
+    do {
+        digits[n++] = "0123456789abcdef"[value & 15];
+        value >>= 4;
+    } while (value);
+    cacheText(out, "\"0x");
+    while (n)
+        cachePut(out, &digits[--n], 1);
+    cachePut(out, "\"", 1);
+}
+
+// text as a JSON string. text: n bytes of UTF-8.
+static void cacheString(CacheOut* out, const char* text, size_t n)
+{
+    cachePut(out, "\"", 1);
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char c = (unsigned char)text[i];
+        if (c == '"' || c == '\\') {
+            const char escaped[2] = { '\\', (char)c };
+            cachePut(out, escaped, 2);
+        } else if (c < 0x20) {
+            const char escaped[6] = { '\\', 'u', '0', '0', "0123456789abcdef"[c >> 4], "0123456789abcdef"[c & 15] };
+            cachePut(out, escaped, 6);
+        } else
+            cachePut(out, (const char*)&c, 1);
+    }
+    cachePut(out, "\"", 1);
+}
+
+static int cacheOpen(CacheOut* out)
+{
+    out->used = 0;
+    out->failed = 0;
+#ifdef _WIN32
+    out->file = CreateFileW(cache.path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    return out->file != INVALID_HANDLE_VALUE;
+#else
+    out->file = open(cache.path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    return out->file >= 0;
+#endif
+}
+
+static void cacheClose(CacheOut* out)
+{
+    cacheFlush(out);
+#ifdef _WIN32
+    CloseHandle(out->file);
+#else
+    close(out->file);
+#endif
+}
+
+// The file a run starts with. The report replaces it at exit, so a file still saying
+// "complete":false after the program ended means the program ended without running its exit
+// handlers (a crash, _exit, TerminateProcess), or that the runtime could not start ("error").
+static void cacheWriteStart(void)
+{
+    if (!cacheOpen(&cacheOut))
+        return;
+    cacheText(&cacheOut, "{\"schema\":\"forge-cache-run-1\",\"complete\":false");
+    if (cache.error[0]) {
+        cacheText(&cacheOut, ",\"error\":");
+        size_t n = 0;
+        while (cache.error[n])
+            ++n;
+        cacheString(&cacheOut, cache.error, n);
+    }
+    cacheText(&cacheOut, "}\n");
+    cacheClose(&cacheOut);
+}
+
+// --- Start-up: settings, the shared last level and the sharing table ---
+
+// Reads FORGE_CACHE_GEOMETRY's seven numbers into values; false when malformed.
+static int cacheReadNumbers(const char* text, uint64_t values[7])
+{
+    for (int k = 0; k < 7; ++k) {
+        uint64_t n = 0;
+        int digits = 0;
+        for (; *text >= '0' && *text <= '9'; ++text, ++digits) {
+            if (n > (UINT64_MAX - 9) / 10)
+                return 0;
+            n = n * 10 + (uint64_t)(*text - '0');
+        }
+        if (!digits || (k < 6 && *text++ != ','))
+            return 0;
+        values[k] = n;
+    }
+    return *text == 0;
+}
+
+static int cachePowerOfTwo(uint64_t n)
+{
+    return n && !(n & (n - 1));
+}
+
+// Applies the geometry text; false with a named error in cache.error when it cannot be simulated
+// (forge checks the same before it runs the program).
+static int cacheSetGeometry(const char* text)
+{
+    uint64_t values[7];
+    if (!cacheReadNumbers(text, values)) {
+        cacheFail("FORGE_CACHE_GEOMETRY is not seven comma-separated numbers");
+        return 0;
+    }
+    // A line's bytes are a mask in 64 bits.
+    cache.line = values[0];
+    if (cache.line != 16 && cache.line != 32 && cache.line != 64) {
+        cacheFail("the line size must be 16, 32 or 64 bytes");
+        return 0;
+    }
+    cache.lineShift = (uint32_t)__builtin_ctzll(cache.line);
+    for (int level = 0; level < 3; ++level) {
+        cache.bytes[level] = values[1 + 2 * level];
+        cache.ways[level] = values[2 + 2 * level];
+        // Divisions only, so no size overflows: lines, then sets of ways lines, at least one.
+        const uint64_t ways = cache.ways[level], lines = cache.bytes[level] / cache.line;
+        if (ways == 0 || cache.bytes[level] % cache.line || lines % ways || lines < ways) {
+            cacheFail("a level's size is not a whole number of sets of its ways");
+            return 0;
+        }
+        cache.sets[level] = lines / ways;
+        // L1 and L2 pick a set with a mask; the last level takes any count (modulo).
+        if (level < 2 && !cachePowerOfTwo(cache.sets[level])) {
+            cacheFail("L1 and L2 need a power-of-two number of sets");
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// Reads the environment: false when FORGE_CACHE_OUT is unset (the runtime stays off); otherwise
+// cache.path is the report's path, and cache.error says what is wrong with the geometry, if
+// anything.
+static int cacheReadSettings(void)
+{
+    char geometry[128];
+    int haveGeometry = 0;
+#ifdef _WIN32
+    wchar_t directory[4000];
+    const DWORD length = GetEnvironmentVariableW(L"FORGE_CACHE_OUT", directory, 4000);
+    if (length == 0 || length >= 4000)
+        return 0;
+    const DWORD geometryLength = GetEnvironmentVariableA("FORGE_CACHE_GEOMETRY", geometry, sizeof geometry);
+    haveGeometry = geometryLength > 0 && geometryLength < sizeof geometry;
+    uint64_t n = 0;
+    for (; n < length; ++n)
+        cache.path[n] = directory[n];
+    cache.path[n++] = L'\\';
+#else
+    const char* directory = getenv("FORGE_CACHE_OUT");
+    uint64_t n = 0;
+    while (directory && directory[n] && n < 4000)
+        ++n;
+    if (n == 0 || n == 4000)
+        return 0;
+    const char* geometryText = getenv("FORGE_CACHE_GEOMETRY");
+    if (geometryText) {
+        size_t k = 0;
+        for (; geometryText[k] && k + 1 < sizeof geometry; ++k)
+            geometry[k] = geometryText[k];
+        geometry[k] = 0;
+        haveGeometry = geometryText[k] == 0;
+    }
+    for (uint64_t k = 0; k < n; ++k)
+        cache.path[k] = directory[k];
+    cache.path[n++] = '/';
+#endif
+    // <pid>-<this runtime's address>.json: one file per process and per copy of the runtime in it.
+    char digits[20];
+    int count = 0;
+#ifdef _WIN32
+    uint64_t number = GetCurrentProcessId();
+#else
+    uint64_t number = (uint64_t)getpid();
+#endif
+    do {
+        digits[count++] = (char)('0' + number % 10);
+        number /= 10;
+    } while (number);
+    while (count)
+        cache.path[n++] = digits[--count];
+    cache.path[n++] = '-';
+    number = (uint64_t)(uintptr_t)&cache;
+    do {
+        digits[count++] = "0123456789abcdef"[number & 15];
+        number >>= 4;
+    } while (number);
+    while (count)
+        cache.path[n++] = digits[--count];
+    const char suffix[] = ".json";
+    for (int k = 0; suffix[k]; ++k)
+        cache.path[n++] = suffix[k];
+    cache.path[n] = 0;
+    if (!haveGeometry)
+        cacheFail("FORGE_CACHE_GEOMETRY is not set");
+    else
+        cacheSetGeometry(geometry);
+    return 1;
+}
+
+// Starts the runtime once; a second caller waits until the first has finished.
+static void cacheStart(void)
+{
+    int expected = CACHE_UNTOUCHED;
+    if (!__atomic_compare_exchange_n(&cache.state, &expected, CACHE_STARTING, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        for (unsigned spins = 0; __atomic_load_n(&cache.state, __ATOMIC_ACQUIRE) == CACHE_STARTING;)
+            cachePause(spins++);
+        return;
+    }
+    int state = CACHE_OFF;
+    if (cacheReadSettings()) {
+        state = CACHE_FAILED;
+        if (!cache.error[0]) {
+            cache.llc = (CacheWay*)cacheAllocate(cache.sets[2] * cache.ways[2] * sizeof(CacheWay));
+            cache.llcClock = (uint64_t*)cacheAllocate(cache.sets[2] * sizeof(uint64_t));
+            cache.shared = (CacheShared*)cacheAllocate((uint64_t)CACHE_SHARED_STRIPES * CACHE_SHARED_PER_STRIPE * sizeof(CacheShared));
+            if (cache.llc && cache.llcClock && cache.shared)
+                state = CACHE_READY;
+            else
+                cacheFail("cannot allocate the last-level cache and the sharing table");
+        }
+        cacheWriteStart();
+    }
+    __atomic_store_n(&cache.state, state, __ATOMIC_RELEASE);
+}
+
+// The calling thread's state, made at its first access. A thread past CACHE_THREADS, or whose
+// tables cannot be allocated, gets cacheIdle and its accesses are counted as lost.
+static __attribute__((noinline)) CacheThread* cacheThreadStart(void)
+{
+    cacheStart();
+    cacheTls = &cacheIdle;
+    if (__atomic_load_n(&cache.state, __ATOMIC_ACQUIRE) != CACHE_READY)
+        return &cacheIdle;
+    const uint32_t id = __atomic_add_fetch(&cache.nextThread, 1, __ATOMIC_ACQ_REL);
+    if (id > CACHE_THREADS) {
+        __atomic_add_fetch(&cache.lostThreads, 1, __ATOMIC_RELAXED);
+        return &cacheIdle;
+    }
+    const uint64_t l1Ways = cache.sets[0] * cache.ways[0], l2Ways = cache.sets[1] * cache.ways[1];
+    const uint64_t sizes[8] = {
+        sizeof(CacheThread),
+        l1Ways * sizeof(CacheL1Way),
+        l2Ways * sizeof(CacheWay),
+        (CACHE_SITES + 1) * (uint64_t)sizeof(CacheSite),
+        CACHE_SITE_SLOTS * (uint64_t)sizeof(CacheSiteSlot),
+        (CACHE_TIMES + 1) * (uint64_t)sizeof(int32_t),
+        (CACHE_TIMES + 1) * (uint64_t)sizeof(uint64_t),
+        CACHE_LINE_SLOTS * (uint64_t)sizeof(CacheLineSlot),
+    };
+    uint64_t total = 0, offsets[8];
+    for (int k = 0; k < 8; ++k) {
+        offsets[k] = total;
+        total += (sizes[k] + 63) & ~(uint64_t)63;
+    }
+    char* block = (char*)cacheAllocate(total);
+    if (!block) {
+        __atomic_add_fetch(&cache.lostThreads, 1, __ATOMIC_RELAXED);
+        return &cacheIdle;
+    }
+    CacheThread* thread = (CacheThread*)block;
+    thread->id = id;
+    thread->l1 = (CacheL1Way*)(block + offsets[1]);
+    thread->l2 = (CacheWay*)(block + offsets[2]);
+    thread->sites = (CacheSite*)(block + offsets[3]);
+    thread->siteSlots = (CacheSiteSlot*)(block + offsets[4]);
+    thread->fenwick = (int32_t*)(block + offsets[5]);
+    thread->lineAt = (uint64_t*)(block + offsets[6]);
+    thread->lineSlots = (CacheLineSlot*)(block + offsets[7]);
+    thread->lastSlot = -1;
+    __atomic_store_n(&cache.threads[id], thread, __ATOMIC_RELEASE);
+    cacheTls = thread;
+    return thread;
+}
+
+// --- Sites ---
+
+// The index of pc's site in the thread's table, CACHE_SITES once the table is full.
+static uint64_t cacheSiteOf(CacheThread* t, uint64_t pc)
+{
+    uint64_t slot = (pc * 0x9E3779B97F4A7C15ull) >> (64 - 15);
+    for (;; slot = (slot + 1) & (CACHE_SITE_SLOTS - 1)) {
+        CacheSiteSlot* s = &t->siteSlots[slot];
+        if (s->pc == pc)
+            return s->index;
+        if (s->pc == 0) {
+            if (t->siteCount == CACHE_SITES)
+                return CACHE_SITES;
+            s->pc = pc;
+            s->index = t->siteCount;
+            t->sites[t->siteCount].pc = pc;
+            return t->siteCount++;
+        }
+    }
+}
+
+// --- Reuse distance: the stack algorithm of Mattson et al. (1970) over a Fenwick tree ---
+//
+// Each line in the window has one mark, at the time of its last access. The distance of an access
+// is the number of marks after the line's own: the distinct lines touched since.
+
+static uint64_t cacheFenwickPrefix(const CacheThread* t, uint64_t i)
+{
+    int64_t sum = 0;
+    for (; i; i &= i - 1)
+        sum += t->fenwick[i];
+    return (uint64_t)sum;
+}
+
+static void cacheFenwickAdd(CacheThread* t, uint64_t i, int32_t delta)
+{
+    for (; i <= CACHE_TIMES; i += i & (0 - i))
+        t->fenwick[i] += delta;
+}
+
+// The earliest marked time; the window holds at least one line.
+static uint64_t cacheFenwickFirst(const CacheThread* t)
+{
+    uint64_t position = 0;
+    for (uint64_t step = CACHE_TIMES; step; step >>= 1)
+        if (position + step <= CACHE_TIMES && t->fenwick[position + step] == 0)
+            position += step;
+    return position + 1;
+}
+
+static uint64_t cacheLineHome(uint64_t tag)
+{
+    return (tag * 0x9E3779B97F4A7C15ull) >> (64 - 19);
+}
+
+// The slot holding tag, or the empty slot where it would go (linear probing).
+static CacheLineSlot* cacheLineFind(CacheThread* t, uint64_t tag)
+{
+    for (uint64_t i = cacheLineHome(tag);; i = (i + 1) & (CACHE_LINE_SLOTS - 1))
+        if (t->lineSlots[i].tag == tag || t->lineSlots[i].tag == 0)
+            return &t->lineSlots[i];
+}
+
+// Empties removed, shifting back the entries probed past it.
+static void cacheLineErase(CacheThread* t, CacheLineSlot* removed)
+{
+    const uint64_t mask = CACHE_LINE_SLOTS - 1;
+    uint64_t hole = (uint64_t)(removed - t->lineSlots);
+    for (uint64_t j = (hole + 1) & mask; t->lineSlots[j].tag; j = (j + 1) & mask) {
+        const uint64_t home = cacheLineHome(t->lineSlots[j].tag);
+        if (((j - home) & mask) >= ((j - hole) & mask)) {
+            t->lineSlots[hole] = t->lineSlots[j];
+            hole = j;
+        }
+    }
+    t->lineSlots[hole].tag = 0;
+    t->lineSlots[hole].time = 0;
+}
+
+// Renumbers the live times 1..live in order, when the times run out.
+static __attribute__((noinline)) void cacheCompact(CacheThread* t)
+{
+    uint64_t live = 0;
+    for (uint64_t time = 1; time <= CACHE_TIMES; ++time) {
+        const uint64_t tag = t->lineAt[time];
+        if (!tag)
+            continue;
+        CacheLineSlot* slot = cacheLineFind(t, tag);
+        if (slot->tag != tag || slot->time != time)
+            continue; // touched later, or left the window
+        t->lineAt[++live] = tag;
+        slot->time = live;
+    }
+    for (uint64_t time = live + 1; time <= CACHE_TIMES; ++time)
+        t->lineAt[time] = 0;
+    // Marks on 1..live: node i covers (i - lowbit(i), i].
+    for (uint64_t i = 1; i <= CACHE_TIMES; ++i) {
+        const uint64_t low = i - (i & (0 - i)), high = i < live ? i : live;
+        t->fenwick[i] = high > low ? (int32_t)(high - low) : 0;
+    }
+    t->now = live;
+}
+
+// Counts the reuse distance of an access to tag at site, and moves tag's mark to now.
+static void cacheReuse(CacheThread* t, CacheSite* site, uint64_t tag)
+{
+    if (t->now == CACHE_TIMES)
+        cacheCompact(t);
+    const uint64_t now = ++t->now;
+    CacheLineSlot* slot = cacheLineFind(t, tag);
+    if (slot->tag == tag) {
+        const uint64_t distance = t->live - cacheFenwickPrefix(t, slot->time);
+        ++site->reuse[distance == 0 ? 0 : 64 - __builtin_clzll(distance)];
+        cacheFenwickAdd(t, slot->time, -1);
+        slot->time = now;
+    } else {
+        ++site->reuse[CACHE_BUCKETS - 1];
+        if (t->live == CACHE_WINDOW) {
+            const uint64_t oldest = cacheFenwickFirst(t);
+            cacheLineErase(t, cacheLineFind(t, t->lineAt[oldest]));
+            cacheFenwickAdd(t, oldest, -1);
+            --t->live;
+            ++t->windowEvictions;
+            slot = cacheLineFind(t, tag);
+        }
+        slot->tag = tag;
+        slot->time = now;
+        ++t->live;
+    }
+    cacheFenwickAdd(t, now, 1);
+    t->lineAt[now] = tag;
+}
+
+// --- Caches: set-associative; a miss, also a store's, replaces the least recently used way ---
+
+static int cacheL2(CacheThread* t, uint64_t line)
+{
+    CacheWay* set = t->l2 + (line & (cache.sets[1] - 1)) * cache.ways[1];
+    CacheWay* victim = set;
+    for (uint64_t w = 0; w < cache.ways[1]; ++w) {
+        if (set[w].tag == line + 1) {
+            set[w].stamp = ++t->clock;
+            return 1;
+        }
+        if (set[w].stamp < victim->stamp)
+            victim = &set[w];
+    }
+    victim->tag = line + 1;
+    victim->stamp = ++t->clock;
+    return 0;
+}
+
+static int cacheLastLevel(uint64_t line)
+{
+    const uint64_t index = cachePowerOfTwo(cache.sets[2]) ? line & (cache.sets[2] - 1) : line % cache.sets[2];
+    volatile int* lock = cache.llcLocks[index % CACHE_LLC_STRIPES];
+    cacheLock(lock);
+    CacheWay* set = cache.llc + index * cache.ways[2];
+    CacheWay* victim = set;
+    int hit = 0;
+    for (uint64_t w = 0; w < cache.ways[2]; ++w) {
+        if (set[w].tag == line + 1) {
+            set[w].stamp = ++cache.llcClock[index];
+            hit = 1;
+            break;
+        }
+        if (set[w].stamp < victim->stamp)
+            victim = &set[w];
+    }
+    if (!hit) {
+        victim->tag = line + 1;
+        victim->stamp = ++cache.llcClock[index];
+    }
+    cacheUnlock(lock);
+    return hit;
+}
+
+// One reference to line, other than to the line referenced last: its reuse distance, then L1, L2
+// and the last level until one holds it. mask: the bytes referenced. Returns the levels missed,
+// 0-3.
+static __attribute__((noinline)) int cacheLookup(CacheThread* t, CacheSite* site, uint32_t siteIndex, uint64_t line, uint64_t mask)
+{
+    const uint64_t tag = line + 1;
+    t->lastTag = tag;
+    cacheReuse(t, site, tag);
+    CacheL1Way* set = t->l1 + (line & (cache.sets[0] - 1)) * cache.ways[0];
+    CacheL1Way* victim = set;
+    for (uint64_t w = 0; w < cache.ways[0]; ++w) {
+        if (set[w].tag == tag) {
+            set[w].stamp = ++t->clock;
+            set[w].used |= mask;
+            t->lastWay = &set[w];
+            return 0;
+        }
+        if (set[w].stamp < victim->stamp)
+            victim = &set[w];
+    }
+    if (victim->tag)
+        t->sites[victim->site].usedBytes += (uint64_t)__builtin_popcountll(victim->used);
+    victim->tag = tag;
+    victim->stamp = ++t->clock;
+    victim->used = mask;
+    victim->site = siteIndex;
+    ++site->fills;
+    t->lastWay = victim;
+    if (cacheL2(t, line))
+        return 1;
+    return cacheLastLevel(line) ? 2 : 3;
+}
+
+// A reference to the line referenced last is an L1 hit at distance 0: that line is in L1 and the
+// most recently used of its set already.
+static inline int cacheReference(CacheThread* t, CacheSite* site, uint32_t siteIndex, uint64_t line, uint64_t mask)
+{
+    if (line + 1 == t->lastTag) {
+        t->lastWay->used |= mask;
+        ++site->reuse[0];
+        return 0;
+    }
+    return cacheLookup(t, site, siteIndex, line, mask);
+}
+
+// --- Sharing: which threads write which bytes of each line ---
+
+static uint64_t cacheSharedHash(uint64_t tag)
+{
+    return (tag * 0x9E3779B97F4A7C15ull) >> 32;
+}
+
+// The entry for tag, or NULL when the line has none. Lock-free: entries are never freed, and a tag,
+// once claimed, never changes.
+static CacheShared* cacheSharedFind(uint64_t tag, uint64_t hash)
+{
+    CacheShared* stripe = cache.shared + (hash % CACHE_SHARED_STRIPES) * CACHE_SHARED_PER_STRIPE;
+    const uint64_t start = hash / CACHE_SHARED_STRIPES;
+    for (uint64_t k = 0; k < CACHE_SHARED_PER_STRIPE; ++k) {
+        CacheShared* entry = stripe + ((start + k) % CACHE_SHARED_PER_STRIPE);
+        const uint64_t found = __atomic_load_n(&entry->tag, __ATOMIC_ACQUIRE);
+        if (found == tag)
+            return entry;
+        if (found == 0)
+            return NULL;
+    }
+    return NULL;
+}
+
+// The writer slot of thread in entry, or -1.
+static int cacheWriterSlot(CacheShared* entry, uint32_t thread)
+{
+    const uint32_t writers = __atomic_load_n(&entry->writers, __ATOMIC_ACQUIRE);
+    for (uint32_t k = 0; k < writers; ++k)
+        if (__atomic_load_n(&entry->writer[k].thread, __ATOMIC_RELAXED) == thread)
+            return (int)k;
+    return -1;
+}
+
+// Records a store under the line's stripe lock: claims an entry for a new line, counts a change of
+// writer, and adds the bytes to the thread's mask.
+static __attribute__((noinline)) void cacheShareSlow(CacheThread* t, uint64_t tag, uint64_t mask, uint32_t siteIndex)
+{
+    const uint64_t hash = cacheSharedHash(tag);
+    const uint64_t stripeIndex = hash % CACHE_SHARED_STRIPES;
+    volatile int* lock = cache.sharedLocks[stripeIndex];
+    cacheLock(lock);
+    CacheShared* entry = cacheSharedFind(tag, hash);
+    if (!entry && cache.sharedFill[stripeIndex] < CACHE_SHARED_FULL) {
+        CacheShared* stripe = cache.shared + stripeIndex * CACHE_SHARED_PER_STRIPE;
+        const uint64_t start = hash / CACHE_SHARED_STRIPES;
+        for (uint64_t k = 0;; ++k) {
+            CacheShared* candidate = stripe + ((start + k) % CACHE_SHARED_PER_STRIPE);
+            if (candidate->tag == 0) {
+                entry = candidate;
+                break;
+            }
+        }
+        ++cache.sharedFill[stripeIndex];
+        __atomic_store_n(&entry->tag, tag, __ATOMIC_RELEASE);
+    }
+    t->lastStoreTag = tag;
+    t->lastShared = entry;
+    t->lastUntracked = entry == NULL;
+    if (!entry) {
+        cacheUnlock(lock);
+        ++t->sharingUntracked;
+        return;
+    }
+    if (entry->lastWriter != t->id) {
+        if (entry->lastWriter)
+            ++entry->transfers;
+        __atomic_store_n(&entry->lastWriter, t->id, __ATOMIC_RELAXED);
+    }
+    int slot = cacheWriterSlot(entry, t->id);
+    if (slot < 0 && entry->writers < CACHE_WRITERS) {
+        slot = (int)entry->writers;
+        entry->writer[slot].site = siteIndex;
+        __atomic_store_n(&entry->writer[slot].thread, t->id, __ATOMIC_RELAXED);
+        __atomic_store_n(&entry->writers, (uint32_t)slot + 1, __ATOMIC_RELEASE);
+    }
+    if (slot >= 0)
+        __atomic_store_n(&entry->writer[slot].mask, entry->writer[slot].mask | mask, __ATOMIC_RELAXED);
+    else
+        ++entry->untracked;
+    t->lastSlot = slot;
+    cacheUnlock(lock);
+}
+
+// A store to the bytes mask of line. The lock is taken only when the store changes the line's
+// record: a new line, a change of writer, or bytes this thread had not stored to before.
+static inline void cacheShare(CacheThread* t, uint64_t line, uint64_t mask, uint32_t siteIndex)
+{
+    const uint64_t tag = line + 1;
+    if (tag != t->lastStoreTag) {
+        t->lastStoreTag = tag;
+        t->lastShared = cacheSharedFind(tag, cacheSharedHash(tag));
+        t->lastSlot = t->lastShared ? cacheWriterSlot(t->lastShared, t->id) : -1;
+        t->lastUntracked = 0;
+    } else if (t->lastUntracked) {
+        ++t->sharingUntracked;
+        return;
+    }
+    CacheShared* entry = t->lastShared;
+    if (entry && t->lastSlot >= 0 && __atomic_load_n(&entry->lastWriter, __ATOMIC_RELAXED) == t->id &&
+        (__atomic_load_n(&entry->writer[t->lastSlot].mask, __ATOMIC_RELAXED) & mask) == mask)
+        return;
+    cacheShareSlow(t, tag, mask, siteIndex);
+}
+
+// --- The hooks ---
+
+static __attribute__((noinline)) void cacheLost(void)
+{
+    if (__atomic_load_n(&cache.state, __ATOMIC_ACQUIRE) == CACHE_READY && !cache.stopped)
+        __atomic_add_fetch(&cache.lostAccesses, 1, __ATOMIC_RELAXED);
+}
+
+// The bytes [offset, offset + n) of a line as a mask; offset + n is at most 64.
+static inline uint64_t cacheBytes(uint32_t offset, uint32_t n)
+{
+    return (n >= 64 ? ~(uint64_t)0 : (((uint64_t)1 << n) - 1)) << offset;
+}
+
+// One hooked access of size bytes (sizeClass: its index in 1, 2, 4, 8, 16) at address, by the code
+// at pc. An access that straddles two lines references both, and counts as a miss at a level when
+// either line missed there.
+static inline __attribute__((always_inline)) void cacheAccess(void* address, uint32_t size, int sizeClass, int store, uint64_t pc)
+{
+    CacheThread* t = cacheTls;
+    if (__builtin_expect(t == NULL, 0))
+        t = cacheThreadStart();
+    if (__builtin_expect(t->sites == NULL || cache.stopped, 0)) {
+        cacheLost();
+        return;
+    }
+    ++t->hooked[store][sizeClass];
+    const uint32_t siteIndex = (uint32_t)cacheSiteOf(t, pc);
+    CacheSite* site = &t->sites[siteIndex];
+    if (store)
+        ++site->stores;
+    else
+        ++site->loads;
+    site->bytes += size;
+    const uint64_t a = (uint64_t)(uintptr_t)address;
+    const uint64_t first = a >> cache.lineShift, last = (a + size - 1) >> cache.lineShift;
+    const uint32_t offset = (uint32_t)(a & (cache.line - 1));
+    const uint32_t head = first == last ? size : (uint32_t)cache.line - offset;
+    int missed = cacheReference(t, site, siteIndex, first, cacheBytes(offset, head));
+    if (store)
+        cacheShare(t, first, cacheBytes(offset, head), siteIndex);
+    if (__builtin_expect(last != first, 0)) {
+        const int second = cacheReference(t, site, siteIndex, last, cacheBytes(0, size - head));
+        if (second > missed)
+            missed = second;
+        if (store)
+            cacheShare(t, last, cacheBytes(0, size - head), siteIndex);
+    }
+    for (int level = 0; level < missed; ++level)
+        ++site->misses[level];
+}
+
+#define CACHE_HOOKS(n, sizeClass)                                                                \
+    void __sanitizer_cov_load##n(void* address);                                                 \
+    void __sanitizer_cov_store##n(void* address);                                                \
+    void __sanitizer_cov_load##n(void* address)                                                  \
+    {                                                                                            \
+        cacheAccess(address, n, sizeClass, 0, (uint64_t)(uintptr_t)__builtin_return_address(0)); \
+    }                                                                                            \
+    void __sanitizer_cov_store##n(void* address)                                                 \
+    {                                                                                            \
+        cacheAccess(address, n, sizeClass, 1, (uint64_t)(uintptr_t)__builtin_return_address(0)); \
+    }
+CACHE_HOOKS(1, 0)
+CACHE_HOOKS(2, 1)
+CACHE_HOOKS(4, 2)
+CACHE_HOOKS(8, 3)
+CACHE_HOOKS(16, 4)
+
+// --- The report ---
+
+// Adds from's counts to to's.
+static void cacheAddSite(CacheSite* to, const CacheSite* from)
+{
+    to->loads += from->loads;
+    to->stores += from->stores;
+    to->bytes += from->bytes;
+    for (int level = 0; level < 3; ++level)
+        to->misses[level] += from->misses[level];
+    to->fills += from->fills;
+    to->usedBytes += from->usedBytes;
+    for (int b = 0; b < CACHE_BUCKETS; ++b)
+        to->reuse[b] += from->reuse[b];
+}
+
+// Every thread's sites summed by address into table, slots entries (a power of two, at least twice
+// the sites) that start empty (pc 0); every thread's unattributed site into *unattributed.
+static void cacheMergeSites(CacheSite* table, uint64_t slots, CacheSite* unattributed, uint32_t threads)
+{
+    const int shift = 64 - __builtin_ctzll(slots);
+    for (uint32_t id = 1; id <= threads; ++id) {
+        const CacheThread* t = cache.threads[id];
+        if (!t)
+            continue;
+        for (uint64_t s = 0; s < t->siteCount; ++s) {
+            const CacheSite* from = &t->sites[s];
+            uint64_t slot = (from->pc * 0x9E3779B97F4A7C15ull) >> shift;
+            while (table[slot].pc != 0 && table[slot].pc != from->pc)
+                slot = (slot + 1) & (slots - 1);
+            table[slot].pc = from->pc;
+            cacheAddSite(&table[slot], from);
+        }
+        cacheAddSite(unattributed, &t->sites[CACHE_SITES]);
+    }
+}
+
+static void cacheModule(CacheOut* out, int* first, const char* path, size_t n, uint64_t base, uint64_t start, uint64_t end)
+{
+    cacheText(out, *first ? "{\"path\":" : ",{\"path\":");
+    *first = 0;
+    cacheString(out, path, n);
+    cacheField(out, ",\"base\":", base);
+    cacheField(out, ",\"start\":", start);
+    cacheField(out, ",\"end\":", end);
+    cacheText(out, "}");
+}
+
+#ifdef _WIN32
+// The module holding each site, once: its path, load address and the addresses its image spans.
+static void cacheModules(CacheOut* out, const CacheSite* sites, uint64_t slots)
+{
+    enum { MODULES = 1024 };
+    static uint64_t starts[MODULES], ends[MODULES];
+    static wchar_t wide[32768];
+    static char narrow[3 * 32768];
+    int count = 0, first = 1;
+    for (uint64_t s = 0; s < slots; ++s) {
+        const uint64_t pc = sites[s].pc;
+        int known = pc == 0;
+        for (int m = 0; m < count && !known; ++m)
+            known = pc >= starts[m] && pc < ends[m];
+        HMODULE module = NULL;
+        if (known || count == MODULES ||
+            !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                (LPCWSTR)(uintptr_t)pc, &module))
+            continue;
+        const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)module;
+        const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)((const char*)module + dos->e_lfanew);
+        starts[count] = (uint64_t)(uintptr_t)module;
+        ends[count] = starts[count] + nt->OptionalHeader.SizeOfImage;
+        const DWORD length = GetModuleFileNameW(module, wide, 32768);
+        const int bytes = length ? WideCharToMultiByte(CP_UTF8, 0, wide, (int)length, narrow, (int)sizeof narrow, NULL, NULL) : 0;
+        cacheModule(out, &first, narrow, bytes > 0 ? (size_t)bytes : 0, starts[count], starts[count], ends[count]);
+        ++count;
+    }
+}
+#else
+static int cacheModuleOfObject(struct dl_phdr_info* info, size_t size, void* context)
+{
+    (void)size;
+    void** state = (void**)context;
+    CacheOut* out = (CacheOut*)state[0];
+    int* first = (int*)state[1];
+    uint64_t start = UINT64_MAX, end = 0;
+    for (int k = 0; k < info->dlpi_phnum; ++k) {
+        const ElfW(Phdr)* header = &info->dlpi_phdr[k];
+        if (header->p_type != PT_LOAD)
+            continue;
+        const uint64_t from = info->dlpi_addr + header->p_vaddr, to = from + header->p_memsz;
+        start = from < start ? from : start;
+        end = to > end ? to : end;
+    }
+    if (end == 0)
+        return 0;
+    const char* name = info->dlpi_name;
+    static char self[4096];
+    size_t n = 0;
+    if (!name || !name[0]) { // the executable itself
+        const ssize_t length = readlink("/proc/self/exe", self, sizeof self);
+        name = self;
+        n = length > 0 ? (size_t)length : 0;
+    } else
+        while (name[n])
+            ++n;
+    cacheModule(out, first, name, n, info->dlpi_addr, start, end);
+    return 0;
+}
+
+// Every loaded object: its path, load bias and the addresses its segments span.
+static void cacheModules(CacheOut* out, const CacheSite* sites, uint64_t slots)
+{
+    (void)sites;
+    (void)slots;
+    int first = 1;
+    void* state[2] = { out, &first };
+    dl_iterate_phdr(cacheModuleOfObject, state);
+}
+#endif
+
+// Writes the report over the start file. Runs from atexit, after the program's own exit handlers.
+static void cacheFinish(void)
+{
+    if (__atomic_load_n(&cache.state, __ATOMIC_ACQUIRE) != CACHE_READY)
+        return;
+    // Threads still running stop simulating here; an access already under way may still land in a
+    // table this reads.
+    __atomic_store_n(&cache.stopped, 1, __ATOMIC_SEQ_CST);
+    uint32_t threads = __atomic_load_n(&cache.nextThread, __ATOMIC_ACQUIRE);
+    threads = threads < CACHE_THREADS ? threads : CACHE_THREADS;
+    uint64_t siteCount = 0, hooked[2][5] = { { 0 } }, windowEvictions = 0, sharingUntracked = 0, simulated = 0;
+    for (uint32_t id = 1; id <= threads; ++id) {
+        CacheThread* t = cache.threads[id];
+        if (!t)
+            continue;
+        ++simulated;
+        siteCount += t->siteCount;
+        for (int store = 0; store < 2; ++store)
+            for (int k = 0; k < 5; ++k)
+                hooked[store][k] += t->hooked[store][k];
+        windowEvictions += t->windowEvictions;
+        sharingUntracked += t->sharingUntracked;
+        // Lines still in L1 count their used bytes now.
+        for (uint64_t w = 0; w < cache.sets[0] * cache.ways[0]; ++w)
+            if (t->l1[w].tag)
+                t->sites[t->l1[w].site].usedBytes += (uint64_t)__builtin_popcountll(t->l1[w].used);
+    }
+    uint64_t slots = 2;
+    while (slots < 2 * siteCount)
+        slots *= 2;
+    CacheSite* sites = (CacheSite*)cacheAllocate(slots * sizeof(CacheSite));
+    static CacheSite unattributed;
+    if (!sites)
+        return; // the start file stays: the report says the run did not complete
+    cacheMergeSites(sites, slots, &unattributed, threads);
+
+    CacheOut* out = &cacheOut;
+    if (!cacheOpen(out))
+        return;
+    cacheText(out, "{\"schema\":\"forge-cache-run-1\",\"complete\":true");
+#ifdef _WIN32
+    cacheField(out, ",\"pid\":", GetCurrentProcessId());
+#else
+    cacheField(out, ",\"pid\":", (uint64_t)getpid());
+#endif
+    cacheField(out, ",\"geometry\":{\"lineBytes\":", cache.line);
+    cacheText(out, ",\"levels\":[");
+    for (int level = 0; level < 3; ++level) {
+        cacheField(out, level ? ",{\"bytes\":" : "{\"bytes\":", cache.bytes[level]);
+        cacheField(out, ",\"ways\":", cache.ways[level]);
+        cacheText(out, "}");
+    }
+    cacheField(out, "]},\"limits\":{\"threads\":", CACHE_THREADS);
+    cacheField(out, ",\"sites\":", CACHE_SITES);
+    cacheField(out, ",\"reuseWindow\":", CACHE_WINDOW);
+    cacheField(out, ",\"sharingLines\":", (uint64_t)CACHE_SHARED_STRIPES * CACHE_SHARED_FULL);
+    cacheField(out, ",\"writersPerLine\":", CACHE_WRITERS);
+    cacheField(out, "},\"threads\":", simulated);
+    cacheField(out, ",\"lostThreads\":", cache.lostThreads);
+    cacheField(out, ",\"lostAccesses\":", cache.lostAccesses);
+    cacheField(out, ",\"windowEvictions\":", windowEvictions);
+    cacheField(out, ",\"sharingUntracked\":", sharingUntracked);
+    for (int store = 0; store < 2; ++store) {
+        cacheText(out, store ? "],\"storesBySize\":[" : ",\"loadsBySize\":[");
+        for (int k = 0; k < 5; ++k)
+            cacheField(out, k ? "," : "", hooked[store][k]);
+    }
+    cacheText(out, "],\"modules\":[");
+    cacheModules(out, sites, slots);
+    // Each site: pc, loads, stores, bytes, misses at L1, L2 and the last level, fills, used bytes,
+    // then the CACHE_BUCKETS reuse counts. Accesses at no attributed site come last, with pc 0.
+    cacheText(out, "],\"sites\":[");
+    int firstSite = 1;
+    for (uint64_t s = 0; s <= slots; ++s) {
+        const CacheSite* site = s < slots ? &sites[s] : &unattributed;
+        if (s < slots ? site->pc == 0 : site->loads + site->stores == 0)
+            continue;
+        cacheField(out, firstSite ? "[" : ",[", site->pc);
+        firstSite = 0;
+        cacheField(out, ",", site->loads);
+        cacheField(out, ",", site->stores);
+        cacheField(out, ",", site->bytes);
+        for (int level = 0; level < 3; ++level)
+            cacheField(out, ",", site->misses[level]);
+        cacheField(out, ",", site->fills);
+        cacheField(out, ",", site->usedBytes);
+        for (int b = 0; b < CACHE_BUCKETS; ++b)
+            cacheField(out, ",", site->reuse[b]);
+        cacheText(out, "]");
+    }
+    // Lines written by more than one thread, or by more threads than are recorded.
+    cacheText(out, "],\"sharing\":[");
+    int firstLine = 1;
+    for (uint64_t stripe = 0; stripe < CACHE_SHARED_STRIPES; ++stripe) {
+        if (!cache.sharedFill[stripe])
+            continue; // never touched: its memory stays unread
+        for (uint64_t e = 0; e < CACHE_SHARED_PER_STRIPE; ++e) {
+            const CacheShared* entry = &cache.shared[stripe * CACHE_SHARED_PER_STRIPE + e];
+            if (!entry->tag || (entry->writers < 2 && !entry->untracked))
+                continue;
+            cacheField(out, firstLine ? "{\"line\":" : ",{\"line\":", (entry->tag - 1) << cache.lineShift);
+            firstLine = 0;
+            cacheField(out, ",\"transfers\":", entry->transfers);
+            cacheField(out, ",\"untracked\":", entry->untracked);
+            cacheText(out, ",\"writers\":[");
+            for (uint32_t k = 0; k < entry->writers; ++k) {
+                const CacheThread* writer = cache.threads[entry->writer[k].thread];
+                cacheField(out, k ? ",{\"thread\":" : "{\"thread\":", entry->writer[k].thread);
+                cacheText(out, ",\"mask\":");
+                cacheHex(out, entry->writer[k].mask);
+                cacheField(out, ",\"pc\":", writer ? writer->sites[entry->writer[k].site].pc : 0);
+                cacheText(out, "}");
+            }
+            cacheText(out, "]}");
+        }
+    }
+    cacheText(out, "]}\n");
+    cacheClose(out);
+}
+
+// Runs before the program's own constructors (priority 101), so the report, registered here with
+// atexit, is written after the exit handlers and static destructors they register.
+__attribute__((constructor(101))) static void cacheConstructor(void)
+{
+    cacheStart();
+    atexit(cacheFinish);
+}
