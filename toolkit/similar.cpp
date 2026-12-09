@@ -5054,19 +5054,31 @@ std::vector<IndexedFunction> attachDeclarations(std::vector<IndexedFunction> fun
     return functions;
 }
 
+namespace {
+
+// The directory the function index covers: the repository root, else the working directory.
+std::filesystem::path indexRootOf(const std::expected<RepositoryPosition, std::string>& position)
+{
+    if (position)
+        return pathFromUtf8(position->root);
+    std::error_code ec;
+    return std::filesystem::current_path(ec);
+}
+
+} // namespace
+
+std::string repoIndexRoot()
+{
+    return pathToUtf8(indexRootOf(repositoryPosition()));
+}
+
 RepoFunctions indexRepoFunctions(std::span<const GrepIgnoreRule> exclusions, std::string_view langFilter)
 {
     // Taken before any file is looked at, so that no file this run reads was modified before it
     // without its time showing that.
     const std::int64_t startTicks = currentFileTimeTicks();
-    std::filesystem::path rootPath;
     auto position = repositoryPosition();
-    if (position) {
-        rootPath = pathFromUtf8(position->root);
-    } else {
-        std::error_code ec;
-        rootPath = std::filesystem::current_path(ec);
-    }
+    std::filesystem::path rootPath = indexRootOf(position);
     std::vector<std::string> relFiles;
     std::vector<std::pair<std::string, std::vector<GrepIgnoreRule>>> ignoreStack;
     collectRepoSourceFiles(rootPath, "", ignoreStack, exclusions, langFilter, relFiles);

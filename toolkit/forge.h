@@ -2425,13 +2425,19 @@ struct RepoFunctions {
 // extra gitignore globs to skip. langFilter: "cpp", "js" or "py", or empty for all.
 RepoFunctions indexRepoFunctions(std::span<const GrepIgnoreRule> exclusions, std::string_view langFilter);
 
+// The directory indexRepoFunctions indexes: the working directory's repository root, or the working
+// directory itself outside a repository. '/' separators.
+std::string repoIndexRoot();
+
 // The advice `forge nudge` gives an agent about one pending tool call, or an empty string for none.
 // A shell call that starts a tool forge replaces is pointed at the forge command; an Edit or Write
 // that defines a function its file did not have is shown up to three repository functions that rank
-// highest for the new function's name and comment. hook: Claude Code's PreToolUse hook input
-// (tool_name, tool_input). repoFunctions: lists the repository's functions; called only when an
-// edit defines a function.
-std::string nudgeAdvice(const JsonValue& hook, const std::function<std::vector<IndexedFunction>()>& repoFunctions);
+// highest for the new function's name and comment; a file outside repoRoot() gets none.
+// hook: Claude Code's PreToolUse hook input (tool_name, tool_input, cwd). repoRoot: the directory
+// whose functions repoFunctions lists (repoIndexRoot). repoFunctions: lists them. Both are called
+// only when an edit defines a function.
+std::string nudgeAdvice(const JsonValue& hook, const std::function<std::string()>& repoRoot,
+                        const std::function<std::vector<IndexedFunction>()>& repoFunctions);
 int nudgeCommand(std::span<const std::string_view> args, Sink out, Sink err);
 
 // Ranks functions for a query: functions whose name the query, whitespace removed, matches (by

@@ -3023,8 +3023,10 @@ adds it to the agent's context beside the tool result. It never blocks or change
 - An `Edit` or `Write` that defines a function its file did not define is shown up to three
   functions of the repository that rank highest for the new function's name and comment, by the
   ranking of `forge similar --find`, without the function itself. No new function, no listing of the
-  repository. A declaration the edit adds is not a new function: an edit's text, read out of its
-  file, puts every statement at file scope, where `x.call(y);` would read as one.
+  repository. A file outside the repository that is indexed (the working directory's repository
+  root, as `forge similar` finds it; a relative path resolves against the hook's `cwd`) gets no
+  advice and no listing. A declaration the edit adds is not a new function: an edit's text, read
+  out of its file, puts every statement at file scope, where `x.call(y);` would read as one.
 
 Why a hook: over 2026-11-09 to 2026-12-08 this repository's sessions (`forge retro --tools --since 30d`,
 5,143 shell calls) started `grep` 3,084 times, `sed` 1,743, `head` 1,696 and `tail` 1,154, against 41

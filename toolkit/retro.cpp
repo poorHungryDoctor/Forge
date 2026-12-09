@@ -5245,7 +5245,8 @@ std::string nudgeShellAdvice(std::string_view command, bool powershell)
 // The advice for an edit: for each function newText defines and oldText did not (at most three),
 // the three repository functions ranking highest for its name and comment, leaving out the function
 // itself. path: the edited file, as the tool named it.
-std::string nudgeEditAdvice(std::string_view path, std::string_view oldText, std::string_view newText,
+std::string nudgeEditAdvice(std::string_view path, std::string_view cwd, std::string_view oldText,
+                            std::string_view newText, const std::function<std::string()>& repoRoot,
                             const std::function<std::vector<IndexedFunction>()>& repoFunctions)
 {
     std::string normal(path);
@@ -5265,6 +5266,16 @@ std::string nudgeEditAdvice(std::string_view path, std::string_view oldText, std
         return {};
     if (added.size() > shown)
         added.resize(shown);
+
+    // Helpers of this repository mean nothing for a file elsewhere (a scratch file in a temporary
+    // directory): silent. A relative path is the tool's, so it resolves against the hook's `cwd`.
+    std::filesystem::path file = pathFromUtf8(path);
+    if (file.is_relative()) {
+        std::error_code ec;
+        file = (cwd.empty() ? std::filesystem::current_path(ec) : pathFromUtf8(cwd)) / file;
+    }
+    if (!underRoot(pathToUtf8(file.lexically_normal()), repoRoot()))
+        return {};
 
     std::vector<IndexedFunction> repo = repoFunctions();
     std::string advice;
@@ -5305,7 +5316,8 @@ constexpr std::string_view nudgeUsage =
     "  Edit, Write       a function the file did not define before is shown up to\n"
     "                    three existing functions of the repository that rank\n"
     "                    highest for its name and comment (the ranking of\n"
-    "                    forge similar --find)\n"
+    "                    forge similar --find); a file outside the repository\n"
+    "                    gets none\n"
     "\n"
     "stdout: nothing, or {\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\n"
     "    \"additionalContext\":\"...\"}}.\n"
@@ -5315,7 +5327,8 @@ constexpr std::string_view nudgeUsage =
 
 } // namespace
 
-std::string nudgeAdvice(const JsonValue& hook, const std::function<std::vector<IndexedFunction>()>& repoFunctions)
+std::string nudgeAdvice(const JsonValue& hook, const std::function<std::string()>& repoRoot,
+                        const std::function<std::vector<IndexedFunction>()>& repoFunctions)
 {
     const JsonValue* tool = hook.get("tool_name");
     const JsonValue* input = hook.get("tool_input");
@@ -5332,10 +5345,12 @@ std::string nudgeAdvice(const JsonValue& hook, const std::function<std::vector<I
     auto path = text("file_path");
     if (!path)
         return {};
+    const JsonValue* cwdValue = hook.get("cwd");
+    std::string_view cwd = cwdValue && cwdValue->isString() ? std::string_view(cwdValue->strVal) : std::string_view();
     if (tool->strVal == "Edit") {
         auto oldText = text("old_string");
         auto newText = text("new_string");
-        return oldText && newText ? nudgeEditAdvice(*path, *oldText, *newText, repoFunctions) : std::string();
+        return oldText && newText ? nudgeEditAdvice(*path, cwd, *oldText, *newText, repoRoot, repoFunctions) : std::string();
     }
     if (tool->strVal == "Write") {
         auto content = text("content");
@@ -5343,7 +5358,7 @@ std::string nudgeAdvice(const JsonValue& hook, const std::function<std::vector<I
             return {};
         // A file that cannot be read is a new file: every function in it is new.
         auto existing = readFile(*path);
-        return nudgeEditAdvice(*path, existing ? std::string_view(*existing) : std::string_view(), *content, repoFunctions);
+        return nudgeEditAdvice(*path, cwd, existing ? std::string_view(*existing) : std::string_view(), *content, repoRoot, repoFunctions);
     }
     return {};
 }
@@ -5368,7 +5383,7 @@ int nudgeCommand(std::span<const std::string_view> args, Sink out, Sink err)
         say(err, "forge nudge: stdin is not a JSON object\n");
         return 1;
     }
-    std::string advice = nudgeAdvice(*hook, [] { return indexRepoFunctions({}, "").functions; });
+    std::string advice = nudgeAdvice(*hook, repoIndexRoot, [] { return indexRepoFunctions({}, "").functions; });
     if (advice.empty())
         return 0;
     JsonWriter json;

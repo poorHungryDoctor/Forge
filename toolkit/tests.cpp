@@ -6665,7 +6665,7 @@ void nudgeAdvisesShellIncumbentsAndNewFunctionsOnly()
     auto advice = [&](std::string_view hook) {
         auto parsed = parseJson(hook);
         CHECK(parsed.has_value());
-        return parsed ? nudgeAdvice(*parsed, [&] {
+        return parsed ? nudgeAdvice(*parsed, repoIndexRoot, [&] {
             ++listed;
             return repo;
         })
@@ -6710,13 +6710,36 @@ void nudgeAdvisesShellIncumbentsAndNewFunctionsOnly()
     CHECK(listed == 2);
     CHECK(written.find("toolkit/forge.cpp:120 parseUnsignedInt64") != std::string::npos);
 
+    // The same new function in a file inside the repository (absolute path) is advised; in a file
+    // outside it (a sibling of the root) nothing is advised and the repository is not listed.
+    std::filesystem::path root = pathFromUtf8(repoIndexRoot());
+    auto writeAt = [&](const std::filesystem::path& file) {
+        JsonWriter hook;
+        hook.beginObject()
+            .key("tool_name")
+            .string("Write")
+            .key("tool_input")
+            .beginObject()
+            .key("file_path")
+            .string(pathToUtf8(file))
+            .key("content")
+            .string("int parseCount(std::string_view text)\n{\n    return 0;\n}\n")
+            .endObject()
+            .endObject();
+        return advice(hook.text());
+    };
+    CHECK(!writeAt(root / "toolkit" / "absent" / "inside.cpp").empty());
+    CHECK(listed == 3);
+    CHECK(writeAt(root.parent_path() / "forgeNudgeOutside" / "scratch.cpp").empty());
+    CHECK(listed == 3);
+
     for (std::string_view quiet :
          { R"({"tool_name":"Edit","tool_input":{"file_path":"a.cpp","old_string":"int keep(int a)\n{\n    return a;\n}\n","new_string":"int keep(int a)\n{\n    return a + 1;\n}\n"}})",
            R"({"tool_name":"Edit","tool_input":{"file_path":"notes.md","old_string":"a","new_string":"int parseCount(std::string_view text)\n{\n    return 0;\n}\n"}})",
            R"({"tool_name":"Edit","tool_input":{"file_path":"a.cpp","old_string":"x","new_string":"int zebraQuux(int a)\n{\n    return a;\n}\n"}})",
            R"({"tool_name":"Edit","tool_input":{"file_path":"toolkit/new.h","old_string":"x","new_string":"// Parses a count.\nint parseCount(std::string_view text);\n"}})" })
         CHECK(advice(quiet).empty());
-    CHECK(listed == 3);
+    CHECK(listed == 4);
 }
 
 int runSeekTests()
