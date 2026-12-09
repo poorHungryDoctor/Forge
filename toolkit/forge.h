@@ -2309,6 +2309,18 @@ std::string diFilePath(std::string_view record);
 // written (a string keeps its quotes), or empty when absent. Fields are read in order, so a quoted
 // string holding ", scope: " is not mistaken for a field.
 std::string_view metadataField(std::string_view record, std::string_view key);
+// The integer field key of a record such as `!DILocation(line: 7, column: 3, scope: !10)`: 0 when
+// absent (LLVM leaves out a field that is 0), else the whole field as a decimal number up to
+// INT_MAX, or a named error.
+std::expected<int, std::string> metadataInteger(std::string_view record, std::string_view key);
+// The file that scope !id of records (readMetadataRecords' table) is in, with forward slashes: the
+// scope itself when it is a DIFile, else the DIFile of the first `file:` its chain of `scope:`
+// records names; or a named error.
+std::expected<std::string, std::string> scopeFile(const std::vector<std::string_view>& records, long id);
+// N of the `!dbg !N` that a define line attaches to its function (the function's DISubprogram), -1
+// without one. Read from the line's tokens, so that a quoted name holding " !dbg " is not taken for
+// it.
+long definitionSubprogram(std::string_view line);
 // N of `!N`, or -1 when text is not a metadata reference.
 long parseReference(std::string_view text);
 // A quoted metadata string without its quotes, with \\ and \XX (two hex digits) escapes decoded.

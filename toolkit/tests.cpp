@@ -8416,8 +8416,9 @@ void irArgumentsDecideTheStyleFromTheCompilerName()
 // Metadata every hand-written unit below shares. !1 is the unit itself, !2 a header, !3 a file of
 // the same name in another directory; !10 and !11 are the unit's own functions, !12 and !13
 // functions of the header and of the other directory, !14 a header function that gets inlined, !15
-// an own function that gets inlined, !16 a lexical block of !10. The locations !30..!33 inline !14
-// into !10 at lines 7 and 9, and !40/!41 inline !15 into !10 at line 7.
+// an own function that gets inlined, !16 a lexical block of !10, !17 a member function whose record
+// names no file, of the class !18 in the unit. The locations !30..!33 inline !14 into !10 at lines
+// 7 and 9, and !40/!41 inline !15 into !10 at line 7.
 const char* const irMetadata = R"IR(
 !1 = !DIFile(filename: "unit.cpp", directory: "C:\\proj")
 !2 = !DIFile(filename: "lib.h", directory: "C:\\proj")
@@ -8429,6 +8430,8 @@ const char* const irMetadata = R"IR(
 !14 = distinct !DISubprogram(name: "find", scope: !2, file: !2, line: 100)
 !15 = distinct !DISubprogram(name: "helper", scope: !1, file: !1, line: 2)
 !16 = distinct !DILexicalBlock(scope: !10, file: !1, line: 3)
+!17 = distinct !DISubprogram(name: "member", scope: !18, line: 20)
+!18 = !DICompositeType(tag: DW_TAG_structure_type, name: "S", file: !1, line: 19)
 !20 = !DILocation(line: 4, scope: !10)
 !21 = !DILocation(line: 5, scope: !10)
 !22 = !DILocation(line: 14, scope: !11)
@@ -8436,6 +8439,7 @@ const char* const irMetadata = R"IR(
 !24 = !DILocation(line: 6, scope: !12)
 !25 = !DILocation(line: 6, scope: !13)
 !26 = !DILocation(line: 6, scope: !16)
+!27 = !DILocation(line: 21, scope: !17)
 !30 = !DILocation(line: 7, scope: !10)
 !31 = !DILocation(line: 100, scope: !14, inlinedAt: !30)
 !32 = !DILocation(line: 9, scope: !10)
@@ -8674,6 +8678,8 @@ define void @f(ptr %0) !dbg !10 {
         CHECK(tokenTexts(functions[0]) == Strings({ "call ?trim@@YA_KXZ", "call indirect", "call _ZN3foo3barEv", "ret void" }));
 }
 
+// A function is the unit's own when its file, the first its scope chain names, is the unit:
+// member's record names none, and its class is in the unit.
 void onlyTheUnitsOwnFunctionsAreRead()
 {
     auto functions = readUnit(R"IR(
@@ -8692,10 +8698,14 @@ define void @noDebugInfo() {
 define void @f() !dbg !10 {
   ret void, !dbg !26
 }
+
+define void @member() !dbg !17 {
+  ret void, !dbg !27
+}
 )IR");
-    CHECK(functions.size() == 1);
-    if (functions.size() == 1)
-        CHECK(functions[0].name == "f");
+    CHECK(functions.size() == 2);
+    if (functions.size() == 2)
+        CHECK(functions[0].name == "f" && functions[1].name == "member");
 }
 
 void aWindowsPathMatchesWhateverItsCaseAndSeparators()
@@ -8753,6 +8763,26 @@ void malformedIrIsANamedError()
     expectError(notAFunction, "C:/proj/unit.cpp", "DISubprogram");
     std::string fine = std::string("define void @f() !dbg !10 {\n  ret void\n}\n") + irMetadata;
     expectError(fine, "C:/proj/nowhere.cpp", "nowhere.cpp");
+    std::string badLine = std::string("define void @f() !dbg !10 {\n  ret void, !dbg !97\n}\n") + irMetadata + "!97 = !DILocation(line: 4x, scope: !10)\n";
+    expectError(badLine, "C:/proj/unit.cpp", "4x");
+}
+
+// A metadata integer is its whole field: 0 when absent (LLVM leaves out a field that is 0), and a
+// named error, not the number its digits begin, when it is not a decimal number up to INT_MAX.
+void aMetadataIntegerIsItsWholeField()
+{
+    CHECK(metadataInteger("!DILocation(line: 2147483647, scope: !10)", "line") == 2147483647);
+    CHECK(metadataInteger("!DILocation(line: 7, scope: !10)", "column") == 0);
+    auto partial = metadataInteger("!DILocation(line: 12x, scope: !10)", "line");
+    CHECK(!partial && partial.error().find("line: 12x") != std::string::npos);
+    CHECK(!metadataInteger("!DILocation(line: 2147483648, scope: !10)", "line"));
+}
+
+// The subprogram of a define line is its `!dbg` attachment, never text inside a quoted name.
+void aDefinitionsSubprogramIsItsAttachmentNotItsName()
+{
+    CHECK(definitionSubprogram(R"(define void @"f !dbg !9"() #0 !dbg !5 {)") == 5);
+    CHECK(definitionSubprogram(R"(define void @"f !dbg !9"() #0 {)") == -1);
 }
 
 // The same function with every identifier renamed compiles to the same tokens; another algorithm
@@ -14206,7 +14236,8 @@ void cacheGapsCountsWhatTheHooksCannotSee(const std::string& dir)
                                         "void copy(char* to, const char* from, unsigned long n) { __builtin_memcpy(to, from, n); }\n"
                                         "long count(long* counter) { return __atomic_fetch_add(counter, 1, __ATOMIC_SEQ_CST); }\n"
                                         "__attribute__((no_sanitize(\"coverage\"))) int skipped(const int* p) { return p[0]; }\n"
-                                        "__attribute__((no_sanitize(\"coverage\"))) void skippedFour(Four* to, const Four* from) { *to = *from; }\n";
+                                        "__attribute__((no_sanitize(\"coverage\"))) void skippedFour(Four* to, const Four* from) { *to = *from; }\n"
+                                        "__attribute__((nodebug)) int unplaced(const int* p) { return p[1]; }\n";
     writeFixture(dir + "gaps.c", source);
     // Two C++ units that both compile a member function their header defines: it counts once, by
     // its qualified name.
@@ -14238,16 +14269,17 @@ void cacheGapsCountsWhatTheHooksCannotSee(const std::string& dir)
         if (result.code != 0)
             std::fprintf(stderr, "%s", result.err.c_str());
         auto report = parseJson(result.out);
-        CHECK(report && report->get("units") && report->get("units")->intOr() == 3 && report->get("functions")->intOr() == 11);
+        CHECK(report && report->get("units") && report->get("units")->intOr() == 3 && report->get("functions")->intOr() == 12);
         if (!report || !report->get("unseen") || !report->get("top"))
             return;
         // wide: a 32-byte load and store. four: a 16-byte load and store, which have hooks. masked:
         // the mask's 32-byte load, the masked load, the 32-byte store. scalar: three 4-byte loads
         // and a store, all hooked. copy: one memcpy of unknown size. count: one atomicrmw.
         // skipped: a 4-byte load in a function without hooks; skippedFour: a 16-byte load and store
-        // there, not wide. ns::Box::sum: one 4-byte load.
+        // there, not wide. ns::Box::sum: one 4-byte load. unplaced: one 4-byte load, in a function
+        // without debug information, so with no file and line 0 rather than a guessed place.
         const JsonValue& unseen = *report->get("unseen");
-        CHECK(report->get("hooked")->intOr() == 7 && unseen.get("wide")->intOr() == 4 && unseen.get("masked")->intOr() == 1);
+        CHECK(report->get("hooked")->intOr() == 8 && unseen.get("wide")->intOr() == 4 && unseen.get("masked")->intOr() == 1);
         CHECK(unseen.get("bulk")->intOr() == 1 && unseen.get("atomic")->intOr() == 1 && unseen.get("other")->intOr() == 3);
         using Place = std::pair<std::string, std::int64_t>; // file and line
         std::map<std::string, std::vector<std::int64_t>> counts;
@@ -14267,8 +14299,13 @@ void cacheGapsCountsWhatTheHooksCannotSee(const std::string& dir)
         CHECK(counts["skipped"] == std::vector<std::int64_t>({ 0, 0, 0, 0, 0, 1 }));
         CHECK(counts["skippedFour"] == std::vector<std::int64_t>({ 0, 0, 0, 0, 0, 2 }));
         CHECK(counts["ns::Box::sum"] == std::vector<std::int64_t>({ 1, 0, 0, 0, 0, 0 }));
+        CHECK(counts["unplaced"] == std::vector<std::int64_t>({ 1, 0, 0, 0, 0, 0 }));
         CHECK(places["wide"] == Place("gaps.c", 4) && places["masked"] == Place("gaps.c", 6));
         CHECK(places["skipped"] == Place("gaps.c", 13) && places["ns::Box::sum"] == Place("box.h", 4));
+        CHECK(places["unplaced"] == Place("", 0));
+        // --text gives a function a place only when its debug information does.
+        Result text = runForge({ "cache", "gaps", "--all", "--text", "--compile-commands", "compile_commands.json" });
+        CHECK(text.out.find("  wide (gaps.c:4)\n") != std::string::npos && text.out.find("  unplaced\n") != std::string::npos);
     });
 }
 
@@ -23156,6 +23193,8 @@ int runAllTests()
     aWindowsPathMatchesWhateverItsCaseAndSeparators();
     foreignInlinedCodeIsOneTokenPerCallSiteAndOwnInlinedCodeStaysExpanded();
     malformedIrIsANamedError();
+    aMetadataIntegerIsItsWholeField();
+    aDefinitionsSubprogramIsItsAttachmentNotItsName();
     aRenamedFunctionHasTheSameTokensAndTheCacheFollowsItsFiles();
     aHeaderThatShadowsAnIncludedOneIsACacheMissForSimilar();
     repeatsOfAKnownSequenceAreTheLeftMaximalOnes();

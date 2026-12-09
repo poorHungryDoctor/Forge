@@ -584,6 +584,43 @@ std::string diFilePath(std::string_view record)
     return isAbsolutePath(filename) ? filename : joinPath(directory, filename);
 }
 
+std::expected<int, std::string> metadataInteger(std::string_view record, std::string_view key)
+{
+    const std::string_view text = metadataField(record, key);
+    if (text.empty())
+        return 0;
+    const auto value = parseUnsignedInt64(text);
+    if (!value || *value > static_cast<std::uint64_t>(std::numeric_limits<int>::max()))
+        return std::unexpected(std::string(key) + ": " + std::string(text) + " is not a whole number up to " +
+                               std::to_string(std::numeric_limits<int>::max()));
+    return static_cast<int>(*value);
+}
+
+std::expected<std::string, std::string> scopeFile(const std::vector<std::string_view>& records, long id)
+{
+    // Scopes nest a few levels (lexical blocks inside a function); the bound stops a cycle.
+    for (int depth = 0; depth < 4096; ++depth) {
+        auto record = metadataRecord(records, id);
+        if (!record)
+            return std::unexpected(record.error());
+        if (record->starts_with("!DIFile("))
+            return slashes(diFilePath(*record));
+        long file = parseReference(metadataField(*record, "file"));
+        if (file >= 0) {
+            auto fileRecord = metadataRecord(records, file);
+            if (!fileRecord)
+                return std::unexpected(fileRecord.error());
+            if (!fileRecord->starts_with("!DIFile("))
+                return std::unexpected("!" + std::to_string(file) + " is not a DIFile");
+            return slashes(diFilePath(*fileRecord));
+        }
+        id = parseReference(metadataField(*record, "scope"));
+        if (id < 0)
+            return std::unexpected("a scope chain that names no file");
+    }
+    return std::unexpected("a cyclic scope chain");
+}
+
 namespace {
 
 // What the IR's debug metadata says about the unit: its records, which DIFile is the unit itself,
@@ -630,7 +667,7 @@ private:
     std::expected<long, std::string> enclosingSubprogram(long scope) const;
 
     std::vector<std::string_view> records;
-    std::unordered_map<long, bool> ownFiles;
+    std::string unit; // the unit's path, through normalizedPath
     mutable std::unordered_map<long, Subprogram> subprograms;
     mutable std::unordered_map<long, Origin> origins;
 };
@@ -638,18 +675,14 @@ private:
 std::expected<UnitMetadata, std::string> UnitMetadata::read(std::string_view ir, std::string_view unitPath)
 {
     UnitMetadata metadata;
-    std::string unit = normalizedPath(std::string(unitPath));
+    metadata.unit = normalizedPath(std::string(unitPath));
     auto records = readMetadataRecords(ir);
     if (!records)
         return std::unexpected(records.error());
     metadata.records = std::move(*records);
-    for (std::size_t id = 0; id < metadata.records.size(); ++id) {
-        if (!metadata.records[id].starts_with("!DIFile("))
-            continue;
-        bool own = normalizedPath(diFilePath(metadata.records[id])) == unit;
-        metadata.ownFiles[static_cast<long>(id)] = own;
-        metadata.foundUnit = metadata.foundUnit || own;
-    }
+    for (std::string_view record : metadata.records)
+        if (record.starts_with("!DIFile(") && normalizedPath(diFilePath(record)) == metadata.unit)
+            metadata.foundUnit = true;
     return metadata;
 }
 
@@ -679,9 +712,10 @@ std::expected<const UnitMetadata::Subprogram*, std::string> UnitMetadata::subpro
         return std::unexpected(body.error());
     if (!body->starts_with("!DISubprogram("))
         return std::unexpected("!" + std::to_string(id) + " is not a DISubprogram");
-    long file = parseReference(metadataField(*body, "file"));
-    auto own = ownFiles.find(file);
-    Subprogram subprogram{ unquote(metadataField(*body, "name")), own != ownFiles.end() && own->second };
+    auto file = scopeFile(records, id);
+    if (!file)
+        return std::unexpected("!" + std::to_string(id) + ": " + file.error());
+    Subprogram subprogram{ unquote(metadataField(*body, "name")), normalizedPath(std::move(*file)) == unit };
     return &subprograms.emplace(id, std::move(subprogram)).first->second;
 }
 
@@ -715,13 +749,11 @@ std::expected<UnitMetadata::Origin, std::string> UnitMetadata::origin(long id) c
         auto subprogram = subprogramInfo(*subprogramId);
         if (!subprogram)
             return std::unexpected(subprogram.error());
-        std::string_view line = metadataField(*body, "line");
-        int lineNumber = 0;
-        for (char c : line)
-            if (isDigit(c))
-                lineNumber = lineNumber * 10 + (c - '0');
+        auto lineNumber = metadataInteger(*body, "line");
+        if (!lineNumber)
+            return std::unexpected("!" + std::to_string(current) + ": " + lineNumber.error());
         long next = parseReference(metadataField(*body, "inlinedAt"));
-        frames.push_back(Frame{ lineNumber, *subprogram, next });
+        frames.push_back(Frame{ *lineNumber, *subprogram, next });
         current = next;
     }
 
@@ -1611,10 +1643,9 @@ std::expected<std::vector<IrFunction>, std::string> readIrFunctions(std::string_
             return std::unexpected("unterminated function @" + name);
 
         // Rule 1: only functions whose DISubprogram is in the unit itself.
-        std::size_t dbg = line.rfind(" !dbg !");
-        if (dbg == std::string_view::npos)
+        const long subprogram = definitionSubprogram(line);
+        if (subprogram < 0)
             continue;
-        long subprogram = parseReference(line.substr(dbg + 6));
         auto own = metadata->isOwnFunction(subprogram);
         if (!own)
             return std::unexpected("function @" + name + ": " + own.error());
@@ -1982,36 +2013,10 @@ std::expected<IrInstruction, std::string> irInstruction(std::string_view text, c
     return instruction;
 }
 
-// Resolves debug locations, scopes and files of one module's metadata, remembering each answer.
+// Resolves debug locations of one module's metadata, remembering each answer.
 struct IrMetadata {
     const std::vector<std::string_view>& records;
     std::unordered_map<long, IrLocation> locations;
-
-    // The file of scope !id: the first DIFile its chain of `scope:` records names in a `file:`.
-    std::expected<std::string, std::string> scopeFile(long id) const
-    {
-        // Scopes nest a few levels (lexical blocks inside a function); the bound stops a cycle.
-        for (int depth = 0; depth < 4096; ++depth) {
-            auto record = metadataRecord(records, id);
-            if (!record)
-                return std::unexpected(record.error());
-            if (record->starts_with("!DIFile("))
-                return slashes(diFilePath(*record));
-            long file = parseReference(metadataField(*record, "file"));
-            if (file >= 0) {
-                auto fileRecord = metadataRecord(records, file);
-                if (!fileRecord)
-                    return std::unexpected(fileRecord.error());
-                if (!fileRecord->starts_with("!DIFile("))
-                    return std::unexpected("!" + std::to_string(file) + " is not a DIFile");
-                return slashes(diFilePath(*fileRecord));
-            }
-            id = parseReference(metadataField(*record, "scope"));
-            if (id < 0)
-                return std::unexpected("a scope chain that names no file");
-        }
-        return std::unexpected("a cyclic scope chain");
-    }
 
     // Where DILocation !id points: its own line and column (the innermost frame, so inlined code
     // keeps the file and line it was written at) in the file of its scope.
@@ -2024,21 +2029,26 @@ struct IrMetadata {
             return std::unexpected(record.error());
         if (!record->starts_with("!DILocation("))
             return std::unexpected("!" + std::to_string(id) + " is not a DILocation");
-        auto file = scopeFile(parseReference(metadataField(*record, "scope")));
-        if (!file)
-            return std::unexpected("!" + std::to_string(id) + ": " + file.error());
-        IrLocation result{ std::move(*file), metadataInteger(metadataField(*record, "line")), metadataInteger(metadataField(*record, "column")) };
+        auto file = scopeFile(records, parseReference(metadataField(*record, "scope")));
+        auto line = metadataInteger(*record, "line");
+        auto column = metadataInteger(*record, "column");
+        if (!file || !line || !column)
+            return std::unexpected("!" + std::to_string(id) + ": " + (!file ? file.error() : !line ? line.error()
+                                                                                                   : column.error()));
+        IrLocation result{ std::move(*file), *line, *column };
         locations.emplace(id, result);
         return result;
     }
-
-    static int metadataInteger(std::string_view text)
-    {
-        int value = 0;
-        std::from_chars(text.data(), text.data() + text.size(), value);
-        return value;
-    }
 };
+
+// N of the `!dbg !N` among the tokens t of a define line, -1 without one.
+long attachedSubprogram(const IrTokens& t)
+{
+    for (std::size_t k = 0; k + 1 < t.size(); ++k)
+        if (t[k] == "!dbg")
+            return parseReference(t[k + 1]);
+    return -1;
+}
 
 // The `@name(...)` of a define or declare line: the function's name without '@', its parameters,
 // what follows the parameters up to the first metadata attachment or the body's brace, and N of its
@@ -2072,13 +2082,16 @@ std::expected<IrSignature, std::string> irSignature(std::string_view line, const
     while (attributesEnd < t.size() && !t[attributesEnd].starts_with('!') && t[attributesEnd] != "{")
         ++attributesEnd;
     signature.attributes = irAttributes(irSpan(t, rest, attributesEnd), groups);
-    for (std::size_t k = attributesEnd; k + 1 < t.size(); ++k)
-        if (t[k] == "!dbg")
-            signature.subprogram = parseReference(t[k + 1]);
+    signature.subprogram = attachedSubprogram(t);
     return signature;
 }
 
 } // namespace
+
+long definitionSubprogram(std::string_view line)
+{
+    return attachedSubprogram(irTokens(line));
+}
 
 std::expected<IrModule, std::string> readIrModule(std::string_view ir)
 {
@@ -2124,10 +2137,11 @@ std::expected<IrModule, std::string> readIrModule(std::string_view ir)
             if (!record || !record->starts_with("!DISubprogram("))
                 return std::unexpected(where + ": !dbg !" + std::to_string(signature->subprogram) + " is not a DISubprogram");
             definition.subprogram = unquote(metadataField(*record, "name"));
-            auto file = metadata.scopeFile(signature->subprogram);
-            if (!file)
-                return std::unexpected(where + ": " + file.error());
-            definition.location = IrLocation{ std::move(*file), IrMetadata::metadataInteger(metadataField(*record, "line")), 0 };
+            auto file = scopeFile(*records, signature->subprogram);
+            auto line = metadataInteger(*record, "line");
+            if (!file || !line)
+                return std::unexpected(where + ": " + (!file ? file.error() : line.error()));
+            definition.location = IrLocation{ std::move(*file), *line, 0 };
         }
         std::size_t first = n + 1;
         std::size_t last = first;

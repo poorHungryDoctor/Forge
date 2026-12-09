@@ -2823,7 +2823,8 @@ other process of the run, symbolises and ranks.
   SanitizerCoverage skips, such as one marked `no_sanitize("coverage")`). A load or store is
   hooked when the instruction before it calls a hook: SanitizerCoverage puts each call just before
   its access. Functions are listed by unseen operations, with file and line from their debug
-  information; one a header defines counts once. It prints `{"units", "functions", "hooked",
+  information (a function without it has an empty `file` and `line` 0, and `--text` shows no place
+  for it); one a header defines counts once. It prints `{"units", "functions", "hooked",
   "unseen": {"wide", "masked", "bulk", "atomic", "other"}, "top": [...]}`, each of `top` with
   `function`, `file`, `line`, `hooked` and the five unseen counts (`--text`: a table).
 

@@ -847,8 +847,8 @@ struct GapCounts {
 struct GapFunction {
     std::string key;  // its IR name and source position: a function compiled into many units counts once
     std::string name; // qualified, as `ns::Box::sum`
-    std::string file; // relative to the root when under it
-    std::uint64_t line = 0;
+    std::string file; // relative to the root when under it; empty, with line 0, without debug information
+    int line = 0;
     GapCounts counts;
 };
 
@@ -988,30 +988,33 @@ std::string subprogramName(std::string_view subprogram, const std::vector<std::s
     return name;
 }
 
-// The function a define line begins: its names and where its source is.
-GapFunction describeFunction(std::string_view define, const std::vector<std::string_view>& records, std::string_view root,
-                             const std::string& unitFile)
+// The function a define line begins: its names and, from its debug information when it has some,
+// where its source is.
+std::expected<GapFunction, std::string> describeFunction(std::string_view define, const std::vector<std::string_view>& records,
+                                                         std::string_view root, const std::string& unitFile)
 {
     GapFunction function;
     const std::size_t at = define.find('@');
     const std::string irName(at == std::string_view::npos ? std::string_view() : irGlobalName(define, at).first);
-    const std::size_t dbg = define.find(" !dbg ");
-    const long id = dbg == std::string_view::npos ? -1 : parseReference(define.substr(dbg + 6));
-    const std::string_view subprogram = metadataRecord(records, id).value_or(std::string_view());
-    if (subprogram.starts_with("!DISubprogram(")) {
-        function.name = subprogramName(subprogram, records);
-        function.line = parseUnsignedInt64(metadataField(subprogram, "line")).value_or(0);
-        const std::string_view record = metadataRecord(records, parseReference(metadataField(subprogram, "file"))).value_or(std::string_view());
-        if (record.starts_with("!DIFile(")) {
-            const std::string full = pathToUtf8(pathFromUtf8(diFilePath(record)).lexically_normal());
-            function.file = slashes(compilePathUnderRoot(full, root).value_or(full));
-        }
+    const long id = definitionSubprogram(define);
+    if (id >= 0) {
+        auto subprogram = metadataRecord(records, id);
+        if (!subprogram || !subprogram->starts_with("!DISubprogram("))
+            return std::unexpected("@" + irName + ": !dbg !" + std::to_string(id) + " is not a DISubprogram");
+        auto file = scopeFile(records, id);
+        auto line = metadataInteger(*subprogram, "line");
+        if (!file || !line)
+            return std::unexpected("@" + irName + ": " + (!file ? file.error() : line.error()));
+        function.name = subprogramName(*subprogram, records);
+        function.line = *line;
+        const std::string full = pathToUtf8(pathFromUtf8(*file).lexically_normal());
+        function.file = slashes(compilePathUnderRoot(full, root).value_or(full));
     }
     if (function.name.empty())
         function.name = irName;
-    if (function.file.empty())
-        function.file = unitFile;
-    function.key = irName + "\n" + function.file + ":" + std::to_string(function.line);
+    // Without a file, the unit tells the function apart: an internal one of the same name in
+    // another unit is another function.
+    function.key = irName + "\n" + (function.file.empty() ? unitFile : function.file) + ":" + std::to_string(function.line);
     return function;
 }
 
@@ -1030,7 +1033,10 @@ std::expected<std::vector<GapFunction>, std::string> scanGaps(std::string_view i
         const std::string_view line = trim(raw);
         if (!inside) {
             if (line.starts_with("define ")) {
-                functions.push_back(describeFunction(line, *records, root, unitFile));
+                auto function = describeFunction(line, *records, root, unitFile);
+                if (!function)
+                    return std::unexpected(unitFile + ": " + function.error());
+                functions.push_back(std::move(*function));
                 inside = true;
                 pending = Callee::other;
             }
@@ -1164,7 +1170,8 @@ std::string gapsText(std::size_t units, const std::vector<GapFunction>& function
                       static_cast<unsigned long long>(c.wide), static_cast<unsigned long long>(c.masked),
                       static_cast<unsigned long long>(c.bulk), static_cast<unsigned long long>(c.atomic),
                       static_cast<unsigned long long>(c.other), static_cast<unsigned long long>(c.hooked));
-        text += row + functions[k].name + " (" + functions[k].file + ":" + std::to_string(functions[k].line) + ")\n";
+        const GapFunction& function = functions[k];
+        text += row + function.name + (function.file.empty() ? "" : " (" + function.file + ":" + std::to_string(function.line) + ")") + "\n";
     }
     return text;
 }
