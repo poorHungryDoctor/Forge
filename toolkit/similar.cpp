@@ -2536,6 +2536,9 @@ std::string similarHelp()
            "  --top N         show at most N rows across the whole run (0 for counts only).\n"
            "  --min-bits N    keep scores at least N (nonnegative, decimals allowed).\n"
            "  --cross-file    keep only groups spanning more than one file.\n"
+           "  --no-tests      drop groups that lie entirely in test code, told by path as\n"
+           "                  --find tells it. A group with a place outside it stays, and\n"
+           "                  --text shows that place.\n"
            "  --text          show ranked rows with two locations each and a count summary.\n"
            "Triage reports total (after filters, before --top), returned, and truncated.\n"
            "\n"
@@ -3949,10 +3952,17 @@ struct CloneTriage {
     std::optional<std::size_t> top;
     std::optional<double> minBits;
     bool crossFile = false;
+    bool noTests = false;
     bool text = false;
 
-    bool enabled() const { return top || minBits || crossFile || text; }
+    bool enabled() const { return top || minBits || crossFile || noTests || text; }
 };
+
+// Whether the occurrence is in test code, by its path: the rule --find ranks by.
+bool inTestCode(const SimilarOccurrence& occurrence)
+{
+    return isTestPath(occurrence.file, {});
+}
 
 std::string cloneTextLocation(std::string_view file, int first, int last)
 {
@@ -3960,7 +3970,11 @@ std::string cloneTextLocation(std::string_view file, int first, int last)
     return path + ":" + std::to_string(first) + "-" + std::to_string(last);
 }
 
-void writeCloneText(Sink out, const SimilarGroup& group, const auto& isHere, bool split, bool crossFile, const SimilarQuery* range)
+// Writes the group's row of --text: its score, two of its places and how many it has. isHere: the
+// places of the query, for split, which shows one of them and one elsewhere. triage: its filters
+// keep a group for a place the first two may not be, and the row then shows that place. range: the
+// query's range, written first, or null.
+void writeCloneText(Sink out, const SimilarGroup& group, const auto& isHere, bool split, const CloneTriage& triage, const SimilarQuery* range)
 {
     const SimilarOccurrence* left = &group.occurrences.front();
     const SimilarOccurrence* right = &group.occurrences[1];
@@ -3968,14 +3982,15 @@ void writeCloneText(Sink out, const SimilarGroup& group, const auto& isHere, boo
         left = &*std::find_if(group.occurrences.begin(), group.occurrences.end(), isHere);
         right = &*std::find_if_not(group.occurrences.begin(), group.occurrences.end(), isHere);
     }
-    if (crossFile && left->file == right->file) {
-        for (const SimilarOccurrence& occurrence : group.occurrences) {
-            if (occurrence.file != left->file) {
-                (split && isHere(occurrence) ? left : right) = &occurrence;
-                break;
-            }
-        }
-    }
+    auto show = [&](const auto& wanted) {
+        auto found = std::find_if(group.occurrences.begin(), group.occurrences.end(), wanted);
+        if (found != group.occurrences.end())
+            (split && isHere(*found) ? left : right) = &*found;
+    };
+    if (triage.noTests && inTestCode(*left) && inTestCode(*right))
+        show([](const SimilarOccurrence& occurrence) { return !inTestCode(occurrence); });
+    if (triage.crossFile && left->file == right->file)
+        show([&](const SimilarOccurrence& occurrence) { return occurrence.file != left->file; });
     std::string row;
     if (range)
         row = cloneTextLocation(range->file, range->first, range->last) + " | ";
@@ -4022,11 +4037,13 @@ void writeCloneTriage(Sink out, const CloneTriage& triage, std::vector<SimilarGr
                 return occurrence.file == group.occurrences.front().file;
             }))
             continue;
+        if (triage.noTests && std::all_of(group.occurrences.begin(), group.occurrences.end(), inTestCode))
+            continue;
         if (grouped) {
             if (!takeRow())
                 continue;
             if (triage.text)
-                writeCloneText(out, group, branchHere, branch != nullptr, triage.crossFile, nullptr);
+                writeCloneText(out, group, branchHere, branch != nullptr, triage, nullptr);
             else if (branch)
                 writeSplitClone(json, group, branchHere);
             else {
@@ -4042,7 +4059,7 @@ void writeCloneTriage(Sink out, const CloneTriage& triage, std::vector<SimilarGr
                     std::all_of(group.occurrences.begin(), group.occurrences.end(), isHere) || !takeRow())
                     continue;
                 if (triage.text)
-                    writeCloneText(out, group, isHere, true, triage.crossFile, &range);
+                    writeCloneText(out, group, isHere, true, triage, &range);
                 else
                     rangeRows[i].push_back(&group);
             }
@@ -5671,6 +5688,8 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
             likeMode = true;
         else if (argument == "--cross-file")
             triage.crossFile = true;
+        else if (argument == "--no-tests")
+            triage.noTests = true;
         else if (argument == "--text")
             triage.text = true;
         else if (argument == "--top" || argument.starts_with("--top=") ||
@@ -5766,11 +5785,11 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
         triage.top = static_cast<std::size_t>(*top);
     }
     if (triage.enabled() && likeMode) {
-        say(err, name + "--min-bits, --cross-file, and --text are only for exact clone queries\n");
+        say(err, name + "--min-bits, --cross-file, --no-tests, and --text are only for exact clone queries\n");
         return 2;
     }
-    if ((triage.top || triage.minBits || triage.crossFile) && findQuery) {
-        say(err, name + "--min-bits and --cross-file are only for exact clone queries\n");
+    if ((triage.top || triage.minBits || triage.crossFile || triage.noTests) && findQuery) {
+        say(err, name + "--min-bits, --cross-file, and --no-tests are only for exact clone queries\n");
         return 2;
     }
     if (!exclusions.empty() && !findQuery) {

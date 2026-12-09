@@ -1452,10 +1452,20 @@ and limits: [`docs/similar.md`](../docs/similar.md).
   occurrences. No Git fetch or checkout is performed. In CI, a successful query exits 0 even if
   it finds clones; check `groups` separately and treat exit 2 as an incomplete scan.
 - On exact queries (source ranges, `--changed`, `--base`, `--all`), `--min-bits N` keeps scores
-  at least N (decimals allowed), `--cross-file` excludes single-file groups, and `--top N` caps
-  rows across the entire report (`0` for counts only). With triage options, the report includes
-  `total` after filters, `returned`, and `truncated` to show whether the cap hid rows. Use
-  `--text` for a compact ranked report.
+  at least N (decimals allowed), `--cross-file` excludes single-file groups, `--no-tests` excludes
+  groups that lie entirely in test code, and `--top N` caps rows across the entire report (`0` for
+  counts only). With triage options, the report includes `total` after filters, `returned`, and
+  `truncated` to show whether the cap hid rows. Use `--text` for a compact ranked report.
+  - `--no-tests` tells test code by path, the convention `--find` ranks by (`isTestPath`: a
+    `test`/`tests` directory, `test_*`, `*_test.*`, `*.test.*` and the like). A group with one
+    place outside test code stays whole, and its `--text` row shows that place.
+  - Why it exists (this repository's 44 units, one test file, 2026-12-09): 8,824 of the 54,938
+    groups lie entirely in `toolkit/tests.cpp`, among them 25 of the 40 highest-scoring and 540
+    of the 1,123 at 100 bits or more. With `--no-tests` the 40 highest-scoring are all outside
+    test code. `--cross-file` drops the same groups here, since they are in one file (36,921
+    groups with or without `--no-tests`); a repository with several test files is not measured.
+    The filter adds 10 to 19 ms to a cached `--all` of 161 to 167 ms (i5-1035G4, minima of 9
+    interleaved runs).
 - `--like <file>:<first>-<last> ... [--top N]`: compares functions via IDF-weighted 4-token
   shingles over IR-BPE-compressed tokens across both passes, catching edited/reordered clones and
   shared loop skeletons even when exact contiguous runs break.

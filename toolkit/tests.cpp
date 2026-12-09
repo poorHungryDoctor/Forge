@@ -9533,6 +9533,8 @@ void similarArgumentsAreCheckedAndNamed()
     CHECK(runForge({ "similar", "--all", "--top", "18446744073709551616" }).code == 2);
     CHECK(runForge({ "similar", "--all", "--min-bits", "nan" }).code == 2);
     CHECK(runForge({ "similar", "--find", "helper", "--cross-file" }).code == 2);
+    Result findNoTests = runForge({ "similar", "--find", "helper", "--no-tests" });
+    CHECK(findNoTests.code == 2 && findNoTests.err.find("only for exact clone queries") != std::string::npos);
     CHECK(runForge({ "similar", "--like", "a.cpp:1-2", "--text" }).code == 2);
 
     Result help = runForge({ "similar", "--help" });
@@ -10007,6 +10009,107 @@ void aUnitBuiltForLtoIsScanned()
         for (const std::string& name : filesInDir(repo.dir + "build/similar/"))
             bitcodeLeft = bitcodeLeft || name.ends_with(".bc");
         CHECK(!bitcodeLeft);
+    });
+    removeAll(repo.dir);
+}
+
+// --no-tests drops the groups that lie entirely in test code, and only those. The fixtures gain a
+// routine that two test files alone have (two, so that --cross-file keeps its groups) and two test
+// copies of a control, named to sort before it, so that a group of the three starts with two places
+// in test code. The test tells test code by these four names, not by `isTestPath`.
+void noTestsDropsOnlyTheGroupsEntirelyInTestCode()
+{
+    SimilarRepo repo = makeSimilarRepo();
+    const std::string onlyInTests = "#include <cstdint>\n#include <span>\n\n"
+                                    "std::uint64_t mixWords(std::span<const std::uint64_t> words)\n{\n"
+                                    "    std::uint64_t state = 0x9E3779B97F4A7C15ull;\n"
+                                    "    for (std::uint64_t word : words) {\n"
+                                    "        state = (state ^ word) * 0xBF58476D1CE4E5B9ull;\n"
+                                    "        state ^= state >> 31;\n"
+                                    "    }\n"
+                                    "    return state;\n}\n";
+    auto control = readFile(repo.dir + "controlRunText.cpp");
+    CHECK(control.has_value());
+    makeDirectory(repo.dir + "tests");
+    writeFixture(repo.dir + "tests/mixWords.cpp", onlyInTests);
+    writeFixture(repo.dir + "test_mixWords.cpp", onlyInTests);
+    writeFixture(repo.dir + "aRunText_test.cpp", control.value_or(""));
+    writeFixture(repo.dir + "bRunText.test.cpp", control.value_or(""));
+    writeSimilarDatabase(repo, { "tests/mixWords.cpp" });
+    const std::vector<std::string> testFiles = { "tests/mixWords.cpp", "test_mixWords.cpp", "aRunText_test.cpp", "bRunText.test.cpp" };
+    auto inTests = [&](std::string_view file) { return std::find(testFiles.begin(), testFiles.end(), file) != testFiles.end(); };
+    Region copy = regionOf(repo.dir, "aRunText_test.cpp", "runText(");
+
+    withCurrentDirectory(repo.dir, [&] {
+        Result all = runForge({ "similar", "--all" });
+        CHECK(all.code == 0);
+        JsonValue document = parseOutput(all);
+        const JsonValue* groups = document.get("groups");
+        CHECK(groups != nullptr && groups->isArray());
+        if (groups == nullptr || !groups->isArray())
+            return;
+        auto written = [](const JsonValue& group) {
+            std::string row = std::to_string(group.get("bits")->numVal) + " " + std::to_string(group.get("tokens")->intOr());
+            for (const FoundOccurrence& occurrence : occurrencesOf(group))
+                row += " " + occurrence.file + ":" + std::to_string(occurrence.first) + "-" + std::to_string(occurrence.last);
+            return row;
+        };
+        std::vector<std::string> kept;
+        std::size_t onlyTestsInTwoFiles = 0, keptInTwoFiles = 0, keptStartingWithTwoTests = 0;
+        for (const JsonValue& group : groups->arrVal) {
+            auto occurrences = occurrencesOf(group);
+            bool twoFiles = std::any_of(occurrences.begin(), occurrences.end(), [&](const FoundOccurrence& occurrence) {
+                return occurrence.file != occurrences.front().file;
+            });
+            if (std::all_of(occurrences.begin(), occurrences.end(), [&](const FoundOccurrence& occurrence) { return inTests(occurrence.file); })) {
+                onlyTestsInTwoFiles += twoFiles;
+                continue;
+            }
+            kept.push_back(written(group));
+            keptInTwoFiles += twoFiles;
+            keptStartingWithTwoTests += occurrences.size() > 2 && inTests(occurrences[0].file) && inTests(occurrences[1].file);
+        }
+        // The fixtures have what the option must tell apart.
+        CHECK(onlyTestsInTwoFiles > 0 && keptStartingWithTwoTests > 0 && kept.size() > keptStartingWithTwoTests);
+
+        Result filtered = runForge({ "similar", "--all", "--no-tests" });
+        CHECK(filtered.code == 0);
+        JsonValue remaining = parseOutput(filtered);
+        CHECK(remaining.get("total") && remaining.get("total")->intOr() == static_cast<std::int64_t>(kept.size()));
+        std::vector<std::string> got;
+        if (const JsonValue* list = remaining.get("groups"); list != nullptr && list->isArray())
+            for (const JsonValue& group : list->arrVal)
+                got.push_back(written(group));
+        CHECK(got == kept);
+
+        Result both = runForge({ "similar", "--all", "--no-tests", "--cross-file", "--top", "0" });
+        JsonValue counted = parseOutput(both);
+        CHECK(both.code == 0 && counted.get("total") && counted.get("total")->intOr() == static_cast<std::int64_t>(keptInTwoFiles));
+
+        // A --text row shows two of a group's places. With --no-tests one of them is outside test
+        // code, also for a group whose first two places are in it, and for a range in a test file.
+        // Gives the rows of a --text output and how many of them show a place outside test code.
+        auto rowsAndOutside = [&](std::string_view output) {
+            std::pair<std::size_t, std::size_t> counts{};
+            auto fileOf = [](std::string_view place) { return place.substr(0, place.rfind(':')); };
+            for (std::size_t start = 0; start < output.size();) {
+                std::size_t end = std::min(output.find('\n', start), output.size());
+                std::string_view row = output.substr(start, end - start);
+                start = end + 1;
+                std::size_t left = row.find(" tokens: "), middle = row.find(" <> "), close = row.rfind(" (");
+                if (left == std::string_view::npos || middle == std::string_view::npos || close == std::string_view::npos)
+                    continue;
+                left += std::string_view(" tokens: ").size();
+                ++counts.first;
+                counts.second += !inTests(fileOf(row.substr(left, middle - left))) || !inTests(fileOf(row.substr(middle + 4, close - middle - 4)));
+            }
+            return counts;
+        };
+        Result rows = runForge({ "similar", "--all", "--no-tests", "--text" });
+        CHECK(rows.code == 0 && rowsAndOutside(rows.out) == std::pair(kept.size(), kept.size()));
+        Result ranged = runForge({ "similar", copy.file + ":" + std::to_string(copy.first) + "-" + std::to_string(copy.last), "--no-tests", "--text" });
+        auto [rangeRows, rangeOutside] = rowsAndOutside(ranged.out);
+        CHECK(ranged.code == 0 && rangeRows > 0 && rangeOutside == rangeRows);
     });
     removeAll(repo.dir);
 }
@@ -11245,6 +11348,7 @@ int runSimilarTests()
     namedValuesAndBlocksAreValuesNotTypes();
     theTokensAreThoseOfAWholeCompile();
     aUnitBuiltForLtoIsScanned();
+    noTestsDropsOnlyTheGroupsEntirelyInTestCode();
     theGroupsDoNotDependOnTheWorkerCount();
     dominantLineClusterPreventsGiantInlinedBoundingBoxes();
     dropNestedGroupsCollapsesOffByOneJitterOverlaps();

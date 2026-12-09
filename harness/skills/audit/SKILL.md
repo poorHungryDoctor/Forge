@@ -82,10 +82,12 @@ aborting on the first non-zero result.
 10. **C++ footguns (`noexcept`, slicing, dangling views, narrowing):**
    `forge traps <scope> --text`
 11. **Clone & similarity triage:**
-   - `forge similar <scope> --cross-file --top 15 --text`
-   - `forge similar <scope> --top 15 --text`
+   - `forge similar <scope> --cross-file --no-tests --top 15 --text`
+   - `forge similar <scope> --no-tests --top 15 --text`
    Focus on high-bit clones (typically > 150–200 bits) that represent genuine
-   duplicated logic rather than small idioms or test setup boilerplate.
+   duplicated logic rather than small idioms. `--no-tests` leaves out the groups
+   that lie entirely in test code, which otherwise fill the first rows; run
+   without it when the tests themselves are under review.
 
 ## Step 3: Deep Pass (only when requested or relevant)
 
