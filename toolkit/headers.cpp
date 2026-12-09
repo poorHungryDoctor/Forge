@@ -40,13 +40,14 @@ struct HeadersOptions {
     std::size_t jobs = 0;
     std::vector<std::string> extraHeavy;
     std::string costs; // --costs <file>: `forge buildtime --out` JSON
+    std::string cut;   // --cut <header>
 };
 
 std::string headersHelp()
 {
     return "usage: forge headers [--all | --changed | --base <rev> | <path>...]\n"
            "                     [--top <N>] [-j|--jobs <N>] [--heavy <name>...]\n"
-           "                     [--costs <file>] [--text]\n"
+           "                     [--costs <file>] [--cut <header>] [--text]\n"
            "\n"
            "Find the C/C++ #includes that can go, without recompiling: each unit is parsed\n"
            "once with libclang " +
@@ -68,6 +69,8 @@ std::string headersHelp()
            "                   (repeatable).\n"
            "  --costs <file>   Weigh each header by its parse time per unit from the JSON\n"
            "                   `forge buildtime --out` writes, instead of by bytes.\n"
+           "  --cut <header>   The fewest project #include lines to delete so no unit\n"
+           "                   reaches the header (a minimum cut), with what each drops.\n"
            "  --compile-commands <p>\n"
            "                   Explicit compile_commands.json path or build directory.\n"
            "  --text           Show a human-readable summary instead of compact JSON.\n"
@@ -150,6 +153,10 @@ std::expected<HeadersOptions, std::string> parseHeadersArgs(std::span<const std:
             if (!opts.costs.empty() || i + 1 >= args.size() || args[i + 1].empty())
                 return std::unexpected("--costs requires one file written by forge buildtime --out");
             opts.costs = args[++i];
+        } else if (arg == "--cut") {
+            if (!opts.cut.empty() || i + 1 >= args.size() || args[i + 1].empty() || args[i + 1].starts_with('-'))
+                return std::unexpected("--cut requires one header name");
+            opts.cut = args[++i];
         } else if (auto cc = parseCompileCommandsFlag(args, i, opts.targets.compileCommands); !cc) {
             return std::unexpected(cc.error());
         } else if (*cc) {
@@ -217,6 +224,18 @@ bool matchesHeavyHeader(std::string_view normalizedPath, const std::unordered_se
     return false;
 }
 
+// A header name as given (`<vector>`, `"a/b.h"`), lowercased, with forward slashes and without its
+// delimiters, as matchesHeavyHeader takes it.
+std::string headerPattern(std::string_view raw)
+{
+    std::string cleaned = lowerAscii(slashes(std::string(raw)));
+    while (!cleaned.empty() && (cleaned.front() == '<' || cleaned.front() == '"'))
+        cleaned.erase(cleaned.begin());
+    while (!cleaned.empty() && (cleaned.back() == '>' || cleaned.back() == '"'))
+        cleaned.pop_back();
+    return cleaned;
+}
+
 std::unordered_set<std::string> buildHeavyWatchlist(std::span<const std::string> extra)
 {
     static constexpr std::array<std::string_view, 28> defaults{
@@ -230,11 +249,7 @@ std::unordered_set<std::string> buildHeavyWatchlist(std::span<const std::string>
     for (std::string_view name : defaults)
         set.emplace(name);
     for (const std::string& raw : extra) {
-        std::string cleaned = lowerAscii(slashes(raw));
-        while (!cleaned.empty() && (cleaned.front() == '<' || cleaned.front() == '"'))
-            cleaned.erase(cleaned.begin());
-        while (!cleaned.empty() && (cleaned.back() == '>' || cleaned.back() == '"'))
-            cleaned.pop_back();
+        std::string cleaned = headerPattern(raw);
         if (!cleaned.empty())
             set.insert(std::move(cleaned));
     }
@@ -365,6 +380,9 @@ struct UnitModel {
     std::vector<Use> uses;
     // Why replaying this unit's includes would not be exact; empty when it is.
     std::string problem;
+    // Whether files and directives hold every #include line and file the unit meets, whatever the
+    // problem.
+    bool graphComplete = true;
 };
 
 struct UnitHeaderReport {
@@ -386,11 +404,14 @@ struct UnitHeaderReport {
     };
     std::map<std::string, HeavyPresence> heavyHeaders; // keyed by matched heavy name
 
+    // Each #include of a project file, by directive, as written with its delimiters, and whether a
+    // keep pragma marks it; empty and 0 for the others.
+    std::vector<std::string> written;
+    std::vector<char> kept;
+
     // A project #include as this unit judged it.
     struct Verdict {
         std::size_t directive = 0; // in model
-        std::string include;       // as written, with its delimiters
-        bool keep = false;         // a keep pragma on its line
         bool neededHere = false;   // code in its own file needs it
         std::map<std::size_t, unsigned> neededBy; // other file -> first line whose code needs it
         // file -> first #if line whose decision deleting it would change, which the replay does not
@@ -562,6 +583,13 @@ private:
             model_.problem = std::move(why);
     }
 
+    // A failure that leaves the include graph itself incomplete or wrong.
+    void failGraph(std::string why)
+    {
+        model_.graphComplete = false;
+        fail(std::move(why));
+    }
+
     std::size_t fileOf(CXFile handle)
     {
         if (handle == nullptr)
@@ -604,7 +632,7 @@ private:
             },
             &collect);
         if (inclusions_.empty() || inclusions_[0].depth != 0 || inclusions_[0].file != 0)
-            fail("libclang did not report the unit's own file first");
+            failGraph("libclang did not report the unit's own file first");
     }
 
     // The record comes first among the unit cursor's children, in translation order. `open` is the
@@ -633,7 +661,7 @@ private:
                 // The compiler's predefined text: macros only, unless the command line forces an
                 // include, which the model does not place.
                 if (kind == CXCursor_InclusionDirective)
-                    fail("an #include forced from the command line");
+                    failGraph("an #include forced from the command line");
                 return CXChildVisit_Continue;
             }
             std::size_t entry = open.back();
@@ -648,8 +676,8 @@ private:
                     open.pop_back();
                 entry = open.back();
                 if (model_.entries[entry].file != file) {
-                    fail("the record places a directive in " + model_.files[file].path + ":" + std::to_string(line) +
-                         ", which no entry holds open");
+                    failGraph("the record places a directive in " + model_.files[file].path + ":" + std::to_string(line) +
+                              ", which no entry holds open");
                     return CXChildVisit_Break;
                 }
             }
@@ -677,7 +705,7 @@ private:
             }
             const std::size_t target = fileOf(lib_.clang_getIncludedFile(cursor));
             if (target == noIndex) {
-                fail("an #include in " + model_.files[file].path + ":" + std::to_string(line) + " names no file");
+                failGraph("an #include in " + model_.files[file].path + ":" + std::to_string(line) + " names no file");
                 return CXChildVisit_Break;
             }
             auto [at, added] = directiveAt.emplace(std::pair{ file, line }, model_.directives.size());
@@ -689,8 +717,8 @@ private:
             model_.files[target].instances.push_back(instance);
             if (next < inclusions_.size() && inclusions_[next].from == file && inclusions_[next].line == line) {
                 if (inclusions_[next].file != target || inclusions_[next].depth != open.size()) {
-                    fail("libclang entered " + model_.files[file].path + ":" + std::to_string(line) +
-                         " differently from the record");
+                    failGraph("libclang entered " + model_.files[file].path + ":" + std::to_string(line) +
+                              " differently from the record");
                     return CXChildVisit_Break;
                 }
                 const std::size_t child = model_.entries.size();
@@ -703,8 +731,8 @@ private:
             return CXChildVisit_Continue;
         });
         if (model_.problem.empty() && next != inclusions_.size())
-            fail(std::to_string(inclusions_.size() - next) + " file entries match no #include in the record, the first " +
-                 model_.files[inclusions_[next].file].path);
+            failGraph(std::to_string(inclusions_.size() - next) + " file entries match no #include in the record, the first " +
+                      model_.files[inclusions_[next].file].path);
     }
 
     // Replaying an edit predicts where each file is entered: a file guarded by #pragma once or an
@@ -1505,6 +1533,24 @@ void judgeIncludes(const UnitModel& model, UnitHeaderReport& report)
     }
 }
 
+// Each file's weight in a unit: its parse time per unit from costs, or, with no costs, its bytes at
+// each entry. A file the unit never entered weighs nothing.
+std::vector<double> fileWeights(const UnitModel& model, const HeaderCosts* costs)
+{
+    std::vector<double> weight(model.files.size(), 0.0);
+    for (std::size_t f = 0; f < model.files.size(); ++f) {
+        const UnitModel::File& file = model.files[f];
+        if (file.entries.empty())
+            continue;
+        if (costs == nullptr) {
+            weight[f] = static_cast<double>(file.bytes) * static_cast<double>(file.entries.size());
+        } else if (const auto cost = costs->find(file.key); cost != costs->end()) {
+            weight[f] = cost->second;
+        }
+    }
+    return weight;
+}
+
 // What deleting each #include line saves in a unit: the weight of the files only it brings in, the
 // files it dominates from the unit's file in the graph where every #include line, skipped ones too,
 // is a node between its file and the file it names. weight: per file. Indexed by directive.
@@ -1648,9 +1694,6 @@ void analyzeHeaderUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit
         }
     }
 
-    if (!model.problem.empty())
-        return;
-    judgeIncludes(model, report);
     // Each #include as written, and whether a keep pragma marks it, from its file's text.
     std::map<std::size_t, std::pair<std::string, std::vector<std::string_view>>> texts;
     const auto linesOf = [&](const UnitModel::Directive& directive) -> const std::vector<std::string_view>& {
@@ -1661,11 +1704,19 @@ void analyzeHeaderUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit
         }
         return text->second.second;
     };
-    for (UnitHeaderReport::Verdict& verdict : report.verdicts) {
-        const UnitModel::Directive& directive = model.directives[verdict.directive];
-        verdict.include = extractIncludeSpelling(linesOf(directive), directive.line, model.files[directive.to].path);
-        verdict.keep = lineHasKeepPragma(linesOf(directive), directive.line);
+    report.written.assign(model.directives.size(), std::string());
+    report.kept.assign(model.directives.size(), 0);
+    for (std::size_t d = 0; d < model.directives.size(); ++d) {
+        const UnitModel::Directive& directive = model.directives[d];
+        if (model.files[directive.from].rel.empty())
+            continue;
+        report.written[d] = extractIncludeSpelling(linesOf(directive), directive.line, model.files[directive.to].path);
+        report.kept[d] = lineHasKeepPragma(linesOf(directive), directive.line) ? 1 : 0;
     }
+
+    if (!model.problem.empty())
+        return;
+    judgeIncludes(model, report);
     for (UnitHeaderReport::Gap& gap : report.gaps) {
         if (gap.provider == 0)
             continue;
@@ -1686,7 +1737,7 @@ struct IncludeSummary {
     std::size_t needed = 0;   // of those, units where code in its own file needs it
     std::map<std::string, unsigned> neededBy; // other file -> first line whose code needs it
     std::map<std::string, unsigned> conditions; // file -> first #if line whose decision deleting it changes
-    double savings = 0;         // what only it brings in, summed over the judged units (directiveSavings)
+    double savings = 0; // what only it brings in, summed over the units whose graph is complete (directiveSavings)
     std::size_t savingUnits = 0; // the judged units where that is more than nothing
     std::set<std::string> forward; // declarations that can replace it, over units (Verdict::forward)
     std::size_t forwardUnits = 0;  // units where only declarations its own file needs depend on it
@@ -1730,6 +1781,20 @@ struct UnitWeightSummary {
     std::size_t removableDirectIncludes = 0;
 };
 
+// The fewest #include lines to delete so no selected unit reaches a header (`--cut`).
+struct HeaderCut {
+    struct Line {
+        std::string file; // project-relative
+        unsigned line = 0;
+        std::string include;            // as written
+        std::vector<std::string> drops; // the other files deleting it drops, the other lines deleted too
+        double savings = 0;             // the weight of all it drops, the header too, summed over units
+    };
+    std::string header;
+    std::size_t units = 0; // units that reach it
+    std::vector<Line> lines;
+};
+
 // A project header that does not compile alone, by a file that gives it a missing name, over units.
 struct GapSummary {
     std::string header;
@@ -1758,6 +1823,7 @@ struct HeadersAnalysis {
     std::vector<HeavyHeaderSummary> heavyHeaders;
     std::vector<UnitWeightSummary> heaviestUnits;
     std::vector<std::pair<std::string, std::string>> notReplayed; // (unit, why its #includes cannot be replayed)
+    std::optional<HeaderCut> cut;                                 // --cut
 };
 
 // costs: each header's parse time per unit (--costs); null to weigh headers by bytes.
@@ -1786,39 +1852,29 @@ HeadersAnalysis aggregateHeaderReports(const std::vector<UnitHeaderReport>& unit
         const UnitModel& model = rep.model;
         out.directIncludesChecked += rep.directIncludeCount;
         out.lateUses += rep.lateUses;
-        if (!model.problem.empty()) {
+        if (!model.problem.empty())
             out.notReplayed.push_back({ rep.unitFile, model.problem });
-            for (const UnitModel::Directive& directive : model.directives) {
-                if (model.files[directive.from].rel.empty())
-                    continue;
-                IncludeSummary& summary = includes[{ model.files[directive.from].rel, directive.line }];
-                ++summary.units;
-                ++summary.unjudged;
-            }
-        }
-        // Each file's weight in this unit: its parse time per unit, or its bytes at each entry.
-        std::vector<double> weight(model.files.size(), 0.0);
-        for (std::size_t f = 0; f < model.files.size() && !rep.verdicts.empty(); ++f) {
-            const UnitModel::File& file = model.files[f];
-            if (file.entries.empty())
+        const std::vector<double> savings =
+            model.graphComplete ? directiveSavings(model, fileWeights(model, costs)) : std::vector<double>();
+        for (std::size_t d = 0; d < model.directives.size(); ++d) {
+            const UnitModel::Directive& directive = model.directives[d];
+            if (model.files[directive.from].rel.empty())
                 continue;
-            if (costs == nullptr) {
-                weight[f] = static_cast<double>(file.bytes) * static_cast<double>(file.entries.size());
-            } else if (const auto cost = costs->find(file.key); cost != costs->end()) {
-                weight[f] = cost->second;
+            IncludeSummary& summary = includes[{ model.files[directive.from].rel, directive.line }];
+            summary.include = rep.written[d];
+            summary.keep = rep.kept[d] != 0;
+            ++summary.units;
+            summary.unjudged += model.problem.empty() ? 0 : 1;
+            if (!savings.empty()) {
+                summary.savings += savings[d];
+                summary.savingUnits += savings[d] > 0 ? 1 : 0;
             }
         }
-        const std::vector<double> savings = rep.verdicts.empty() ? std::vector<double>() : directiveSavings(model, weight);
         std::size_t removableHere = 0;
         for (const UnitHeaderReport::Verdict& verdict : rep.verdicts) {
             const UnitModel::Directive& directive = model.directives[verdict.directive];
             IncludeSummary& summary = includes[{ model.files[directive.from].rel, directive.line }];
-            summary.include = verdict.include;
-            summary.keep = verdict.keep;
-            ++summary.units;
             summary.needed += verdict.neededHere ? 1 : 0;
-            summary.savings += savings[verdict.directive];
-            summary.savingUnits += savings[verdict.directive] > 0 ? 1 : 0;
             if (!verdict.forward.empty() || verdict.forwardLeftOut) {
                 ++summary.forwardUnits;
                 summary.forwardLeftOut = summary.forwardLeftOut || verdict.forwardLeftOut;
@@ -1836,7 +1892,7 @@ HeadersAnalysis aggregateHeaderReports(const std::vector<UnitHeaderReport>& unit
                 if (!added)
                     it->second = std::min(it->second, line);
             }
-            if (directive.from == 0 && !verdict.keep && !verdict.neededHere && verdict.neededBy.empty() &&
+            if (directive.from == 0 && rep.kept[verdict.directive] == 0 && !verdict.neededHere && verdict.neededBy.empty() &&
                 verdict.conditions.empty())
                 ++removableHere;
         }
@@ -1932,6 +1988,131 @@ HeadersAnalysis aggregateHeaderReports(const std::vector<UnitHeaderReport>& unit
                       return a.transitiveBytes > b.transitiveBytes;
                   return a.unit < b.unit;
               });
+    return out;
+}
+
+// Cuts the header name gives from every unit of reports: a minimum cut, by Dinic's maximum flow, of
+// the union of the units' include graphs, where each #include line is two nodes joined by an arc of
+// capacity 1 when it is a project #include without a keep pragma, and of unlimited capacity
+// otherwise, as every other arc is. The source joins each unit's file; each file the name matches
+// joins the target. Of the minimum cuts it takes the one nearest the header, which drops least
+// else: the flow runs from the target over reversed arcs, and a line is cut when the residual graph
+// reaches its far node and not its near one. costs: as fileWeights.
+std::expected<HeaderCut, std::string> cutHeader(const std::vector<UnitHeaderReport>& reports, std::string_view name,
+                                                const HeaderCosts* costs)
+{
+    HeaderCut out;
+    out.header = std::string(name);
+    const std::unordered_set<std::string> target{ headerPattern(name) };
+    std::unordered_map<std::string, std::size_t> fileNode;            // file key -> node
+    std::map<std::pair<std::string, unsigned>, std::size_t> lineNode; // (file key, line) -> near node; far is +1
+    std::vector<std::tuple<std::size_t, std::size_t, bool>> arcs;    // (from, to, unlimited)
+    std::size_t nodes = 2;                                            // 0 the source, 1 the target
+    const auto fileId = [&](const UnitModel::File& file) {
+        auto [it, added] = fileNode.emplace(file.key, nodes);
+        if (added) {
+            ++nodes;
+            std::string matched;
+            if (matchesHeavyHeader(file.key, target, matched))
+                arcs.emplace_back(it->second, 1, true);
+        }
+        return it->second;
+    };
+    for (const UnitHeaderReport& report : reports) {
+        const UnitModel& model = report.model;
+        if (!model.graphComplete)
+            return std::unexpected("--cut needs every unit's include graph; " + report.unitFile + ": " + model.problem);
+        arcs.emplace_back(0, fileId(model.files[0]), true);
+        for (std::size_t d = 0; d < model.directives.size(); ++d) {
+            const UnitModel::Directive& directive = model.directives[d];
+            const UnitModel::File& from = model.files[directive.from];
+            const std::size_t at = fileId(from);
+            auto [it, added] = lineNode.emplace(std::pair{ from.key, directive.line }, nodes);
+            if (added) {
+                nodes += 2;
+                arcs.emplace_back(at, it->second, true);
+                arcs.emplace_back(it->second, it->second + 1, from.rel.empty() || report.kept[d] != 0);
+            }
+            arcs.emplace_back(it->second + 1, fileId(model.files[directive.to]), true);
+        }
+    }
+    Dinic flow(nodes);
+    for (const auto& [from, to, unlimited] : arcs)
+        flow.addEdge(to, from, 1, unlimited);
+    if (flow.hasUnlimitedPath(1, 0))
+        return std::unexpected("--cut " + out.header +
+                               ": a unit reaches it through #includes that cannot be deleted, outside the project "
+                               "or marked keep");
+    flow.maxFlow(1, 0);
+    const std::vector<bool> headSide = flow.residualReachable(1);
+    std::vector<std::pair<std::string, unsigned>> cut; // (file key, line), sorted
+    for (const auto& [line, node] : lineNode)
+        if (headSide[node + 1] && !headSide[node])
+            cut.push_back(line);
+    out.lines.resize(cut.size());
+
+    // What each cut line drops in each unit, the others deleted: what the unit reaches with all of
+    // them deleted but it, and not with all.
+    std::vector<std::set<std::string>> drops(cut.size());
+    for (const UnitHeaderReport& report : reports) {
+        const UnitModel& model = report.model;
+        std::vector<std::vector<std::size_t>> edges(model.files.size()); // file -> its directives
+        std::vector<std::size_t> cutOf(model.directives.size(), noIndex);  // directive -> its line in cut
+        for (std::size_t d = 0; d < model.directives.size(); ++d) {
+            const UnitModel::Directive& directive = model.directives[d];
+            edges[directive.from].push_back(d);
+            const auto line = std::lower_bound(cut.begin(), cut.end(),
+                                               std::pair{ model.files[directive.from].key, directive.line });
+            if (line != cut.end() && *line == std::pair{ model.files[directive.from].key, directive.line }) {
+                cutOf[d] = static_cast<std::size_t>(line - cut.begin());
+                HeaderCut::Line& row = out.lines[cutOf[d]];
+                row.file = model.files[directive.from].rel;
+                row.line = directive.line;
+                row.include = report.written[d];
+            }
+        }
+        // The files the unit reaches with the cut lines deleted (all when deleting, none otherwise)
+        // but spare.
+        const auto reach = [&](bool deleting, std::size_t spare) {
+            std::vector<char> seen(model.files.size(), 0);
+            std::vector<std::size_t> pending{ 0 };
+            seen[0] = 1;
+            while (!pending.empty()) {
+                const std::size_t f = pending.back();
+                pending.pop_back();
+                for (std::size_t d : edges[f]) {
+                    const std::size_t to = model.directives[d].to;
+                    if (seen[to] != 0 || (deleting && cutOf[d] != noIndex && cutOf[d] != spare))
+                        continue;
+                    seen[to] = 1;
+                    pending.push_back(to);
+                }
+            }
+            return seen;
+        };
+        const std::vector<char> whole = reach(false, noIndex);
+        std::string matched;
+        bool reaches = false;
+        for (std::size_t f = 0; f < model.files.size(); ++f)
+            reaches = reaches || (whole[f] != 0 && matchesHeavyHeader(model.files[f].key, target, matched));
+        if (!reaches)
+            continue;
+        ++out.units;
+        const std::vector<double> weight = fileWeights(model, costs);
+        const std::vector<char> none = reach(true, noIndex);
+        for (std::size_t c = 0; c < cut.size(); ++c) {
+            const std::vector<char> with = reach(true, c);
+            for (std::size_t f = 0; f < model.files.size(); ++f) {
+                if (with[f] == 0 || none[f] != 0)
+                    continue;
+                out.lines[c].savings += weight[f];
+                if (!matchesHeavyHeader(model.files[f].key, target, matched))
+                    drops[c].insert(model.files[f].rel.empty() ? model.files[f].path : model.files[f].rel);
+            }
+        }
+    }
+    for (std::size_t c = 0; c < cut.size(); ++c)
+        out.lines[c].drops.assign(drops[c].begin(), drops[c].end());
     return out;
 }
 
@@ -2153,6 +2334,33 @@ void writeHeadersJson(Sink out, const HeadersAnalysis& analysis, std::span<const
     for (const auto& [unit, problem] : analysis.notReplayed)
         json.beginObject().key("unit").string(unit).key("problem").string(problem).endObject();
     json.endArray();
+    if (analysis.cut) {
+        json.key("cut")
+            .beginObject()
+            .key("header")
+            .string(analysis.cut->header)
+            .key("units")
+            .integer(analysis.cut->units)
+            .key("size")
+            .integer(analysis.cut->lines.size())
+            .key("directives")
+            .beginArray();
+        for (const HeaderCut::Line& line : analysis.cut->lines) {
+            json.beginObject()
+                .key("file")
+                .string(line.file)
+                .key("line")
+                .integer(line.line)
+                .key("include")
+                .string(line.include)
+                .key("drops")
+                .beginArray();
+            for (const std::string& file : line.drops)
+                json.string(file);
+            json.endArray().key("savings").number(line.savings).endObject();
+        }
+        json.endArray().endObject();
+    }
     writeFailedUnitsJson(json, failed);
     json.endObject();
     say(out, json.text() + "\n");
@@ -2310,6 +2518,26 @@ void writeHeadersText(Sink out, const HeadersAnalysis& analysis, std::size_t top
             text << "  " << unit << ": " << problem << "\n";
     }
 
+    if (analysis.cut) {
+        const HeaderCut& cut = *analysis.cut;
+        text << "\nCutting " << cut.header << " from " << cut.units << " unit" << (cut.units == 1 ? "" : "s") << " takes "
+             << cut.lines.size() << " #include deletion" << (cut.lines.size() == 1 ? "" : "s") << ":\n";
+        for (const HeaderCut::Line& line : cut.lines) {
+            std::ostringstream amount;
+            if (analysis.costsInMs)
+                amount << std::fixed << std::setprecision(1) << line.savings << " ms";
+            else
+                amount << formatBytesShort(static_cast<std::uint64_t>(line.savings));
+            text << "  " << line.file << ":" << line.line << "  " << line.include << "  saves " << amount.str();
+            if (!line.drops.empty()) {
+                text << ", drops";
+                for (const std::string& file : line.drops)
+                    text << " " << file;
+            }
+            text << "\n";
+        }
+    }
+
     say(out, text.str());
 }
 
@@ -2393,7 +2621,13 @@ int headersCommand(std::span<const std::string_view> args, Sink out, Sink err)
             failed.push_back({ rep.unitFile, std::move(rep.error) });
     }
 
-    const HeadersAnalysis analysis = aggregateHeaderReports(parsedReports, costs ? &*costs : nullptr);
+    HeadersAnalysis analysis = aggregateHeaderReports(parsedReports, costs ? &*costs : nullptr);
+    if (!opts.cut.empty()) {
+        auto cut = cutHeader(parsedReports, opts.cut, costs ? &*costs : nullptr);
+        if (!cut)
+            return headersFailure(err, cut.error());
+        analysis.cut = std::move(*cut);
+    }
     opts.text ? writeHeadersText(out, analysis, opts.top, failed.size()) : writeHeadersJson(out, analysis, failed);
     reportFailedUnits("forge headers", failed, reports.size(), err);
     return failed.empty() ? 0 : 2;
@@ -2991,6 +3225,68 @@ int runHeadersTests()
         CHECK_HEADERS(headersCommand(std::array<std::string_view, 3>{ "--all", "--costs", "other.json" }, otherOut.sink(),
                                      otherErr.sink()) == 2);
         CHECK_HEADERS(otherErr.text.find("is not forge buildtime --out JSON") != std::string::npos);
+    }
+
+    // 10. A cut of known size. Both units reach t.h only through x.h:2 and y.h:2, so those two go.
+    //     With y.h:2 kept, y.h itself must go from both units, at u1.cpp:2 and u2.cpp:1, and x.h:2
+    //     still goes, nearer t.h than u1.cpp:1. With u2.cpp's own #include of t.h kept, no cut exists.
+    if (!libClangPath(toolchainCacheRoot()).empty()) {
+        LibClangFixture fixture({ { "u1.cpp", "#include \"x.h\"\n#include \"y.h\"\n" }, { "u2.cpp", "#include \"y.h\"\n" } },
+                                { { "x.h", "#pragma once\n#include \"t.h\"\n" },
+                                  { "y.h", "#pragma once\n#include \"t.h\"\n" },
+                                  { "t.h", "#pragma once\nint t;\n" } });
+        const auto cutLines = [](const JsonValue& doc) {
+            std::vector<std::string> lines;
+            const JsonValue* cut = doc.get("cut");
+            for (std::size_t i = 0; cut != nullptr && i < cut->get("directives")->arrVal.size(); ++i) {
+                const JsonValue& line = cut->get("directives")->arrVal[i];
+                lines.push_back(std::string(line.get("file")->strOr("")) + ":" + std::to_string(line.get("line")->intOr(0)));
+            }
+            std::sort(lines.begin(), lines.end());
+            return lines;
+        };
+        const std::array<std::string_view, 3> args{ "--all", "--cut", "<t.h>" };
+        HeadersSinkBuffer out, err;
+        CHECK_HEADERS(headersCommand(args, out.sink(), err.sink()) == 0);
+        const auto doc = parseJson(out.text);
+        CHECK_HEADERS((doc.has_value() && cutLines(*doc) == std::vector<std::string>{ "x.h:2", "y.h:2" }));
+
+        std::ofstream("y.h", std::ios::binary | std::ios::trunc) << "#pragma once\n#include \"t.h\" // forge-headers: keep\n";
+        HeadersSinkBuffer keptOut, keptErr;
+        CHECK_HEADERS(headersCommand(args, keptOut.sink(), keptErr.sink()) == 0);
+        const auto kept = parseJson(keptOut.text);
+        CHECK_HEADERS((kept.has_value() && cutLines(*kept) == std::vector<std::string>{ "u1.cpp:2", "u2.cpp:1", "x.h:2" }));
+        const JsonValue* u2 = kept ? jsonRow(*kept->get("cut"), "directives", "u2.cpp", 1) : nullptr;
+        CHECK_HEADERS(u2 != nullptr && u2->get("drops")->arrVal.size() == 1 &&
+                      u2->get("drops")->arrVal[0].strOr("") == "y.h");
+
+        std::ofstream("u2.cpp", std::ios::binary | std::ios::trunc) << "#include \"t.h\" // forge-headers: keep\n";
+        HeadersSinkBuffer stuckOut, stuckErr;
+        CHECK_HEADERS(headersCommand(args, stuckOut.sink(), stuckErr.sink()) == 2);
+        CHECK_HEADERS(stuckErr.text.find("cannot be deleted") != std::string::npos);
+    }
+
+    // 10a. A line outside the project cannot be cut. The unit reaches o2.h only through o.h, both
+    //      outside the fixture, so the one line to delete is the unit's own #include of o.h.
+    if (!libClangPath(toolchainCacheRoot()).empty()) {
+        std::error_code ec;
+        const std::filesystem::path outside =
+            std::filesystem::temp_directory_path(ec) /
+            ("forge-headers-outside-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::filesystem::create_directories(outside, ec);
+        std::ofstream(outside / "o.h", std::ios::binary) << "#pragma once\n#include \"o2.h\"\n";
+        std::ofstream(outside / "o2.h", std::ios::binary) << "#pragma once\nint o2;\n";
+        {
+            LibClangFixture fixture({ { "u3.cpp", "#include \"" + slashes(pathToUtf8(outside / "o.h")) + "\"\n" } });
+            HeadersSinkBuffer out, err;
+            CHECK_HEADERS(headersCommand(std::array<std::string_view, 3>{ "--all", "--cut", "o2.h" }, out.sink(),
+                                         err.sink()) == 0);
+            const auto doc = parseJson(out.text);
+            const JsonValue* lines = doc && doc->get("cut") ? doc->get("cut")->get("directives") : nullptr;
+            CHECK_HEADERS(lines != nullptr && lines->arrVal.size() == 1 &&
+                          lines->arrVal[0].get("file")->strOr("") == "u3.cpp" && lines->arrVal[0].get("line")->intOr(0) == 1);
+        }
+        std::filesystem::remove_all(outside, ec);
     }
 
 #undef CHECK_HEADERS

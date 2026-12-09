@@ -2782,10 +2782,11 @@ own traits say the operation is well-formed.
 
 ```bash
 forge headers [--all|--changed|--base <rev>|<path>...] [--top <N>] [-j|--jobs <N>] [--heavy <name>...]
-              [--costs <file>] [--text]
+              [--costs <file>] [--cut <header>] [--text]
 forge headers --all --text
 forge headers --changed --heavy boost/asio.hpp --text
 forge buildtime --all --top 100000 --out times.json && forge headers --costs times.json --text
+forge headers --cut windows.h --text
 ```
 
 Parses selected `compile_commands.json` translation units in parallel with runtime-loaded pinned
@@ -2829,6 +2830,14 @@ the include graph and the names each file uses, without recompiling:
   --out` writes. `forge buildtime` keeps only its `--top` headers, and `--costs` refuses a file
   that leaves any out; clang's trace drops events under 500 µs unless told otherwise
   (`-ftime-trace-granularity`), so such a header costs 0.
+- **`--cut <header>`:** the fewest project `#include` lines to delete so that no selected unit
+  reaches the header: a minimum cut, by Dinic's maximum flow, in the union of the units' include
+  graphs, where each line has capacity 1, or no limit when it lies outside the project or carries
+  a keep pragma, and of the minimum cuts the one nearest the header. `cut.directives` gives each
+  line with the files deleting it drops in some unit, the other cut lines deleted too, and what
+  that saves (bytes, or ms with `--costs`). Exit 2 when a unit reaches the header only through
+  lines that cannot be deleted. The union takes a file's `#include` lines from every unit at once,
+  so a line one unit's `#if` hides still counts in that unit (reasoned).
 - **Heavy-header blast radius:** heavy standard and platform headers (`<regex>`, `<iostream>`,
   `<filesystem>`, `<chrono>`, `<windows.h>`, etc., plus repeatable `--heavy <name>`) pulled into
   project headers: `includedByUnits`, `referencedByUnits` (project code uses a name only the
@@ -2881,11 +2890,11 @@ say), which a replay only requires to stay declared somewhere.
 
 Stdout is compact JSON (`forwardDeclarationsLeftOut`, `costUnit`, `removable`, `neededOnlyBy`,
 `changesConditions`, `forwardDeclarations`, `notSelfContained`, `unjudgedAlone`, `directiveCosts`,
-`heavyHeaders`, `heaviestUnits`, `notReplayed`) or a human-readable table with `--text`. Read-only
-(never edits source files). A unit that fails to parse does not stop the run: the others are
-analysed (`unitsAnalyzed` counts only those), each failure is named with its error on stderr and
-listed in a JSON `failed` array of `{file, error}`. Exit 0 when every unit parsed, 2 on invalid
-arguments or when any unit failed to parse.
+`heavyHeaders`, `heaviestUnits`, `notReplayed`, `cut` with `--cut`) or a human-readable table with
+`--text`. Read-only (never edits source files). A unit that fails to parse does not stop the run:
+the others are analysed (`unitsAnalyzed` counts only those), each failure is named with its error on
+stderr and listed in a JSON `failed` array of `{file, error}`. Exit 0 when every unit parsed, 2 on
+invalid arguments or when any unit failed to parse.
 
 ## forge traps
 
