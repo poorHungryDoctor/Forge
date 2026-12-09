@@ -13,6 +13,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <queue>
 #include <set>
@@ -4224,4 +4225,408 @@ int runImpactWithIo(std::span<const std::string_view> args, Sink out, Sink err, 
 int impactCommand(std::span<const std::string_view> args, Sink out, Sink err)
 {
     return runImpactWithIo(args, out, err, JsonIo{ readRealStdin, realStdinIsTty });
+}
+
+// --- forge deps --dsm: the normalized Laplacian's smallest eigenpairs ---
+
+namespace {
+
+// The normalized Laplacian L = I - S of one connected graph, S = D^-1/2 A D^-1/2 in compressed
+// rows.
+struct NormalizedLaplacian {
+    std::size_t n = 0;
+    std::vector<std::size_t> rowStart; // n + 1 entries
+    std::vector<std::size_t> column;
+    std::vector<double> scaled; // w_ij / sqrt(d_i d_j)
+    std::vector<double> sqrtDegree;
+
+    // y = L x. x, y: n entries each, distinct.
+    void apply(std::span<const double> x, std::span<double> y) const
+    {
+        for (std::size_t i = 0; i < n; ++i) {
+            double s = 0;
+            for (std::size_t k = rowStart[i]; k < rowStart[i + 1]; ++k)
+                s += scaled[k] * x[column[k]];
+            y[i] = x[i] - s;
+        }
+    }
+};
+
+double dotProduct(std::span<const double> a, std::span<const double> b)
+{
+    double s = 0;
+    for (std::size_t i = 0; i < a.size(); ++i)
+        s += a[i] * b[i];
+    return s;
+}
+
+// Removes from w its components along the orthonormal vectors `basis`, by modified Gram-Schmidt run
+// twice: one pass leaves a component of order epsilon times ||w|| / ||projected w|| along the basis,
+// and the second pass removes that ("twice is enough", Parlett, "The Symmetric Eigenvalue Problem",
+// section 6.9).
+void orthogonalize(std::vector<double>& w, std::span<const std::vector<double>* const> basis)
+{
+    for (int pass = 0; pass < 2; ++pass) {
+        for (const std::vector<double>* b : basis) {
+            const double c = dotProduct(*b, w);
+            for (std::size_t i = 0; i < w.size(); ++i)
+                w[i] -= c * (*b)[i];
+        }
+    }
+}
+
+// sqrt(a^2 + b^2) by the correctly rounded square root, so every platform gets the same bits (C
+// libraries' `hypot` may differ in the last one). No overflow: QL's entries stay near ||T|| <= 2, all
+// but the shift ratio, which is below 1 / epsilon wherever QL has not deflated.
+double planeNorm(double a, double b)
+{
+    return std::sqrt(a * a + b * b);
+}
+
+// Eigenvalues of the symmetric tridiagonal matrix with diagonal d and off-diagonal e (e[i] couples i
+// and i + 1; e has d's size, its last entry unused) by the implicit QL method with Wilkinson's shift
+// (EISPACK tql2 as in Numerical Recipes' `tqli`). Each plane rotation is applied to the columns of z,
+// `rows` rows of d.size() entries, row-major: rows of the identity in give the same rows of the
+// eigenvector matrix out (the last row alone: each eigenvector's last component, for Lanczos'
+// residual estimates; every row: the eigenvectors as columns). An off-diagonal entry at most epsilon
+// times the matrix's largest |d_i| + |e_i| is taken as zero, so each eigenvalue is exact to rounding
+// of that norm. False when an eigenvalue takes more than 30 iterations (EISPACK's limit; typically 1
+// or 2). On return d holds the eigenvalues, unsorted.
+bool tridiagonalQl(std::vector<double>& d, std::vector<double>& e, std::vector<double>& z, std::size_t rows)
+{
+    const std::size_t n = d.size();
+    if (n == 0)
+        return true;
+    e[n - 1] = 0;
+    double norm = 0;
+    for (std::size_t i = 0; i < n; ++i)
+        norm = std::max(norm, std::fabs(d[i]) + std::fabs(e[i]));
+    const double negligible = std::numeric_limits<double>::epsilon() * norm;
+    for (std::size_t l = 0; l < n; ++l) {
+        int iterations = 0;
+        std::size_t m = l;
+        do {
+            for (m = l; m + 1 < n; ++m)
+                if (std::fabs(e[m]) <= negligible)
+                    break;
+            if (m == l)
+                break;
+            if (iterations++ == 30)
+                return false;
+            double g = (d[l + 1] - d[l]) / (2.0 * e[l]);
+            double r = planeNorm(g, 1.0);
+            g = d[m] - d[l] + e[l] / (g + (g >= 0 ? r : -r));
+            double s = 1, c = 1, p = 0;
+            bool underflow = false;
+            for (std::size_t i = m; i-- > l;) {
+                double f = s * e[i];
+                const double b = c * e[i];
+                r = planeNorm(f, g);
+                e[i + 1] = r;
+                if (r == 0) { // recover from underflow: deflate here and restart this eigenvalue
+                    d[i + 1] -= p;
+                    e[m] = 0;
+                    underflow = true;
+                    break;
+                }
+                s = f / r;
+                c = g / r;
+                g = d[i + 1] - p;
+                r = (d[i] - g) * s + 2.0 * c * b;
+                p = s * r;
+                d[i + 1] = g + p;
+                g = c * r - b;
+                for (std::size_t k = 0; k < rows; ++k) {
+                    double* zk = &z[k * n];
+                    f = zk[i + 1];
+                    zk[i + 1] = s * zk[i] + c * f;
+                    zk[i] = c * zk[i] - s * f;
+                }
+            }
+            if (underflow)
+                continue;
+            d[l] -= p;
+            e[l] = g;
+            e[m] = 0;
+        } while (m != l);
+    }
+    return true;
+}
+
+// Entry of the start vector of Lanczos run `run` for the node with `seed`: uniform in [-1, 1) from
+// SplitMix64, so the start depends only on node names and the run, never on the platform.
+double startEntry(std::uint64_t seed, std::uint64_t run)
+{
+    const std::uint64_t x = splitmix64(seed ^ splitmix64(run + 0x5eedULL));
+    return static_cast<double>(x >> 11) * 0x1.0p-52 - 1.0;
+}
+
+// The Ritz values of Lanczos' tridiagonal matrix (alpha diagonal, beta off-diagonal), ascending,
+// each with the last component of its eigenvector (one row) or the whole eigenvector (every row).
+struct RitzSystem {
+    std::vector<double> values;
+    std::vector<std::vector<double>> vectors; // vectors[i]: rows entries (the last component when rows == 1)
+};
+
+std::optional<RitzSystem> ritzSystem(const std::vector<double>& alpha, const std::vector<double>& beta, bool wholeVectors)
+{
+    const std::size_t j = alpha.size();
+    const std::size_t rows = wholeVectors ? j : 1;
+    std::vector<double> d = alpha, e(j, 0.0), z(rows * j, 0.0);
+    for (std::size_t i = 0; i + 1 < j; ++i)
+        e[i] = beta[i];
+    for (std::size_t r = 0; r < rows; ++r)
+        z[r * j + (wholeVectors ? r : j - 1)] = 1.0;
+    if (!tridiagonalQl(d, e, z, rows))
+        return std::nullopt;
+    std::vector<std::size_t> idx(j);
+    std::iota(idx.begin(), idx.end(), std::size_t{ 0 });
+    std::sort(idx.begin(), idx.end(), [&](std::size_t a, std::size_t b) { return d[a] < d[b] || (d[a] == d[b] && a < b); });
+    RitzSystem out;
+    for (std::size_t c : idx) {
+        out.values.push_back(d[c]);
+        std::vector<double> col(rows);
+        for (std::size_t r = 0; r < rows; ++r)
+            col[r] = z[r * j + c];
+        out.vectors.push_back(std::move(col));
+    }
+    return out;
+}
+
+} // namespace
+
+std::expected<LaplacianSpectrum, std::string> smallestLaplacianEigenpairs(std::size_t n, std::span<const UndirectedEdge> edges,
+                                                                          std::span<const std::uint64_t> seeds, std::size_t count)
+{
+    if (n == 0 || seeds.size() != n)
+        return std::unexpected(std::string("Laplacian: need at least one node and one seed per node"));
+    NormalizedLaplacian op;
+    op.n = n;
+    std::vector<double> degree(n, 0.0);
+    std::vector<std::vector<std::pair<std::size_t, double>>> rows(n);
+    for (const UndirectedEdge& e : edges) {
+        if (e.a >= n || e.b >= n)
+            return std::unexpected("Laplacian: edge names node " + std::to_string(std::max(e.a, e.b)) + " of " + std::to_string(n));
+        if (e.a == e.b)
+            return std::unexpected("Laplacian: self-loop at node " + std::to_string(e.a));
+        if (!(e.weight > 0) || !std::isfinite(e.weight))
+            return std::unexpected(std::string("Laplacian: an edge weight is not positive and finite"));
+        rows[e.a].push_back({ e.b, e.weight });
+        rows[e.b].push_back({ e.a, e.weight });
+        degree[e.a] += e.weight;
+        degree[e.b] += e.weight;
+    }
+    {
+        std::vector<bool> seen(n, false);
+        std::vector<std::size_t> stack{ 0 };
+        seen[0] = true;
+        std::size_t reached = 1;
+        while (!stack.empty()) {
+            const std::size_t u = stack.back();
+            stack.pop_back();
+            for (const auto& [v, w] : rows[u])
+                if (!seen[v]) {
+                    seen[v] = true;
+                    ++reached;
+                    stack.push_back(v);
+                }
+        }
+        if (reached != n)
+            return std::unexpected(std::string("Laplacian: the graph is not connected"));
+    }
+
+    LaplacianSpectrum out;
+    if (n == 1) { // Chung's convention: L = 0 for an isolated node
+        out.pairs.push_back({ 0.0, 0.0, { 1.0 } });
+        out.complete = true;
+        return out;
+    }
+    op.sqrtDegree.resize(n);
+    for (std::size_t i = 0; i < n; ++i)
+        op.sqrtDegree[i] = std::sqrt(degree[i]);
+    op.rowStart.assign(n + 1, 0);
+    for (std::size_t i = 0; i < n; ++i) {
+        op.rowStart[i + 1] = op.rowStart[i] + rows[i].size();
+        for (const auto& [j, w] : rows[i]) {
+            op.column.push_back(j);
+            op.scaled.push_back(w / (op.sqrtDegree[i] * op.sqrtDegree[j]));
+        }
+    }
+
+    std::vector<double> scratch(n);
+    auto residualOf = [&](const std::vector<double>& v, double value) {
+        op.apply(v, scratch);
+        double s = 0;
+        for (std::size_t i = 0; i < n; ++i)
+            s += (scratch[i] - value * v[i]) * (scratch[i] - value * v[i]);
+        return std::sqrt(s);
+    };
+
+    // The null vector D^1/2 1, exact; every Lanczos vector is kept orthogonal to it.
+    std::vector<double> nullVector = op.sqrtDegree;
+    {
+        const double norm = std::sqrt(dotProduct(nullVector, nullVector));
+        for (double& x : nullVector)
+            x /= norm;
+    }
+    out.pairs.push_back({ 0.0, residualOf(nullVector, 0.0), nullVector });
+
+    const std::size_t wanted = std::min(count, n) - std::min<std::size_t>(1, std::min(count, n));
+    const std::size_t maxVectors = dsmLanczosBytes / (sizeof(double) * n);
+    std::vector<LaplacianEigenpair> locked;
+    auto lockedValueAt = [&](std::size_t rank) { // rank-th smallest locked value, rank < locked.size()
+        std::vector<double> values;
+        for (const auto& p : locked)
+            values.push_back(p.value);
+        std::nth_element(values.begin(), values.begin() + static_cast<std::ptrdiff_t>(rank), values.end());
+        return values[rank];
+    };
+
+    for (std::uint64_t run = 0; wanted > 0; ++run) {
+        const std::size_t space = n - 1 - locked.size(); // dimension orthogonal to null and locked vectors
+        if (space == 0) {
+            out.complete = true;
+            break;
+        }
+        const bool verifying = locked.size() >= wanted;
+        // A value below this is new; within the residual bounds of it, a copy of the wanted-th
+        // smallest.
+        double threshold = std::numeric_limits<double>::infinity(), thresholdResidual = 0;
+        if (verifying) {
+            threshold = lockedValueAt(wanted - 1);
+            for (const auto& p : locked)
+                if (p.value == threshold)
+                    thresholdResidual = std::max(thresholdResidual, p.residual);
+        }
+        const std::size_t target = verifying ? 1 : wanted - locked.size();
+
+        std::vector<const std::vector<double>*> fixed{ &nullVector };
+        for (const auto& p : locked)
+            fixed.push_back(&p.vector);
+
+        std::vector<std::vector<double>> q;
+        std::vector<double> alpha, beta;
+        {
+            std::vector<double> start(n);
+            double norm = 0;
+            for (std::uint64_t salt = 0; salt < 8 && norm == 0; ++salt) {
+                for (std::size_t i = 0; i < n; ++i)
+                    start[i] = startEntry(seeds[i], run * 8 + salt);
+                const double before = std::sqrt(dotProduct(start, start));
+                orthogonalize(start, fixed);
+                const double after = std::sqrt(dotProduct(start, start));
+                norm = after > 1e-6 * before ? after : 0; // else the start lies in the locked span
+            }
+            if (norm == 0)
+                return std::unexpected(std::string("Laplacian: no start vector outside the converged eigenvectors"));
+            for (double& x : start)
+                x /= norm;
+            q.push_back(std::move(start));
+        }
+        ++out.runs;
+
+        std::size_t nextCheck = 1;
+        std::vector<LaplacianEigenpair> found;
+        bool exhausted = false;
+        while (true) {
+            const std::size_t j = q.size() - 1;
+            std::vector<double> w(n);
+            op.apply(q[j], w);
+            const double a = dotProduct(q[j], w);
+            for (std::size_t i = 0; i < n; ++i)
+                w[i] -= a * q[j][i] + (j > 0 ? beta[j - 1] * q[j - 1][i] : 0.0);
+            std::vector<const std::vector<double>*> basis = fixed;
+            for (const auto& v : q)
+                basis.push_back(&v);
+            orthogonalize(w, basis);
+            const double b = std::sqrt(dotProduct(w, w));
+            alpha.push_back(a);
+            ++out.iterations;
+            const std::size_t steps = q.size();
+            // Breakdown: span(q) is invariant to within the tolerance, so every Ritz pair has
+            // passed.
+            const bool breakdown = b <= dsmResidualTolerance || steps == space;
+            if (breakdown || steps >= nextCheck) {
+                nextCheck = steps + std::max<std::size_t>(1, steps / 16);
+                auto last = ritzSystem(alpha, beta, false);
+                if (!last)
+                    return std::unexpected(std::string("Laplacian: the tridiagonal QL iteration did not converge"));
+                // Residual estimates b |s_last| (exact in exact arithmetic) pick the Ritz pairs to check.
+                std::vector<std::size_t> candidates;
+                bool done = breakdown;
+                if (!breakdown) {
+                    done = last->values.size() >= target;
+                    for (std::size_t i = 0; i < std::min(target, last->values.size()); ++i)
+                        done = done && b * std::fabs(last->vectors[i][0]) <= dsmResidualTolerance;
+                    // The run's smallest Ritz value passed and lies above the threshold: nothing
+                    // new.
+                    if (b * std::fabs(last->vectors[0][0]) <= dsmResidualTolerance && last->values[0] >= threshold)
+                        done = true;
+                }
+                if (done) {
+                    for (std::size_t i = 0; i < last->values.size() && candidates.size() < wanted; ++i)
+                        if ((breakdown || b * std::fabs(last->vectors[i][0]) <= dsmResidualTolerance) && last->values[i] < threshold)
+                            candidates.push_back(i);
+                    auto whole = ritzSystem(alpha, beta, true);
+                    if (!whole)
+                        return std::unexpected(std::string("Laplacian: the tridiagonal QL iteration did not converge"));
+                    bool allPassed = true;
+                    found.clear();
+                    for (std::size_t i : candidates) {
+                        std::vector<double> y(n, 0.0);
+                        for (std::size_t r = 0; r < steps; ++r)
+                            for (std::size_t t = 0; t < n; ++t)
+                                y[t] += whole->vectors[i][r] * q[r][t];
+                        const double norm = std::sqrt(dotProduct(y, y));
+                        for (double& x : y)
+                            x /= norm;
+                        const double value = dotProduct(y, [&] {
+                            std::vector<double> ly(n);
+                            op.apply(y, ly);
+                            return ly;
+                        }());
+                        const double residual = residualOf(y, value);
+                        if (residual > dsmResidualTolerance) {
+                            allPassed = false;
+                            continue;
+                        }
+                        // Within the residual bounds of the threshold: a copy of it, not a new
+                        // value.
+                        if (value + residual >= threshold - thresholdResidual)
+                            continue;
+                        found.push_back({ value, residual, std::move(y) });
+                    }
+                    if (allPassed || breakdown) {
+                        if (!allPassed)
+                            return std::unexpected(std::string("Laplacian: a Ritz pair failed the residual test at breakdown"));
+                        exhausted = steps == space;
+                        break;
+                    }
+                }
+            }
+            if (breakdown)
+                break;
+            if (q.size() + locked.size() + 1 >= maxVectors)
+                return std::unexpected("Laplacian: Lanczos needs more than " + std::to_string(maxVectors) + " vectors of " +
+                                       std::to_string(n) + " entries (dsmLanczosBytes)");
+            beta.push_back(b);
+            for (double& x : w)
+                x /= b;
+            q.push_back(std::move(w));
+        }
+        const bool added = !found.empty();
+        for (auto& p : found)
+            locked.push_back(std::move(p));
+        if (exhausted) { // the runs spanned the space: every eigenvalue is a locked or a Ritz value
+            out.complete = true;
+            break;
+        }
+        if (!added && verifying)
+            break;
+    }
+
+    std::sort(locked.begin(), locked.end(), [](const LaplacianEigenpair& a, const LaplacianEigenpair& b) { return a.value < b.value; });
+    for (std::size_t i = 0; i < locked.size() && i < wanted; ++i)
+        out.pairs.push_back(std::move(locked[i]));
+    return out;
 }

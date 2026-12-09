@@ -1288,6 +1288,54 @@ int runImpactWithIo(std::span<const std::string_view> args, Sink out, Sink err, 
 // Implements `forge impact`. args: arguments after "impact".
 int impactCommand(std::span<const std::string_view> args, Sink out, Sink err);
 
+// --- forge deps --dsm: dependency-structure matrix from the normalized Laplacian ---
+
+// Lanczos accepts a Ritz pair (theta, v), ||v|| = 1, when ||L v - theta v|| <= this; an eigenvalue of
+// the symmetric L then lies within it of theta (Weyl). ||L|| <= 2, so this is 5e-11 relative, about a
+// thousand times the residual's rounding floor at a few thousand nodes (toolkit/README.md, forge deps).
+inline constexpr double dsmResidualTolerance = 1e-10;
+
+// Eigenvalues lambda_0..lambda_15 of each component: the eigengap picks k <= 15 blocks per
+// component.
+inline constexpr std::size_t dsmEigenvalueCount = 16;
+
+// Lanczos vectors may take this many bytes (8 per node per vector); a component needing more is an
+// error, never a truncated answer.
+inline constexpr std::size_t dsmLanczosBytes = std::size_t{ 512 } << 20;
+
+// One undirected edge of weight `weight` (> 0) between nodes a and b.
+struct UndirectedEdge {
+    std::size_t a;
+    std::size_t b;
+    double weight;
+};
+
+struct LaplacianEigenpair {
+    double value;
+    double residual; // ||L v - value v||, v the unit eigenvector
+    std::vector<double> vector;
+};
+
+struct LaplacianSpectrum {
+    std::vector<LaplacianEigenpair> pairs; // smallest first; pairs[0] is the null vector D^1/2 1
+    std::size_t iterations = 0;           // Lanczos steps over all runs
+    std::size_t runs = 0;                 // Lanczos runs (one start vector each)
+    bool complete = false;                // the runs spanned the whole space: every eigenvalue found
+};
+
+// The smallest min(count, n) eigenpairs of the normalized Laplacian L = I - D^-1/2 A D^-1/2 of the
+// connected graph on nodes 0..n-1 (n >= 1) with `edges` (parallel edges add), by Lanczos with full
+// reorthogonalization and locking: each run starts from a pseudo-random vector built from `seeds`
+// (one per node) orthogonal to the null vector and to the pairs locked so far; a run ends when its
+// wanted Ritz pairs pass the dsmResidualTolerance test (checked on the explicit residual) or at
+// breakdown, and its passing pairs below the count-th smallest locked value are locked. Runs repeat
+// until one adds nothing, so a multiple eigenvalue gets all its copies up to count; one whose
+// eigenvectors are orthogonal to every start vector would be missed (probability zero). Errors: a
+// disconnected graph, a self-loop or a weight that is not positive and finite, the tridiagonal QL
+// iteration not converging, more Lanczos vectors than dsmLanczosBytes allows.
+std::expected<LaplacianSpectrum, std::string> smallestLaplacianEigenpairs(std::size_t n, std::span<const UndirectedEdge> edges,
+                                                                          std::span<const std::uint64_t> seeds, std::size_t count);
+
 // --- forge tidy, opt, layout, bloat, buildtime, odr & traits ---
 
 int tidyCommand(std::span<const std::string_view> args, Sink out, Sink err);

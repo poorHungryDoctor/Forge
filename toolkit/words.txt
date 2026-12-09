@@ -9,19 +9,26 @@ Amdahl
 Anglada
 Cholesky
 Cramer
+Eades
+Frobenius
+Golub
 Hager
 Higham
+Kahan
 Kalra
+Karp
 Lagarias
 Markowitz
 Mattson
 Minkowski
 Ohlebusch
+Parlett
 Potra
 Ruppert
 Schoen
 Shewchuk
 Shi
+Weyl
 Zeller
 Zipf
 
@@ -36,6 +43,7 @@ CGTA
 charconv
 ctest
 EDG
+EISPACK
 EPYC
 fopenmp
 glibc
@@ -52,6 +60,7 @@ MSVC
 NFA
 NOMINMAX
 nproc
+NumPy
 nvcc
 OASST
 OCC
@@ -97,6 +106,7 @@ DFS
 diffable
 diffeomorphism
 DLL
+eigensolver
 elementwise
 env
 EOF
@@ -171,6 +181,7 @@ recurse
 redeclaration
 reimplementation
 reimplemented
+reorthogonalization
 resync
 retriangulate
 retriangulation

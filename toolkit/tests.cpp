@@ -20880,6 +20880,253 @@ void impactBlastRadiusGitAndEmitPlan()
     removeAll(dir);
 }
 
+// --- forge deps --dsm ---
+
+// Every eigenvalue of the symmetric n-by-n row-major matrix `a`, ascending, by cyclic Jacobi
+// rotations (Golub and Van Loan, "Matrix Computations", section 8.5) until the off-diagonal
+// Frobenius norm is below 1e-14 of the matrix's; each eigenvalue is then within that of a diagonal
+// entry (Weyl). The independent reference for the Lanczos solver.
+std::vector<double> jacobiEigenvalues(std::vector<double> a, std::size_t n)
+{
+    auto at = [&](std::size_t i, std::size_t j) -> double& { return a[i * n + j]; };
+    double total = 0;
+    for (double x : a)
+        total += x * x;
+    for (int sweep = 0; sweep < 100; ++sweep) {
+        double off = 0;
+        for (std::size_t i = 0; i < n; ++i)
+            for (std::size_t j = 0; j < n; ++j)
+                off += i == j ? 0.0 : at(i, j) * at(i, j);
+        if (off <= 1e-28 * total)
+            break;
+        for (std::size_t p = 0; p + 1 < n; ++p) {
+            for (std::size_t q = p + 1; q < n; ++q) {
+                const double apq = at(p, q);
+                if (apq == 0)
+                    continue;
+                const double theta = (at(q, q) - at(p, p)) / (2 * apq);
+                const double t = (theta >= 0 ? 1.0 : -1.0) / (std::fabs(theta) + std::sqrt(theta * theta + 1));
+                const double c = 1 / std::sqrt(t * t + 1);
+                const double s = t * c;
+                for (std::size_t k = 0; k < n; ++k) {
+                    const double kp = at(k, p), kq = at(k, q);
+                    at(k, p) = c * kp - s * kq;
+                    at(k, q) = s * kp + c * kq;
+                }
+                for (std::size_t k = 0; k < n; ++k) {
+                    const double pk = at(p, k), qk = at(q, k);
+                    at(p, k) = c * pk - s * qk;
+                    at(q, k) = s * pk + c * qk;
+                }
+            }
+        }
+    }
+    std::vector<double> values(n);
+    for (std::size_t i = 0; i < n; ++i)
+        values[i] = at(i, i);
+    std::sort(values.begin(), values.end());
+    return values;
+}
+
+// The normalized Laplacian I - D^-1/2 A D^-1/2 of a connected graph as a dense row-major matrix.
+std::vector<double> denseNormalizedLaplacian(std::size_t n, const std::vector<UndirectedEdge>& edges)
+{
+    std::vector<double> a(n * n, 0.0), degree(n, 0.0);
+    for (const UndirectedEdge& e : edges) {
+        a[e.a * n + e.b] += e.weight;
+        a[e.b * n + e.a] += e.weight;
+        degree[e.a] += e.weight;
+        degree[e.b] += e.weight;
+    }
+    for (std::size_t i = 0; i < n; ++i)
+        for (std::size_t j = 0; j < n; ++j)
+            a[i * n + j] = (i == j ? 1.0 : 0.0) - a[i * n + j] / std::sqrt(degree[i] * degree[j]);
+    return a;
+}
+
+std::vector<std::uint64_t> dsmSeeds(std::size_t n)
+{
+    std::vector<std::uint64_t> seeds(n);
+    for (std::size_t i = 0; i < n; ++i)
+        seeds[i] = fnv1a64(std::to_string(i));
+    return seeds;
+}
+
+double dsmWorstEigenvalueError = 0;
+
+// Checks Lanczos' smallest `count` eigenvalues of the graph against `expected` (ascending, at least
+// count of them): every residual within dsmResidualTolerance, and every value within
+// sqrt(count) * dsmResidualTolerance of its expected value (Kahan's bound for count orthonormal Ritz
+// pairs: ||R||_2 <= ||R||_F <= sqrt(count) * max residual).
+void checkLaplacianSpectrum(std::size_t n, const std::vector<UndirectedEdge>& edges, std::vector<double> expected,
+                            std::size_t count, int line)
+{
+    std::sort(expected.begin(), expected.end());
+    auto got = smallestLaplacianEigenpairs(n, edges, dsmSeeds(n), count);
+    const std::size_t want = std::min(count, n);
+    if (!got || got->pairs.size() != want) {
+        check(false, got ? "spectrum size" : got.error().c_str(), __FILE__, line);
+        return;
+    }
+    const double bound = std::sqrt(static_cast<double>(want)) * dsmResidualTolerance;
+    double worst = 0;
+    for (std::size_t i = 0; i < want; ++i) {
+        worst = std::max(worst, std::fabs(got->pairs[i].value - expected[i]));
+        check(got->pairs[i].residual <= dsmResidualTolerance, "residual within tolerance", __FILE__, line);
+    }
+    dsmWorstEigenvalueError = std::max(dsmWorstEigenvalueError, worst);
+    check(worst <= bound, "eigenvalues match the expected spectrum", __FILE__, line);
+}
+
+// Spectra derived by hand (Chung, "Spectral Graph Theory", examples 1.1 to 1.5), j = 0..n-1:
+//   path P_n                1 - cos(pi j / (n - 1))
+//   cycle C_n               1 - cos(2 pi j / n), each nonzero value but j = n/2 twice
+//   complete K_n            0, and n/(n - 1) n - 1 times
+//   star with n - 1 leaves  0, 1 n - 2 times, 2
+// The multiple eigenvalues check that locking restarts find every copy.
+void dsmKnownSpectra()
+{
+    const double pi = std::acos(-1.0);
+    auto path = [](std::size_t n) {
+        std::vector<UndirectedEdge> e;
+        for (std::size_t i = 0; i + 1 < n; ++i)
+            e.push_back({ i, i + 1, 1.0 });
+        return e;
+    };
+    auto pathSpectrum = [&](std::size_t n) {
+        std::vector<double> v;
+        for (std::size_t j = 0; j < n; ++j)
+            v.push_back(1 - std::cos(pi * static_cast<double>(j) / static_cast<double>(n - 1)));
+        return v;
+    };
+    for (std::size_t n : { 2, 3, 12 })
+        checkLaplacianSpectrum(n, path(n), pathSpectrum(n), n, __LINE__);
+    checkLaplacianSpectrum(200, path(200), pathSpectrum(200), dsmEigenvalueCount, __LINE__);
+
+    auto cycle = [&](std::size_t n) {
+        auto e = path(n);
+        e.push_back({ n - 1, 0, 1.0 });
+        return e;
+    };
+    auto cycleSpectrum = [&](std::size_t n) {
+        std::vector<double> v;
+        for (std::size_t j = 0; j < n; ++j)
+            v.push_back(1 - std::cos(2 * pi * static_cast<double>(j) / static_cast<double>(n)));
+        return v;
+    };
+    checkLaplacianSpectrum(12, cycle(12), cycleSpectrum(12), 12, __LINE__);
+    checkLaplacianSpectrum(101, cycle(101), cycleSpectrum(101), dsmEigenvalueCount, __LINE__);
+
+    auto complete = [](std::size_t n) {
+        std::vector<UndirectedEdge> e;
+        for (std::size_t i = 0; i < n; ++i)
+            for (std::size_t j = i + 1; j < n; ++j)
+                e.push_back({ i, j, 1.0 });
+        return e;
+    };
+    auto completeSpectrum = [](std::size_t n) {
+        std::vector<double> v(n, static_cast<double>(n) / static_cast<double>(n - 1));
+        v[0] = 0;
+        return v;
+    };
+    checkLaplacianSpectrum(10, complete(10), completeSpectrum(10), 10, __LINE__);
+    checkLaplacianSpectrum(40, complete(40), completeSpectrum(40), dsmEigenvalueCount, __LINE__);
+
+    auto star = [](std::size_t n) {
+        std::vector<UndirectedEdge> e;
+        for (std::size_t i = 1; i < n; ++i)
+            e.push_back({ 0, i, 1.0 });
+        return e;
+    };
+    auto starSpectrum = [](std::size_t n) {
+        std::vector<double> v(n, 1.0);
+        v[0] = 0;
+        v[n - 1] = 2;
+        return v;
+    };
+    checkLaplacianSpectrum(9, star(9), starSpectrum(9), 9, __LINE__);
+    checkLaplacianSpectrum(60, star(60), starSpectrum(60), dsmEigenvalueCount, __LINE__);
+
+    // The reference itself on a hand-derived spectrum, so a broken Jacobi cannot pass the next
+    // test.
+    const auto pathByJacobi = jacobiEigenvalues(denseNormalizedLaplacian(7, path(7)), 7);
+    const auto pathExact = pathSpectrum(7);
+    double jacobiError = 0;
+    for (std::size_t i = 0; i < 7; ++i)
+        jacobiError = std::max(jacobiError, std::fabs(pathByJacobi[i] - pathExact[i]));
+    CHECK(jacobiError <= 1e-13);
+
+    // Errors: disconnected, self-loop, bad weight.
+    CHECK(!smallestLaplacianEigenpairs(4, path(2), dsmSeeds(4), 4));
+    std::vector<UndirectedEdge> loop{ { 0, 1, 1.0 }, { 1, 1, 1.0 } };
+    CHECK(!smallestLaplacianEigenpairs(2, loop, dsmSeeds(2), 2));
+    std::vector<UndirectedEdge> negative{ { 0, 1, -1.0 } };
+    CHECK(!smallestLaplacianEigenpairs(2, negative, dsmSeeds(2), 2));
+}
+
+// A connected random graph on n nodes: a random spanning tree plus `extra` random edges, weights
+// 1..3, from the raw output of a seeded engine (no library distribution, so every platform builds
+// the same).
+std::vector<UndirectedEdge> randomConnectedGraph(std::mt19937_64& rng, std::size_t n, std::size_t extra)
+{
+    std::vector<UndirectedEdge> edges;
+    for (std::size_t i = 1; i < n; ++i)
+        edges.push_back({ static_cast<std::size_t>(rng() % i), i, static_cast<double>(1 + rng() % 3) });
+    for (std::size_t e = 0; e < extra && n > 1; ++e) {
+        std::size_t a = static_cast<std::size_t>(rng() % n), b = static_cast<std::size_t>(rng() % n);
+        if (a != b)
+            edges.push_back({ a, b, static_cast<double>(1 + rng() % 3) });
+    }
+    return edges;
+}
+
+// A random graph of 20 dense clusters of 6 to 9 nodes (a path through each, the other pairs with
+// probability 3/4, weights 1..3) joined by a random tree of single bridges and 5 more bridges. Its
+// 20 smallest eigenvalues sit far below the rest, so Lanczos converges long before spanning the
+// space.
+std::vector<UndirectedEdge> randomClusteredGraph(std::mt19937_64& rng, std::size_t& n)
+{
+    std::vector<std::size_t> start{ 0 };
+    for (int c = 0; c < 20; ++c)
+        start.push_back(start.back() + 6 + static_cast<std::size_t>(rng() % 4));
+    n = start.back();
+    std::vector<UndirectedEdge> edges;
+    for (std::size_t c = 0; c < 20; ++c)
+        for (std::size_t i = start[c]; i < start[c + 1]; ++i)
+            for (std::size_t j = i + 1; j < start[c + 1]; ++j)
+                if (j == i + 1 || rng() % 4 != 0)
+                    edges.push_back({ i, j, static_cast<double>(1 + rng() % 3) });
+    auto member = [&](std::size_t c) { return start[c] + static_cast<std::size_t>(rng() % (start[c + 1] - start[c])); };
+    for (std::size_t c = 1; c < 25; ++c) {
+        const std::size_t to = c < 20 ? c : static_cast<std::size_t>(rng() % 20);
+        const std::size_t from = static_cast<std::size_t>(rng() % (c < 20 ? c : 20));
+        const std::size_t a = member(from);
+        const std::size_t b = member(to);
+        if (a != b)
+            edges.push_back({ a, b, 1.0 });
+    }
+    return edges;
+}
+
+// Lanczos against dense Jacobi on seeded random graphs: whole spectra of small graphs (the solver
+// runs until the space is spanned) and the smallest 16 of larger clustered ones (it stops early).
+void dsmLanczosAgreesWithJacobi()
+{
+    std::mt19937_64 rng(20261209);
+    for (int trial = 0; trial < 40; ++trial) {
+        const std::size_t n = 2 + static_cast<std::size_t>(rng() % 40);
+        const auto edges = randomConnectedGraph(rng, n, static_cast<std::size_t>(rng() % (2 * n)));
+        checkLaplacianSpectrum(n, edges, jacobiEigenvalues(denseNormalizedLaplacian(n, edges), n), n, __LINE__);
+    }
+    for (int trial = 0; trial < 6; ++trial) {
+        std::size_t n = 0;
+        const auto edges = randomClusteredGraph(rng, n);
+        auto got = smallestLaplacianEigenpairs(n, edges, dsmSeeds(n), dsmEigenvalueCount);
+        CHECK(got && !got->complete);
+        checkLaplacianSpectrum(n, edges, jacobiEigenvalues(denseNormalizedLaplacian(n, edges), n), dsmEigenvalueCount, __LINE__);
+    }
+}
+
 } // namespace
 
 int runDepsTests()
@@ -20890,6 +21137,9 @@ int runDepsTests()
     depsPythonParserAndResolution();
     depsCyclesIgnoreFocusAndDeterminism();
     impactBlastRadiusGitAndEmitPlan();
+    dsmKnownSpectra();
+    dsmLanczosAgreesWithJacobi();
+    std::fprintf(stderr, "deps: worst eigenvalue error %.3g\n", dsmWorstEigenvalueError);
     std::fprintf(stderr, "deps: %d checks, %d failures\n", checks - before, failures - failedBefore);
     return failures == failedBefore ? 0 : 1;
 }
