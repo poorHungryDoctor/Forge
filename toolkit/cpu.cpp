@@ -704,13 +704,17 @@ CpuData aggregateSamples(const std::vector<RawStackSample>& samples)
     return data;
 }
 
+// The last component of a Windows or POSIX path.
+std::string fileNameOf(std::string_view path)
+{
+    const auto slash = path.find_last_of("\\/");
+    return std::string(slash == std::string_view::npos ? path : path.substr(slash + 1));
+}
+
 std::string shortSourceTag(const Function& fn)
 {
     if (!fn.sourcePath || !fn.sourceLine) return {};
-    std::string_view path = *fn.sourcePath;
-    const auto slash = path.find_last_of("\\/");
-    const std::string_view base = slash == std::string_view::npos ? path : path.substr(slash + 1);
-    return "  [" + std::string(base) + ":" + std::to_string(*fn.sourceLine) + "]";
+    return "  [" + fileNameOf(*fn.sourcePath) + ":" + std::to_string(*fn.sourceLine) + "]";
 }
 
 std::string formatSampledCpuText(std::string_view targetPath, std::uint64_t targetPid, bool targetComplete,
@@ -1249,6 +1253,18 @@ void writeOutFile(const std::string& path, std::string_view bytes)
     if (!file) throw std::runtime_error("failed writing --out file: " + path);
 }
 
+// Writes a sampler's report (JSON) to --out when asked, and to out as text with --text or else as
+// it is; then failure, if any, to err. Returns the exit code: 0 when complete and nothing failed.
+int emitReport(const SampleChildOptions& options, const std::string& report, const std::function<std::string()>& text,
+               std::string_view failure, bool complete, Sink out, Sink err)
+{
+    if (report.size() > reportLimit) throw std::runtime_error("normalized CPU report exceeds 16 MiB");
+    if (options.outPath) writeOutFile(*options.outPath, report);
+    say(out, options.text ? text() : report);
+    if (!failure.empty()) say(err, "forge cpu: " + std::string(failure) + "\n");
+    return complete && failure.empty() ? 0 : 1;
+}
+
 #ifdef _WIN32
 
 std::runtime_error winError(std::string_view action)
@@ -1618,6 +1634,19 @@ bool cancelled(HANDLE input)
     throw winError("read CPU cancellation pipe");
 }
 
+// While it exists, Ctrl+C and Ctrl+Break request cancellation (`cancelled` then says so) instead of
+// ending forge.
+struct CancelScope {
+    CancelScope()
+    {
+        InterlockedExchange(&interrupted, 0);
+        if (!SetConsoleCtrlHandler(interruptHandler, TRUE)) throw winError("register CPU cancellation");
+    }
+    ~CancelScope() { SetConsoleCtrlHandler(interruptHandler, FALSE); }
+    CancelScope(const CancelScope&) = delete;
+    CancelScope& operator=(const CancelScope&) = delete;
+};
+
 struct Environment {
     std::vector<std::pair<std::wstring, std::optional<std::wstring>>> previous;
     Environment() = default;
@@ -1698,11 +1727,7 @@ int captureCpu(std::span<const std::string_view> args, Sink out, Sink err)
     std::string reason = "error", failure;
     Handle helper;
     std::optional<Child> targetChild;
-    InterlockedExchange(&interrupted, 0);
-    if (!SetConsoleCtrlHandler(interruptHandler, TRUE)) throw winError("register CPU cancellation");
-    struct HandlerCleanup {
-        ~HandlerCleanup() { SetConsoleCtrlHandler(interruptHandler, FALSE); }
-    } handlerCleanup;
+    const CancelScope cancelScope;
     auto stopRecorder = [&] {
         if (!helper.value) return;
         if (!exists(root + L"\\stop")) writeNew(root + L"\\stop", "");
@@ -1928,22 +1953,90 @@ std::wstring resolveWindowsExecutable(std::string_view raw)
     return candidate;
 }
 
-int sampleChildWindows(const SampleChildOptions& options, Sink out, Sink err)
-{
-    const std::wstring target = resolveWindowsExecutable(options.executable);
-    std::vector<std::wstring> wideArgs;
-    wideArgs.reserve(options.arguments.size());
-    for (const std::string& arg : options.arguments) wideArgs.push_back(utf8ToUtf16(arg));
-    std::optional<std::wstring> childLog;
-    if (options.childLogPath) childLog = utf8ToUtf16(*options.childLogPath);
-
+// The child a sampler starts: its resolved executable, its arguments and log as Windows takes them,
+// and the stdin pipe whose byte or end cancels sampling (null without --cancel-stdin).
+struct WindowsLaunch {
+    std::wstring target;
+    std::vector<std::wstring> arguments;
+    std::optional<std::wstring> log;
     HANDLE cancelInput = nullptr;
+};
+
+WindowsLaunch windowsLaunch(const SampleChildOptions& options)
+{
+    WindowsLaunch launch;
+    launch.target = resolveWindowsExecutable(options.executable);
+    for (const std::string& arg : options.arguments) launch.arguments.push_back(utf8ToUtf16(arg));
+    if (options.childLogPath) launch.log = utf8ToUtf16(*options.childLogPath);
     if (options.cancelStdin) {
-        cancelInput = GetStdHandle(STD_INPUT_HANDLE);
+        launch.cancelInput = GetStdHandle(STD_INPUT_HANDLE);
         DWORD available = 0;
-        if (GetFileType(cancelInput) != FILE_TYPE_PIPE || !PeekNamedPipe(cancelInput, nullptr, 0, nullptr, &available, nullptr))
+        if (GetFileType(launch.cancelInput) != FILE_TYPE_PIPE ||
+            !PeekNamedPipe(launch.cancelInput, nullptr, 0, nullptr, &available, nullptr))
             throw std::runtime_error("--cancel-stdin requires a redirected readable pipe");
     }
+    return launch;
+}
+
+// Starts launch's child suspended, so a sampler can prepare before it runs.
+Child startSampledChild(const WindowsLaunch& launch)
+{
+    return startChild(launch.target, launch.arguments, launch.log, CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP, CREATE_ALWAYS);
+}
+
+// Refuses a 32-bit (WOW64) target process: the samplers read x64 thread contexts and images.
+void refuseWow64(HANDLE process)
+{
+    BOOL isWow64 = FALSE;
+    if (IsWow64Process(process, &isWow64) && isWow64)
+        throw std::runtime_error("32-bit WOW64 targets are not supported by --sample-child; profile an x64 executable");
+}
+
+// A module loaded in a sampled process: where it is mapped, its file, and its file name.
+struct WinModule {
+    DWORD64 base = 0;
+    DWORD size = 0;
+    std::wstring path;
+    std::string name;
+};
+
+// Adds to modules, keyed by base address, each module loaded in process pid that is not there yet;
+// true if any was added. While the process starts, before its loader lists its modules, the
+// snapshot fails and nothing is added.
+bool addLoadedModules(DWORD pid, std::map<DWORD64, WinModule>& modules)
+{
+    Handle snap(CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid));
+    if (snap.value == INVALID_HANDLE_VALUE) return false;
+    MODULEENTRY32W me{};
+    me.dwSize = sizeof(me);
+    if (!Module32FirstW(snap.value, &me)) return false;
+    bool added = false;
+    do {
+        const DWORD64 base = reinterpret_cast<DWORD64>(me.modBaseAddr);
+        if (base == 0 || modules.contains(base)) continue;
+        modules.emplace(base, WinModule{ base, me.modBaseSize, me.szExePath[0] ? me.szExePath : me.szModule, utf16ToUtf8(me.szModule) });
+        added = true;
+    } while (Module32NextW(snap.value, &me));
+    return added;
+}
+
+// Whether process still runs; one that does is terminated with code and waited for (up to 5 s),
+// unless keepRunning.
+bool stillRunning(HANDLE process, bool keepRunning, DWORD code)
+{
+    const bool running = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+    if (running && !keepRunning) {
+        TerminateProcess(process, code);
+        WaitForSingleObject(process, 5000);
+    }
+    return running;
+}
+
+int sampleChildWindows(const SampleChildOptions& options, Sink out, Sink err)
+{
+    const WindowsLaunch launch = windowsLaunch(options);
+    const std::wstring& target = launch.target;
+    const HANDLE cancelInput = launch.cancelInput;
 
     // Build offline local symbol search path (target directory + explicit --symbols directories).
     const auto slash = target.find_last_of(L"\\/");
@@ -1956,11 +2049,7 @@ int sampleChildWindows(const SampleChildOptions& options, Sink out, Sink err)
         symPath += wideDir;
     }
 
-    InterlockedExchange(&interrupted, 0);
-    if (!SetConsoleCtrlHandler(interruptHandler, TRUE)) throw winError("register CPU cancellation");
-    struct HandlerCleanup {
-        ~HandlerCleanup() { SetConsoleCtrlHandler(interruptHandler, FALSE); }
-    } handlerCleanup;
+    const CancelScope cancelScope;
 
     NumaTopology numa = readNumaTopology();
     CpuData data;
@@ -1976,12 +2065,9 @@ int sampleChildWindows(const SampleChildOptions& options, Sink out, Sink err)
 
     try {
         if (cancelled(cancelInput)) throw std::runtime_error("CPU sampling cancelled before target launch");
-        child.emplace(startChild(target, wideArgs, childLog, CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP, CREATE_ALWAYS));
+        child.emplace(startSampledChild(launch));
         targetPid = child->pid;
-
-        BOOL isWow64 = FALSE;
-        if (IsWow64Process(child->process.value, &isWow64) && isWow64)
-            throw std::runtime_error("32-bit WOW64 targets are not supported by --sample-child; profile an x64 executable");
+        refuseWow64(child->process.value);
 
         std::lock_guard<std::mutex> dbgLock(forgeDbgHelpMutex());
         const DWORD oldSymOptions = SymGetOptions();
@@ -2032,33 +2118,10 @@ int sampleChildWindows(const SampleChildOptions& options, Sink out, Sink err)
             trackedThreads.emplace(child->tid, std::move(mainThread));
         }
 
-        struct WinModule {
-            DWORD64 base = 0;
-            DWORD size = 0;
-            std::wstring path;
-            std::string name;
-        };
         std::map<DWORD64, WinModule> knownModules;
 
         auto refreshModules = [&] {
-            Handle snap(CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, targetPid));
-            if (snap.value == INVALID_HANDLE_VALUE) return;
-            MODULEENTRY32W me{};
-            me.dwSize = sizeof(me);
-            if (!Module32FirstW(snap.value, &me)) return;
-            bool added = false;
-            do {
-                const DWORD64 base = reinterpret_cast<DWORD64>(me.modBaseAddr);
-                if (base == 0 || knownModules.find(base) != knownModules.end()) continue;
-                WinModule mod;
-                mod.base = base;
-                mod.size = me.modBaseSize;
-                mod.path = me.szExePath[0] ? me.szExePath : me.szModule;
-                mod.name = utf16ToUtf8(me.szModule);
-                knownModules.emplace(base, std::move(mod));
-                added = true;
-            } while (Module32NextW(snap.value, &me));
-            if (added) SymRefreshModuleList(child->process.value);
+            if (addLoadedModules(targetPid, knownModules)) SymRefreshModuleList(child->process.value);
         };
 
         auto findKnownModule = [&](DWORD64 addr) -> const WinModule* {
@@ -2313,13 +2376,10 @@ int sampleChildWindows(const SampleChildOptions& options, Sink out, Sink err)
         // Capture any last-moment loaded modules before the process handle is torn down.
         refreshModules();
 
-        runningAtStop = WaitForSingleObject(child->process.value, 0) == WAIT_TIMEOUT;
+        runningAtStop = stillRunning(child->process.value, options.keepRunning, ERROR_TIMEOUT);
         if (!runningAtStop) {
             if (!GetExitCodeProcess(child->process.value, &targetExit)) throw winError("read CPU sample-child exit");
             targetComplete = true;
-        } else if (!options.keepRunning) {
-            TerminateProcess(child->process.value, ERROR_TIMEOUT);
-            WaitForSingleObject(child->process.value, 5000);
         }
 
         // Tear down the lightweight sampling session before offline symbol resolution.
@@ -2444,11 +2504,7 @@ int sampleChildWindows(const SampleChildOptions& options, Sink out, Sink err)
             TerminateProcess(child->process.value, ERROR_CANCELLED);
             WaitForSingleObject(child->process.value, 5000);
         } else if (child && resumed && !targetComplete) {
-            runningAtStop = WaitForSingleObject(child->process.value, 0) == WAIT_TIMEOUT;
-            if (runningAtStop && !options.keepRunning) {
-                TerminateProcess(child->process.value, ERROR_CANCELLED);
-                WaitForSingleObject(child->process.value, 5000);
-            }
+            runningAtStop = stillRunning(child->process.value, options.keepRunning, ERROR_CANCELLED);
         }
     }
 
@@ -2457,17 +2513,11 @@ int sampleChildWindows(const SampleChildOptions& options, Sink out, Sink err)
     const std::string report = reportJson(targetUtf8, targetPid, targetComplete, runningAtStop, targetExit, reason,
                                           captureComplete, analysisComplete, threadBreakdownComplete,
                                           callPathAnalysisComplete, zeroLoss, zeroLoss, period, data, numa, failure);
-    if (report.size() > reportLimit)
-        throw std::runtime_error("normalized CPU report exceeds 16 MiB");
-    if (options.outPath) writeOutFile(*options.outPath, report);
-    if (options.text) {
-        say(out, formatSampledCpuText(targetUtf8, targetPid, targetComplete, targetExit, reason, period,
-                                      elapsedMs, options.wall, options.top, data, failure));
-    } else {
-        say(out, report);
-    }
-    if (!failure.empty()) say(err, "forge cpu: " + failure + "\n");
-    return analysisComplete && failure.empty() ? 0 : 1;
+    auto text = [&] {
+        return formatSampledCpuText(targetUtf8, targetPid, targetComplete, targetExit, reason, period, elapsedMs, options.wall,
+                                    options.top, data, failure);
+    };
+    return emitReport(options, report, text, failure, analysisComplete, out, err);
 }
 #elif defined(__linux__)
 volatile std::sig_atomic_t linuxInterrupted = 0;
@@ -2488,6 +2538,28 @@ bool linuxCancelled(bool cancelStdin)
     if (rc > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) return true;
     return false;
 }
+
+// While it exists, SIGINT and SIGTERM request cancellation (`linuxCancelled` then says so) instead
+// of ending forge.
+struct CancelScope {
+    struct sigaction oldInt{}, oldTerm{};
+    CancelScope()
+    {
+        linuxInterrupted = 0;
+        struct sigaction action{};
+        action.sa_handler = linuxInterruptHandler;
+        sigemptyset(&action.sa_mask);
+        sigaction(SIGINT, &action, &oldInt);
+        sigaction(SIGTERM, &action, &oldTerm);
+    }
+    ~CancelScope()
+    {
+        sigaction(SIGINT, &oldInt, nullptr);
+        sigaction(SIGTERM, &oldTerm, nullptr);
+    }
+    CancelScope(const CancelScope&) = delete;
+    CancelScope& operator=(const CancelScope&) = delete;
+};
 
 std::string resolveLinuxExecutable(std::string_view raw)
 {
@@ -2517,6 +2589,84 @@ std::string resolveLinuxExecutable(std::string_view raw)
         remaining.remove_prefix(colon + 1);
     }
     throw std::runtime_error("cannot find executable on PATH: " + std::string(raw));
+}
+
+// The target of options, resolved, after checking the pipe --cancel-stdin needs.
+std::string resolveLinuxTarget(const SampleChildOptions& options)
+{
+    std::string target = resolveLinuxExecutable(options.executable);
+    if (options.cancelStdin) {
+        struct stat st{};
+        if (fstat(STDIN_FILENO, &st) != 0 || !S_ISFIFO(st.st_mode))
+            throw std::runtime_error("--cancel-stdin requires a redirected readable pipe");
+    }
+    return target;
+}
+
+// Starts target with options' arguments in a child process, stdin from /dev/null and stdout and
+// stderr to --child-log (or /dev/null), and returns its pid once it runs the target; throws the
+// exec's error, after reaping the child, when it cannot.
+pid_t forkLinuxChild(const std::string& target, const SampleChildOptions& options)
+{
+    // Built before the fork: the child only calls what is safe between fork and exec.
+    std::vector<char*> argv;
+    argv.push_back(const_cast<char*>(target.c_str()));
+    for (const std::string& arg : options.arguments) argv.push_back(const_cast<char*>(arg.c_str()));
+    argv.push_back(nullptr);
+    int execPipe[2]{ -1, -1 };
+    if (pipe2(execPipe, O_CLOEXEC) != 0) throw std::runtime_error("pipe2 failed for child launch");
+    const pid_t pid = fork();
+    if (pid < 0) {
+        close(execPipe[0]);
+        close(execPipe[1]);
+        throw std::runtime_error("fork failed: " + std::string(std::strerror(errno)));
+    }
+    if (pid == 0) {
+        close(execPipe[0]);
+        const int nullIn = open("/dev/null", O_RDONLY);
+        if (nullIn >= 0) {
+            dup2(nullIn, STDIN_FILENO);
+            close(nullIn);
+        }
+        const int outFd = options.childLogPath ? open(options.childLogPath->c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644)
+                                               : open("/dev/null", O_WRONLY);
+        if (outFd >= 0) {
+            dup2(outFd, STDOUT_FILENO);
+            dup2(outFd, STDERR_FILENO);
+            close(outFd);
+        }
+        execv(target.c_str(), argv.data());
+        const int errCode = errno;
+        const auto ignored = write(execPipe[1], &errCode, sizeof(errCode));
+        (void)ignored;
+        _exit(127);
+    }
+    close(execPipe[1]);
+    int execErr = 0;
+    const ssize_t got = read(execPipe[0], &execErr, sizeof(execErr));
+    close(execPipe[0]);
+    if (got == static_cast<ssize_t>(sizeof(execErr))) {
+        int st = 0;
+        waitpid(pid, &st, 0);
+        throw std::runtime_error("failed to execute child: " + std::string(std::strerror(execErr)));
+    }
+    return pid;
+}
+
+// Ends the child pid, still running: SIGTERM, then SIGKILL if it has not exited within 200 ms; and
+// reaps it.
+void stopLinuxChild(pid_t pid)
+{
+    kill(pid, SIGTERM);
+    int status = 0;
+    for (int i = 0; i < 20; ++i) {
+        if (waitpid(pid, &status, WNOHANG) == pid) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (waitpid(pid, &status, WNOHANG) == 0) {
+        kill(pid, SIGKILL);
+        waitpid(pid, &status, 0);
+    }
 }
 
 struct LinuxProcMap {
@@ -2689,6 +2839,16 @@ const ElfFuncSym* elfSymbolAt(const ElfSymbolCacheEntry& elf, std::uint64_t vadd
     return it->size == 0 || vaddr < it->vaddr + it->size ? &(*it) : nullptr;
 }
 
+// The ELF virtual address of byte fileOffset of a file whose loadable segments are loads; the
+// offset itself when no segment holds it.
+std::uint64_t elfAddressOfOffset(std::span<const ElfSegment> loads, std::uint64_t fileOffset)
+{
+    for (const ElfSegment& segment : loads)
+        if (fileOffset >= segment.offset && fileOffset - segment.offset < segment.filesz)
+            return segment.vaddr + (fileOffset - segment.offset);
+    return fileOffset;
+}
+
 bool readLinuxThreadStat(pid_t pid, pid_t tid, char& stateOut, std::uint64_t& cpuTicksOut)
 {
     std::ifstream in("/proc/" + std::to_string(pid) + "/task/" + std::to_string(tid) + "/stat");
@@ -2712,27 +2872,8 @@ bool readLinuxThreadStat(pid_t pid, pid_t tid, char& stateOut, std::uint64_t& cp
 
 int sampleChildLinux(const SampleChildOptions& options, Sink out, Sink err)
 {
-    const std::string target = resolveLinuxExecutable(options.executable);
-    if (options.cancelStdin) {
-        struct stat st{};
-        if (fstat(STDIN_FILENO, &st) != 0 || !S_ISFIFO(st.st_mode))
-            throw std::runtime_error("--cancel-stdin requires a redirected readable pipe");
-    }
-
-    linuxInterrupted = 0;
-    struct sigaction newAct{}, oldInt{}, oldTerm{};
-    newAct.sa_handler = linuxInterruptHandler;
-    sigemptyset(&newAct.sa_mask);
-    sigaction(SIGINT, &newAct, &oldInt);
-    sigaction(SIGTERM, &newAct, &oldTerm);
-    struct SigRestore {
-        struct sigaction oldI, oldT;
-        ~SigRestore()
-        {
-            sigaction(SIGINT, &oldI, nullptr);
-            sigaction(SIGTERM, &oldT, nullptr);
-        }
-    } sigRestore{ oldInt, oldTerm };
+    const std::string target = resolveLinuxTarget(options);
+    const CancelScope cancelScope;
 
     NumaTopology numa;
     numa.complete = false;
@@ -2748,53 +2889,7 @@ int sampleChildLinux(const SampleChildOptions& options, Sink out, Sink err)
 
     try {
         if (linuxCancelled(options.cancelStdin)) throw std::runtime_error("CPU sampling cancelled before target launch");
-        int execPipe[2]{ -1, -1 };
-        if (pipe2(execPipe, O_CLOEXEC) != 0) throw std::runtime_error("pipe2 failed for child launch");
-
-        childPid = fork();
-        if (childPid < 0) {
-            close(execPipe[0]);
-            close(execPipe[1]);
-            throw std::runtime_error("fork failed: " + std::string(std::strerror(errno)));
-        }
-        if (childPid == 0) {
-            close(execPipe[0]);
-            const int nullIn = open("/dev/null", O_RDONLY);
-            if (nullIn >= 0) {
-                dup2(nullIn, STDIN_FILENO);
-                close(nullIn);
-            }
-            const int outFd = options.childLogPath
-                                  ? open(options.childLogPath->c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644)
-                                  : open("/dev/null", O_WRONLY);
-            if (outFd >= 0) {
-                dup2(outFd, STDOUT_FILENO);
-                dup2(outFd, STDERR_FILENO);
-                close(outFd);
-            }
-            std::vector<char*> argv;
-            argv.reserve(options.arguments.size() + 2);
-            argv.push_back(const_cast<char*>(target.c_str()));
-            for (const std::string& arg : options.arguments) argv.push_back(const_cast<char*>(arg.c_str()));
-            argv.push_back(nullptr);
-            execv(target.c_str(), argv.data());
-            const int errCode = errno;
-            const auto ignored = write(execPipe[1], &errCode, sizeof(errCode));
-            (void)ignored;
-            _exit(127);
-        }
-
-        close(execPipe[1]);
-        int execErr = 0;
-        const ssize_t got = read(execPipe[0], &execErr, sizeof(execErr));
-        close(execPipe[0]);
-        if (got == static_cast<ssize_t>(sizeof(execErr))) {
-            int st = 0;
-            waitpid(childPid, &st, 0);
-            childPid = -1;
-            throw std::runtime_error("failed to execute child: " + std::string(std::strerror(execErr)));
-        }
-
+        childPid = forkLinuxChild(target, options);
         targetPid = static_cast<std::uint64_t>(childPid);
         const auto startedAt = std::chrono::steady_clock::now();
         std::vector<RawStackSample> samples;
@@ -2833,21 +2928,13 @@ int sampleChildLinux(const SampleChildOptions& options, Sink out, Sink err)
             }
 
             const std::uint64_t fileOff = (lookup - map->start) + map->fileOffset;
-            const auto slash = map->path.rfind('/');
-            const std::string modName = slash == std::string::npos ? map->path : map->path.substr(slash + 1);
+            const std::string modName = fileNameOf(map->path);
 
             auto cacheIt = elfCache.find(map->path);
             if (cacheIt == elfCache.end())
                 cacheIt = elfCache.emplace(map->path, loadElfSymbols(map->path)).first;
             const ElfSymbolCacheEntry& elf = cacheIt->second;
-
-            std::uint64_t vaddr = fileOff;
-            for (const ElfSegment& seg : elf.loads) {
-                if (fileOff >= seg.offset && fileOff < seg.offset + seg.filesz) {
-                    vaddr = seg.vaddr + (fileOff - seg.offset);
-                    break;
-                }
-            }
+            const std::uint64_t vaddr = elfAddressOfOffset(elf.loads, fileOff);
 
             const ElfFuncSym* matched = elfSymbolAt(elf, vaddr);
             if (matched) {
@@ -2980,21 +3067,9 @@ int sampleChildLinux(const SampleChildOptions& options, Sink out, Sink err)
         period = ticks > 0 && elapsedUs > 0.0 ? (elapsedUs / static_cast<double>(ticks))
                                               : static_cast<double>(options.intervalMs) * 1000.0;
 
-        if (!targetComplete) {
-            if (!checkExited(exitStatus)) {
-                runningAtStop = true;
-                if (!options.keepRunning) {
-                    kill(childPid, SIGTERM);
-                    for (int i = 0; i < 20; ++i) {
-                        if (waitpid(childPid, &exitStatus, WNOHANG) == childPid) break;
-                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                    }
-                    if (waitpid(childPid, &exitStatus, WNOHANG) == 0) {
-                        kill(childPid, SIGKILL);
-                        waitpid(childPid, &exitStatus, 0);
-                    }
-                }
-            }
+        if (!targetComplete && !checkExited(exitStatus)) {
+            runningAtStop = true;
+            if (!options.keepRunning) stopLinuxChild(childPid);
         }
 
         if (reason == "cancelled") {
@@ -3026,17 +3101,11 @@ int sampleChildLinux(const SampleChildOptions& options, Sink out, Sink err)
     const std::string report = reportJson(target, targetPid, targetComplete, runningAtStop, targetExit, reason,
                                           captureComplete, analysisComplete, threadBreakdownComplete,
                                           callPathAnalysisComplete, zeroLoss, zeroLoss, period, data, numa, failure);
-    if (report.size() > reportLimit)
-        throw std::runtime_error("normalized CPU report exceeds 16 MiB");
-    if (options.outPath) writeOutFile(*options.outPath, report);
-    if (options.text) {
-        say(out, formatSampledCpuText(target, targetPid, targetComplete, targetExit, reason, period,
-                                      elapsedMs, options.wall, options.top, data, failure));
-    } else {
-        say(out, report);
-    }
-    if (!failure.empty()) say(err, "forge cpu: " + failure + "\n");
-    return analysisComplete && failure.empty() ? 0 : 1;
+    auto text = [&] {
+        return formatSampledCpuText(target, targetPid, targetComplete, targetExit, reason, period, elapsedMs, options.wall,
+                                    options.top, data, failure);
+    };
+    return emitReport(options, report, text, failure, analysisComplete, out, err);
 }
 #endif
 }
