@@ -431,11 +431,15 @@ int cpuCommand(std::span<const std::string_view> args, Sink out, Sink err);
 
 // Where an address in a module's code is: the function and source line it belongs to, the innermost
 // inlined frame when the address is inlined code. Each is empty (line 0) when the symbols do not
-// say.
+// say. outer: the function whose machine code holds the address, which for inlined code is the one
+// it was inlined into, else function itself; outerOffset: that function's first byte, as an offset
+// like the address's.
 struct CodeLocation {
     std::string function; // UTF-8
     std::string file;     // UTF-8
     std::uint32_t line = 0;
+    std::string outer; // UTF-8
+    std::uint64_t outerOffset = 0;
 };
 
 // The locations of addresses in one module, read offline from its symbols: on Windows through

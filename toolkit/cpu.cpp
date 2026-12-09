@@ -6,16 +6,20 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <functional>
 #include <iomanip>
 #include <limits>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -25,8 +29,10 @@
 #define NOMINMAX
 #include <windows.h>
 #include <dbghelp.h>
+#include <evntrace.h>
 #include <shellapi.h>
 #include <tlhelp32.h>
+#include <winternl.h>
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
@@ -37,9 +43,13 @@ std::mutex& forgeDbgHelpMutex();
 #include <cxxabi.h>
 #include <fcntl.h>
 #include <filesystem>
+#include <linux/perf_event.h>
 #include <poll.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/ptrace.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <sys/user.h>
@@ -454,6 +464,22 @@ struct RawStackSample {
     std::vector<SampledFrame> frames; // index 0 = leaf (self), index N-1 = root
 };
 
+// The hardware counters `--counter` samples: the option's name, the Windows profile source that
+// counts it (by the name TraceQueryInformation lists), and the Linux PERF_TYPE_HARDWARE event, by
+// the perf tool's name and its PERF_COUNT_HW_* number (checked against linux/perf_event.h there).
+struct CounterKind {
+    std::string_view name;
+    std::string_view windowsSource;
+    std::string_view linuxEvent;
+    std::uint64_t linuxConfig;
+};
+constexpr std::array<CounterKind, 4> counterKinds{ {
+    { "llc-misses", "LLCMisses", "cache-misses", 3 },
+    { "branch-mispredictions", "BranchMispredictions", "branch-misses", 5 },
+    { "cycles", "UnhaltedCoreCycles", "cycles", 0 },
+    { "instructions", "InstructionRetired", "instructions", 1 },
+} };
+
 struct SampleChildOptions {
     std::uint64_t intervalMs = 2;
     std::uint64_t durationMs = 10000;
@@ -466,6 +492,7 @@ struct SampleChildOptions {
     std::optional<std::string> outPath;
     std::optional<std::string> childLogPath;
     std::vector<std::string> symbolDirs;
+    std::optional<std::size_t> counter; // index in counterKinds: sample this counter instead of stacks
     std::string executable;
     std::vector<std::string> arguments;
 };
@@ -540,10 +567,22 @@ SampleChildOptions parseSampleChildArgs(std::span<const std::string_view> args)
             const auto value = needValue(arg);
             if (value.empty()) throw std::runtime_error("--symbols directory must not be empty");
             options.symbolDirs.emplace_back(value);
+        } else if (arg == "--counter") {
+            // Two counters at once count each other's interrupt handling: see the README.
+            if (options.counter)
+                throw std::runtime_error("one --counter per run: two counters sampled together count each other's interrupts");
+            const std::string_view name = needValue(arg);
+            const auto kind = std::ranges::find(counterKinds, name, &CounterKind::name);
+            if (kind == counterKinds.end())
+                throw std::runtime_error("unknown --counter " + std::string(name) +
+                                         "; use llc-misses, branch-mispredictions, cycles or instructions");
+            options.counter = static_cast<std::size_t>(kind - counterKinds.begin());
         } else {
             throw std::runtime_error("unknown or repeated --sample-child option: " + std::string(arg));
         }
     }
+    if (options.counter && (intervalSeen || maxDepthSeen || options.wall || !options.symbolDirs.empty()))
+        throw std::runtime_error("--interval-ms, --max-depth, --wall and --symbols are for stack sampling, not --counter");
     if (index >= args.size() || args[index] != "--" || index + 1 >= args.size())
         throw std::runtime_error("--sample-child requires -- executable [arguments...]");
     options.executable = std::string(args[index + 1]);
@@ -816,6 +855,365 @@ std::string formatSampledCpuText(std::string_view targetPath, std::uint64_t targ
     return out.str();
 }
 
+// --- Hardware counters (--counter) ---
+
+// The number of 2^shift-byte buckets that cover bytes bytes. A Windows profile's bucket b counts
+// the samples taken at addresses from base + b * 2^shift up to the next bucket's.
+std::size_t bucketCount(std::uint64_t bytes, unsigned shift)
+{
+    return static_cast<std::size_t>((bytes >> shift) + ((bytes & ((std::uint64_t{ 1 } << shift) - 1)) != 0));
+}
+
+// Each sampled bucket of buckets, by its first byte's offset from the profile's base, with its
+// samples; ascending.
+std::vector<std::pair<std::uint64_t, std::uint64_t>> sampledBuckets(std::span<const std::uint32_t> buckets, unsigned shift)
+{
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> sampled;
+    for (std::size_t b = 0; b < buckets.size(); ++b)
+        if (buckets[b] != 0) sampled.emplace_back(static_cast<std::uint64_t>(b) << shift, buckets[b]);
+    return sampled;
+}
+
+// The samples a counter run took in one module, and where they are. counts: each sampled offset (an
+// address minus the module's load address on Windows, an ELF virtual address on Linux) with its
+// samples, ascending. where: locateCode's location of each, empty when error says why the symbols
+// could not be read. starts: the location of the first byte of each function holding a sample, by
+// its offset.
+struct ModuleSamples {
+    std::string path; // UTF-8
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> counts;
+    std::vector<CodeLocation> where;
+    std::map<std::uint64_t, CodeLocation> starts;
+    std::string error;
+};
+
+// One row of a counter profile and the samples taken in it: a function, at the offset and first
+// line of its code, or a source line, with the function its code comes from (the inlined one, for
+// inlined code). function: module!name, or the module alone where its symbols name nothing.
+struct CounterRow {
+    std::string function;
+    std::optional<std::uint64_t> offset; // a function's first byte in its module; none for lines
+    std::string file;                    // empty when the symbols give no line
+    std::uint32_t line = 0;
+    std::uint64_t samples = 0;
+};
+
+struct CounterTables {
+    std::uint64_t samples = 0;                // in the modules; each table's rows add up to it
+    std::vector<CounterRow> functions, lines; // most samples first
+};
+
+// Sums each module's samples per function (the function whose machine code was running, so code
+// inlined into it counts as its own, as in the stack sampler) and per source line (the innermost
+// inlined frame's).
+CounterTables tabulate(std::span<const ModuleSamples> modules)
+{
+    using Key = std::tuple<std::string, std::optional<std::uint64_t>, std::string, std::uint32_t>;
+    std::map<Key, std::uint64_t> functions, lines;
+    CounterTables tables;
+    for (const ModuleSamples& module : modules) {
+        const std::string name = fileNameOf(module.path);
+        for (std::size_t i = 0; i < module.counts.size(); ++i) {
+            const std::uint64_t samples = module.counts[i].second;
+            tables.samples += samples;
+            const CodeLocation* where = i < module.where.size() ? &module.where[i] : nullptr;
+            if (where == nullptr || where->outer.empty()) {
+                functions[{ name, std::nullopt, "", 0 }] += samples;
+            } else {
+                const auto start = module.starts.find(where->outerOffset);
+                const bool known = start != module.starts.end();
+                functions[{ name + "!" + where->outer, where->outerOffset, known ? start->second.file : "",
+                            known ? start->second.line : 0 }] += samples;
+            }
+            if (where == nullptr || where->function.empty())
+                lines[{ name, std::nullopt, where != nullptr ? where->file : "", where != nullptr ? where->line : 0 }] += samples;
+            else
+                lines[{ name + "!" + where->function, std::nullopt, where->file, where->line }] += samples;
+        }
+    }
+    auto rows = [](const std::map<Key, std::uint64_t>& sums) {
+        std::vector<CounterRow> list;
+        for (const auto& [key, samples] : sums)
+            list.push_back({ std::get<0>(key), std::get<1>(key), std::get<2>(key), std::get<3>(key), samples });
+        std::ranges::stable_sort(list, std::greater{}, &CounterRow::samples);
+        return list;
+    };
+    tables.functions = rows(functions);
+    tables.lines = rows(lines);
+    return tables;
+}
+
+// Fills each sampled module's locations from its symbols through locateCode: where for its sampled
+// offsets and starts for the functions holding them; or error, the reason they could not be read.
+void locateModules(std::vector<ModuleSamples>& modules)
+{
+    for (ModuleSamples& module : modules) {
+        if (module.counts.empty()) continue;
+        std::vector<std::uint64_t> offsets;
+        for (const auto& [offset, samples] : module.counts) offsets.push_back(offset);
+        auto located = locateCode(module.path, offsets);
+        if (!located) {
+            module.error = located.error();
+            continue;
+        }
+        module.where = std::move(*located);
+        std::vector<std::uint64_t> starts;
+        for (const CodeLocation& where : module.where)
+            if (!where.outer.empty()) starts.push_back(where.outerOffset);
+        std::ranges::sort(starts);
+        starts.erase(std::unique(starts.begin(), starts.end()), starts.end());
+        if (const auto first = locateCode(module.path, starts))
+            for (std::size_t i = 0; i < starts.size(); ++i) module.starts.emplace(starts[i], (*first)[i]);
+    }
+}
+
+// How often a counter run looks at its target: on Windows to profile the modules it loaded since,
+// whose samples until then count only outside the modules; on Linux to empty the ring buffers.
+constexpr unsigned counterPollMs = 10;
+
+// The records perf_event_open's ring buffers hold, as a counter run reads them (linux/perf_event.h;
+// the numbers and layouts are the kernel's ABI, checked against its header on Linux). Each sample
+// carries PERF_SAMPLE_IP then PERF_SAMPLE_TID: its address, then its process and thread.
+constexpr std::uint32_t perfRecordMmap = 1, perfRecordLost = 2, perfRecordThrottle = 5, perfRecordSample = 9;
+
+// An executable mapping of a file, from a PERF_RECORD_MMAP: process pid maps length bytes of path,
+// from fileOffset on, at address.
+struct PerfMapping {
+    std::uint32_t pid = 0;
+    std::uint64_t address = 0, length = 0, fileOffset = 0;
+    std::string path;
+};
+
+struct PerfRecords {
+    std::map<std::pair<std::uint32_t, std::uint64_t>, std::uint64_t> samples; // by process and address
+    std::vector<PerfMapping> mappings;                                         // in the order read
+    std::uint64_t lost = 0;      // samples the kernel dropped, its ring buffer full
+    std::uint64_t throttled = 0; // times the kernel stopped sampling for a while, too many interrupts
+};
+
+// Adds the records in a ring buffer's data area, from position tail up to head, to records.
+// Positions count the bytes written since the ring began, so a record that runs past the area's end
+// continues at its start. data: the data area, whose size is a power of two. Throws a named error
+// for a record too short for its kind or running past head.
+void readPerfRecords(std::span<const unsigned char> data, std::uint64_t tail, std::uint64_t head, PerfRecords& records)
+{
+    std::vector<unsigned char> record;
+    auto copy = [&](std::uint64_t at, std::size_t bytes) {
+        record.resize(bytes);
+        for (std::size_t i = 0; i < bytes; ++i) record[i] = data[static_cast<std::size_t>((at + i) & (data.size() - 1))];
+    };
+    auto u64 = [&](std::size_t at) {
+        std::uint64_t value = 0;
+        std::memcpy(&value, record.data() + at, sizeof(value));
+        return value;
+    };
+    auto u32 = [&](std::size_t at) {
+        std::uint32_t value = 0;
+        std::memcpy(&value, record.data() + at, sizeof(value));
+        return value;
+    };
+    while (tail < head) {
+        copy(tail, 8);
+        const std::uint32_t type = u32(0);
+        const std::uint32_t size = u32(4) >> 16; // the header's misc and size fields, 16 bits each
+        if (size < 8 || size > head - tail)
+            throw std::runtime_error("perf ring buffer: a record of " + std::to_string(size) + " bytes at position " +
+                                     std::to_string(tail) + " does not fit the data written");
+        copy(tail, size);
+        auto need = [&](std::size_t bytes, std::string_view kind) {
+            if (size < 8 + bytes)
+                throw std::runtime_error("perf ring buffer: a " + std::string(kind) + " record of " + std::to_string(size) + " bytes");
+        };
+        if (type == perfRecordSample) {
+            need(16, "sample");
+            ++records.samples[{ u32(16), u64(8) }];
+        } else if (type == perfRecordMmap) {
+            need(33, "mapping");
+            PerfMapping mapping{ u32(8), u64(16), u64(24), u64(32), "" };
+            const auto* name = reinterpret_cast<const char*>(record.data() + 40);
+            mapping.path.assign(name, strnlen(name, size - 40));
+            records.mappings.push_back(std::move(mapping));
+        } else if (type == perfRecordLost) {
+            need(16, "lost");
+            records.lost += u64(16);
+        } else if (type == perfRecordThrottle) {
+            ++records.throttled;
+        }
+        tail += size;
+    }
+}
+
+// The samples of process pid in records, counted per mapped file and offset in it. The mapping that
+// holds a sample's address (the last read, when several do) gives the file, and the offset
+// fileOffset + (address - mapping address). Samples in no file mapping (anonymous code, the vDSO)
+// are counted in outside; other processes' samples are left out.
+std::map<std::string, std::map<std::uint64_t, std::uint64_t>> samplesByFile(const PerfRecords& records, std::uint32_t pid,
+                                                                            std::uint64_t& outside)
+{
+    std::map<std::string, std::map<std::uint64_t, std::uint64_t>> files;
+    for (const auto& [where, samples] : records.samples) {
+        const auto [process, address] = where;
+        if (process != pid) continue;
+        const PerfMapping* found = nullptr;
+        for (auto it = records.mappings.rbegin(); it != records.mappings.rend() && found == nullptr; ++it)
+            if (it->pid == pid && address >= it->address && address - it->address < it->length) found = &*it;
+        // perf names anonymous executable memory "//anon"; a file is an absolute path.
+        if (found == nullptr || !found->path.starts_with('/') || found->path.starts_with("//")) {
+            outside += samples;
+            continue;
+        }
+        files[found->path][found->fileOffset + (address - found->address)] += samples;
+    }
+    return files;
+}
+
+// A counter run as the report gives it.
+struct CounterRun {
+    std::string target; // UTF-8
+    std::uint64_t pid = 0;
+    bool complete = false;      // the target exited; exitCode is its code
+    bool runningAtStop = false; // the target still ran when sampling stopped
+    std::uint64_t exitCode = 0;
+    std::string reason = "error"; // why sampling stopped: exited, duration, cancelled or error
+    double elapsedMs = 0;
+    std::size_t kind = 0;      // index in counterKinds
+    std::string source;        // the platform's name for the counter
+    std::uint64_t interval = 0; // events per sample
+    unsigned bucketBytes = 1;   // a sample's address is known to within this many bytes
+    std::uint64_t samples = 0;  // every user-mode sample of the target, in a profiled module or not
+    std::uint64_t outside = 0;  // of samples, those in no profiled module
+    std::uint64_t lost = 0;     // samples the kernel dropped
+    std::vector<ModuleSamples> modules;
+    CounterTables tables;
+    std::string failure;
+};
+
+// The counter profile document, one line. Its function rows carry the stack sampler's names
+// (selfHits, sourcePath, sourceLine at the function's first line) for `forge opt --profile`.
+std::string counterReportJson(const CounterRun& run)
+{
+    JsonWriter json;
+    auto text = [&](std::string_view value) {
+        if (value.empty())
+            json.null();
+        else
+            json.string(value);
+    };
+    auto line = [&](std::uint32_t value) {
+        if (value == 0)
+            json.null();
+        else
+            json.integer(value);
+    };
+    json.beginObject().key("mode").string("counter").key("counter").string(counterKinds[run.kind].name);
+    json.key("source").string(run.source).key("interval").integer(run.interval).key("bucketBytes").integer(run.bucketBytes);
+    json.key("targetPath").string(run.target).key("targetPid").integer(run.pid).key("targetComplete").boolean(run.complete);
+    json.key("targetRunningAtStop").boolean(run.runningAtStop).key("targetExitCode");
+    if (run.complete)
+        json.integer(run.exitCode);
+    else
+        json.null();
+    json.key("stopReason").string(run.reason).key("elapsedMs").number(run.elapsedMs, 1);
+    json.key("samples").integer(run.samples).key("estimatedEvents").integer(run.samples * run.interval);
+    json.key("outsideModules").integer(run.outside).key("lost").integer(run.lost).key("error");
+    text(run.failure.substr(0, 4096));
+    json.key("modules").beginArray();
+    for (const ModuleSamples& module : run.modules) {
+        std::uint64_t samples = 0;
+        for (const auto& count : module.counts) samples += count.second;
+        if (samples == 0 && module.error.empty()) continue;
+        json.beginObject().key("path").string(module.path).key("samples").integer(samples).key("error");
+        text(module.error);
+        json.endObject();
+    }
+    json.endArray().key("functions").beginArray();
+    for (const CounterRow& row : run.tables.functions) {
+        json.beginObject().key("name").string(row.function).key("address");
+        if (row.offset)
+            json.string(formatHexAddress(*row.offset));
+        else
+            json.null();
+        json.key("selfHits").integer(row.samples).key("sourcePath");
+        text(row.file);
+        json.key("sourceLine");
+        line(row.line);
+        json.endObject();
+    }
+    json.endArray().key("lines").beginArray();
+    for (const CounterRow& row : run.tables.lines) {
+        json.beginObject().key("sourcePath");
+        text(row.file);
+        json.key("sourceLine");
+        line(row.line);
+        json.key("function").string(row.function).key("hits").integer(row.samples).endObject();
+    }
+    json.endArray().endObject();
+    return json.text() + "\n";
+}
+
+// events as people read them: 167.7M, 98.3K, 512.
+std::string eventsText(std::uint64_t events)
+{
+    const double value = static_cast<double>(events);
+    char text[32];
+    if (value >= 1e9)
+        std::snprintf(text, sizeof text, "%.2fG", value / 1e9);
+    else if (value >= 1e6)
+        std::snprintf(text, sizeof text, "%.1fM", value / 1e6);
+    else if (value >= 1e3)
+        std::snprintf(text, sizeof text, "%.1fK", value / 1e3);
+    else
+        std::snprintf(text, sizeof text, "%llu", static_cast<unsigned long long>(events));
+    return text;
+}
+
+// The counter profile for people: the run, then the top functions and lines.
+std::string counterText(const CounterRun& run, std::size_t top)
+{
+    const CounterKind& kind = counterKinds[run.kind];
+    std::ostringstream out;
+    out << "Target: " << run.target << " (PID " << run.pid << ") — ";
+    if (run.complete)
+        out << "exited (code " << run.exitCode << ")\n";
+    else
+        out << "stopped (" << run.reason << ")\n";
+    out << "Counter: " << kind.name << " (" << run.source << "), one sample per " << run.interval << " events\n";
+    out << "Samples: " << run.samples << " in user mode, so about " << eventsText(run.samples * run.interval) << " events; "
+        << run.outside << " outside the profiled modules, " << run.lost << " lost; " << std::fixed << std::setprecision(0)
+        << run.elapsedMs << " ms\n";
+    if (!run.failure.empty()) out << "Error: " << run.failure << "\n";
+    if (run.samples == 0) {
+        out << "No samples: the target ran fewer than about " << run.interval << " " << kind.name << " events in user mode.\n";
+        return out.str();
+    }
+    auto table = [&](std::string_view title, const std::vector<CounterRow>& rows, bool lines) {
+        out << "\n"
+            << title << "\n   Share  Samples    Events  " << (lines ? "Line" : "Function") << "\n";
+        for (std::size_t i = 0; i < rows.size() && i < top; ++i) {
+            const CounterRow& row = rows[i];
+            char cells[64];
+            std::snprintf(cells, sizeof cells, "  %5.1f%%  %7llu  %8s  ", 100.0 * static_cast<double>(row.samples) / static_cast<double>(run.samples),
+                          static_cast<unsigned long long>(row.samples), eventsText(row.samples * run.interval).c_str());
+            out << cells;
+            const std::string place = row.file.empty() ? "" : fileNameOf(row.file) + ":" + std::to_string(row.line);
+            if (lines)
+                out << (place.empty() ? "(no line)" : place) << "  " << row.function << "\n";
+            else
+                out << row.function << (place.empty() ? "" : "  [" + place + "]") << "\n";
+        }
+    };
+    table("Top functions (by samples):", run.tables.functions, false);
+    // ELF symbols name functions only: without a line, the lines repeat the functions.
+    if (std::ranges::any_of(run.tables.lines, [](const CounterRow& row) { return !row.file.empty(); }))
+        table("Top lines (by samples):", run.tables.lines, true);
+    for (const ModuleSamples& module : run.modules)
+        if (!module.error.empty()) out << "\nNote: " << fileNameOf(module.path) << ": " << module.error << "\n";
+    if (run.bucketBytes > 1)
+        out << "\nNote: samples are counted per " << run.bucketBytes << "-byte bucket of code, each given to the line of its first "
+            << "byte, so a line with less code than that can show a neighbour's samples.\n";
+    return out.str();
+}
+
 const char* cpuUsage()
 {
     return "usage: forge cpu --sample-child [options] -- executable [args...]\n"
@@ -847,10 +1245,21 @@ const char* cpuUsage()
            "    --symbols DIR       Add a local symbol search directory\n"
            "                        (repeatable, offline only).\n"
            "    --cancel-stdin      Stop sampling when stdin pipe receives a byte or EOF.\n"
+           "    --counter NAME      Sample a hardware counter instead of stacks (below).\n"
            "  Emits schemaVersion 3 CPU profile JSON (compatible with Forge\n"
            "  Process Metrics) unless --text is set.\n"
-           "  User-mode sampling cannot see kernel stacks, other processes, or hardware PMU\n"
-           "  counters.\n"
+           "  Stack sampling cannot see kernel stacks or other processes.\n"
+           "\n"
+           "--sample-child --counter NAME (Windows & Linux, unelevated):\n"
+           "  Samples one hardware counter of the child: llc-misses,\n"
+           "  branch-mispredictions, cycles or instructions. One counter per run, and\n"
+           "  not with --interval-ms, --max-depth, --wall or --symbols. Every 65536\n"
+           "  events, the user-mode instruction running is sampled (kernel profile\n"
+           "  objects on Windows, perf_event_open on Linux), so events are about\n"
+           "  samples x 65536, including some the sampling causes (see the README).\n"
+           "  Reports samples per function and per source line: on Windows to a 16-byte\n"
+           "  bucket of code; on Linux functions only. The JSON's functions feed\n"
+           "  forge opt --profile.\n"
            "\n"
            "--capture (Windows WPR/xperf system ETW capture):\n"
            "  Windows CPU sampling through installed WPR and Windows Performance Toolkit\n"
@@ -969,6 +1378,36 @@ BOOL CALLBACK readWalkMemory(HANDLE, DWORD64 address, PVOID buffer, DWORD size, 
     const bool ok = activeWalkMemory->read(address, buffer, size);
     if (read) *read = ok ? size : 0;
     return ok;
+}
+
+// The id of the profile source named name in sources, the PROFILE_SOURCE_INFO records
+// TraceQueryInformation(TraceProfileSourceListInfo) wrote; or a named error listing their names.
+std::expected<ULONG, std::string> profileSourceId(std::span<const unsigned char> sources, std::string_view name)
+{
+    constexpr std::size_t descriptionAt = offsetof(PROFILE_SOURCE_INFO, Description);
+    std::string names;
+    for (std::size_t at = 0; at < sources.size();) {
+        if (sources.size() - at < descriptionAt) return std::unexpected("the profile source list ends inside a record");
+        PROFILE_SOURCE_INFO info{};
+        std::memcpy(&info, sources.data() + at, descriptionAt);
+        if (info.NextEntryOffset != 0 && (info.NextEntryOffset < descriptionAt || info.NextEntryOffset > sources.size() - at))
+            return std::unexpected("the profile source list has a record that points outside it");
+        const std::size_t end = info.NextEntryOffset != 0 ? at + info.NextEntryOffset : sources.size();
+        std::wstring description;
+        for (std::size_t c = at + descriptionAt; c + sizeof(wchar_t) <= end; c += sizeof(wchar_t)) {
+            wchar_t character = 0;
+            std::memcpy(&character, sources.data() + c, sizeof(wchar_t));
+            if (character == 0) break;
+            description += character;
+        }
+        const std::string utf8 = utf16ToUtf8(description);
+        if (utf8 == name) return info.Source;
+        names += (names.empty() ? "" : ", ") + utf8;
+        if (info.NextEntryOffset == 0) break;
+        at += info.NextEntryOffset;
+    }
+    return std::unexpected("this machine has no " + std::string(name) + " profile source; it has " +
+                           (names.empty() ? std::string("none") : names));
 }
 #elif defined(__linux__)
 // The target's exit code when `status`, which waitpid returned for `waited`, is the exit of the
@@ -1133,6 +1572,135 @@ int cpuSelfTest(Sink err)
                rejects([&] { parseSampleChildArgs(badDuration); }) &&
                rejects([&] { parseSampleChildArgs(unknownFlag); });
     });
+    test("--counter takes one of the four counters, once, and none of the stack sampler's options", [&] {
+        auto parse = [](std::initializer_list<std::string_view> options) {
+            std::vector<std::string_view> argv{ "--sample-child" };
+            argv.insert(argv.end(), options);
+            argv.insert(argv.end(), { "--", "app.exe" });
+            return parseSampleChildArgs(argv);
+        };
+        bool named = !parse({}).counter;
+        for (std::size_t i = 0; i < counterKinds.size(); ++i) named = named && parse({ "--counter", counterKinds[i].name }).counter == i;
+        return named && rejects([&] { parse({ "--counter", "cache-misses" }); }) &&
+               rejects([&] { parse({ "--counter", "cycles", "--counter", "instructions" }); }) &&
+               rejects([&] { parse({ "--counter", "cycles", "--interval-ms", "5" }); }) &&
+               rejects([&] { parse({ "--counter", "cycles", "--max-depth", "8" }); }) &&
+               rejects([&] { parse({ "--counter", "cycles", "--wall" }); }) &&
+               rejects([&] { parse({ "--counter", "cycles", "--symbols", "C:\\pdb" }); });
+    });
+    test("a profile's buckets cover its range, and a sampled bucket is found by its first byte", [&] {
+        const std::array<std::uint32_t, 4> buckets{ 0, 3, 0, 1 };
+        return bucketCount(64, 4) == 4 && bucketCount(65, 4) == 5 && bucketCount(0x7FFFFFFE0000, 31) == 65536 &&
+               sampledBuckets(buckets, 4) == std::vector<std::pair<std::uint64_t, std::uint64_t>>{ { 16, 3 }, { 48, 1 } };
+    });
+    test("counter samples sum per function holding the code and per line of the innermost frame", [&] {
+        ModuleSamples module;
+        module.path = "C:\\app\\app.exe";
+        module.counts = { { 0x100, 5 }, { 0x110, 2 }, { 0x200, 1 }, { 0x300, 4 } };
+        module.where = { { "dot", "k.c", 7, "main", 0x80 }, // dot inlined into main
+                         { "main", "k.c", 20, "main", 0x80 },
+                         {},
+                         { "work", "w.c", 3, "work", 0x2f0 } };
+        module.starts = { { 0x80, { "main", "k.c", 15, "main", 0x80 } } };
+        const CounterTables tables = tabulate(std::span(&module, 1));
+        const std::vector<CounterRow>& f = tables.functions;
+        const std::vector<CounterRow>& l = tables.lines;
+        return tables.samples == 12 && f.size() == 3 && f[0].function == "app.exe!main" && f[0].offset == 0x80u &&
+               f[0].file == "k.c" && f[0].line == 15 && f[0].samples == 7 && f[1].function == "app.exe!work" &&
+               f[1].offset == 0x2f0u && f[1].line == 0 && f[1].samples == 4 && f[2].function == "app.exe" && !f[2].offset &&
+               f[2].samples == 1 && l.size() == 4 && l[0].function == "app.exe!dot" && l[0].line == 7 && l[0].samples == 5 &&
+               l[1].function == "app.exe!work" && l[1].samples == 4 && l[2].function == "app.exe!main" && l[2].line == 20 &&
+               l[2].samples == 2 && l[3].function == "app.exe" && l[3].samples == 1;
+    });
+    test("a counter report estimates events as samples times interval, in rows forge opt --profile reads", [&] {
+        CounterRun run;
+        run.target = "C:\\app\\app.exe";
+        run.kind = 1;
+        run.source = "BranchMispredictions";
+        run.interval = 65536;
+        run.samples = 10;
+        run.outside = 2;
+        run.tables.samples = 8;
+        run.tables.functions = { { "app.exe!main", 0x80, "k.c", 15, 8 } };
+        run.tables.lines = { { "app.exe!main", std::nullopt, "k.c", 20, 8 } };
+        const auto json = parseJson(counterReportJson(run));
+        // A missing field reads as null, so a renamed one fails the check rather than crashing it.
+        const JsonValue none;
+        auto field = [&](const JsonValue* object, std::string_view key) -> const JsonValue& {
+            const JsonValue* value = object != nullptr ? object->get(key) : nullptr;
+            return value != nullptr ? *value : none;
+        };
+        const JsonValue* report = json ? &*json : nullptr;
+        const JsonValue &functions = field(report, "functions"), &lines = field(report, "lines");
+        if (functions.arrVal.size() != 1 || lines.arrVal.size() != 1) return false;
+        const JsonValue *main = &functions.arrVal[0], *line = &lines.arrVal[0];
+        return field(report, "counter").strVal == "branch-mispredictions" && field(report, "interval").intVal == 65536 &&
+               field(report, "estimatedEvents").intVal == 655360 && field(report, "outsideModules").intVal == 2 &&
+               field(main, "name").strVal == "app.exe!main" && field(main, "selfHits").intVal == 8 &&
+               field(main, "sourcePath").strVal == "k.c" && field(main, "sourceLine").intVal == 15 &&
+               field(line, "function").strVal == "app.exe!main" && field(line, "sourceLine").intVal == 20 &&
+               field(line, "hits").intVal == 8;
+    });
+    test("perf ring records are read across the ring's end, and one past the data written is refused", [&] {
+        std::vector<unsigned char> stream;
+        auto put = [&](auto value) {
+            const auto* bytes = reinterpret_cast<const unsigned char*>(&value);
+            stream.insert(stream.end(), bytes, bytes + sizeof(value));
+        };
+        auto header = [&](std::uint32_t type, std::uint16_t size) {
+            put(type);
+            put(std::uint16_t{ 0 });
+            put(size);
+        };
+        header(perfRecordMmap, 56);
+        for (const std::uint64_t field : { 0x700000007ull, 0x400000ull, 0x2000ull, 0x1000ull }) put(field); // pid and tid 7
+        const char path[16] = "/bin/app";
+        stream.insert(stream.end(), path, path + sizeof(path));
+        for (const std::uint32_t thread : { 7u, 8u }) {
+            header(perfRecordSample, 24);
+            put(std::uint64_t{ 0x400123 });
+            put(std::uint32_t{ 7 });
+            put(thread);
+        }
+        header(perfRecordLost, 24);
+        put(std::uint64_t{ 1 });
+        put(std::uint64_t{ 3 });
+        header(perfRecordThrottle, 32);
+        for (int field = 0; field < 3; ++field) put(std::uint64_t{ 0 });
+        // 160 bytes of records in a 256-byte ring from position 230: the first wraps at 256.
+        std::array<unsigned char, 256> ring{};
+        for (std::size_t i = 0; i < stream.size(); ++i) ring[(230 + i) % ring.size()] = stream[i];
+        PerfRecords records;
+        readPerfRecords(ring, 230, 230 + stream.size(), records);
+        const std::map<std::pair<std::uint32_t, std::uint64_t>, std::uint64_t> samples{ { { 7, 0x400123 }, 2 } };
+        return records.mappings.size() == 1 && records.mappings[0].pid == 7 && records.mappings[0].address == 0x400000 &&
+               records.mappings[0].length == 0x2000 && records.mappings[0].fileOffset == 0x1000 &&
+               records.mappings[0].path == "/bin/app" && records.samples == samples && records.lost == 3 &&
+               records.throttled == 1 && rejects([&] {
+                   PerfRecords partial;
+                   readPerfRecords(ring, 230, 230 + 100, partial);
+               }) &&
+               rejects([&] {
+                   // A sample record of 16 bytes: too short for the address, process and thread.
+                   const std::array<unsigned char, 16> shortSample{ 9, 0, 0, 0, 0, 0, 16, 0 };
+                   PerfRecords partial;
+                   readPerfRecords(shortSample, 0, shortSample.size(), partial);
+               });
+    });
+    test("perf samples count per file offset of the target's last mapping holding them", [&] {
+        PerfRecords records;
+        records.mappings = { { 7, 0x400000, 0x2000, 0x1000, "/bin/app" },
+                             { 7, 0x400000, 0x1000, 0, "/lib/b.so" },
+                             { 7, 0x500000, 0x1000, 0, "//anon" },
+                             { 8, 0x600000, 0x1000, 0, "/bin/other" } };
+        // 0x401000 is the first byte past /lib/b.so, so /bin/app holds it.
+        records.samples = { { { 7, 0x400010 }, 2 }, { { 7, 0x401000 }, 6 }, { { 7, 0x401010 }, 3 }, { { 7, 0x500000 }, 1 }, { { 7, 0x600000 }, 4 }, { { 8, 0x600000 }, 5 } };
+        std::uint64_t outside = 0;
+        const auto files = samplesByFile(records, 7, outside);
+        using Offsets = std::map<std::uint64_t, std::uint64_t>;
+        return outside == 5 && files.size() == 2 && files.at("/lib/b.so") == Offsets{ { 0x10, 2 } } &&
+               files.at("/bin/app") == Offsets{ { 0x2000, 6 }, { 0x2010, 3 } };
+    });
     test("aggregateSamples handles recursion, multi-thread totals, and butterfly edges", [&] {
         // Thread 10: recursive leaf->mid->leaf->main (2 samples) Thread 20: leaf->main (1 sample)
         const SampledFrame leaf{ "app.exe!leaf", "0x200", std::string("a.cpp"), 42 };
@@ -1230,6 +1798,31 @@ int cpuSelfTest(Sink err)
                walk({ "a.exe!leaf", "ntdll.dll!LdrInitializeThunk", "ntdll.dll+0x14b8f" }) == 2 &&
                walk({ "a.exe!main", "ntdll.dll!RtlUserThreadStart", "a.exe!stray" }) == 2 &&
                walk({ "a.exe!leaf", "a.exe!main" }) == 2 && walk({}) == 0;
+    });
+    test("a profile source is found by its listed name; a missing one is refused naming those listed", [&] {
+        constexpr std::size_t descriptionAt = offsetof(PROFILE_SOURCE_INFO, Description);
+        std::vector<unsigned char> list;
+        auto add = [&](ULONG source, std::wstring_view name, bool last) {
+            const std::size_t at = list.size(), bytes = (descriptionAt + (name.size() + 1) * sizeof(wchar_t) + 7) / 8 * 8;
+            list.resize(at + bytes);
+            PROFILE_SOURCE_INFO info{};
+            info.NextEntryOffset = last ? 0 : static_cast<ULONG>(bytes);
+            info.Source = source;
+            std::memcpy(list.data() + at, &info, descriptionAt);
+            std::memcpy(list.data() + at + descriptionAt, name.data(), name.size() * sizeof(wchar_t));
+        };
+        add(0, L"Timer", false);
+        add(11, L"BranchMispredictions", true);
+        auto refused = [](const std::expected<ULONG, std::string>& found, std::string_view reason) {
+            return !found && found.error().ends_with(reason);
+        };
+        std::vector<unsigned char> overrun = list;
+        overrun[0] = 0xff; // the first record's NextEntryOffset, past the list's end
+        const std::vector<unsigned char> truncated(list.begin(), list.begin() + 50);
+        return profileSourceId(list, "BranchMispredictions") == 11u && profileSourceId(list, "Timer") == 0u &&
+               refused(profileSourceId(list, "LLCMisses"), "it has Timer, BranchMispredictions") &&
+               refused(profileSourceId(overrun, "BranchMispredictions"), "points outside it") &&
+               refused(profileSourceId(truncated, "BranchMispredictions"), "ends inside a record");
     });
 #elif defined(__linux__)
     // Wait statuses as glibc encodes them: exit code << 8, the signal number, or 0x7f | signal << 8
@@ -2519,6 +3112,263 @@ int sampleChildWindows(const SampleChildOptions& options, Sink out, Sink err)
     };
     return emitReport(options, report, text, failure, analysisComplete, out, err);
 }
+
+// The ntdll entry points of the kernel's profile objects, which the SDK does not declare (the
+// interface `kernrate` used): NtCreateProfileEx makes one, NtStartProfile and NtStopProfile run it,
+// and NtQueryIntervalProfile reads a source's events per sample.
+struct ProfileCalls {
+    using Create = LONG(NTAPI*)(PHANDLE, HANDLE, PVOID, SIZE_T, ULONG, PULONG, ULONG, ULONG, USHORT, PGROUP_AFFINITY);
+    using Control = LONG(NTAPI*)(HANDLE);
+    using Interval = LONG(NTAPI*)(ULONG, PULONG);
+    Create create = nullptr;
+    Control start = nullptr, stop = nullptr;
+    Interval interval = nullptr;
+};
+
+ProfileCalls profileCalls()
+{
+    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    ProfileCalls calls;
+    calls.create = reinterpret_cast<ProfileCalls::Create>(GetProcAddress(ntdll, "NtCreateProfileEx"));
+    calls.start = reinterpret_cast<ProfileCalls::Control>(GetProcAddress(ntdll, "NtStartProfile"));
+    calls.stop = reinterpret_cast<ProfileCalls::Control>(GetProcAddress(ntdll, "NtStopProfile"));
+    calls.interval = reinterpret_cast<ProfileCalls::Interval>(GetProcAddress(ntdll, "NtQueryIntervalProfile"));
+    if (!calls.create || !calls.start || !calls.stop || !calls.interval)
+        throw std::runtime_error("this Windows has no NtCreateProfileEx, NtStartProfile, NtStopProfile or NtQueryIntervalProfile");
+    return calls;
+}
+
+std::string ntStatusText(LONG status)
+{
+    char text[16];
+    std::snprintf(text, sizeof text, "0x%08lx", static_cast<unsigned long>(status));
+    return text;
+}
+
+// This machine's profile sources as TraceQueryInformation lists them (it needs no elevation).
+std::vector<unsigned char> profileSources()
+{
+    std::vector<unsigned char> list(4096);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        ULONG returned = 0;
+        const ULONG status = TraceQueryInformation(0, TraceProfileSourceListInfo, list.data(), static_cast<ULONG>(list.size()), &returned);
+        if (status == ERROR_SUCCESS) {
+            list.resize(std::min<std::size_t>(returned, list.size()));
+            return list;
+        }
+        if (status != ERROR_INSUFFICIENT_BUFFER && status != ERROR_MORE_DATA)
+            throw std::runtime_error("cannot list this machine's hardware profile sources: Windows error " + std::to_string(status));
+        list.resize(std::max<std::size_t>(returned, 2 * list.size()));
+    }
+    throw std::runtime_error("cannot list this machine's hardware profile sources: the list kept growing");
+}
+
+// Every active logical processor, as one GROUP_AFFINITY per processor group: a profile counts only
+// on the processors it names.
+std::vector<GROUP_AFFINITY> activeProcessors()
+{
+    DWORD bytes = 0;
+    GetLogicalProcessorInformationEx(RelationGroup, nullptr, &bytes);
+    std::vector<unsigned char> data(bytes);
+    auto* info = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(data.data());
+    if (bytes == 0 || !GetLogicalProcessorInformationEx(RelationGroup, info, &bytes))
+        throw winError("read the processor groups");
+    std::vector<GROUP_AFFINITY> groups;
+    for (WORD g = 0; g < info->Group.ActiveGroupCount; ++g) {
+        GROUP_AFFINITY affinity{};
+        affinity.Group = g;
+        affinity.Mask = info->Group.GroupInfo[g].ActiveProcessorMask;
+        groups.push_back(affinity);
+    }
+    return groups;
+}
+
+// A kernel profile object: while it runs, every sample of one source taken while process ran user
+// code in [base, base + size) adds one to the 2^shift-byte bucket holding the sampled address. It
+// stops and closes before its buckets are freed, since the kernel writes them until then.
+struct Profile {
+    std::vector<std::uint32_t> buckets; // the kernel's counts: never resized while the profile exists
+    Handle handle;
+    const ProfileCalls& calls;
+    bool running = false;
+
+    // Throws a named error when the kernel refuses. processors: from activeProcessors.
+    Profile(const ProfileCalls& calls, HANDLE process, ULONG source, std::uint64_t base, std::uint64_t size, unsigned shift,
+            std::vector<GROUP_AFFINITY>& processors)
+        : buckets(bucketCount(size, shift)), calls(calls)
+    {
+        if (buckets.size() > std::numeric_limits<ULONG>::max() / sizeof(ULONG))
+            throw std::runtime_error("a profiled range of " + std::to_string(size) + " bytes needs too many buckets");
+        HANDLE created = nullptr;
+        const LONG status = calls.create(&created, process, reinterpret_cast<PVOID>(base), static_cast<SIZE_T>(size), shift,
+                                         reinterpret_cast<PULONG>(buckets.data()), static_cast<ULONG>(buckets.size() * sizeof(ULONG)),
+                                         source, static_cast<USHORT>(processors.size()), processors.data());
+        if (status < 0) throw std::runtime_error("NtCreateProfileEx refused " + formatHexAddress(base) + " (" + std::to_string(size) + " bytes): NTSTATUS " + ntStatusText(status));
+        handle.reset(created);
+        if (const LONG started = calls.start(created); started < 0)
+            throw std::runtime_error("NtStartProfile refused " + formatHexAddress(base) + ": NTSTATUS " + ntStatusText(started));
+        running = true;
+    }
+    Profile(const Profile&) = delete;
+    Profile& operator=(const Profile&) = delete;
+    ~Profile() { stop(); }
+
+    void stop()
+    {
+        if (running) calls.stop(handle.value);
+        running = false;
+    }
+
+    std::uint64_t total() const { return std::accumulate(buckets.begin(), buckets.end(), std::uint64_t{ 0 }); }
+};
+
+// The bucket size of a module's profile: 16 bytes (2^4) resolves a line whose code is at least that
+// long, and costs a quarter of the module's size in counts. The kernel takes 2^2 up to 2^31.
+constexpr unsigned moduleBucketShift = 4;
+
+// The base address and size of the image of process, created suspended: the base from its PEB (its
+// loader has listed no module yet), the size from the PE headers there.
+std::pair<std::uint64_t, std::uint64_t> imageRange(HANDLE process)
+{
+    PROCESS_BASIC_INFORMATION basic{};
+    ULONG length = 0;
+    if (NtQueryInformationProcess(process, ProcessBasicInformation, &basic, sizeof(basic), &length) < 0)
+        throw std::runtime_error("cannot read the target's process information");
+    auto read = [&](std::uint64_t address, void* to, std::size_t bytes) {
+        if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(address), to, bytes, nullptr))
+            throw winError("read the target's image headers");
+    };
+    // The PEB's ImageBaseAddress is the third pointer (winternl.h's `Reserved3[1]`).
+    std::uint64_t base = 0;
+    read(reinterpret_cast<std::uint64_t>(basic.PebBaseAddress) + offsetof(PEB, Reserved3) + sizeof(PVOID), &base, sizeof(base));
+    IMAGE_DOS_HEADER dos{};
+    read(base, &dos, sizeof(dos));
+    IMAGE_NT_HEADERS64 headers{};
+    if (dos.e_magic == IMAGE_DOS_SIGNATURE) read(base + static_cast<std::uint64_t>(dos.e_lfanew), &headers, sizeof(headers));
+    if (dos.e_magic != IMAGE_DOS_SIGNATURE || headers.Signature != IMAGE_NT_SIGNATURE ||
+        headers.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+        throw std::runtime_error("the target's image at " + formatHexAddress(base) + " has no x64 PE headers");
+    return { base, headers.OptionalHeader.SizeOfImage };
+}
+
+int sampleCountersWindows(const SampleChildOptions& options, Sink out, Sink err)
+{
+    const CounterKind& kind = counterKinds[*options.counter];
+    const WindowsLaunch launch = windowsLaunch(options);
+    const ProfileCalls calls = profileCalls();
+    const auto source = profileSourceId(profileSources(), kind.windowsSource);
+    if (!source) throw std::runtime_error(source.error());
+    ULONG interval = 0;
+    if (const LONG status = calls.interval(*source, &interval); status < 0 || interval == 0)
+        throw std::runtime_error("cannot read the " + std::string(kind.windowsSource) + " source's interval: NTSTATUS " + ntStatusText(status));
+    std::vector<GROUP_AFFINITY> processors = activeProcessors();
+    SYSTEM_INFO system{};
+    GetSystemInfo(&system);
+    const auto lowest = reinterpret_cast<std::uint64_t>(system.lpMinimumApplicationAddress);
+    const auto highest = reinterpret_cast<std::uint64_t>(system.lpMaximumApplicationAddress);
+    const CancelScope cancelScope;
+
+    CounterRun run;
+    run.target = utf16ToUtf8(launch.target);
+    run.kind = *options.counter;
+    run.source = std::string(kind.windowsSource);
+    run.interval = interval;
+    run.bucketBytes = 1u << moduleBucketShift;
+    std::optional<Child> child;
+    bool resumed = false, settled = false;
+    // A module's profile, or why the kernel refused one.
+    struct ModuleProfile {
+        std::string path; // UTF-8
+        std::optional<Profile> profile;
+        std::string error;
+    };
+    std::deque<ModuleProfile> profiles; // in the order they started; the image's first
+    // All of user space: every user-mode sample of the target, in the largest buckets the kernel
+    // takes. A range that reaches the kernel's addresses is refused (NTSTATUS 0xc0000022), so
+    // kernel-mode samples are not seen.
+    std::optional<Profile> everything;
+    try {
+        if (cancelled(launch.cancelInput)) throw std::runtime_error("CPU sampling cancelled before target launch");
+        child.emplace(startSampledChild(launch));
+        run.pid = child->pid;
+        refuseWow64(child->process.value);
+        everything.emplace(calls, child->process.value, *source, lowest, highest + 1 - lowest, 31, processors);
+        const auto [imageBase, imageSize] = imageRange(child->process.value);
+        std::map<DWORD64, WinModule> modules;
+        modules.emplace(imageBase, WinModule{ imageBase, static_cast<DWORD>(imageSize), launch.target, fileNameOf(run.target) });
+        std::set<DWORD64> profiled{ imageBase };
+        profiles.emplace_back().path = run.target;
+        profiles.back().profile.emplace(calls, child->process.value, *source, imageBase, imageSize, moduleBucketShift, processors);
+        if (ResumeThread(child->thread.value) == static_cast<DWORD>(-1)) throw winError("resume CPU sample-child");
+        resumed = true;
+        const auto startedAt = std::chrono::steady_clock::now();
+        for (;;) {
+            if (WaitForSingleObject(child->process.value, counterPollMs) == WAIT_OBJECT_0) {
+                run.reason = "exited";
+                break;
+            }
+            if (cancelled(launch.cancelInput)) {
+                run.reason = "cancelled";
+                break;
+            }
+            if (std::chrono::steady_clock::now() - startedAt >= std::chrono::milliseconds(options.durationMs)) {
+                run.reason = "duration";
+                break;
+            }
+            if (!addLoadedModules(child->pid, modules)) continue;
+            for (const auto& [base, module] : modules) {
+                if (!profiled.insert(base).second) continue;
+                ModuleProfile& entry = profiles.emplace_back();
+                entry.path = utf16ToUtf8(module.path);
+                try {
+                    entry.profile.emplace(calls, child->process.value, *source, base, module.size, moduleBucketShift, processors);
+                } catch (const std::exception& error) {
+                    entry.error = std::string("not profiled: ") + error.what();
+                }
+            }
+        }
+        run.elapsedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - startedAt).count();
+        // Modules first, so the user-space profile, stopped last, holds every sample they hold.
+        for (ModuleProfile& entry : profiles)
+            if (entry.profile) entry.profile->stop();
+        everything->stop();
+        run.runningAtStop = stillRunning(child->process.value, options.keepRunning, ERROR_TIMEOUT);
+        settled = true;
+        if (!run.runningAtStop) {
+            DWORD code = 0;
+            if (!GetExitCodeProcess(child->process.value, &code)) throw winError("read CPU sample-child exit");
+            run.complete = true;
+            run.exitCode = code;
+        }
+        for (const ModuleProfile& entry : profiles) {
+            ModuleSamples module;
+            module.path = entry.path;
+            module.error = entry.error;
+            if (entry.profile) module.counts = sampledBuckets(entry.profile->buckets, moduleBucketShift);
+            run.modules.push_back(std::move(module));
+        }
+        run.samples = everything->total();
+        if (run.reason == "cancelled") {
+            run.failure = "CPU sampling cancelled";
+        } else {
+            locateModules(run.modules);
+            run.tables = tabulate(run.modules);
+            if (run.samples < run.tables.samples)
+                throw std::runtime_error("the user-space profile counted fewer samples than the modules' profiles");
+            run.outside = run.samples - run.tables.samples;
+        }
+    } catch (const std::exception& error) {
+        run.failure = error.what();
+        if (child && !resumed) {
+            TerminateProcess(child->process.value, ERROR_CANCELLED);
+            WaitForSingleObject(child->process.value, 5000);
+        } else if (child && !settled) {
+            run.runningAtStop = stillRunning(child->process.value, options.keepRunning, ERROR_CANCELLED);
+        }
+    }
+    auto text = [&] { return counterText(run, options.top); };
+    return emitReport(options, counterReportJson(run), text, run.failure, run.failure.empty(), out, err);
+}
 #elif defined(__linux__)
 volatile std::sig_atomic_t linuxInterrupted = 0;
 
@@ -3107,6 +3957,183 @@ int sampleChildLinux(const SampleChildOptions& options, Sink out, Sink err)
     };
     return emitReport(options, report, text, failure, analysisComplete, out, err);
 }
+
+// The numbers and layouts of linux/perf_event.h that the platform-neutral record reader uses.
+static_assert(perfRecordMmap == PERF_RECORD_MMAP && perfRecordLost == PERF_RECORD_LOST &&
+              perfRecordThrottle == PERF_RECORD_THROTTLE && perfRecordSample == PERF_RECORD_SAMPLE);
+static_assert(counterKinds[0].linuxConfig == PERF_COUNT_HW_CACHE_MISSES &&
+              counterKinds[1].linuxConfig == PERF_COUNT_HW_BRANCH_MISSES &&
+              counterKinds[2].linuxConfig == PERF_COUNT_HW_CPU_CYCLES && counterKinds[3].linuxConfig == PERF_COUNT_HW_INSTRUCTIONS);
+
+// Events per sample on Linux: the interval Windows fixes for its hardware sources (setting another
+// needs a privilege), so a counter run reads the same on both.
+constexpr std::uint64_t linuxCounterInterval = 65536;
+
+// Pages of records in each processor's ring buffer: 64 (256 KiB at 4 KiB pages) hold 0.14 s of the
+// fastest sampling a processor does (cycles at 5 GHz: 76K samples a second of 24 bytes), 14 polls,
+// and stay inside the 516 KiB a processor an unprivileged user may lock
+// (kernel.perf_event_mlock_kb).
+constexpr std::size_t perfRingPages = 64;
+
+// The events of a counter run, one per processor, and the ring buffer of each: a metadata page,
+// then perfRingPages pages of records.
+struct PerfRings {
+    std::vector<int> fds;
+    std::vector<void*> maps;
+    std::size_t pageBytes = 0;
+    PerfRings() = default;
+    PerfRings(const PerfRings&) = delete;
+    PerfRings& operator=(const PerfRings&) = delete;
+    ~PerfRings()
+    {
+        for (void* map : maps) munmap(map, (perfRingPages + 1) * pageBytes);
+        for (int fd : fds) close(fd);
+    }
+};
+
+// A named error for perf_event_open's or mmap's errno: with the kernel setting that refused it,
+// when one did.
+std::runtime_error perfError(std::string action, int error)
+{
+    action += ": " + std::string(std::strerror(error));
+    if (error == EACCES || error == EPERM) {
+        std::ifstream in("/proc/sys/kernel/perf_event_paranoid");
+        int paranoid = 0;
+        if (in >> paranoid)
+            action += "; kernel.perf_event_paranoid is " + std::to_string(paranoid) + ", and counting user code needs 2 or less";
+    } else if (error == ENOENT || error == EOPNOTSUPP) {
+        action += "; this processor (or virtual machine) offers no such hardware counter";
+    }
+    return std::runtime_error(action);
+}
+
+// Opens kind's counter on every online processor for this thread and the processes it starts
+// (inherit), counting only once one runs a new program (enable_on_exec): so the next child forked
+// is counted from its exec on, and forge itself never. Each sample records the user-mode address
+// and process; each executable mapping, its file.
+void openPerfRings(PerfRings& rings, const CounterKind& kind)
+{
+    rings.pageBytes = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    const long processors = sysconf(_SC_NPROCESSORS_CONF);
+    for (long cpu = 0; cpu < processors; ++cpu) {
+        perf_event_attr attr{};
+        attr.size = sizeof(attr);
+        attr.type = PERF_TYPE_HARDWARE;
+        attr.config = kind.linuxConfig;
+        attr.sample_period = linuxCounterInterval;
+        attr.sample_type = PERF_SAMPLE_IP | PERF_SAMPLE_TID;
+        attr.disabled = 1;
+        attr.inherit = 1;
+        attr.enable_on_exec = 1;
+        attr.exclude_kernel = 1;
+        attr.exclude_hv = 1;
+        attr.mmap = 1;
+        const int fd = static_cast<int>(syscall(SYS_perf_event_open, &attr, 0, static_cast<int>(cpu), -1, PERF_FLAG_FD_CLOEXEC));
+        if (fd < 0 && errno == ENODEV) continue; // an offline processor runs nothing
+        if (fd < 0)
+            throw perfError("perf_event_open refused the " + std::string(kind.linuxEvent) + " counter on processor " + std::to_string(cpu),
+                            errno);
+        rings.fds.push_back(fd);
+        void* map = mmap(nullptr, (perfRingPages + 1) * rings.pageBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (map == MAP_FAILED) throw perfError("cannot map the counter's ring buffer on processor " + std::to_string(cpu), errno);
+        rings.maps.push_back(map);
+    }
+    if (rings.fds.empty()) throw std::runtime_error("no online processor to count on");
+}
+
+// Reads the records each ring holds into records, and frees their space for the kernel.
+void drainPerfRings(const PerfRings& rings, PerfRecords& records)
+{
+    for (void* map : rings.maps) {
+        auto* meta = static_cast<perf_event_mmap_page*>(map);
+        const std::uint64_t head = __atomic_load_n(&meta->data_head, __ATOMIC_ACQUIRE);
+        const std::uint64_t tail = meta->data_tail;
+        readPerfRecords({ static_cast<const unsigned char*>(map) + rings.pageBytes, perfRingPages * rings.pageBytes }, tail, head, records);
+        __atomic_store_n(&meta->data_tail, head, __ATOMIC_RELEASE);
+    }
+}
+
+int sampleCountersLinux(const SampleChildOptions& options, Sink out, Sink err)
+{
+    const CounterKind& kind = counterKinds[*options.counter];
+    const std::string target = resolveLinuxTarget(options);
+    const CancelScope cancelScope;
+    CounterRun run;
+    run.target = target;
+    run.kind = *options.counter;
+    run.source = std::string(kind.linuxEvent);
+    run.interval = linuxCounterInterval;
+    pid_t child = -1;
+    bool settled = false;
+    try {
+        if (linuxCancelled(options.cancelStdin)) throw std::runtime_error("CPU sampling cancelled before target launch");
+        PerfRings rings;
+        openPerfRings(rings, kind);
+        child = forkLinuxChild(target, options);
+        run.pid = static_cast<std::uint64_t>(child);
+        const auto startedAt = std::chrono::steady_clock::now();
+        PerfRecords records;
+        int status = 0;
+        for (;;) {
+            drainPerfRings(rings, records);
+            if (const auto code = linuxTargetExit(waitpid(child, &status, WNOHANG), status, child)) {
+                run.complete = true;
+                run.exitCode = *code;
+                run.reason = "exited";
+                break;
+            }
+            if (linuxCancelled(options.cancelStdin)) {
+                run.reason = "cancelled";
+                break;
+            }
+            if (std::chrono::steady_clock::now() - startedAt >= std::chrono::milliseconds(options.durationMs)) {
+                run.reason = "duration";
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(counterPollMs));
+        }
+        run.elapsedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - startedAt).count();
+        // Disabling an event disables the copies the target inherited.
+        for (int fd : rings.fds) ioctl(fd, PERF_EVENT_IOC_DISABLE, 0);
+        drainPerfRings(rings, records);
+        if (!run.complete) {
+            run.runningAtStop = true;
+            if (!options.keepRunning) stopLinuxChild(child);
+        }
+        settled = true;
+        // Samples count per file offset, then per ELF virtual address, which locateCode reads.
+        for (const auto& [path, offsets] : samplesByFile(records, static_cast<std::uint32_t>(child), run.outside)) {
+            const ElfSymbolCacheEntry elf = loadElfSymbols(path);
+            std::map<std::uint64_t, std::uint64_t> byAddress;
+            for (const auto& [offset, samples] : offsets) byAddress[elfAddressOfOffset(elf.loads, offset)] += samples;
+            ModuleSamples& module = run.modules.emplace_back();
+            module.path = path;
+            module.counts.assign(byAddress.begin(), byAddress.end());
+        }
+        run.samples = run.outside;
+        for (const ModuleSamples& module : run.modules)
+            for (const auto& count : module.counts) run.samples += count.second;
+        run.lost = records.lost;
+        if (run.reason == "cancelled") {
+            run.failure = "CPU sampling cancelled";
+        } else {
+            locateModules(run.modules);
+            run.tables = tabulate(run.modules);
+        }
+        if (records.throttled != 0)
+            run.failure += (run.failure.empty() ? "" : "; ") + std::string("the kernel throttled the counter's interrupts ") +
+                           std::to_string(records.throttled) + " times (kernel.perf_event_max_sample_rate), so samples undercount events";
+    } catch (const std::exception& error) {
+        run.failure = error.what();
+        int status = 0;
+        if (child > 0 && !settled && !run.complete && waitpid(child, &status, WNOHANG) == 0) {
+            run.runningAtStop = true;
+            if (!options.keepRunning) stopLinuxChild(child);
+        }
+    }
+    auto text = [&] { return counterText(run, options.top); };
+    return emitReport(options, counterReportJson(run), text, run.failure, run.failure.empty(), out, err);
+}
 #endif
 }
 
@@ -3150,6 +4177,12 @@ std::expected<std::vector<CodeLocation>, std::string> locateCode(std::string_vie
     module.SizeOfStruct = sizeof(module);
     if (!SymGetModuleInfoW64(session, base, &module) || module.SymType == SymNone || module.SymType == SymExport)
         return std::unexpected("no symbols for " + std::string(modulePath) + ": no matching PDB beside it");
+    // A symbol's name, without the terminator dbghelp may count in NameLen.
+    auto nameOf = [](const SYMBOL_INFOW& symbol) {
+        std::wstring_view name(symbol.Name, std::min<ULONG>(symbol.NameLen, symbol.MaxNameLen));
+        while (!name.empty() && name.back() == L'\0') name.remove_suffix(1);
+        return utf16ToUtf8(name);
+    };
     for (std::size_t i = 0; i < offsets.size(); ++i) {
         if (offsets[i] > std::numeric_limits<DWORD64>::max() - base) continue;
         const DWORD64 address = base + offsets[i];
@@ -3173,14 +4206,15 @@ std::expected<std::vector<CodeLocation>, std::string> locateCode(std::string_vie
             named = SymFromAddrW(session, address, &displacement, symbol);
             lined = SymGetLineFromAddrW64(session, address, &lineDisplacement, &line);
         }
-        if (named) {
-            std::wstring_view name(symbol->Name, std::min<ULONG>(symbol->NameLen, symbol->MaxNameLen));
-            while (!name.empty() && name.back() == L'\0') name.remove_suffix(1);
-            located[i].function = utf16ToUtf8(name);
-        }
+        if (named) located[i].function = nameOf(*symbol);
         if (lined && line.FileName && line.LineNumber > 0) {
             located[i].file = utf16ToUtf8(line.FileName);
             located[i].line = line.LineNumber;
+        }
+        // By address alone, dbghelp names the function holding the code, not an inline frame.
+        if (SymFromAddrW(session, address, &displacement, symbol) && symbol->Address >= base) {
+            located[i].outer = nameOf(*symbol);
+            located[i].outerOffset = symbol->Address - base;
         }
     }
     return located;
@@ -3188,8 +4222,12 @@ std::expected<std::vector<CodeLocation>, std::string> locateCode(std::string_vie
     const ElfSymbolCacheEntry elf = loadElfSymbols(std::string(modulePath));
     if (elf.symbols.empty())
         return std::unexpected("no ELF function symbols in " + std::string(modulePath));
+    // ELF symbols have no inline frames: the function holding an address is its outer one.
     for (std::size_t i = 0; i < offsets.size(); ++i)
-        if (const ElfFuncSym* symbol = elfSymbolAt(elf, offsets[i])) located[i].function = symbol->name;
+        if (const ElfFuncSym* symbol = elfSymbolAt(elf, offsets[i])) {
+            located[i].function = located[i].outer = symbol->name;
+            located[i].outerOffset = symbol->vaddr;
+        }
     return located;
 #else
     (void)modulePath;
@@ -3208,9 +4246,9 @@ int cpuCommand(std::span<const std::string_view> args, Sink out, Sink err)
         if (!args.empty() && args[0] == "--sample-child") {
             const SampleChildOptions options = parseSampleChildArgs(args);
 #ifdef _WIN32
-            return sampleChildWindows(options, out, err);
+            return options.counter ? sampleCountersWindows(options, out, err) : sampleChildWindows(options, out, err);
 #elif defined(__linux__)
-            return sampleChildLinux(options, out, err);
+            return options.counter ? sampleCountersLinux(options, out, err) : sampleChildLinux(options, out, err);
 #else
             (void)options;
             say(err, "forge cpu: --sample-child is supported on Windows and Linux\n");
