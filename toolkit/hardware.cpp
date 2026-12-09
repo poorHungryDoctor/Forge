@@ -3086,14 +3086,54 @@ std::vector<std::uint32_t> measureChaseCycle(std::size_t lines, std::uint64_t se
     return next;
 }
 
+std::vector<std::uint32_t> measurePageWalk(std::size_t lines, std::size_t lineBytes, std::size_t pageBytes, std::uint64_t seed)
+{
+    const std::size_t pairLines = std::max<std::size_t>(1, 128 / lineBytes);
+    const std::size_t pageLines = pageBytes / lineBytes;
+    std::uint64_t draw = 0;
+    auto below = [&](std::size_t n) { return static_cast<std::size_t>(splitmix64(seed + draw++ * 0x9e3779b97f4a7c15ull) % n); };
+    // Fisher-Yates over a range: the order of pages, and the order of the lines inside one page.
+    auto shuffle = [&](auto& items) {
+        for (std::size_t i = items.size(); i > 1; --i)
+            std::swap(items[i - 1], items[below(i)]);
+    };
+    std::vector<std::size_t> pages((lines + pageLines - 1) / pageLines);
+    for (std::size_t page = 0; page < pages.size(); ++page)
+        pages[page] = page;
+    shuffle(pages);
+    std::vector<std::uint32_t> order, inPage;
+    for (std::size_t page : pages) {
+        inPage.clear();
+        const std::size_t first = page * pageLines, last = std::min(lines, first + pageLines);
+        for (std::size_t pair = first; pair < last; pair += pairLines)
+            inPage.push_back(static_cast<std::uint32_t>(pair + below(std::min(pairLines, last - pair))));
+        shuffle(inPage);
+        order.insert(order.end(), inPage.begin(), inPage.end());
+    }
+    return order;
+}
+
+
 // The most one measurement buffer may take. Every curve buffer is alive at once (the sizes sum to
 // about 3.4 times the largest), and the memory buffer is allocated after they are freed; at four
 // times a 256 MiB last level the curve alone would take several GB. 256 MiB keeps a run near 1 GB.
+// A page-local buffer spans twice its footprint, so the curve's top footprint is half of this.
 constexpr std::uint64_t measureMaxBufferBytes = 256ull << 20;
+
+// From this footprint up the latency curve uses the page-local walk, below it the full random
+// cycle.
+// Measured A/B on the i5-1035G4 (Windows 11, other builds running, three runs, minimum cycles): up
+// to 128 KiB the two agree within the run-to-run change (page-local at 128 KiB: 14.7, 15.5, 17.5;
+// full random: 16.2, 14.2, 15.0) and at 256 KiB page-local is higher in all three runs (18.2, 18.8,
+// 25.0 against 16.5, 16.2, 15.8); from 2 MiB it is 1.5 to 2 times lower (about 125 against 150 to
+// 260). The gap at 2 MiB and up is most likely address translation (reasoned, not isolated);
+// page-local is still three times the published Ice Lake L3 latency, so no sign of a prefetcher
+// hit. One machine: re-measure on another.
+constexpr std::uint64_t measurePageLocalBytes = 1ull << 20;
 
 std::vector<std::uint64_t> measureCurveSizes(std::uint64_t lastLevelBytes)
 {
-    const std::uint64_t top = std::min(4 * lastLevelBytes, measureMaxBufferBytes);
+    const std::uint64_t top = std::min(4 * lastLevelBytes, measureMaxBufferBytes / 2);
     std::vector<std::uint64_t> sizes;
     for (int step = 0;; ++step) {
         double size = 4096.0 * std::exp2(step / 2.0);
@@ -3607,18 +3647,26 @@ AlignedBytes allocateAligned(std::uint64_t bytes)
     return AlignedBytes(static_cast<unsigned char*>(::operator new(bytes, std::align_val_t{ 4096 })));
 }
 
-// Fills the first bytes of buffer with one pointer per line, each to the next line of one random
-// cycle through all of them, so that following the pointers is a chain of dependent loads that no
-// prefetcher can predict. Returns the first line's address.
-std::uintptr_t buildChase(unsigned char* buffer, std::uint64_t bytes, unsigned lineBytes, std::uint64_t seed)
+// Fills buffer with one pointer per chosen line, each to the next chosen line of one cycle, so that
+// following the pointers is a chain of dependent loads. bytes: the buffer's size. pageLocal: the
+// cycle is measurePageWalk's order, else one random cycle through every line (measureChaseCycle)
+// that no prefetcher can predict. Returns the first line's address.
+std::uintptr_t buildChase(unsigned char* buffer, std::uint64_t bytes, unsigned lineBytes, std::uint64_t seed, bool pageLocal)
 {
     const std::size_t lines = bytes / lineBytes;
-    std::vector<std::uint32_t> next = measureChaseCycle(lines, seed);
-    for (std::size_t line = 0; line < lines; ++line) {
-        std::uintptr_t target = reinterpret_cast<std::uintptr_t>(buffer) + std::size_t{ next[line] } * lineBytes;
-        std::memcpy(buffer + line * lineBytes, &target, sizeof(target));
+    std::vector<std::uint32_t> order;
+    if (pageLocal) {
+        order = measurePageWalk(lines, lineBytes, 4096, seed);
+    } else {
+        std::vector<std::uint32_t> next = measureChaseCycle(lines, seed);
+        for (std::uint32_t line = 0; order.empty() || line != 0; line = next[line])
+            order.push_back(line);
     }
-    return reinterpret_cast<std::uintptr_t>(buffer);
+    for (std::size_t k = 0; k < order.size(); ++k) {
+        std::uintptr_t target = reinterpret_cast<std::uintptr_t>(buffer) + std::size_t{ order[(k + 1) % order.size()] } * lineBytes;
+        std::memcpy(buffer + std::size_t{ order[k] } * lineBytes, &target, sizeof(target));
+    }
+    return reinterpret_cast<std::uintptr_t>(buffer) + std::size_t{ order[0] } * lineBytes;
 }
 
 // Follows steps pointers from p and returns the address reached.
@@ -3732,8 +3780,10 @@ std::expected<void, std::string> measureCaches(const Timing& timing, bool wide, 
     std::vector<Probe> probes;
     probes.push_back(clockProbe(timing.opSeconds * 3));
     for (std::size_t i = 0; i < sizes.size(); ++i) {
-        buffers.push_back(allocateAligned(sizes[i]));
-        std::uintptr_t start = buildChase(buffers.back().get(), sizes[i], lineBytes, 1000 + i);
+        const bool pageLocal = sizes[i] >= measurePageLocalBytes;
+        const std::uint64_t span = pageLocal ? sizes[i] * std::max<unsigned>(1, 128 / lineBytes) : sizes[i];
+        buffers.push_back(allocateAligned(span));
+        std::uintptr_t start = buildChase(buffers.back().get(), span, lineBytes, 1000 + i, pageLocal);
         probes.push_back(chaseProbe(start, sizes[i] / lineBytes, timing.chaseSeconds));
     }
     // Bandwidth probes: one per level, over the same buffers.
@@ -3773,7 +3823,7 @@ std::expected<void, std::string> measureMemory(const Timing& timing, bool wide, 
     std::uint64_t bytes = std::min<std::uint64_t>((timing.quick ? 4 : 16) * lastLevel, measureMaxBufferBytes);
     if (bytes < 2 * lastLevel) return std::unexpected("last level cache of " + std::to_string(lastLevel) + " bytes is too large to measure memory in " + std::to_string(measureMaxBufferBytes >> 20) + " MiB");
     AlignedBytes buffer = allocateAligned(bytes);
-    std::uintptr_t start = buildChase(buffer.get(), bytes, lineBytes, 99);
+    std::uintptr_t start = buildChase(buffer.get(), bytes, lineBytes, 99, false);
     std::vector<Probe> probes;
     probes.push_back(clockProbe(timing.opSeconds * 3));
     probes.push_back(chaseProbe(start, 0, timing.chaseSeconds));

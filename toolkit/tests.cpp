@@ -720,6 +720,39 @@ void hardwareMeasure()
     CHECK(measureChaseCycle(1000, 7) == measureChaseCycle(1000, 7));
     CHECK(measureChaseCycle(1000, 7) != measureChaseCycle(1000, 8));
 
+    // Page-local walk: 1000 lines of 64 bytes in 4096-byte pages (64 lines, 32 pairs per page; the
+    // last page has 40 lines, 20 pairs). Expected by counting, not by the code: one line from each
+    // of the 500 pairs, each page's lines contiguous in the order, all 16 pages present.
+    {
+        const std::size_t lines = 1000;
+        std::vector<std::uint32_t> order = measurePageWalk(lines, 64, 4096, 7);
+        CHECK(order.size() == 500);
+        std::vector<int> pairSeen(500, 0), pageSeen(16, 0);
+        std::size_t pagesEntered = 0, previousPage = 99;
+        std::vector<std::size_t> pageSequence;
+        bool contiguous = true, singleLines = true, descentInPage = false, evenChosen = false, oddChosen = false;
+        for (std::size_t k = 0; k < order.size(); ++k) {
+            const std::size_t pair = order[k] / 2, page = order[k] / 64;
+            singleLines = singleLines && order[k] < lines && ++pairSeen[pair] == 1;
+            (order[k] % 2 ? oddChosen : evenChosen) = true;
+            if (page != previousPage) {
+                contiguous = contiguous && ++pageSeen[page] == 1;
+                ++pagesEntered;
+                pageSequence.push_back(page);
+                previousPage = page;
+            } else if (order[k] < order[k - 1]) {
+                descentInPage = true;
+            }
+        }
+        CHECK(singleLines && contiguous && pagesEntered == 16);
+        // Random order of pages, random order inside a page, and either line of a pair.
+        CHECK(!std::is_sorted(pageSequence.begin(), pageSequence.end()) && descentInPage && evenChosen && oddChosen);
+        CHECK(measurePageWalk(lines, 64, 4096, 7) == order && measurePageWalk(lines, 64, 4096, 8) != order);
+        // The walk is one cycle by construction: the last line leads back to the first, so wiring
+        // order[k] -> order[k + 1] visits every chosen line once. A buffer of one page works too.
+        CHECK(measurePageWalk(64, 64, 4096, 1).size() == 32);
+    }
+
     // Curve sizes: 4 KiB first, 4 x the last level last, ascending, multiples of 256, two per
     // doubling (4 KiB to 4 MiB is ten doublings, so 21 points, then the last one).
     {
@@ -730,8 +763,9 @@ void hardwareMeasure()
         for (std::uint64_t size : sizes) aligned = aligned && size % 256 == 0;
         CHECK(aligned);
         CHECK(sizes.size() == 21);
-        // A last level that would put the curve above 256 MiB stops the curve there.
-        CHECK(measureCurveSizes(1ull << 30).back() == (256ull << 20));
+        // A last level that would put the curve above 128 MiB (a page-local buffer spans twice
+        // that) stops it there.
+        CHECK(measureCurveSizes(1ull << 30).back() == (128ull << 20));
     }
 
     // Level picking on a synthetic curve: sizes by hand, caches 32 KiB, 256 KiB, 4 MiB.

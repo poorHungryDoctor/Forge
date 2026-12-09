@@ -255,8 +255,15 @@ std::expected<MachineModel, std::string> measureMachine(bool quick, Sink progres
 // following next from any line visits every line once before returning. lines: at least 1. seed:
 // the same seed gives the same cycle.
 std::vector<std::uint32_t> measureChaseCycle(std::size_t lines, std::uint64_t seed);
+// The visit order of a page-local chase over a buffer of `lines` lines (as line indices): every
+// page in random order, each page finished before the next, and inside a page one line from each
+// 128-byte pair (a random one of the two), in random order. The adjacent-line prefetcher fetches
+// the other line of a pair, so none of its fetches is ever used; the order is neither ascending nor
+// descending, so a streamer finds no stream. lineBytes: bytes per line. pageBytes: bytes per page.
+// seed: the same seed gives the same order.
+std::vector<std::uint32_t> measurePageWalk(std::size_t lines, std::size_t lineBytes, std::size_t pageBytes, std::uint64_t seed);
 // The buffer sizes of the latency curve: 4 KiB up, two per doubling, multiples of 256 bytes, ending
-// at exactly 4 * lastLevelBytes, or at 256 MiB when that is smaller.
+// at exactly 4 * lastLevelBytes, or at 128 MiB when that is smaller.
 std::vector<std::uint64_t> measureCurveSizes(std::uint64_t lastLevelBytes);
 // The index in the ascending sizes of the one to measure a cache with: the largest size at most
 // half of cacheBytes (well inside it) and above smallerBytes (the next smaller level, so it misses
