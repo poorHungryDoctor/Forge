@@ -4682,8 +4682,9 @@ void collectRepoSourceFiles(const std::filesystem::path& dir, const std::string&
 // and last line, language, name, signature, comment, calls, whether it is a declaration (0 or 1)
 // and `memberOf`; then the checksum of everything before it. Bump the tag when this layout or
 // anything `extractFileFunctions` emits changes, so that an index written by an older build is
-// rebuilt rather than trusted. FSF2: declarations and `memberOf` added.
-constexpr std::string_view functionIndexTag = "FSF2";
+// rebuilt rather than trusted. FSF2: declarations and `memberOf` added. FSF3: definitions in nested
+// namespaces and classes.
+constexpr std::string_view functionIndexTag = "FSF3";
 
 // One source file as the function index last read it.
 struct IndexedFile {
@@ -5012,10 +5013,16 @@ std::vector<IndexedFunction> extractFileFunctions(std::string_view relPath, std:
         int depthAtStart = depth;
         const std::optional<std::string> enclosing = innermost();
         const bool directive = trim(line).starts_with('#');
+        // A body opens at file scope or one brace down (a function in a JS function), and at any
+        // depth where declarations stand: in a namespace inside a namespace, in a class inside
+        // both. Reading only the first brace level gave 622 functions for the 881 C/C++ files of a
+        // library written as `namespace A { namespace B {`, and none of its 28 definitions of one
+        // method (2026-12-08).
+        const bool bodiesOpenHere = depthAtStart <= 1 || enclosing.has_value();
         std::size_t bracePos = std::string_view::npos;
         for (std::size_t c = 0; c < line.size(); ++c) {
             if (line[c] == '{') {
-                if (bracePos == std::string_view::npos && depth <= 1)
+                if (bracePos == std::string_view::npos && (depth <= 1 || innermost()))
                     bracePos = c;
                 ++depth;
                 scopes.push_back(innermost() ? declarationScope(statement) : std::nullopt);
@@ -5036,9 +5043,9 @@ std::vector<IndexedFunction> extractFileFunctions(std::string_view relPath, std:
             statement.push_back('\n');
         // A definition's header ends at the '{' of its body; a C/C++ declaration's at the ';' that
         // ends a line where declarations stand.
-        const bool declaration =
-            (bracePos == std::string_view::npos || depthAtStart > 1) && !isJs && trim(line).ends_with(';') && innermost();
-        if (!declaration && (bracePos == std::string_view::npos || depthAtStart > 1))
+        const bool definition = bracePos != std::string_view::npos && bodiesOpenHere;
+        const bool declaration = !definition && !isJs && trim(line).ends_with(';') && innermost();
+        if (!declaration && !definition)
             continue;
 
         // Gather 1-4 lines of header ending right before '{' or ';'
@@ -5046,6 +5053,10 @@ std::vector<IndexedFunction> extractFileFunctions(std::string_view relPath, std:
         std::string header(trim(line.substr(0, declaration ? line.rfind(';') : bracePos)));
         while (headerStart > 0 && headerStart + 3 > i) {
             bool needMore = header.empty() || header.find('(') == std::string::npos;
+            // A member initializer list on the line after a constructor's parameters: without that
+            // line the constructor was named after the first base or member it initialises.
+            if (!isJs && (header.starts_with(',') || (header.starts_with(':') && !header.starts_with("::"))))
+                needMore = true;
             if (!needMore && !isJs) {
                 // If '(' is at the very start of header or preceded only by name without return type, pull one more line
                 std::size_t op = header.find('(');

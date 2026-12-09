@@ -10528,6 +10528,73 @@ inline int twice(int x)
     CHECK(extractFileFunctions("ui/greet.ts", "export declare function greet(name: string): void;\n").empty());
 }
 
+// A definition is read wherever a declaration could stand: in a namespace inside a namespace and in
+// a class body inside both, with `memberOf` the class. What a function body holds two braces down
+// is not: a local class's method, a loop. A function one brace down in a JS function still is. A
+// constructor is named by its own line, not by the member initializer list on the next. Measured on
+// a library written as `namespace A { namespace B {`, 881 C/C++ files, 2026-12-08: reading only the
+// first brace level gave 622 functions and none of its 28 definitions of one method; of 3,514
+// results for one query, 108 were constructors named after a base class or a member.
+void findExtractsDefinitionsInNestedNamespacesAndClasses()
+{
+    const std::string source = R"(namespace outer
+{
+    namespace inner
+    {
+        // Sums the modes.
+        int Shape::countModes(int order)
+        {
+            if (order > 0) {
+                return tally(order);
+            }
+            return 0;
+        }
+
+        class Box
+        {
+        public:
+            int width() const { return w; }
+            // Scales the box.
+            void scale(int factor)
+            {
+                w *= factor;
+            }
+
+        private:
+            int w = 0;
+        };
+
+        void outside()
+        {
+            struct Local {
+                int inside() { return 1; }
+            };
+            for (int i = 0; i < 3; ++i) {
+                run(i);
+            }
+        }
+
+        Box::Box(int width)
+            : w(width)
+        {
+        }
+    }
+}
+)";
+    using Row = std::tuple<std::string, bool, std::string, int, int, std::string>; // name, declaration, memberOf, first, last, comment
+    std::vector<Row> got;
+    for (const IndexedFunction& fn : extractFileFunctions("src/shape.cpp", source))
+        got.emplace_back(fn.name, fn.declaration, fn.memberOf, fn.first, fn.last, fn.comment);
+    const std::vector<Row> expected = { { "countModes", false, "Shape", 6, 12, "Sums the modes." },
+                                        { "width", false, "Box", 17, 17, "" },
+                                        { "scale", false, "Box", 19, 22, "Scales the box." },
+                                        { "outside", false, "", 28, 36, "" },
+                                        { "Box", false, "Box", 38, 41, "" } };
+    CHECK(got == expected);
+    auto nested = extractFileFunctions("ui/app.js", "function outer() {\n  function inner(a) {\n    return a;\n  }\n}\n");
+    CHECK(nested.size() == 2 && nested[0].name == "outer" && nested[1].name == "inner");
+}
+
 // `attachDeclarations` gives a C/C++ definition the declaration with its name, class and parameter
 // types (names and default arguments left out) when it is the only definition with them and that
 // declaration the only commented one, or the only one; the definition keeps its own comment, and
@@ -11052,6 +11119,7 @@ int runSimilarTests()
     findDropsFillerWordsAndRanksTestCodeAfterHelpers();
     thesaurusParsesAndRejectsMalformedGroups();
     findExtractsDeclarationsOutsideFunctionBodies();
+    findExtractsDefinitionsInNestedNamespacesAndClasses();
     findAttachesADeclarationToTheOneDefinitionItDeclares();
     findSearchesTheDeclarationsCommentAndRereadsAChangedHeader();
     findIndexReusesUnchangedFilesAndRereadsTheRest();

@@ -1564,6 +1564,35 @@ and limits: [`docs/similar.md`](../docs/similar.md).
   turns on (`send` in `send an email`, answered by e-mail address scanners), the helper is
   probably not here.
 
+  **Definitions.** A definition is a header of up to four lines ending at the `{` of its body. A
+  body is read at file scope, one brace down (a function inside a JS function), and at any depth
+  where a declaration could stand: in a namespace inside a namespace, in a class body inside
+  both (`declarationScope` classes every `{`, as for declarations below). What a function body
+  holds further down is not read: a local class's method, a lambda two braces in. A header that
+  starts with a member initializer list (`: base(x)`, `, member(y)`) takes the line before it
+  too, so a constructor whose parameters fit one line is named by its class and not by the first
+  base or member it initialises.
+
+  Measured 2026-12-08 on a library written as `namespace A { namespace B {` (881 C/C++ files; one
+  codebase, not a sample of codebases): reading only the first brace level gave 622 functions,
+  nested scopes 5,853. Declarations attached to a definition went from 183 to 3,231, those
+  without one from 4,155 to 946. Three method names with 28, 7 and 19 qualified definitions in
+  its source files (counted by a regular expression, not by a parser) gave no result before and
+  21, 7 and 14 after; the 12 still missed have a header longer than four lines. On this
+  repository's toolkit (106 files): 2,421 functions before, 2,803 after, the added ones member
+  functions defined in classes inside `namespace {`. The development queries gave 28/36/39 of 41
+  (first, top three, top ten) before and 28/35/39 after: `tmp dir` fell from third to fifth
+  behind two destructors of test classes that are now indexed, and `find the root of the git
+  repo` from sixth to seventh. The held-out requests gave 6/10/13 of 14 before and after.
+
+  Not handled: a header longer than four lines, and so a constructor whose parameters span
+  several lines. Of that library's 3,514 results for one query, 108 had an initializer line as
+  their signature before the rule above; after it 12 do, 16 are read whole, 47 are still cut
+  inside the parameter list and named wrongly, and 33 are no longer results (a constructor
+  written in its class body with no return type is refused as a macro call). Reading the header
+  from the statement the scanner already keeps for `declarationScope`, with no line limit, is
+  the fix; it is not built.
+
   **Declarations.** In C and C++ a shared helper's doc comment is usually on its declaration in a
   header, and its definition in a source file has none. So for C/C++ files `extractFileFunctions`
   also reads each declaration (a prototype ending in `;`) with the comment above it, by the same
@@ -1604,7 +1633,7 @@ and limits: [`docs/similar.md`](../docs/similar.md).
   definitions, 5 several declarations, 4 a second, uncommented declaration of an attached one, 3
   types differing, 3 types unreadable), 114 without a definition. No commented declaration with one
   definition by name differed from it in types. Not checked: a definition the extractor misses (a
-  header over four lines, a nested namespace) leaves its declarations "without a definition".
+  header over four lines) leaves its declarations "without a definition".
 
   The declaration's comment is searched as comment text (weight 2, as the definition's own; not
   again when it is the same text) and counts in document frequency, but is left out of the
