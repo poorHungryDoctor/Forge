@@ -53,6 +53,7 @@
     X(clang_getCursorUSR)                        \
     X(clang_getCursorLocation)                   \
     X(clang_getCursorExtent)                     \
+    X(clang_getRangeEnd)                         \
     X(clang_getCursorReferenced)                 \
     X(clang_getCursorSemanticParent)             \
     X(clang_getCursorLexicalParent)              \
@@ -61,6 +62,7 @@
     X(clang_hashCursor)                          \
     X(clang_getSpecializedCursorTemplate)        \
     X(clang_isCursorDefinition)                  \
+    X(clang_Cursor_isMacroFunctionLike)          \
     X(clang_getCursorLanguage)                   \
     X(clang_getCXXAccessSpecifier)               \
     X(clang_Cursor_isNull)                       \
@@ -323,14 +325,33 @@ inline std::vector<std::string> cursorTokens(const LibClangApi& lib, CXTranslati
     return out;
 }
 
-// Calls visitor(child) for each child of parent; visitor returns a CXChildVisitResult.
+// Calls visitor(child), or visitor(child, its parent) when it takes two cursors, for each child of
+// parent; visitor returns a CXChildVisitResult.
 template <class Visitor>
 void visitCursorChildren(const LibClangApi& lib, CXCursor parent, Visitor&& visitor)
 {
-    auto trampoline = [](CXCursor cursor, CXCursor, CXClientData data) -> CXChildVisitResult {
-        return (*static_cast<std::remove_reference_t<Visitor>*>(data))(cursor);
+    auto trampoline = [](CXCursor cursor, CXCursor of, CXClientData data) -> CXChildVisitResult {
+        auto& call = *static_cast<std::remove_reference_t<Visitor>*>(data);
+        if constexpr (std::is_invocable_v<decltype(call), CXCursor, CXCursor>)
+            return call(cursor, of);
+        else
+            return call(cursor);
     };
     lib.clang_visitChildren(parent, trampoline, &visitor);
+}
+
+// Whether kind declares a function, function template or lambda: what its locals belong to.
+inline bool isFunctionKind(CXCursorKind kind)
+{
+    return kind == CXCursor_FunctionDecl || kind == CXCursor_CXXMethod || kind == CXCursor_Constructor ||
+           kind == CXCursor_Destructor || kind == CXCursor_ConversionFunction || kind == CXCursor_FunctionTemplate ||
+           kind == CXCursor_LambdaExpr;
+}
+
+// Whether kind declares a class, struct or union.
+inline bool isRecordKind(CXCursorKind kind)
+{
+    return kind == CXCursor_StructDecl || kind == CXCursor_ClassDecl || kind == CXCursor_UnionDecl;
 }
 
 // cursor's name qualified by its named semantic parents ("ns::Outer::Inner"), or its type's

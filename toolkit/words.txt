@@ -142,6 +142,7 @@ roundoff
 scalarise
 SDF
 SMT
+stringizing
 supremum
 tessellator
 tetrahedralisation

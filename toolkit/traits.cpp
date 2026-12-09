@@ -430,18 +430,6 @@ CXCursor recordDefinition(const LibClangApi& lib, CXType type)
     return lib.clang_getCursorDefinition(decl);
 }
 
-bool isFunctionKind(CXCursorKind kind)
-{
-    return kind == CXCursor_FunctionDecl || kind == CXCursor_CXXMethod || kind == CXCursor_Constructor ||
-           kind == CXCursor_Destructor || kind == CXCursor_ConversionFunction || kind == CXCursor_FunctionTemplate ||
-           kind == CXCursor_LambdaExpr;
-}
-
-bool isRecordKind(CXCursorKind kind)
-{
-    return kind == CXCursor_StructDecl || kind == CXCursor_ClassDecl || kind == CXCursor_UnionDecl;
-}
-
 class UnitWalker
 {
 public:

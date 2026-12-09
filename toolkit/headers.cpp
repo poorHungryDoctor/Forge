@@ -334,12 +334,24 @@ bool isImplementationChildOf(std::string_view parentKey, std::string_view childK
 
 constexpr std::size_t noIndex = std::numeric_limits<std::size_t>::max();
 
-// The include structure of one unit, from its one parse. Directives come from libclang's detailed
-// preprocessing record, which lists every #include the preprocessor met, in translation order,
-// including one whose file an include guard or #pragma once then skipped (README "forge headers"
-// gives the probe). clang_getInclusions lists each time the parse entered a file, in the order it
-// did, with the #include that entered it. Pairing the two tells an entered #include from a skipped
-// one and places each in the entry of its file that holds it.
+// A place in a file: the 1-based line and column of libclang's expansion location, so code a macro
+// produces sits where the macro is used.
+struct Position {
+    unsigned line = 0;
+    unsigned column = 0;
+    auto operator<=>(const Position&) const = default;
+};
+
+// What one unit includes and uses, from its one parse (README "forge headers").
+//
+// Directives come from libclang's detailed preprocessing record, which lists every #include the
+// preprocessor met, in translation order, including one whose file an include guard or #pragma once
+// then skipped. clang_getInclusions lists each time the parse entered a file, in the order it did,
+// with the #include that entered it. Pairing the two tells an entered #include from a skipped one
+// and places each in the entry of its file that holds it.
+//
+// Uses come from the record's macro expansions and one walk of every cursor: each names an entity,
+// a declared name, and says whether it needs the entity's definition or a declaration suffices.
 struct UnitModel {
     // A file the unit names; files[0] is the unit's own file.
     struct File {
@@ -362,17 +374,46 @@ struct UnitModel {
         std::size_t entry = 0;
         std::size_t child = noIndex; // the entry it began; noIndex when its file was skipped
     };
-    // One time the parse entered a file; entries[0] is the unit's own file.
+    // One time the parse entered a file; entries[0] is the unit's own file. Its #includes cut it
+    // into slots: slot k holds what comes after its k-th #include and before the next.
     struct Entry {
         std::size_t file = 0;
         std::size_t parent = noIndex;
         std::size_t instance = noIndex;     // the instance that began it
         std::vector<std::size_t> instances; // the instances met in it, in order
     };
+    // A declared name: a canonical declaration, or a macro name. A member other than a nested class
+    // or enum is none: using one is a complete use of its class, whose definition declares it.
+    struct Entity {
+        std::string name;
+        std::vector<std::size_t> places; // its declarations, a macro's #defines
+        bool record = false;             // a class, struct or union
+    };
+    // A declaration of an entity in slot `slot` of entry `entry`. definition: it defines the
+    // entity.
+    struct Place {
+        std::size_t entity = 0;
+        std::size_t entry = 0;
+        std::size_t slot = 0;
+        Position at;
+        bool definition = false;
+    };
+    // A name the code in slot `slot` of entry `entry` refers to, first at `at`. complete: it needs
+    // the entity's definition (a complete type, a macro's #define), not only a declaration.
+    struct Use {
+        std::size_t entity = 0;
+        std::size_t entry = 0;
+        std::size_t slot = 0;
+        Position at;
+        bool complete = false;
+    };
     std::vector<File> files;
     std::vector<Directive> directives;
     std::vector<Instance> instances;
     std::vector<Entry> entries;
+    std::vector<Entity> entities;
+    std::vector<Place> places;
+    std::vector<Use> uses;
     // Why replaying this unit's includes would not be exact; empty when it is.
     std::string problem;
 };
@@ -475,148 +516,587 @@ std::unordered_set<std::string> computeTransitiveClosure(
     return visited;
 }
 
-// The include model of tu; root: the repository root, for project-relative paths.
-UnitModel buildUnitModel(const LibClangApi& lib, CXTranslationUnit tu, std::string_view root)
+// Whether kind declares a class, struct, union or class template: what its members belong to.
+bool isClassScopeKind(CXCursorKind kind)
 {
-    UnitModel model;
-    std::unordered_map<CXFile, std::size_t> byHandle;
-    std::unordered_map<std::string, std::size_t> byKey;
-    const auto fileOf = [&](CXFile handle) -> std::size_t {
-        if (handle == nullptr)
-            return noIndex;
-        if (auto it = byHandle.find(handle); it != byHandle.end())
-            return it->second;
-        std::string path = slashes(cxFileName(lib, handle, false));
-        std::string key = normalizeHeaderKey(path);
-        auto [it, added] = byKey.emplace(key, model.files.size());
-        if (added) {
-            UnitModel::File file;
-            if (auto rel = compilePathUnderRoot(path, root))
-                file.rel = normalizeRelPath(*rel);
-            std::error_code ec;
-            const auto size = std::filesystem::file_size(pathFromUtf8(path), ec);
-            file.bytes = ec ? 0 : static_cast<std::uint64_t>(size);
-            file.key = std::move(key);
-            file.path = std::move(path);
-            model.files.push_back(std::move(file));
-        }
-        byHandle.emplace(handle, it->second);
-        return it->second;
-    };
-    const auto fail = [&](std::string why) {
-        if (model.problem.empty())
-            model.problem = std::move(why);
-    };
+    return isRecordKind(kind) || kind == CXCursor_ClassTemplate || kind == CXCursor_ClassTemplatePartialSpecialization;
+}
 
-    // Each entry clang_getInclusions reports, in the order the parse made them: the file entered,
-    // the file and line of the #include that entered it, and its include depth (0: the unit's
-    // file).
+// Whether a declaration of kind outside a class declares a name another file can use.
+bool isEntityKind(CXCursorKind kind)
+{
+    switch (kind) {
+    case CXCursor_StructDecl:
+    case CXCursor_UnionDecl:
+    case CXCursor_ClassDecl:
+    case CXCursor_EnumDecl:
+    case CXCursor_FunctionDecl:
+    case CXCursor_VarDecl:
+    case CXCursor_TypedefDecl:
+    case CXCursor_Namespace:
+    case CXCursor_FunctionTemplate:
+    case CXCursor_ClassTemplate:
+    case CXCursor_ClassTemplatePartialSpecialization:
+    case CXCursor_NamespaceAlias:
+    case CXCursor_TypeAliasDecl:
+    case CXCursor_TypeAliasTemplateDecl:
+    case CXCursor_ConceptDecl:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Builds the UnitModel of one parsed unit (the struct's comment says what it holds).
+class UnitModelBuilder
+{
+public:
+    // tu: the parsed unit; root: the repository root, for project-relative paths.
+    UnitModelBuilder(const LibClangApi& lib, CXTranslationUnit tu, std::string_view root)
+        : lib_(lib), tu_(tu), root_(root), entityIndex_(0, CursorHash{ &lib }, CursorEqual{ &lib })
+    {
+    }
+
+    UnitModel build() &&
+    {
+        readInclusions();
+        if (model_.problem.empty())
+            readRecord();
+        if (model_.problem.empty())
+            checkEntries();
+        if (model_.problem.empty())
+            readCode();
+        return std::move(model_);
+    }
+
+private:
+    struct CursorHash {
+        const LibClangApi* lib;
+        std::size_t operator()(const CXCursor& cursor) const { return lib->clang_hashCursor(cursor); }
+    };
+    struct CursorEqual {
+        const LibClangApi* lib;
+        bool operator()(const CXCursor& a, const CXCursor& b) const { return lib->clang_equalCursors(a, b) != 0; }
+    };
+    // Where something is: its entry, the slot of that entry, and the line and column.
+    struct Located {
+        std::size_t entry = 0;
+        std::size_t slot = 0;
+        Position at;
+    };
+    // An entry clang_getInclusions reports, in the order the parse made them: the file entered, the
+    // file and line of the #include that entered it, and its depth (0: the unit's own file).
     struct Inclusion {
         std::size_t file = noIndex;
         std::size_t from = noIndex;
         unsigned line = 0;
         unsigned depth = 0;
     };
-    std::vector<Inclusion> inclusions;
-    auto collect = [&](CXFile included, CXSourceLocation* stack, unsigned depth) {
-        Inclusion inclusion{ fileOf(included), noIndex, 0, depth };
-        if (depth > 0) {
-            CXFile from = nullptr;
-            lib.clang_getExpansionLocation(stack[0], &from, &inclusion.line, nullptr, nullptr);
-            inclusion.from = fileOf(from);
-        }
-        inclusions.push_back(inclusion);
+    // A use's identity: the first use of each is kept.
+    struct UseKey {
+        std::size_t entity, entry, slot;
+        bool complete;
+        bool operator==(const UseKey&) const = default;
     };
-    lib.clang_getInclusions(
-        tu,
-        [](CXFile included, CXSourceLocation* stack, unsigned depth, CXClientData data) {
-            (*static_cast<decltype(collect)*>(data))(included, stack, depth);
-        },
-        &collect);
-    if (inclusions.empty() || inclusions[0].depth != 0 || inclusions[0].file != 0) {
-        fail("libclang did not report the unit's own file first");
-        return model;
+    struct UseKeyHash {
+        std::size_t operator()(const UseKey& key) const
+        {
+            std::size_t hash = key.entity * 0x9E3779B97F4A7C15ULL;
+            hash ^= key.entry + 0x9E3779B97F4A7C15ULL + (hash << 6) + (hash >> 2);
+            hash ^= key.slot + 0x9E3779B97F4A7C15ULL + (hash << 6) + (hash >> 2);
+            return hash ^ static_cast<std::size_t>(key.complete);
+        }
+    };
+
+    void fail(std::string why)
+    {
+        if (model_.problem.empty())
+            model_.problem = std::move(why);
+    }
+
+    std::size_t fileOf(CXFile handle)
+    {
+        if (handle == nullptr)
+            return noIndex;
+        if (auto it = byHandle_.find(handle); it != byHandle_.end())
+            return it->second;
+        std::string path = slashes(cxFileName(lib_, handle, false));
+        std::string key = normalizeHeaderKey(path);
+        auto [it, added] = byKey_.emplace(key, model_.files.size());
+        if (added) {
+            UnitModel::File file;
+            if (auto rel = compilePathUnderRoot(path, root_))
+                file.rel = normalizeRelPath(*rel);
+            std::error_code ec;
+            const auto size = std::filesystem::file_size(pathFromUtf8(path), ec);
+            file.bytes = ec ? 0 : static_cast<std::uint64_t>(size);
+            file.key = std::move(key);
+            file.path = std::move(path);
+            model_.files.push_back(std::move(file));
+        }
+        byHandle_.emplace(handle, it->second);
+        return it->second;
+    }
+
+    void readInclusions()
+    {
+        auto collect = [&](CXFile included, CXSourceLocation* stack, unsigned depth) {
+            Inclusion inclusion{ fileOf(included), noIndex, 0, depth };
+            if (depth > 0) {
+                CXFile from = nullptr;
+                lib_.clang_getExpansionLocation(stack[0], &from, &inclusion.line, nullptr, nullptr);
+                inclusion.from = fileOf(from);
+            }
+            inclusions_.push_back(inclusion);
+        };
+        lib_.clang_getInclusions(
+            tu_,
+            [](CXFile included, CXSourceLocation* stack, unsigned depth, CXClientData data) {
+                (*static_cast<decltype(collect)*>(data))(included, stack, depth);
+            },
+            &collect);
+        if (inclusions_.empty() || inclusions_[0].depth != 0 || inclusions_[0].file != 0)
+            fail("libclang did not report the unit's own file first");
     }
 
     // The record comes first among the unit cursor's children, in translation order. `open` is the
     // stack of entries the preprocessor is inside; a record entry belongs to the innermost one of
-    // its file.
-    model.entries.push_back({});
-    model.files[0].entries.push_back(0);
-    std::vector<std::size_t> open{ 0 };
-    std::size_t next = 1;
-    std::map<std::pair<std::size_t, unsigned>, std::size_t> directiveAt;
-    visitCursorChildren(lib, lib.clang_getTranslationUnitCursor(tu), [&](CXCursor cursor) {
-        const CXCursorKind kind = lib.clang_getCursorKind(cursor);
-        if (kind != CXCursor_InclusionDirective && kind != CXCursor_MacroDefinition &&
-            kind != CXCursor_MacroExpansion)
-            return CXChildVisit_Break;
-        CXFile handle = nullptr;
-        unsigned line = 0;
-        lib.clang_getExpansionLocation(lib.clang_getCursorLocation(cursor), &handle, &line, nullptr, nullptr);
-        const std::size_t file = fileOf(handle);
-        if (file == noIndex) {
-            // The compiler's predefined text: macros only, unless the command line forces an
-            // include, which the model does not place.
-            if (kind == CXCursor_InclusionDirective)
-                fail("an #include forced from the command line");
-            return CXChildVisit_Continue;
-        }
-        while (open.size() > 1 && model.entries[open.back()].file != file)
-            open.pop_back();
-        if (model.entries[open.back()].file != file) {
-            fail("the record places a directive in " + model.files[file].path + ", which no entry holds open");
-            return CXChildVisit_Break;
-        }
-        if (kind != CXCursor_InclusionDirective)
-            return CXChildVisit_Continue;
-        const std::size_t target = fileOf(lib.clang_getIncludedFile(cursor));
-        if (target == noIndex) {
-            fail("an #include in " + model.files[file].path + ":" + std::to_string(line) + " names no file");
-            return CXChildVisit_Break;
-        }
-        auto [at, added] = directiveAt.emplace(std::pair{ file, line }, model.directives.size());
-        if (added)
-            model.directives.push_back({ file, target, line });
-        const std::size_t instance = model.instances.size();
-        model.instances.push_back({ at->second, open.back(), noIndex });
-        model.entries[open.back()].instances.push_back(instance);
-        model.files[target].instances.push_back(instance);
-        if (next < inclusions.size() && inclusions[next].from == file && inclusions[next].line == line) {
-            if (inclusions[next].file != target || inclusions[next].depth != open.size()) {
-                fail("libclang entered " + model.files[file].path + ":" + std::to_string(line) +
-                     " differently from the record");
+    // its file, in the slot after the #includes met there so far. The record orders entries by
+    // place, so a macro naming the file of an #include (`#include HEADER`, as in MSVC's <limits>)
+    // comes after the #include but belongs before it, in the file holding it.
+    void readRecord()
+    {
+        model_.entries.push_back({});
+        model_.files[0].entries.push_back(0);
+        std::vector<std::size_t> open{ 0 };
+        std::size_t next = 1;
+        std::map<std::pair<std::size_t, unsigned>, std::size_t> directiveAt;
+        visitCursorChildren(lib_, lib_.clang_getTranslationUnitCursor(tu_), [&](CXCursor cursor) {
+            const CXCursorKind kind = lib_.clang_getCursorKind(cursor);
+            if (kind != CXCursor_InclusionDirective && kind != CXCursor_MacroDefinition &&
+                kind != CXCursor_MacroExpansion)
+                return CXChildVisit_Break;
+            CXFile handle = nullptr;
+            unsigned line = 0, column = 0;
+            lib_.clang_getExpansionLocation(lib_.clang_getCursorLocation(cursor), &handle, &line, &column, nullptr);
+            const std::size_t file = fileOf(handle);
+            if (file == noIndex) {
+                // The compiler's predefined text: macros only, unless the command line forces an
+                // include, which the model does not place.
+                if (kind == CXCursor_InclusionDirective)
+                    fail("an #include forced from the command line");
+                return CXChildVisit_Continue;
+            }
+            std::size_t entry = open.back();
+            const auto beganAt = [&](std::size_t e) {
+                const UnitModel::Directive& began = model_.directives[model_.instances[model_.entries[e].instance].directive];
+                return began.from == file && began.line == line;
+            };
+            if (kind == CXCursor_MacroExpansion && open.size() > 1 && beganAt(open.back())) {
+                entry = model_.entries[open.back()].parent;
+            } else {
+                while (open.size() > 1 && model_.entries[open.back()].file != file)
+                    open.pop_back();
+                entry = open.back();
+                if (model_.entries[entry].file != file) {
+                    fail("the record places a directive in " + model_.files[file].path + ":" + std::to_string(line) +
+                         ", which no entry holds open");
+                    return CXChildVisit_Break;
+                }
+            }
+            const std::vector<std::size_t>& met = model_.entries[entry].instances;
+            const bool onInclude = !met.empty() && model_.directives[model_.instances[met.back()].directive].line == line;
+            const Located where{ entry, met.size() - (onInclude ? 1 : 0), { line, column } };
+            if (kind == CXCursor_MacroDefinition) {
+                const std::size_t entity = macroEntity(takeCxString(lib_, lib_.clang_getCursorSpelling(cursor)));
+                addPlace(entity, where, true);
+                macroDefinitions_[entity] = model_.places.size() - 1;
+                definitionCursors_.emplace(model_.places.size() - 1, cursor);
+                return CXChildVisit_Continue;
+            }
+            if (kind == CXCursor_MacroExpansion) {
+                expandMacro(takeCxString(lib_, lib_.clang_getCursorSpelling(cursor)), where);
+                return CXChildVisit_Continue;
+            }
+            const std::size_t target = fileOf(lib_.clang_getIncludedFile(cursor));
+            if (target == noIndex) {
+                fail("an #include in " + model_.files[file].path + ":" + std::to_string(line) + " names no file");
                 return CXChildVisit_Break;
             }
-            const std::size_t child = model.entries.size();
-            model.entries.push_back({ target, open.back(), instance, {} });
-            model.instances[instance].child = child;
-            model.files[target].entries.push_back(child);
-            open.push_back(child);
-            ++next;
-        }
-        return CXChildVisit_Continue;
-    });
-    if (next != inclusions.size())
-        fail(std::to_string(inclusions.size() - next) + " file entries match no #include in the record, the first " +
-             model.files[inclusions[next].file].path);
+            auto [at, added] = directiveAt.emplace(std::pair{ file, line }, model_.directives.size());
+            if (added)
+                model_.directives.push_back({ file, target, line });
+            const std::size_t instance = model_.instances.size();
+            model_.instances.push_back({ at->second, entry, noIndex });
+            model_.entries[entry].instances.push_back(instance);
+            model_.files[target].instances.push_back(instance);
+            if (next < inclusions_.size() && inclusions_[next].from == file && inclusions_[next].line == line) {
+                if (inclusions_[next].file != target || inclusions_[next].depth != open.size()) {
+                    fail("libclang entered " + model_.files[file].path + ":" + std::to_string(line) +
+                         " differently from the record");
+                    return CXChildVisit_Break;
+                }
+                const std::size_t child = model_.entries.size();
+                model_.entries.push_back({ target, entry, instance, {} });
+                model_.instances[instance].child = child;
+                model_.files[target].entries.push_back(child);
+                open.push_back(child);
+                ++next;
+            }
+            return CXChildVisit_Continue;
+        });
+        if (model_.problem.empty() && next != inclusions_.size())
+            fail(std::to_string(inclusions_.size() - next) + " file entries match no #include in the record, the first " +
+                 model_.files[inclusions_[next].file].path);
+    }
 
     // Replaying an edit predicts where each file is entered: a file guarded by #pragma once or an
     // include guard at the first #include naming it, any other at every one. A file entered some
     // other way breaks that prediction.
-    for (std::size_t f = 1; f < model.files.size(); ++f) {
-        const UnitModel::File& file = model.files[f];
-        if (file.entries.empty())
-            continue;
-        const bool once = file.entries.size() == 1 && !file.instances.empty() &&
-                          model.instances[file.instances[0]].child == file.entries[0];
-        if (!once && file.entries.size() != file.instances.size())
-            fail(file.path + " was entered at " + std::to_string(file.entries.size()) + " of the " +
-                 std::to_string(file.instances.size()) + " #includes naming it: neither the first only nor every one");
+    void checkEntries()
+    {
+        for (std::size_t f = 1; f < model_.files.size(); ++f) {
+            const UnitModel::File& file = model_.files[f];
+            if (file.entries.empty())
+                continue;
+            const bool once = file.entries.size() == 1 && !file.instances.empty() &&
+                              model_.instances[file.instances[0]].child == file.entries[0];
+            if (!once && file.entries.size() != file.instances.size())
+                fail(file.path + " was entered at " + std::to_string(file.entries.size()) + " of the " +
+                     std::to_string(file.instances.size()) + " #includes naming it: neither the first only nor every one");
+        }
+        if (!model_.files[0].instances.empty())
+            fail("the unit's own file is included");
     }
-    if (!model.files[0].instances.empty())
-        fail("the unit's own file is included");
-    return model;
+
+    // The entity of the macro called name, made on first sight: every #define of a name is a place
+    // of one entity.
+    std::size_t macroEntity(std::string name)
+    {
+        auto [it, added] = macroByName_.emplace(name, model_.entities.size());
+        if (added) {
+            model_.entities.push_back({ std::move(name), {}, false });
+            cursors_.push_back(lib_.clang_getNullCursor());
+        }
+        return it->second;
+    }
+
+    // The identifiers in the body of the #define at place, but its parameters: the macros its
+    // expansion may expand in turn.
+    const std::vector<std::string>& bodyNames(std::size_t place)
+    {
+        auto [it, added] = bodies_.try_emplace(place);
+        if (!added)
+            return it->second;
+        const auto cursor = definitionCursors_.find(place);
+        if (cursor == definitionCursors_.end())
+            return it->second;
+        CXToken* tokens = nullptr;
+        unsigned count = 0;
+        lib_.clang_tokenize(tu_, lib_.clang_getCursorExtent(cursor->second), &tokens, &count);
+        std::vector<std::string> parameters;
+        unsigned i = 1; // tokens[0] is the macro's name
+        if (lib_.clang_Cursor_isMacroFunctionLike(cursor->second) != 0) {
+            for (++i; i < count; ++i) {
+                std::string spelling = takeCxString(lib_, lib_.clang_getTokenSpelling(tu_, tokens[i]));
+                if (spelling == ")") {
+                    ++i;
+                    break;
+                }
+                if (lib_.clang_getTokenKind(tokens[i]) == CXToken_Identifier)
+                    parameters.push_back(std::move(spelling));
+            }
+        }
+        for (; i < count; ++i) {
+            if (lib_.clang_getTokenKind(tokens[i]) != CXToken_Identifier)
+                continue;
+            std::string spelling = takeCxString(lib_, lib_.clang_getTokenSpelling(tu_, tokens[i]));
+            if (std::find(parameters.begin(), parameters.end(), spelling) == parameters.end())
+                it->second.push_back(std::move(spelling));
+        }
+        if (tokens != nullptr)
+            lib_.clang_disposeTokens(tu_, tokens, count);
+        return it->second;
+    }
+
+    // Records the expansion of the macro called name at where: a complete use of it and, as
+    // libclang records no expansion inside another, of every macro its body names that is defined
+    // by then, through their bodies in turn. A name that stringizing or pasting keeps from
+    // expanding counts too, which errs toward keeping an #include.
+    void expandMacro(const std::string& name, const Located& where)
+    {
+        std::vector<std::string> pending{ name };
+        std::unordered_set<std::size_t> seen;
+        while (!pending.empty()) {
+            const auto found = macroByName_.find(pending.back());
+            pending.pop_back();
+            if (found == macroByName_.end() || !seen.insert(found->second).second)
+                continue;
+            addUse(found->second, where, true);
+            if (const auto definition = macroDefinitions_.find(found->second); definition != macroDefinitions_.end())
+                for (const std::string& inner : bodyNames(definition->second))
+                    pending.push_back(inner);
+        }
+    }
+
+    // Whether cursor lies in the first entry of file, which the parse entered more than once.
+    // libclang encodes a file location as the start of its file entry plus the offset in the file
+    // (`int_data`), and the end of a cursor's extent is a file location in the entry holding it,
+    // where its start may lie inside a macro's text; clang_getLocationForOffset gives the first
+    // entry's start. It scans every entry of the parse, so it runs once per file.
+    bool inFirstEntry(CXCursor cursor, std::size_t file, CXFile handle)
+    {
+        auto [start, added] = firstEntryStart_.try_emplace(file, 0U);
+        if (added)
+            start->second = lib_.clang_getLocationForOffset(tu_, handle, 0).int_data;
+        const CXSourceLocation end = lib_.clang_getRangeEnd(lib_.clang_getCursorExtent(cursor));
+        CXFile endFile = nullptr;
+        unsigned offset = 0;
+        lib_.clang_getExpansionLocation(end, &endFile, nullptr, nullptr, &offset);
+        return endFile == handle && end.int_data == start->second + offset;
+    }
+
+    // Where cursor's expansion lies, or nothing for the compiler's own text. In a file the parse
+    // entered more than once, code in a later entry than the first is counted and skipped.
+    std::optional<Located> locate(CXCursor cursor)
+    {
+        CXFile handle = nullptr;
+        unsigned line = 0, column = 0;
+        lib_.clang_getExpansionLocation(lib_.clang_getCursorLocation(cursor), &handle, &line, &column, nullptr);
+        const std::size_t file = fileOf(handle);
+        if (file == noIndex)
+            return std::nullopt;
+        const std::vector<std::size_t>& entries = model_.files[file].entries;
+        if (entries.empty()) {
+            fail("code in " + model_.files[file].path + ", which the parse never entered");
+            return std::nullopt;
+        }
+        if (entries.size() > 1 && !inFirstEntry(cursor, file, handle)) {
+            if (unplaced_++ == 0)
+                unplacedFile_ = file;
+            return std::nullopt;
+        }
+        const std::vector<std::size_t>& met = model_.entries[entries[0]].instances;
+        const auto slot = std::partition_point(met.begin(), met.end(), [&](std::size_t instance) {
+            return model_.directives[model_.instances[instance].directive].line < line;
+        });
+        return Located{ entries[0], static_cast<std::size_t>(slot - met.begin()), { line, column } };
+    }
+
+    // The entity of cursor's canonical declaration, made on first sight.
+    std::size_t entityOf(CXCursor cursor)
+    {
+        const CXCursor canonical = lib_.clang_getCanonicalCursor(cursor);
+        auto [it, added] = entityIndex_.emplace(canonical, model_.entities.size());
+        if (added) {
+            model_.entities.push_back({ takeCxString(lib_, lib_.clang_getCursorSpelling(canonical)), {}, isRecordKind(lib_.clang_getCursorKind(canonical)) });
+            cursors_.push_back(canonical);
+        }
+        return it->second;
+    }
+
+    void addPlace(std::size_t entity, const Located& where, bool definition)
+    {
+        model_.entities[entity].places.push_back(model_.places.size());
+        model_.places.push_back({ entity, where.entry, where.slot, where.at, definition });
+        if (definition)
+            defined_.insert(entity);
+    }
+
+    void addUse(std::size_t entity, const Located& where, bool complete)
+    {
+        auto [it, added] = useIndex_.emplace(UseKey{ entity, where.entry, where.slot, complete }, model_.uses.size());
+        if (added)
+            model_.uses.push_back({ entity, where.entry, where.slot, where.at, complete });
+        else if (where.at < model_.uses[it->second].at)
+            model_.uses[it->second].at = where.at;
+    }
+
+    // The entity a reference to cursor names. An instantiation stands for the template or partial
+    // specialization it is made from, whose definition it needs; an explicit specialization the
+    // code defines stands for itself.
+    std::size_t referencedEntity(CXCursor cursor, int depth = 0)
+    {
+        const CXCursor canonical = lib_.clang_getCanonicalCursor(cursor);
+        const auto it = entityIndex_.find(canonical);
+        if (it != entityIndex_.end() && defined_.contains(it->second))
+            return it->second;
+        const CXCursor pattern = lib_.clang_getSpecializedCursorTemplate(canonical);
+        if (depth < 8 && lib_.clang_Cursor_isNull(pattern) == 0 && lib_.clang_equalCursors(pattern, canonical) == 0)
+            return referencedEntity(pattern, depth + 1);
+        return it != entityIndex_.end() ? it->second : entityOf(canonical);
+    }
+
+    // Records a use of the declaration target. A function's local is no other file's business; a
+    // member is reached through its class, whose definition declares it.
+    void useOf(CXCursor target, const Located& where, bool complete, int depth = 0)
+    {
+        if (lib_.clang_Cursor_isNull(target) != 0 || depth > 16)
+            return;
+        const CXCursorKind kind = lib_.clang_getCursorKind(target);
+        if (kind == CXCursor_ParmDecl || kind == CXCursor_TemplateTypeParameter ||
+            kind == CXCursor_NonTypeTemplateParameter || kind == CXCursor_TemplateTemplateParameter ||
+            kind == CXCursor_LabelStmt)
+            return;
+        const CXCursor parent = lib_.clang_getCursorSemanticParent(target);
+        const CXCursorKind parentKind = lib_.clang_getCursorKind(parent);
+        if (isFunctionKind(parentKind))
+            return;
+        if (isClassScopeKind(parentKind) || parentKind == CXCursor_EnumDecl) {
+            useOf(parent, where, true, depth + 1);
+            if (!isClassScopeKind(kind) && kind != CXCursor_EnumDecl)
+                return;
+        }
+        addUse(referencedEntity(target), where, complete);
+    }
+
+    // Records the complete uses a value of type needs: its class or enum and, as what a template
+    // needs of its arguments is not known here, each class or enum argument.
+    void completeUses(CXType type, const Located& where, int depth = 0)
+    {
+        type = lib_.clang_getCanonicalType(type);
+        while (type.kind == CXType_ConstantArray || type.kind == CXType_IncompleteArray ||
+               type.kind == CXType_VariableArray || type.kind == CXType_DependentSizedArray)
+            type = lib_.clang_getCanonicalType(lib_.clang_getArrayElementType(type));
+        if (type.kind != CXType_Record && type.kind != CXType_Enum)
+            return; // a pointer or reference needs only a declaration
+        useOf(lib_.clang_getTypeDeclaration(type), where, true);
+        const int arguments = depth < 8 ? lib_.clang_Type_getNumTemplateArguments(type) : 0;
+        for (int i = 0; i < arguments; ++i)
+            completeUses(lib_.clang_Type_getTemplateArgumentAsType(type, static_cast<unsigned>(i)), where, depth + 1);
+    }
+
+    void declaration(CXCursor cursor, CXCursor parent, CXCursorKind kind, const Located& where)
+    {
+        if (kind == CXCursor_ParmDecl) {
+            if (lib_.clang_isCursorDefinition(parent) != 0)
+                completeUses(lib_.clang_getCursorType(cursor), where);
+            return;
+        }
+        if (kind == CXCursor_TemplateTypeParameter || kind == CXCursor_NonTypeTemplateParameter ||
+            kind == CXCursor_TemplateTemplateParameter)
+            return;
+        const bool definition = lib_.clang_isCursorDefinition(cursor) != 0;
+        if (definition && (kind == CXCursor_VarDecl || kind == CXCursor_FieldDecl))
+            completeUses(lib_.clang_getCursorType(cursor), where);
+        if (definition && isFunctionKind(kind))
+            completeUses(lib_.clang_getResultType(lib_.clang_getCursorType(cursor)), where);
+
+        const CXCursor semantic = lib_.clang_getCursorSemanticParent(cursor);
+        const CXCursorKind semanticKind = lib_.clang_getCursorKind(semantic);
+        if (isFunctionKind(semanticKind))
+            return; // a local: no other file names it
+        const bool member = isClassScopeKind(semanticKind) || semanticKind == CXCursor_EnumDecl;
+        if (member && lib_.clang_equalCursors(semantic, lib_.clang_getCursorLexicalParent(cursor)) == 0)
+            useOf(semantic, where, true); // defined outside its class, which must be complete there
+        if ((member && !isClassScopeKind(kind) && kind != CXCursor_EnumDecl) || !isEntityKind(kind))
+            return;
+        const std::size_t entity = entityOf(cursor);
+        // A function or variable declared again takes on the earlier declaration's default
+        // arguments, linkage and attributes: it uses that declaration.
+        if ((isFunctionKind(kind) || kind == CXCursor_VarDecl) &&
+            lib_.clang_equalCursors(cursor, lib_.clang_getCanonicalCursor(cursor)) == 0)
+            addUse(entity, where, false);
+        addPlace(entity, where, definition);
+    }
+
+    void reference(CXCursor cursor, CXCursor parent, CXCursorKind kind, const Located& where)
+    {
+        switch (kind) {
+        case CXCursor_CXXBaseSpecifier:
+            completeUses(lib_.clang_getCursorType(cursor), where);
+            return;
+        case CXCursor_NamespaceRef: {
+            // Only `using namespace` and a namespace alias need the namespace itself; a name a
+            // qualifier leads to is declared inside it, so needing the name covers the namespace.
+            const CXCursorKind parentKind = lib_.clang_getCursorKind(parent);
+            if (parentKind == CXCursor_UsingDirective || parentKind == CXCursor_NamespaceAlias)
+                useOf(lib_.clang_getCursorReferenced(cursor), where, false);
+            return;
+        }
+        case CXCursor_OverloadedDeclRef: {
+            // Not knowing which overload the code will take, it needs each.
+            const unsigned count = lib_.clang_getNumOverloadedDecls(cursor);
+            for (unsigned i = 0; i < count; ++i)
+                useOf(lib_.clang_getOverloadedDecl(cursor, i), where, false);
+            return;
+        }
+        case CXCursor_TypeRef:
+        case CXCursor_TemplateRef: {
+            // Naming a type in a declaration needs only its declaration; anywhere else (an
+            // expression, a qualifier) the type must be complete, through any alias.
+            const bool complete = lib_.clang_isDeclaration(lib_.clang_getCursorKind(parent)) == 0;
+            useOf(lib_.clang_getCursorReferenced(cursor), where, complete);
+            if (complete && kind == CXCursor_TypeRef)
+                completeUses(lib_.clang_getCursorType(cursor), where);
+            return;
+        }
+        case CXCursor_MemberRef:
+            useOf(lib_.clang_getCursorReferenced(cursor), where, false);
+            return;
+        default:
+            break;
+        }
+        if (lib_.clang_isExpression(kind) == 0)
+            return;
+        useOf(lib_.clang_getCursorReferenced(cursor), where, false);
+        completeUses(lib_.clang_getCursorType(cursor), where); // a value of class type
+    }
+
+    void readCode()
+    {
+        visitCursorChildren(lib_, lib_.clang_getTranslationUnitCursor(tu_), [&](CXCursor cursor, CXCursor parent) {
+            const CXCursorKind kind = lib_.clang_getCursorKind(cursor);
+            if (kind >= CXCursor_FirstPreprocessing && kind <= CXCursor_LastPreprocessing)
+                return CXChildVisit_Continue;
+            if (lib_.clang_isStatement(kind) != 0)
+                return CXChildVisit_Recurse;
+            if (const auto where = locate(cursor)) {
+                if (lib_.clang_isDeclaration(kind) != 0)
+                    declaration(cursor, parent, kind, *where);
+                else
+                    reference(cursor, parent, kind, *where);
+            }
+            return CXChildVisit_Recurse;
+        });
+        // An entity the walk never met declared (one the compiler declares) is placed where its
+        // cursor points; with no file it is the compiler's own, and uses of it are dropped.
+        for (std::size_t e = 0; e < model_.entities.size(); ++e) {
+            if (!model_.entities[e].places.empty() || lib_.clang_Cursor_isNull(cursors_[e]) != 0)
+                continue;
+            if (const auto where = locate(cursors_[e]))
+                addPlace(e, *where, lib_.clang_isCursorDefinition(cursors_[e]) != 0);
+        }
+        std::erase_if(model_.uses, [&](const UnitModel::Use& use) { return model_.entities[use.entity].places.empty(); });
+        if (unplaced_ > 0)
+            fail(std::to_string(unplaced_) + " declarations or uses lie in a later entry of " +
+                 model_.files[unplacedFile_].path + " or another file entered more than once, where libclang cannot place them");
+    }
+
+    const LibClangApi& lib_;
+    CXTranslationUnit tu_;
+    std::string_view root_;
+    UnitModel model_;
+    std::vector<Inclusion> inclusions_;
+    std::unordered_map<CXFile, std::size_t> byHandle_;
+    std::unordered_map<std::string, std::size_t> byKey_;
+    std::unordered_map<CXCursor, std::size_t, CursorHash, CursorEqual> entityIndex_;
+    std::vector<CXCursor> cursors_; // each entity's canonical cursor; null for a macro
+    std::unordered_set<std::size_t> defined_;  // entities with a definition among their places
+    std::unordered_map<std::string, std::size_t> macroByName_;
+    std::unordered_map<std::size_t, std::size_t> macroDefinitions_;    // macro entity -> its latest #define
+    std::unordered_map<std::size_t, CXCursor> definitionCursors_;      // #define place -> its cursor
+    std::unordered_map<std::size_t, std::vector<std::string>> bodies_; // #define place -> bodyNames
+    std::unordered_map<UseKey, std::size_t, UseKeyHash> useIndex_;
+    std::unordered_map<std::size_t, unsigned> firstEntryStart_; // file -> inFirstEntry's start
+    std::size_t unplaced_ = 0;
+    std::size_t unplacedFile_ = 0;
+};
+
+// The model of tu; root: the repository root, for project-relative paths.
+UnitModel buildUnitModel(const LibClangApi& lib, CXTranslationUnit tu, std::string_view root)
+{
+    return UnitModelBuilder(lib, tu, root).build();
 }
 
 void analyzeHeaderUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit& unit, std::string_view root,
@@ -968,6 +1448,7 @@ struct HeadersAnalysis {
     std::vector<UnusedIncludeEntry> unusedIncludes;
     std::vector<HeavyHeaderSummary> heavyHeaders;
     std::vector<UnitWeightSummary> heaviestUnits;
+    std::vector<std::pair<std::string, std::string>> notReplayed; // (unit, why its #includes cannot be replayed)
 };
 
 HeadersAnalysis aggregateHeaderReports(const std::vector<UnitHeaderReport>& unitReports)
@@ -989,6 +1470,8 @@ HeadersAnalysis aggregateHeaderReports(const std::vector<UnitHeaderReport>& unit
 
     for (const UnitHeaderReport& rep : unitReports) {
         out.directIncludesChecked += rep.directIncludeCount;
+        if (!rep.model.problem.empty())
+            out.notReplayed.push_back({ rep.unitFile, rep.model.problem });
         for (const auto& u : rep.unused) {
             out.unusedIncludes.push_back(UnusedIncludeEntry{
                 rep.unitFile, u.spelling, u.resolvedPath, u.transitiveFiles, u.transitiveBytes, u.line, u.isSystem });
@@ -1159,6 +1642,9 @@ void writeHeadersJson(Sink out, const HeadersAnalysis& analysis, std::span<const
             .integer(u.unusedDirectIncludes)
             .endObject();
     }
+    json.endArray().key("notReplayed").beginArray();
+    for (const auto& [unit, problem] : analysis.notReplayed)
+        json.beginObject().key("unit").string(unit).key("problem").string(problem).endObject();
     json.endArray();
     writeFailedUnitsJson(json, failed);
     json.endObject();
@@ -1214,6 +1700,12 @@ void writeHeadersText(Sink out, const HeadersAnalysis& analysis, std::size_t top
             }
             text << "\n";
         }
+    }
+
+    if (!analysis.notReplayed.empty()) {
+        text << "\nUnits whose #includes cannot be replayed (" << analysis.notReplayed.size() << "):\n";
+        for (const auto& [unit, problem] : analysis.notReplayed)
+            text << "  " << unit << ": " << problem << "\n";
     }
 
     if (!analysis.heaviestUnits.empty()) {
@@ -1282,6 +1774,12 @@ int headersCommand(std::span<const std::string_view> args, Sink out, Sink err)
                     break;
                 analyzeHeaderUnit(*setup->lib, index, *unitPointers[current], setup->position.root, watchlist,
                                   reports[current]);
+                // The uses serve only while the unit is analysed; the aggregate keeps the include
+                // structure, a small part of the memory.
+                UnitModel& model = reports[current].model;
+                model.entities = {};
+                model.places = {};
+                model.uses = {};
             }
             setup->lib->clang_disposeIndex(index);
         });
@@ -1365,6 +1863,16 @@ std::size_t modelFile(const UnitModel& model, std::string_view name)
         if (headerBasename(model.files[f].path) == name)
             return f;
     return noIndex;
+}
+
+// The uses the code of the file named `file` makes of the entity called `name`.
+std::vector<UnitModel::Use> modelUses(const UnitModel& model, std::string_view file, std::string_view name)
+{
+    std::vector<UnitModel::Use> found;
+    for (const UnitModel::Use& use : model.uses)
+        if (model.entries[use.entry].file == modelFile(model, file) && model.entities[use.entity].name == name)
+            found.push_back(use);
+    return found;
 }
 
 // The instance of the #include at `file`:`line`, or null.
@@ -1599,6 +2107,52 @@ int runHeadersTests()
         const UnitHeaderReport* irregular = fixtureUnit(reports, "again.cpp");
         CHECK_HEADERS(irregular != nullptr &&
                       irregular->model.problem.find("h.h was entered at 2 of the 3 #includes") != std::string::npos);
+    }
+
+    // 7. Uses. A pointer parameter needs only a declaration of ns::Widget, a member access its
+    //    definition. Expanding W_TWICE expands W_BASE, which its body names. A macro naming the
+    //    file of an #include belongs before the #include, in the file holding it.
+    if (!libClangPath(toolchainCacheRoot()).empty()) {
+        LibClangFixture fixture({ { "pointer.cpp", "#include \"w.h\"\nint f(ns::Widget* w);\n" },
+                                  { "member.cpp", "#include \"w.h\"\nint g(ns::Widget* w) { return w->x + W_TWICE; }\n" },
+                                  { "computed.cpp", "#define W_HEADER \"w.h\"\n#include W_HEADER\nns::Widget made;\n" } },
+                                { { "w.h", "#pragma once\nnamespace ns { struct Widget { int x; }; }\n"
+                                           "#define W_BASE 7\n#define W_TWICE (W_BASE * 2)\n" } });
+        const std::vector<UnitHeaderReport> reports = analyzeFixtureUnits();
+        const UnitHeaderReport* pointer = fixtureUnit(reports, "pointer.cpp");
+        CHECK_HEADERS(pointer != nullptr && pointer->model.problem.empty());
+        if (pointer != nullptr) {
+            const auto uses = modelUses(pointer->model, "pointer.cpp", "Widget");
+            CHECK_HEADERS(uses.size() == 1 && !uses[0].complete);
+        }
+        const UnitHeaderReport* member = fixtureUnit(reports, "member.cpp");
+        CHECK_HEADERS(member != nullptr && member->model.problem.empty());
+        if (member != nullptr) {
+            const UnitModel& model = member->model;
+            const auto widget = modelUses(model, "member.cpp", "Widget");
+            CHECK_HEADERS(widget.size() == 2 && widget[0].complete != widget[1].complete);
+            const auto twice = modelUses(model, "member.cpp", "W_TWICE");
+            const auto base = modelUses(model, "member.cpp", "W_BASE");
+            CHECK_HEADERS(twice.size() == 1 && twice[0].complete && base.size() == 1 && base[0].complete);
+            const std::size_t defined = widget.empty() ? noIndex : widget[0].entity;
+            CHECK_HEADERS(defined != noIndex && std::any_of(model.entities[defined].places.begin(),
+                                                            model.entities[defined].places.end(), [&](std::size_t p) {
+                                                                return model.places[p].definition &&
+                                                                       model.entries[model.places[p].entry].file ==
+                                                                           modelFile(model, "w.h");
+                                                            }));
+        }
+        const UnitHeaderReport* computed = fixtureUnit(reports, "computed.cpp");
+        CHECK_HEADERS(computed != nullptr && computed->model.problem.empty());
+        if (computed != nullptr) {
+            const UnitModel& model = computed->model;
+            const UnitModel::Instance* include = modelInstance(model, "computed.cpp", 2);
+            CHECK_HEADERS(include != nullptr && include->child != noIndex);
+            const auto header = modelUses(model, "computed.cpp", "W_HEADER");
+            CHECK_HEADERS(header.size() == 1 && header[0].slot == 0);
+            const auto made = modelUses(model, "computed.cpp", "Widget");
+            CHECK_HEADERS(std::any_of(made.begin(), made.end(), [](const UnitModel::Use& use) { return use.complete; }));
+        }
     }
 
 #undef CHECK_HEADERS
