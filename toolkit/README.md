@@ -2791,16 +2791,27 @@ Parses selected `compile_commands.json` translation units in parallel with runti
 the include graph and the names each file uses, without recompiling:
 
 - **Removable `#include`s:** each project `#include` (in the unit or a project header) whose
-  deletion leaves every name the code uses declared before the use, in every unit that meets it
-  and, in a header, with the header standing alone. Each verdict is for that `#include` deleted
-  alone: two removable ones can be each other's replacement (two `#include`s of one header). A line
-  with `// IWYU pragma: keep` or `// forge-headers: keep` is never reported.
+  deletion leaves every name the code uses declared before the use, in every unit that meets it and,
+  in a header the replay judges standing alone, there too. Each verdict is for that `#include`
+  deleted alone: two removable ones can be each other's replacement (two `#include`s of one header).
+  A line with `// IWYU pragma: keep` or `// forge-headers: keep` is never reported.
 - **Needed only by other files:** an `#include` whose own file needs nothing from it but other
   files' code does, each named with its first use: a later header that does not include what it
   uses, or a unit relying on a header's includes.
 - **Left unjudged:** an `#include` whose deletion would change what an `#if`, `#ifdef` or `#elif`
   decides (its macro no longer defined before it), which the replay does not evaluate again;
   `changesConditions` names each such line. It is neither removable nor shown as needed.
+- **Headers that do not compile alone:** a project header the replay enters once whose own code,
+  replayed standing alone, misses a name the unit declares before it. A use the unit meets only
+  through a declaration after it (a friend class, a member type a source file defines) is not
+  counted. A fragment meant to follow its includer's own declarations (an `.inc` test body) is
+  reported too, with that file as the provider and no `#include`. `notSelfContained` gives the
+  header, the line and name of its first such use, the provider (the file declaring the name, or for
+  a system header the outermost one a project file includes) and the `#include` bringing the
+  provider in, as written; `units` counts the units where this holds. A header where an `#if` would
+  decide otherwise standing alone (its macro defined in the unit before it, not by what the header
+  includes) is not judged alone: `unjudgedAlone` gives it with each such `#if` line and the number
+  of units.
 - **Heavy-header blast radius:** heavy standard and platform headers (`<regex>`, `<iostream>`,
   `<filesystem>`, `<chrono>`, `<windows.h>`, etc., plus repeatable `--heavy <name>`) pulled into
   project headers: `includedByUnits`, `referencedByUnits` (project code uses a name only the
@@ -2809,15 +2820,16 @@ the include graph and the names each file uses, without recompiling:
 - **Heaviest translation units:** ranked by transitive header files and bytes.
 
 How it works. The detailed preprocessing record lists every `#include` the preprocessor met,
-including one an include guard or `#pragma once` then skipped; `clang_getInclusions` lists each
-time a file was entered. Probe (libclang 23.1.1, Windows): a unit including a guarded `g.h` and a
-`#pragma once` `p.h` twice each, and `a.h`, which includes both, has 7 directives in the record
-and 3 entries. A walk of every cursor gives each file's uses: the declaration each name refers
-to, and whether the use needs a complete type (a member access, a value, a base class) or a
-declaration suffices (a pointer or reference). A macro expanded in a file is a use of its
-`#define`, and of the macros its body names, which libclang does not record. Deleting an
-`#include` is then replayed: a guarded or `#pragma once` file enters at the first remaining
-`#include` naming it, with the content it had, and any other file at each one.
+including one an include guard or `#pragma once` then skipped; `clang_getInclusions` lists each time
+a file was entered. Probe (libclang 23.1.1, Windows): a unit including a guarded `g.h` and a
+`#pragma once` `p.h` twice each, and `a.h`, which includes both, has 7 directives in the record and
+3 entries. A walk of every cursor gives each file's uses: the declaration each name refers to, and
+whether the use needs a complete type (a member access, a value, a base class) or a declaration
+suffices (a pointer or reference). A macro expanded in a file is a use of its `#define`, and of the
+macros its body names, which libclang does not record. Deleting an `#include` is then replayed: a
+guarded or `#pragma once` file enters at the first remaining `#include` naming it, with the content
+it had (and so does a file guarded in a way include guard detection misses, below), and any other
+file at each one.
 
 What it cannot see (reasoned from libclang's interface unless marked):
 
@@ -2829,10 +2841,13 @@ What it cannot see (reasoned from libclang's interface unless marked):
 - A name found through a `using` declaration or `using namespace`: libclang reports the declaration
   it names, so the `using` is not counted as needed.
 - An `#if` is not evaluated again. A deletion that leaves a macro an `#if` tests undefined there
-  leaves the `#include` unjudged (above). This covers a file guarded in a way include guard
-  detection misses, entered at every `#include` but empty after the first: clang's wrappers of
-  MSVC headers (`yvals_core.h`), and `stddef.h`. Not seen: an `#if` testing a macro a deleted file
-  `#undef`s.
+  leaves the `#include` unjudged (above). A file entered at every `#include` whose later entries
+  only test macros its first entry defines (a guard include guard detection misses, such as one
+  inside `#ifdef ... #else` in clang's wrapper of MSVC's `yvals_core.h`) enters once, at the first
+  `#include` left, like a guarded file. Any other file entered more than once keeps each entry as
+  the parse saw it, and a deletion that leaves a macro one of them tests undefined is left unjudged
+  too (`stddef.h`, which each includer configures). Not seen: an `#if` testing a macro a deleted
+  file `#undef`s.
 - Only the configuration in `compile_commands.json` is judged; code under another configuration
   (`#ifdef` a test or platform macro) is not seen.
 
@@ -2847,12 +2862,12 @@ placed (verified on a fixture and with a libclang probe of both kinds of end).
 `lateUses` counts uses met only by a declaration after them (a template's later specialization,
 say), which a replay only requires to stay declared somewhere.
 
-Stdout is compact JSON (`removable`, `neededOnlyBy`, `changesConditions`, `heavyHeaders`,
-`heaviestUnits`, `notReplayed`) or a human-readable table with `--text`. Read-only (never edits
-source files). A unit that fails to parse does not stop the run: the others are analysed
-(`unitsAnalyzed` counts only those), each failure is named with its error on stderr and listed in a
-JSON `failed` array of `{file, error}`. Exit 0 when every unit parsed, 2 on invalid arguments or
-when any unit failed to parse.
+Stdout is compact JSON (`removable`, `neededOnlyBy`, `changesConditions`, `notSelfContained`,
+`unjudgedAlone`, `heavyHeaders`, `heaviestUnits`, `notReplayed`) or a human-readable table with
+`--text`. Read-only (never edits source files). A unit that fails to parse does not stop the run:
+the others are analysed (`unitsAnalyzed` counts only those), each failure is named with its error on
+stderr and listed in a JSON `failed` array of `{file, error}`. Exit 0 when every unit parsed, 2 on
+invalid arguments or when any unit failed to parse.
 
 ## forge traps
 

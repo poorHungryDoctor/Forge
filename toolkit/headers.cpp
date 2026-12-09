@@ -51,7 +51,8 @@ std::string headersHelp()
            std::string(clangFormatVersion) +
            ", and deleting each project #include is replayed\n"
            "against the names every file uses. Also reports #includes needed only by other\n"
-           "files, heavy-header blast radius and the heaviest units. Read-only.\n"
+           "files, headers that do not compile alone with what gives them the missing name,\n"
+           "heavy-header blast radius and the heaviest units. Read-only.\n"
            "\n"
            "  --all            Analyze all units in compile_commands.json (default).\n"
            "  --changed        Analyze units changed from HEAD plus untracked units.\n"
@@ -71,6 +72,8 @@ std::string headersHelp()
            "never reported. A unit whose #includes cannot be replayed exactly is listed in\n"
            "JSON `notReplayed` with the reason, and its #includes are left unjudged. So is\n"
            "an #include whose deletion changes what an #if decides (`changesConditions`).\n"
+           "A header where an #if would decide otherwise standing alone is not judged\n"
+           "alone (`unjudgedAlone`).\n"
            "Needs compile_commands.json at the repository root (or working directory\n"
            "outside Git) and libclang " +
            std::string(clangFormatVersion) +
@@ -350,6 +353,24 @@ struct UnitHeaderReport {
     };
     std::vector<Verdict> verdicts; // empty when model.problem is set
     std::size_t lateUses = 0;      // uses no declaration before them meets (judgeIncludes)
+
+    // A project header the parse entered once whose own code, standing alone, misses a declaration
+    // the unit gives it, by the entry giving it.
+    struct Gap {
+        std::size_t header = 0;   // file in model
+        std::size_t provider = 0; // entry: a project file's, or the outermost one a project file includes
+        Position at;              // where the header first uses a name it gives
+        std::string name;         // what that use names
+        std::string include;      // the #include bringing provider in, as written; empty for the unit's file
+    };
+    std::vector<Gap> gaps;
+    // A project header the replay enters once whose code standing alone may not be what the parse
+    // saw: there an #if the unit meets with its macro defined would not (file -> first such line).
+    struct Unjudged {
+        std::size_t header = 0; // file in model
+        std::map<std::size_t, unsigned> conditions;
+    };
+    std::vector<Unjudged> unjudgedAlone;
     UnitModel model;
 };
 
@@ -1060,8 +1081,9 @@ UnitModel buildUnitModel(const LibClangApi& lib, CXTranslationUnit tu, std::stri
 // Replays a unit's includes after an edit, without recompiling: the order in which the preprocessor
 // would meet each slot with one #include line deleted, or with a header standing alone as the
 // unit's file. A file the parse entered once (include guard or #pragma once) enters at the first
-// remaining #include naming it, with the content it had in the parse; a file entered at every
-// #include enters at each remaining one. An #if is not evaluated again (README "forge headers").
+// remaining #include naming it, with the content it had in the parse, and so does a file entered at
+// every #include whose later entries only test macros its first entry defines; any other file
+// enters at each remaining one. An #if is not evaluated again (README "forge headers").
 class Replayer
 {
 public:
@@ -1071,6 +1093,28 @@ public:
         for (const UnitModel::Entry& entry : model.entries) {
             firstSlot_.push_back(slots_);
             slots_ += entry.instances.size() + 1;
+        }
+        // A file entered at every #include enters once, like a guarded one, when no entry after its
+        // first holds an #include or a declaration or tests a macro its first entry does not
+        // define: a guard include guard detection misses, as one inside #ifdef ... #else is
+        // (clang's yvals_core.h). Its later entries were empty because the first had been entered.
+        std::vector<char> busy(model.entries.size(), 0); // entry -> holds more than such tests
+        for (const UnitModel::Place& place : model.places)
+            busy[place.entry] = 1;
+        for (const UnitModel::Use& use : model.uses) {
+            const std::size_t first = model.files[model.entries[use.entry].file].entries[0];
+            const std::vector<std::size_t>& places = model.entities[use.entity].places;
+            if (!use.condition || std::none_of(places.begin(), places.end(), [&](std::size_t p) {
+                    return model.places[p].entry == first;
+                }))
+                busy[use.entry] = 1;
+        }
+        once_.resize(model.files.size(), 0);
+        for (std::size_t f = 0; f < model.files.size(); ++f) {
+            const std::vector<std::size_t>& entries = model.files[f].entries;
+            once_[f] = !entries.empty() && std::all_of(entries.begin() + 1, entries.end(), [&](std::size_t e) {
+                return busy[e] == 0 && model.entries[e].instances.empty();
+            });
         }
     }
 
@@ -1104,9 +1148,9 @@ public:
             const std::size_t to = model_.directives[instance.directive].to;
             const UnitModel::File& file = model_.files[to];
             std::size_t child = noIndex;
-            if (file.entries.size() > 1) {
+            if (once_[to] == 0) {
                 child = instance.child;
-            } else if (file.entries.size() == 1 && entered_[to] == 0) {
+            } else if (entered_[to] == 0) {
                 entered_[to] = 1;
                 child = file.entries[0];
             }
@@ -1121,6 +1165,9 @@ public:
     }
 
     const std::vector<std::size_t>& moved() const { return moved_; }
+
+    // Whether the replay enters file once, at the first #include left naming it.
+    bool once(std::size_t file) const { return once_[file] != 0; }
 
     // The rank order gives slot `slot` of entry `entry`; noIndex when the replay drops its code.
     std::size_t at(const std::vector<std::size_t>& order, std::size_t entry, std::size_t slot) const
@@ -1138,28 +1185,59 @@ public:
         const std::size_t useAt = at(order, use.entry, use.slot);
         for (std::size_t p : model_.entities[use.entity].places) {
             const UnitModel::Place& place = model_.places[p];
-            if ((use.complete && !place.definition) || (place.entry >= without.first && place.entry < without.second))
-                continue;
-            const std::size_t placeAt = at(order, place.entry, place.slot);
-            if (placeAt != noIndex && (late || placeAt < useAt || (placeAt == useAt && place.at < use.at)))
+            if ((place.entry < without.first || place.entry >= without.second) &&
+                meetsAt(use, useAt, place, order, late) != noIndex)
                 return true;
         }
         return false;
     }
 
+    // The first declaration in order that meets use (see met), or noIndex.
+    std::size_t provider(const UnitModel::Use& use, const std::vector<std::size_t>& order, bool late) const
+    {
+        const std::size_t useAt = at(order, use.entry, use.slot);
+        std::size_t best = noIndex;
+        std::size_t bestAt = noIndex;
+        for (std::size_t p : model_.entities[use.entity].places) {
+            const UnitModel::Place& place = model_.places[p];
+            const std::size_t placeAt = meetsAt(use, useAt, place, order, late);
+            if (placeAt != noIndex &&
+                (best == noIndex || placeAt < bestAt || (placeAt == bestAt && place.at < model_.places[best].at))) {
+                best = p;
+                bestAt = placeAt;
+            }
+        }
+        return best;
+    }
+
 private:
+    // The rank of place's slot in order when place meets use there, use being at rank useAt; else
+    // noIndex.
+    std::size_t meetsAt(const UnitModel::Use& use, std::size_t useAt, const UnitModel::Place& place,
+                        const std::vector<std::size_t>& order, bool late) const
+    {
+        if (use.complete && !place.definition)
+            return noIndex;
+        const std::size_t placeAt = at(order, place.entry, place.slot);
+        return placeAt != noIndex && (late || placeAt < useAt || (placeAt == useAt && place.at < use.at)) ? placeAt
+                                                                                                          : noIndex;
+    }
+
     const UnitModel& model_;
     std::size_t slots_ = 0;
     std::vector<std::size_t> firstSlot_; // entry -> index of its slot 0 in an order
     std::vector<char> entered_;          // file -> entered so far in this walk
+    std::vector<char> once_;             // file -> enters once (see once)
     std::vector<std::size_t> moved_;
     std::vector<std::pair<std::size_t, std::size_t>> stack_; // (entry, next slot)
 };
 
-// Judges each project #include of a unit whose includes can be replayed, deleted alone: whether
-// code in its own file then misses a declaration, in the unit or, for a header, standing alone,
-// which other files' code misses one, and which #if would decide otherwise, which leaves it
-// unjudged. Fills report.verdicts, report.lateUses and each heavy header's `referenced`.
+// Judges each project header the replay enters once standing alone, then each project #include of a
+// unit whose includes can be replayed, deleted alone: whether code in its own file then misses a
+// declaration, in the unit or, for a header judged standing alone, there too; which other files'
+// code misses one; and which #if would decide otherwise, which leaves it unjudged. Fills
+// report.gaps, report.unjudgedAlone, report.verdicts, report.lateUses and each heavy header's
+// `referenced`.
 void judgeIncludes(const UnitModel& model, UnitHeaderReport& report)
 {
     Replayer replayer(model);
@@ -1172,7 +1250,7 @@ void judgeIncludes(const UnitModel& model, UnitHeaderReport& report)
     std::vector<char> late(model.uses.size(), 0);
     std::vector<std::vector<std::size_t>> usesIn(model.entries.size());
     std::vector<std::vector<std::size_t>> usesOf(model.entities.size());
-    std::vector<std::size_t> projectUses;
+    std::vector<std::size_t> projectUses, conditionUses;
     for (std::size_t u = 0; u < model.uses.size(); ++u) {
         const UnitModel::Use& use = model.uses[u];
         late[u] = !replayer.met(use, baseline, false);
@@ -1181,6 +1259,8 @@ void judgeIncludes(const UnitModel& model, UnitHeaderReport& report)
         usesOf[use.entity].push_back(u);
         if (!model.files[model.entries[use.entry].file].rel.empty())
             projectUses.push_back(u);
+        if (use.condition)
+            conditionUses.push_back(u);
     }
     std::vector<std::vector<std::size_t>> placedIn(model.entries.size());
     for (const UnitModel::Place& place : model.places)
@@ -1194,6 +1274,54 @@ void judgeIncludes(const UnitModel& model, UnitHeaderReport& report)
             return replayer.met(model.uses[u], baseline, late[u]) &&
                    !replayer.met(model.uses[u], baseline, late[u], subtree);
         });
+    }
+
+    // Each project header the replay enters once, standing alone. An #if there whose macro the unit
+    // defines before it and the header alone does not would decide otherwise, so the header's code
+    // alone may not be what the parse saw: the header is left unjudged. Otherwise a use in its own
+    // code that the unit meets before it and the header alone does not is a gap, given by the first
+    // declaration that meets it in the unit, or rather by the outermost file a project file
+    // includes to reach that declaration. A use the unit meets only through a declaration after it
+    // (a friend class, a member type a source file defines) is none: nothing before it was needed.
+    std::vector<char> alone(model.files.size(), 0); // file -> a project header judged standing alone
+    for (std::size_t f = 1; f < model.files.size(); ++f) {
+        const UnitModel::File& file = model.files[f];
+        if (file.rel.empty() || !replayer.once(f))
+            continue;
+        replayer.walk(file.entries[0], noIndex, base);
+        std::map<std::size_t, unsigned> conditions;
+        for (std::size_t u : conditionUses) {
+            const UnitModel::Use& use = model.uses[u];
+            if (replayer.at(base, use.entry, use.slot) == noIndex || replayer.met(use, base, late[u]) ||
+                !replayer.met(use, baseline, late[u]))
+                continue;
+            auto [it, added] = conditions.emplace(model.entries[use.entry].file, use.at.line);
+            if (!added)
+                it->second = std::min(it->second, use.at.line);
+        }
+        if (!conditions.empty()) {
+            report.unjudgedAlone.push_back({ f, std::move(conditions) });
+            continue;
+        }
+        alone[f] = 1;
+        std::map<std::size_t, UnitHeaderReport::Gap> gaps; // provider entry -> its gap
+        for (std::size_t u : usesIn[file.entries[0]]) {
+            const UnitModel::Use& use = model.uses[u];
+            if (late[u] != 0 || replayer.met(use, base, false))
+                continue;
+            const std::size_t place = replayer.provider(use, baseline, late[u]);
+            if (place == noIndex)
+                continue;
+            std::size_t entry = model.places[place].entry;
+            while (entry != 0 && model.files[model.entries[entry].file].rel.empty() &&
+                   model.files[model.entries[model.entries[entry].parent].file].rel.empty())
+                entry = model.entries[entry].parent;
+            auto [gap, added] = gaps.try_emplace(entry);
+            if (added || use.at < gap->second.at)
+                gap->second = { f, entry, use.at, model.entities[use.entity].name, {} };
+        }
+        for (auto& [entry, gap] : gaps)
+            report.gaps.push_back(std::move(gap));
     }
 
     // The uses moving or dropping entries can reach: uses in them, and uses of what they declare.
@@ -1259,8 +1387,8 @@ void judgeIncludes(const UnitModel& model, UnitHeaderReport& report)
             }
         };
         judge(0);
-        // A header the parse entered once must also still compile standing alone.
-        if (!verdict.neededHere && directive.from != 0 && from.entries.size() == 1)
+        // A header judged standing alone must also still compile there.
+        if (!verdict.neededHere && alone[directive.from] != 0)
             judge(from.entries[0]);
         if (verdict.neededHere) {
             verdict.neededBy.clear();
@@ -1386,17 +1514,27 @@ void analyzeHeaderUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit
     if (!model.problem.empty())
         return;
     judgeIncludes(model, report);
-    // Each judged #include as written, and whether a keep pragma marks it, from its file's text.
+    // Each #include as written, and whether a keep pragma marks it, from its file's text.
     std::map<std::size_t, std::pair<std::string, std::vector<std::string_view>>> texts;
-    for (UnitHeaderReport::Verdict& verdict : report.verdicts) {
-        const UnitModel::Directive& directive = model.directives[verdict.directive];
+    const auto linesOf = [&](const UnitModel::Directive& directive) -> const std::vector<std::string_view>& {
         auto [text, added] = texts.try_emplace(directive.from);
         if (added) {
             text->second.first = readFile(model.files[directive.from].path).value_or(std::string());
             text->second.second = splitLines(text->second.first);
         }
-        verdict.include = extractIncludeSpelling(text->second.second, directive.line, model.files[directive.to].path);
-        verdict.keep = lineHasKeepPragma(text->second.second, directive.line);
+        return text->second.second;
+    };
+    for (UnitHeaderReport::Verdict& verdict : report.verdicts) {
+        const UnitModel::Directive& directive = model.directives[verdict.directive];
+        verdict.include = extractIncludeSpelling(linesOf(directive), directive.line, model.files[directive.to].path);
+        verdict.keep = lineHasKeepPragma(linesOf(directive), directive.line);
+    }
+    for (UnitHeaderReport::Gap& gap : report.gaps) {
+        if (gap.provider == 0)
+            continue;
+        const UnitModel::Directive& directive =
+            model.directives[model.instances[model.entries[gap.provider].instance].directive];
+        gap.include = extractIncludeSpelling(linesOf(directive), directive.line, model.files[directive.to].path);
     }
 }
 
@@ -1448,11 +1586,30 @@ struct UnitWeightSummary {
     std::size_t removableDirectIncludes = 0;
 };
 
+// A project header that does not compile alone, by a file that gives it a missing name, over units.
+struct GapSummary {
+    std::string header;
+    Position at;          // where the header first uses a name the provider gives
+    std::string name;     // what that use names
+    std::string provider; // project-relative, or a system header's path
+    std::string include;  // the #include bringing it in, as written; empty when a unit's file gives it
+    std::size_t units = 0;
+};
+
+// A project header the replay cannot judge standing alone, over units.
+struct UnjudgedAloneSummary {
+    std::string header;
+    std::map<std::string, unsigned> conditions; // file -> first #if line that would decide otherwise
+    std::size_t units = 0;
+};
+
 struct HeadersAnalysis {
     std::size_t unitsAnalyzed = 0;
     std::size_t directIncludesChecked = 0;
     std::size_t lateUses = 0;
     std::vector<IncludeSummary> includes; // every project #include met, by file and line
+    std::vector<GapSummary> notSelfContained;
+    std::vector<UnjudgedAloneSummary> unjudgedAlone;
     std::vector<HeavyHeaderSummary> heavyHeaders;
     std::vector<UnitWeightSummary> heaviestUnits;
     std::vector<std::pair<std::string, std::string>> notReplayed; // (unit, why its #includes cannot be replayed)
@@ -1475,6 +1632,8 @@ HeadersAnalysis aggregateHeaderReports(const std::vector<UnitHeaderReport>& unit
     };
     std::map<std::string, HeavyAccum> heavyMap;
     std::map<std::pair<std::string, unsigned>, IncludeSummary> includes;
+    std::map<std::pair<std::string, std::string>, GapSummary> gaps; // (header, provider) -> summary
+    std::map<std::string, UnjudgedAloneSummary> unjudgedAlone;          // header -> summary
 
     for (const UnitHeaderReport& rep : unitReports) {
         const UnitModel& model = rep.model;
@@ -1514,6 +1673,26 @@ HeadersAnalysis aggregateHeaderReports(const std::vector<UnitHeaderReport>& unit
                 verdict.conditions.empty())
                 ++removableHere;
         }
+        for (const UnitHeaderReport::Gap& gap : rep.gaps) {
+            const UnitModel::File& provider = model.files[model.entries[gap.provider].file];
+            GapSummary& summary = gaps[{ model.files[gap.header].rel, provider.rel.empty() ? provider.path : provider.rel }];
+            if (summary.units++ == 0 || gap.at < summary.at) {
+                summary.at = gap.at;
+                summary.name = gap.name;
+            }
+            if (summary.include.empty())
+                summary.include = gap.include;
+        }
+        for (const UnitHeaderReport::Unjudged& unjudged : rep.unjudgedAlone) {
+            UnjudgedAloneSummary& summary = unjudgedAlone[model.files[unjudged.header].rel];
+            ++summary.units;
+            for (const auto& [file, line] : unjudged.conditions) {
+                const UnitModel::File& in = model.files[file];
+                auto [it, added] = summary.conditions.emplace(in.rel.empty() ? in.path : in.rel, line);
+                if (!added)
+                    it->second = std::min(it->second, line);
+            }
+        }
         out.heaviestUnits.push_back(UnitWeightSummary{ rep.unitFile, rep.directIncludeCount, rep.transitiveFileCount,
                                                        rep.transitiveBytes, removableHere });
         for (const auto& [name, h] : rep.heavyHeaders) {
@@ -1536,6 +1715,15 @@ HeadersAnalysis aggregateHeaderReports(const std::vector<UnitHeaderReport>& unit
         summary.file = key.first;
         summary.line = key.second;
         out.includes.push_back(std::move(summary));
+    }
+    for (auto& [key, summary] : gaps) {
+        summary.header = key.first;
+        summary.provider = key.second;
+        out.notSelfContained.push_back(std::move(summary));
+    }
+    for (auto& [header, summary] : unjudgedAlone) {
+        summary.header = header;
+        out.unjudgedAlone.push_back(std::move(summary));
     }
 
     for (auto& [name, acc] : heavyMap) {
@@ -1661,6 +1849,36 @@ void writeHeadersJson(Sink out, const HeadersAnalysis& analysis, std::span<const
             json.beginObject().key("file").string(file).key("line").integer(line).endObject();
         json.endArray().endObject();
     }
+    json.endArray().key("notSelfContained").beginArray();
+    for (const GapSummary& gap : analysis.notSelfContained) {
+        json.beginObject()
+            .key("header")
+            .string(gap.header)
+            .key("line")
+            .integer(gap.at.line)
+            .key("name")
+            .string(gap.name)
+            .key("provider")
+            .string(gap.provider)
+            .key("include")
+            .string(gap.include)
+            .key("units")
+            .integer(gap.units)
+            .endObject();
+    }
+    json.endArray().key("unjudgedAlone").beginArray();
+    for (const UnjudgedAloneSummary& unjudged : analysis.unjudgedAlone) {
+        json.beginObject()
+            .key("header")
+            .string(unjudged.header)
+            .key("units")
+            .integer(unjudged.units)
+            .key("conditions")
+            .beginArray();
+        for (const auto& [file, line] : unjudged.conditions)
+            json.beginObject().key("file").string(file).key("line").integer(line).endObject();
+        json.endArray().endObject();
+    }
     json.endArray().key("heavyHeaders").beginArray();
     for (const HeavyHeaderSummary& h : analysis.heavyHeaders) {
         json.beginObject()
@@ -1770,6 +1988,33 @@ void writeHeadersText(Sink out, const HeadersAnalysis& analysis, std::size_t top
         for (const auto& [file, line] : row.conditions)
             text << " " << file << ":" << line;
     });
+    if (!analysis.notSelfContained.empty()) {
+        text << "\nHeaders that do not compile alone (" << analysis.notSelfContained.size() << "):\n";
+        const std::size_t limit = std::min(top, analysis.notSelfContained.size());
+        for (std::size_t i = 0; i < limit; ++i) {
+            const GapSummary& gap = analysis.notSelfContained[i];
+            text << "  " << gap.header << ":" << gap.at.line << "  " << gap.name << " from " << gap.provider;
+            if (!gap.include.empty())
+                text << " (#include " << gap.include << ")";
+            text << "\n";
+        }
+        if (analysis.notSelfContained.size() > limit)
+            text << "  ... " << (analysis.notSelfContained.size() - limit) << " more (pass --top N)\n";
+    }
+    if (!analysis.unjudgedAlone.empty()) {
+        text << "\nHeaders left unjudged alone: an #if would decide otherwise (" << analysis.unjudgedAlone.size()
+             << "):\n";
+        const std::size_t limit = std::min(top, analysis.unjudgedAlone.size());
+        for (std::size_t i = 0; i < limit; ++i) {
+            const UnjudgedAloneSummary& unjudged = analysis.unjudgedAlone[i];
+            text << "  " << unjudged.header << "  #if at";
+            for (const auto& [file, line] : unjudged.conditions)
+                text << " " << file << ":" << line;
+            text << "\n";
+        }
+        if (analysis.unjudgedAlone.size() > limit)
+            text << "  ... " << (analysis.unjudgedAlone.size() - limit) << " more (pass --top N)\n";
+    }
 
     if (!analysis.heavyHeaders.empty()) {
         text << "\nHeavy header blast-radius (" << analysis.heavyHeaders.size() << "):\n";
@@ -2312,6 +2557,16 @@ int runHeadersTests()
             const JsonValue* wrap = jsonRow(*doc, "neededOnlyBy", "wrap.h", 2);
             CHECK_HEADERS(wrap != nullptr && wrap->get("by")->arrVal.size() == 1 &&
                           wrap->get("by")->arrVal[0].get("file")->strOr("") == "b.h");
+            // b.h alone misses A, which a.h gives it, in both units it is in; b2.h and wrap.h
+            // compile alone.
+            const JsonValue* gaps = doc->get("notSelfContained");
+            CHECK_HEADERS(gaps != nullptr && gaps->arrVal.size() == 1);
+            if (gaps != nullptr && gaps->arrVal.size() == 1) {
+                const JsonValue& gap = gaps->arrVal[0];
+                CHECK_HEADERS(gap.get("header")->strOr("") == "b.h" && gap.get("line")->intOr(0) == 2 &&
+                              gap.get("name")->strOr("") == "A" && gap.get("provider")->strOr("") == "a.h" &&
+                              gap.get("include")->strOr("") == "\"a.h\"" && gap.get("units")->intOr(0) == 2);
+            }
             CHECK_HEADERS(doc->get("notReplayed")->arrVal.empty() && doc->get("lateUses")->intOr(-1) == 0);
         }
     }
@@ -2341,23 +2596,29 @@ int runHeadersTests()
         }
     }
 
-    // 8b. Deletions that change what an #if decides. w.h is guarded only inside #ifdef ... #else,
-    //     which no include guard detection sees, so the parse enters it at both #includes, the
-    //     second time only to test W_DONE. Deleting soft.cpp:1 would make b.h's #include the first,
-    //     which defines W_DONE and brings in inner.h, but the replay keeps each entry as the parse
-    //     saw it: the tests at w.h:3 and b.h:4, a line the #if continues to, would decide
-    //     otherwise, so soft.cpp:1 is left unjudged, naming both. cfg.cpp tests FEATURE after two
-    //     #includes of cfg.h; deleting either leaves FEATURE defined there, so both can go. mac.cpp
-    //     uses M_VALUE in code, which needs m.h.
+    // 8b. What an #if decides. w.h is guarded only inside #ifdef ... #else, which include guard
+    //     detection misses, so the parse enters it at both #includes, the second time only to test
+    //     W_DONE, which its first entry defines: the replay enters it once, at the first #include
+    //     left, so soft.cpp:1 can go and b.h compiles alone. c.h tests D_READY, which only d.h
+    //     defines, on a line its #if continues to: deleting two.cpp:1 would change what that #if
+    //     decides, which leaves two.cpp:1 unjudged, and c.h is left unjudged alone, so c.h:2, which
+    //     the unit does not need as d.h brought x.h in first, can go. cfg.cpp tests
+    //     FEATURE after two #includes of cfg.h; deleting either leaves FEATURE defined there, so
+    //     both can go. mac.cpp uses M_VALUE in code, which needs m.h.
     if (!libClangPath(toolchainCacheRoot()).empty()) {
         LibClangFixture fixture(
             { { "soft.cpp", "#include \"a.h\"\n#include \"b.h\"\nint x = bValue();\n" },
+              { "two.cpp", "#include \"d.h\"\n#include \"c.h\"\nint y = cValue();\n" },
               { "cfg.cpp", "#include \"cfg.h\"\n#include \"cfg.h\"\n#ifdef FEATURE\nint on;\n#endif\n" },
               { "mac.cpp", "#include \"m.h\"\nint v = M_VALUE;\n" } },
             { { "w.h", "#ifdef W_NEVER\n#else\n#ifndef W_DONE\n#define W_DONE\n#include \"inner.h\"\n#endif\n#endif\n" },
               { "inner.h", "#pragma once\n#define INNER_READY 1\nstruct Inner { int v; };\n" },
               { "a.h", "#pragma once\n#include \"w.h\"\n" },
-              { "b.h", "#pragma once\n#include \"w.h\"\n#if 1 && \\\n    INNER_READY\ninline int bValue() { Inner i{ 1 }; return i.v; }\n#endif\n" },
+              { "b.h", "#pragma once\n#include \"w.h\"\n#if INNER_READY\ninline int bValue() { Inner i{ 1 }; return i.v; }\n#endif\n" },
+              { "x.h", "#pragma once\nstruct X { int v; };\n" },
+              { "d.h", "#pragma once\n#include \"x.h\"\n#define D_READY 1\n" },
+              { "c.h", "#pragma once\n#include \"x.h\"\n#if 1 && \\\n    D_READY\ninline int cValue() { X x{ 1 }; return x.v; }\n"
+                       "#else\ninline int cValue() { return 2; }\n#endif\n" },
               { "cfg.h", "#pragma once\n#define FEATURE\n" },
               { "m.h", "#pragma once\n#define M_VALUE 3\n" } });
         HeadersSinkBuffer out, err;
@@ -2365,19 +2626,48 @@ int runHeadersTests()
         const auto doc = parseJson(out.text);
         CHECK_HEADERS(doc.has_value());
         if (doc) {
-            const JsonValue* soft = jsonRow(*doc, "changesConditions", "soft.cpp", 1);
-            const JsonValue* conditions = soft != nullptr ? soft->get("conditions") : nullptr;
-            CHECK_HEADERS(conditions != nullptr && conditions->arrVal.size() == 2 &&
-                          conditions->arrVal[0].get("file")->strOr("") == "b.h" &&
-                          conditions->arrVal[0].get("line")->intOr(0) == 4 &&
-                          conditions->arrVal[1].get("file")->strOr("") == "w.h" &&
-                          conditions->arrVal[1].get("line")->intOr(0) == 3);
-            CHECK_HEADERS(jsonRow(*doc, "neededOnlyBy", "soft.cpp", 1) == nullptr &&
-                          jsonRow(*doc, "removable", "soft.cpp", 1) == nullptr);
+            CHECK_HEADERS(jsonRow(*doc, "removable", "soft.cpp", 1) != nullptr);
+            const JsonValue* two = jsonRow(*doc, "changesConditions", "two.cpp", 1);
+            const JsonValue* conditions = two != nullptr ? two->get("conditions") : nullptr;
+            CHECK_HEADERS(conditions != nullptr && conditions->arrVal.size() == 1 &&
+                          conditions->arrVal[0].get("file")->strOr("") == "c.h" &&
+                          conditions->arrVal[0].get("line")->intOr(0) == 4);
+            CHECK_HEADERS(jsonRow(*doc, "neededOnlyBy", "two.cpp", 1) == nullptr &&
+                          jsonRow(*doc, "removable", "two.cpp", 1) == nullptr);
+            const JsonValue* alone = doc->get("unjudgedAlone");
+            CHECK_HEADERS(alone != nullptr && alone->arrVal.size() == 1 &&
+                          alone->arrVal[0].get("header")->strOr("") == "c.h" &&
+                          alone->arrVal[0].get("conditions")->arrVal.size() == 1 &&
+                          alone->arrVal[0].get("conditions")->arrVal[0].get("line")->intOr(0) == 4);
+            CHECK_HEADERS(jsonRow(*doc, "removable", "c.h", 2) != nullptr);
+            CHECK_HEADERS(doc->get("notSelfContained")->arrVal.empty());
             CHECK_HEADERS(jsonRow(*doc, "removable", "cfg.cpp", 1) != nullptr &&
                           jsonRow(*doc, "removable", "cfg.cpp", 2) != nullptr);
             CHECK_HEADERS(jsonRow(*doc, "changesConditions", "mac.cpp", 1) == nullptr &&
                           jsonRow(*doc, "removable", "mac.cpp", 1) == nullptr);
+        }
+    }
+
+    // 8c. A name a system header gives, declared in a header that one includes: the provider is the
+    //     outermost system header a project file includes, `<string>`, with its #include as written,
+    //     though std::string is declared deeper (`<xstring>` in Microsoft's library, a bits/ header
+    //     in GCC's). pub.h befriends Parser, which only pub.cpp defines, after it: a use met only
+    //     later, which pub.h alone does not miss.
+    if (!libClangPath(toolchainCacheRoot()).empty()) {
+        LibClangFixture fixture({ { "str.cpp", "#include <string>\n#include \"s.h\"\n" },
+                                  { "pub.cpp", "#include \"pub.h\"\nstruct Parser { int read(Pub& p) { return p.v; } };\n" } },
+                                { { "s.h", "#pragma once\ninline std::string name() { return \"s\"; }\n" },
+                                  { "pub.h", "#pragma once\nstruct Pub {\n    friend struct Parser;\n    int v;\n};\n" } });
+        HeadersSinkBuffer out, err;
+        CHECK_HEADERS(headersCommand(std::array<std::string_view, 1>{ "--all" }, out.sink(), err.sink()) == 0);
+        const auto doc = parseJson(out.text);
+        const JsonValue* gaps = doc ? doc->get("notSelfContained") : nullptr;
+        CHECK_HEADERS(gaps != nullptr && gaps->arrVal.size() == 1);
+        if (gaps != nullptr && gaps->arrVal.size() == 1) {
+            const JsonValue& gap = gaps->arrVal[0];
+            CHECK_HEADERS(gap.get("header")->strOr("") == "s.h" && gap.get("line")->intOr(0) == 2 &&
+                          gap.get("include")->strOr("") == "<string>" &&
+                          std::string_view(gap.get("provider")->strOr("")).ends_with("/string"));
         }
     }
 
