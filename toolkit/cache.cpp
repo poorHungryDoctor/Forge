@@ -1218,7 +1218,7 @@ int cacheGaps(std::span<const std::string_view> args, Sink out, Sink err)
         const DatabaseUnit& unit = *(*selected)[i];
         const std::string irPath = pathToUtf8(directory->path / ("unit" + std::to_string(i) + ".ll"));
         auto scanned = [&]() -> std::expected<std::vector<GapFunction>, std::string> {
-            auto arguments = unitCompileArguments(unit.command, UnitOutput::textIr, extra, irPath);
+            auto arguments = unitCompileArguments(unit.command, UnitOutput::textIr, UnitFlags::analysis, extra, irPath);
             if (!arguments)
                 return std::unexpected(unit.file + ": " + arguments.error());
             if (auto compiled = runClang(drivers[i], *arguments, unit.command); !compiled)

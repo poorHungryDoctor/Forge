@@ -1500,7 +1500,9 @@ translation unit in `compile_commands.json` (found at the repository root, the w
 `build/`, or named as a file or directory by `--compile-commands P`; both `"arguments"` arrays and
 quote-aware `"command"` strings) is compiled to LLVM IR with the pinned clang (`-O2 -gline-tables-only -emit-llvm`) in
 the database entry's `directory` (so relative `-I` flags resolve). Its front end runs once, with
-the entry's flags, to bitcode (`-Xclang -disable-llvm-passes`); the optimiser then runs on that
+the entry's flags less its output and dependency-file options (as forge opt, cache gaps and
+buildtime compile it; an `@response` file is an error, so expand it in the database), to bitcode
+(`-Xclang -disable-llvm-passes`); the optimiser then runs on that
 bitcode twice, as built and with every function marked `noinline` (`-mllvm
 -force-attribute=noinline`, which gives the IR of `-fno-inline`). Those are the two passes.
 Vectorisation and unrolling are off (`-fno-vectorize -fno-slp-vectorize

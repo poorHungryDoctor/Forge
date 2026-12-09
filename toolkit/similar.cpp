@@ -387,10 +387,15 @@ std::expected<std::string, std::string> cacheKey(const CompileCommand& command, 
     Hasher hasher;
     hasher.add(static_cast<std::uint64_t>(similarTokenFormatVersion));
     hasher.add(command.directory);
-    for (IrStage stage : { IrStage::Whole, IrStage::FrontEnd, IrStage::Optimise })
-        if ((stage == IrStage::Whole) == whole)
-            for (const std::string& argument : irArguments(command, inlined, "", "", stage))
-                hasher.add(argument);
+    for (IrStage stage : { IrStage::Whole, IrStage::FrontEnd, IrStage::Optimise }) {
+        if ((stage == IrStage::Whole) != whole)
+            continue;
+        auto arguments = irArguments(command, inlined, "", "", stage);
+        if (!arguments)
+            return std::unexpected(arguments.error());
+        for (const std::string& argument : *arguments)
+            hasher.add(argument);
+    }
     std::vector<std::string> resolvedDeps;
     resolvedDeps.reserve(dependencies.size());
     for (const std::string& dependency : dependencies) {
@@ -1199,65 +1204,30 @@ std::expected<std::vector<CompileCommand>, std::string> parseCompileCommands(std
     return commands;
 }
 
-std::vector<std::string> irArguments(const CompileCommand& command, bool inlined, std::string_view irPath, std::string_view depPath,
-                                     IrStage stage, std::string_view bitcodePath)
+std::expected<std::vector<std::string>, std::string> irArguments(const CompileCommand& command, bool inlined, std::string_view irPath,
+                                                                 std::string_view depPath, IrStage stage, std::string_view bitcodePath)
 {
-    std::vector<std::string> result;
-    const bool clStyle = isClStyle(command);
-    if (stage == IrStage::Optimise) {
-        // The bitcode holds what the command's flags decided (language, macros, includes, target),
-        // so none is repeated, and no configuration file may add one.
-        result.push_back("--no-default-config");
-        result.push_back(std::string(bitcodePath));
-    }
-    for (std::size_t i = 1; i < command.arguments.size() && stage != IrStage::Optimise; ++i) {
-        std::string argument = slashedOpenMp(command.arguments[i], clStyle);
-        if (argument == "/c" || argument == "-c" || argument.starts_with("/Fo") || argument.starts_with("/Fe") || argument.starts_with("-o")) {
-            if (argument == "-o")
-                ++i;
-            continue;
-        }
-        result.push_back(std::move(argument));
-    }
     // Vectorisation and unrolling copy one loop into several (a vector body, a scalar remainder,
     // unrolled bodies): the optimiser's choice of code size, not the computation. With them on, a
     // 3-line loop that turns '\\' into '/' was 270 tokens and the top group of this repository; the
     // vector and remainder copies of one loop also matched each other (2026-10-21).
-    // A clang flag as this driver takes it.
-    auto add = [&](std::string_view flag) { result.push_back((clStyle ? "/clang:" : "") + std::string(flag)); };
-    result.push_back(clStyle ? "/O2" : "-O2");
-    for (const char* flag : { "-fno-vectorize", "-fno-slp-vectorize", "-fno-unroll-loops" })
-        add(flag);
-    if (stage != IrStage::FrontEnd)
-        add("-S");
-    add("-emit-llvm");
-    add("-gline-tables-only");
-    if (stage != IrStage::Optimise) {
-        add("-MD");
-        if (clStyle) {
-            result.push_back("/clang:-MF" + std::string(depPath));
-        } else {
-            result.push_back("-MF");
-            result.push_back(std::string(depPath));
-        }
+    std::vector<std::string> extra{ "-fno-vectorize", "-fno-slp-vectorize", "-fno-unroll-loops" };
+    if (stage == IrStage::Optimise) {
+        // The bitcode holds what the command's flags decided (language, macros, includes, target),
+        // so none is repeated, and no configuration file may add one.
+        const bool clStyle = isClStyle(command);
+        extra.push_back("-gline-tables-only");
+        if (!inlined)
+            extra.insert(extra.end(), { "-mllvm", "-force-attribute=noinline" });
+        const std::array<std::string, 1> level{ clStyle ? "/O2" : "-O2" };
+        return irStageArguments(level, clStyle, false, extra, bitcodePath, irPath);
     }
-    if (stage == IrStage::FrontEnd) {
-        result.push_back("-Xclang");
-        result.push_back("-disable-llvm-passes");
-        result.push_back(clStyle ? "/c" : "-c");
-    } else if (!inlined && stage == IrStage::Whole) {
-        add("-fno-inline");
-    } else if (!inlined) {
-        add("-mllvm");
-        add("-force-attribute=noinline");
-    }
-    if (clStyle) {
-        result.push_back("/Fo" + std::string(irPath));
-    } else {
-        result.push_back("-o");
-        result.push_back(std::string(irPath));
-    }
-    return result;
+    if (stage == IrStage::FrontEnd)
+        extra.insert(extra.end(), { "-Xclang", "-disable-llvm-passes" });
+    else if (!inlined)
+        extra.push_back("-fno-inline");
+    const UnitOutput output = stage == IrStage::FrontEnd ? UnitOutput::bitcode : UnitOutput::textIr;
+    return unitCompileArguments(command, output, UnitFlags::analysisAtO2, extra, irPath, depPath);
 }
 
 std::expected<std::string, std::string> findPinnedClang(const CompileCommand& command)
@@ -1465,7 +1435,10 @@ std::expected<UnitIr, std::string> compileUnitIr(std::string_view clang, const C
     // A compile that fails part-way must not leave a key that matches the files it left.
     std::filesystem::remove(pathFromUtf8(keyPath), ec);
 
-    if (auto ran = runClang(clang, irArguments(unit, inlined, irPath, depPath), unit); !ran)
+    auto arguments = irArguments(unit, inlined, irPath, depPath);
+    if (!arguments)
+        return std::unexpected(unit.file + ": " + arguments.error());
+    if (auto ran = runClang(clang, *arguments, unit); !ran)
         return std::unexpected(ran.error());
     auto ir = readFile(irPath);
     if (!ir)
@@ -1540,7 +1513,10 @@ std::expected<UnitTokens, std::string> compileUnitTokensCached(std::string_view 
         if (!shared->attempted) {
             shared->attempted = true;
             const std::string bitcodeDeps = bitcodePath + ".d";
-            if (auto ran = runClang(clang, irArguments(unit, true, bitcodePath, bitcodeDeps, IrStage::FrontEnd), unit); !ran)
+            auto arguments = irArguments(unit, true, bitcodePath, bitcodeDeps, IrStage::FrontEnd);
+            if (!arguments)
+                shared->error = unit.file + ": " + arguments.error();
+            else if (auto ran = runClang(clang, *arguments, unit); !ran)
                 shared->error = ran.error();
             else if (auto made = readFile(bitcodeDeps); !made)
                 shared->error = unit.file + ": clang wrote no dependency file: " + made.error();
@@ -1554,7 +1530,10 @@ std::expected<UnitTokens, std::string> compileUnitTokensCached(std::string_view 
     // The pass's own dependency file, which the next run's validation reads.
     if (auto wrote = writeFileAtomically(depPath, shared->deps); !wrote)
         return std::unexpected(wrote.error());
-    if (auto ran = runClang(clang, irArguments(unit, inlined, irPath, "", IrStage::Optimise, bitcodePath), unit); !ran) {
+    auto optimise = irArguments(unit, inlined, irPath, "", IrStage::Optimise, bitcodePath);
+    if (!optimise)
+        return std::unexpected(unit.file + ": " + optimise.error());
+    if (auto ran = runClang(clang, *optimise, unit); !ran) {
         std::filesystem::remove(pathFromUtf8(irPath), ec);
         return std::unexpected(ran.error());
     }

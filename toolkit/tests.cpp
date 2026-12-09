@@ -8345,50 +8345,72 @@ void compileCommandsRejectWhatTheyCannotRead()
 
 using Strings = std::vector<std::string>;
 
+// What each UnitFlags adds to a unit's own flags, in the order unitCompileArguments documents:
+// asBuilt nothing, keeping the unit's optimization records; analysis -O2 only where the unit names
+// no level, and line tables. The arguments after a "--" stay last.
+void unitFlagsAddWhatEachCommandNeeds()
+{
+    const CompileCommand plain{ "/b", "a.c", { "clang", "-fsave-optimization-record", "-c", "a.c" } };
+    CHECK(unitCompileArguments(plain, UnitOutput::object, UnitFlags::asBuilt, {}, "a.o") == Strings({ "-fsave-optimization-record", "a.c", "-c", "-o", "a.o" }));
+    CHECK(unitCompileArguments(plain, UnitOutput::object, UnitFlags::analysis, {}, "a.o") == Strings({ "a.c", "-c", "-O2", "-gline-tables-only", "-o", "a.o" }));
+    const CompileCommand atO0{ "/b", "a.c", { "clang", "-O0", "-c", "--", "a.c" } };
+    CHECK(unitCompileArguments(atO0, UnitOutput::object, UnitFlags::analysis, {}, "a.o") == Strings({ "-O0", "-c", "-gline-tables-only", "-o", "a.o", "--", "a.c" }));
+}
+
+// Expected lists written by hand in the order unitCompileArguments and irStageArguments document.
+// The command's own output and dependency-file options go; /O2 follows its /Od, since every unit is
+// compared at one level; a response file is a named error, since the options in it would pass
+// unread.
 void irArgumentsForAClStyleCompiler()
 {
-    CompileCommand command{ "C:/b", "a.cpp", { "C:/x/CL.EXE", "/nologo", "/DFORGE_TESTS", "-openmp", "/Fobuild/x.obj", "/Febuild/y.exe", "/c", "a.cpp" } };
-    Strings expected = { "/nologo", "/DFORGE_TESTS", "/openmp", "a.cpp", "/O2", "/clang:-fno-vectorize", "/clang:-fno-slp-vectorize", "/clang:-fno-unroll-loops", "/clang:-S", "/clang:-emit-llvm",
-                         "/clang:-gline-tables-only", "/clang:-MD", "/clang:-MFdep.d", "/Foir.ll" };
+    CompileCommand command{ "C:/b", "a.cpp", { "C:/x/CL.EXE", "/nologo", "/DFORGE_TESTS", "/Od", "-openmp", "/Fobuild/x.obj", "/Febuild/y.exe", "/clang:-MD", "/clang:-MFbuild/x.d", "/c", "a.cpp" } };
+    Strings expected = { "/nologo", "/DFORGE_TESTS", "/Od", "/openmp", "a.cpp", "/clang:-S", "/clang:-emit-llvm", "/O2", "/clang:-gline-tables-only",
+                         "/clang:-fno-vectorize", "/clang:-fno-slp-vectorize", "/clang:-fno-unroll-loops", "/clang:-MD", "/clang:-MFdep.d", "/Foir.ll" };
     CHECK(irArguments(command, true, "ir.ll", "dep.d") == expected);
-    expected.insert(expected.end() - 1, "/clang:-fno-inline");
+    expected.insert(expected.end() - 3, "/clang:-fno-inline");
     CHECK(irArguments(command, false, "ir.ll", "dep.d") == expected);
     // The two stages the tokens come from: the front end keeps the command's flags and stops before
     // the optimiser; an optimiser run has none of them, and forces noinline where the whole compile
     // has -fno-inline.
-    const Strings frontEnd = { "/nologo", "/DFORGE_TESTS", "/openmp", "a.cpp", "/O2", "/clang:-fno-vectorize", "/clang:-fno-slp-vectorize",
-                               "/clang:-fno-unroll-loops", "/clang:-emit-llvm", "/clang:-gline-tables-only", "/clang:-MD", "/clang:-MFdep.d",
-                               "-Xclang", "-disable-llvm-passes", "/c", "/Foa.bc" };
+    const Strings frontEnd = { "/nologo", "/DFORGE_TESTS", "/Od", "/openmp", "a.cpp", "/c", "/clang:-emit-llvm", "/O2", "/clang:-gline-tables-only",
+                               "/clang:-fno-vectorize", "/clang:-fno-slp-vectorize", "/clang:-fno-unroll-loops", "/clang:-Xclang",
+                               "/clang:-disable-llvm-passes", "/clang:-MD", "/clang:-MFdep.d", "/Foa.bc" };
     CHECK(irArguments(command, true, "a.bc", "dep.d", IrStage::FrontEnd) == frontEnd);
     CHECK(irArguments(command, false, "a.bc", "dep.d", IrStage::FrontEnd) == frontEnd);
-    Strings optimise = { "--no-default-config", "a.bc", "/O2", "/clang:-fno-vectorize", "/clang:-fno-slp-vectorize", "/clang:-fno-unroll-loops",
-                         "/clang:-S", "/clang:-emit-llvm", "/clang:-gline-tables-only", "/Foir.ll" };
+    Strings optimise = { "--no-default-config", "/O2", "/clang:-S", "/clang:-emit-llvm", "/clang:-fno-vectorize", "/clang:-fno-slp-vectorize",
+                         "/clang:-fno-unroll-loops", "/clang:-gline-tables-only", "a.bc", "/Foir.ll" };
     CHECK(irArguments(command, true, "ir.ll", "", IrStage::Optimise, "a.bc") == optimise);
-    optimise.insert(optimise.end() - 1, { "/clang:-mllvm", "/clang:-force-attribute=noinline" });
+    optimise.insert(optimise.end() - 2, { "/clang:-mllvm", "/clang:-force-attribute=noinline" });
     CHECK(irArguments(command, false, "ir.ll", "", IrStage::Optimise, "a.bc") == optimise);
+    CHECK(!irArguments(CompileCommand{ "C:/b", "a.cpp", { "clang-cl", "@a.rsp", "a.cpp" } }, true, "ir.ll", "dep.d"));
 }
 
 void irArgumentsForAGccStyleCompiler()
 {
-    CompileCommand command{ "/b", "a.cpp", { "/usr/bin/clang++", "-std=c++23", "-DX", "-c", "-o", "a.o", "-ob.o", "a.cpp" } };
-    Strings expected = { "-std=c++23", "-DX", "a.cpp", "-O2", "-fno-vectorize", "-fno-slp-vectorize", "-fno-unroll-loops", "-S", "-emit-llvm", "-gline-tables-only", "-MD", "-MF", "dep.d", "-o", "ir.ll" };
+    CompileCommand command{ "/b", "a.cpp", { "/usr/bin/clang++", "-std=c++23", "-DX", "-MD", "-MF", "a.d", "-c", "-o", "a.o", "-ob.o", "a.cpp" } };
+    Strings expected = { "-std=c++23", "-DX", "a.cpp", "-S", "-emit-llvm", "-O2", "-gline-tables-only", "-fno-vectorize", "-fno-slp-vectorize", "-fno-unroll-loops", "-MD", "-MF", "dep.d", "-o", "ir.ll" };
     CHECK(irArguments(command, true, "ir.ll", "dep.d") == expected);
-    expected.insert(expected.end() - 2, "-fno-inline");
+    expected.insert(expected.end() - 5, "-fno-inline");
     CHECK(irArguments(command, false, "ir.ll", "dep.d") == expected);
-    const Strings frontEnd = { "-std=c++23", "-DX", "a.cpp", "-O2", "-fno-vectorize", "-fno-slp-vectorize", "-fno-unroll-loops", "-emit-llvm",
-                               "-gline-tables-only", "-MD", "-MF", "dep.d", "-Xclang", "-disable-llvm-passes", "-c", "-o", "a.bc" };
+    const Strings frontEnd = { "-std=c++23", "-DX", "a.cpp", "-c", "-emit-llvm", "-O2", "-gline-tables-only", "-fno-vectorize", "-fno-slp-vectorize",
+                               "-fno-unroll-loops", "-Xclang", "-disable-llvm-passes", "-MD", "-MF", "dep.d", "-o", "a.bc" };
     CHECK(irArguments(command, false, "a.bc", "dep.d", IrStage::FrontEnd) == frontEnd);
-    const Strings optimise = { "--no-default-config", "a.bc", "-O2", "-fno-vectorize", "-fno-slp-vectorize", "-fno-unroll-loops", "-S", "-emit-llvm",
-                               "-gline-tables-only", "-mllvm", "-force-attribute=noinline", "-o", "ir.ll" };
+    const Strings optimise = { "--no-default-config", "-O2", "-S", "-emit-llvm", "-fno-vectorize", "-fno-slp-vectorize", "-fno-unroll-loops",
+                               "-gline-tables-only", "-mllvm", "-force-attribute=noinline", "a.bc", "-o", "ir.ll" };
     CHECK(irArguments(command, false, "ir.ll", "", IrStage::Optimise, "a.bc") == optimise);
+    CHECK(!irArguments(CompileCommand{ "/b", "a.cpp", { "clang++", "@a.rsp", "a.cpp" } }, true, "ir.ll", "dep.d"));
 }
 
 void irArgumentsDecideTheStyleFromTheCompilerName()
 {
+    auto last = [](const char* compiler) {
+        auto arguments = irArguments(CompileCommand{ "", "a.cpp", { compiler, "a.cpp" } }, true, "ir.ll", "dep.d");
+        return arguments && !arguments->empty() ? arguments->back() : std::string();
+    };
     for (const char* compiler : { "C:/x/CL.EXE", "clang-cl.exe", "C:\\LLVM\\bin\\clang-cl", "cl" })
-        CHECK(irArguments(CompileCommand{ "", "a.cpp", { compiler, "a.cpp" } }, true, "ir.ll", "dep.d").back() == "/Foir.ll");
+        CHECK(last(compiler) == "/Foir.ll");
     for (const char* compiler : { "/usr/bin/clang++", "g++", "clang" })
-        CHECK(irArguments(CompileCommand{ "", "a.cpp", { compiler, "a.cpp" } }, true, "ir.ll", "dep.d").back() == "ir.ll");
+        CHECK(last(compiler) == "ir.ll");
 }
 
 // Metadata every hand-written unit below shares. !1 is the unit itself, !2 a header, !3 a file of
@@ -23121,6 +23143,7 @@ int runAllTests()
     }
     compileCommandsAreReadFromTheArgumentsForm();
     compileCommandsRejectWhatTheyCannotRead();
+    unitFlagsAddWhatEachCommandNeeds();
     irArgumentsForAClStyleCompiler();
     irArgumentsForAGccStyleCompiler();
     irArgumentsDecideTheStyleFromTheCompilerName();

@@ -2268,27 +2268,24 @@ std::expected<std::vector<const DatabaseUnit*>, std::string> selectCompileUnits(
     std::span<const DatabaseUnit> units, const RepositoryPosition& position, const CompileTargets& targets,
     std::string_view command, Sink err);
 
-// The arguments, after the compiler itself, that compile one unit to LLVM IR text for forge similar.
+// The arguments, after the compiler itself, of one clang run that compiles a unit for forge similar.
 // command: the database entry; its first argument is the compiler. inlined: false adds the
-// -fno-inline pass of the design's "Input". irPath: where the IR goes. depPath: where clang writes
-// the make-style dependency file. Removes the compile-only flag (/c, -c) and output flags (/Fo<x>,
-// /Fe<x>, -o <x>, -o<x>); keeps every other flag in order, through slashedOpenMp; then appends, cl-style:
-//   /O2 /clang:-S /clang:-emit-llvm /clang:-gline-tables-only /clang:-MD /clang:-MF<depPath>
-//   [/clang:-fno-inline when !inlined] /Fo<irPath>
-// gcc-style: -O2 -S -emit-llvm -gline-tables-only -MD -MF <depPath> [-fno-inline] -o <irPath>
-// cl-style is decided from the database compiler's file name (cl, cl.exe, clang-cl, clang-cl.exe;
-// case-insensitive).
-// stage: Whole is the above, one compile for a pass: compileUnitIr's, and the reference the tokens
-// are tested against. forge similar's tokens come from the other two. FrontEnd stops before the
-// optimiser (-Xclang -disable-llvm-passes) and writes bitcode to irPath, the same for both passes;
-// Optimise takes no flag of the command, reads bitcodePath and writes the IR text of one pass,
-// !inlined by -mllvm -force-attribute=noinline, which marks every function as -fno-inline does in
-// the front end.
+// -fno-inline pass of the design's "Input". irPath: where the run's output goes. depPath: where
+// clang writes the make-style dependency file. stage: Whole compiles the unit to IR text in one run
+// (compileUnitIr's, and the reference the tokens are tested against): unitCompileArguments at
+// UnitFlags::analysisAtO2 with vectorisation and unrolling off, -fno-inline when !inlined, and
+// depPath. forge similar's tokens come from the other two stages. FrontEnd is that run stopped
+// before the optimiser (-Xclang -disable-llvm-passes), writing bitcode, the same for both passes;
+// Optimise is irStageArguments' optimiser run over bitcodePath, at -O2 with vectorisation and
+// unrolling off and no flag of the command, !inlined by -mllvm -force-attribute=noinline, which
+// marks every function as -fno-inline does in the front end. A named error for a command
+// unitCompileArguments rejects.
 enum class IrStage { Whole,
                      FrontEnd,
                      Optimise };
-std::vector<std::string> irArguments(const CompileCommand& command, bool inlined, std::string_view irPath, std::string_view depPath,
-                                     IrStage stage = IrStage::Whole, std::string_view bitcodePath = {});
+std::expected<std::vector<std::string>, std::string> irArguments(const CompileCommand& command, bool inlined, std::string_view irPath,
+                                                                 std::string_view depPath, IrStage stage = IrStage::Whole,
+                                                                 std::string_view bitcodePath = {});
 
 // The pinned clang driver that compiles command: clang-cl when the database's compiler is cl-style,
 // else clang for a .c file and clang++ for the rest, found by the same search as clang-format and
@@ -2792,8 +2789,8 @@ struct KeyVerdict {
 // Checks key against set (keys design, "The contract", "Key paths").
 KeyVerdict checkKey(const KeySet& set, std::string_view key);
 
-// Output/dependency/mode flags stripped from a compile_commands.json entry for recompilation by
-// forge opt and forge buildtime. tailIndex is the index in command.arguments where "--" starts.
+// Output/dependency/mode flags stripped from a compile_commands.json entry for
+// unitCompileArguments. tailIndex is the index in command.arguments where "--" starts.
 struct StrippedCompileArgs {
     std::vector<std::string> arguments;
     std::size_t tailIndex = 0;
@@ -2804,21 +2801,43 @@ struct StrippedCompileArgs {
 std::expected<StrippedCompileArgs, std::string> stripCompileOutputArgs(const CompileCommand& command,
                                                                        bool stripOptRemarks = false);
 
-// What unitCompileArguments compiles a unit to: an object file (-c) or textual LLVM IR (-S
-// -emit-llvm; with -c too, clang warns that -c is unused, an error under the unit's -Werror).
+// What unitCompileArguments compiles a unit to: an object file (-c), textual LLVM IR (-S
+// -emit-llvm; with -c too, clang warns that -c is unused, an error under the unit's -Werror), or
+// LLVM bitcode (-c -emit-llvm).
 enum class UnitOutput {
     object,
-    textIr
+    textIr,
+    bitcode
 };
 
-// command (with its optimization-record flags stripped) as a compile of its one unit to output: its
-// own arguments without output and dependency options, then -c or -S -emit-llvm as kind says, -O2
-// unless it names a level, -gline-tables-only, each of extra (clang flags, spelled /clang:<flag>
-// for a clang-cl command), the output option, and the arguments after its "--". Used by forge opt
-// and forge cache gaps.
-std::expected<std::vector<std::string>, std::string> unitCompileArguments(const CompileCommand& command, UnitOutput kind,
-                                                                          std::span<const std::string> extra,
-                                                                          std::string_view output);
+// What unitCompileArguments adds to the unit's own flags. asBuilt: nothing, and the unit's
+// optimization-record flags stay (forge buildtime times the compile the build runs). analysis: -O2
+// unless the unit names a level, and -gline-tables-only (forge opt, forge cache gaps).
+// analysisAtO2: -O2 after the unit's flags, so whatever level they name, and -gline-tables-only
+// (forge similar compares every unit at one level).
+enum class UnitFlags {
+    asBuilt,
+    analysis,
+    analysisAtO2
+};
+
+// command as a compile of its one unit to output, the one way forge opt, buildtime, cache gaps and
+// similar compile a unit: its own arguments without output and dependency options (and without its
+// optimization-record options unless flags is asBuilt), then -c, -S -emit-llvm or -c -emit-llvm as
+// kind says, what flags adds, each of extra (clang flags, spelled /clang:<flag> for a clang-cl
+// command), -MD -MF dependencyFile unless that is empty, the output option, and the arguments after
+// its "--".
+std::expected<std::vector<std::string>, std::string> unitCompileArguments(const CompileCommand& command, UnitOutput kind, UnitFlags flags,
+                                                                          std::span<const std::string> extra, std::string_view output,
+                                                                          std::string_view dependencyFile = {});
+
+// The arguments of a driver run over one IR file of a unit compiled in stages (forge opt, forge
+// similar): no configuration file, flags (the optimizer's level and any unit flags that steer it),
+// then the optimizer to IR text (-S -emit-llvm) or, when backEnd, the back end alone to an object
+// (-Xclang -disable-llvm-passes -c), each of extra (clang flags, spelled /clang:<flag> when
+// clStyle), input, and the output option for output.
+std::vector<std::string> irStageArguments(std::span<const std::string> flags, bool clStyle, bool backEnd,
+                                          std::span<const std::string> extra, std::string_view input, std::string_view output);
 
 // Dynamically loaded libclang module shared by keys, layout, odr, headers, and traits.
 struct LibClangSymbolSlot {

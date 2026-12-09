@@ -534,11 +534,16 @@ std::string formatOptText(const OptReport& report, const std::vector<LoopReport>
     return out;
 }
 
+// The clang flags that write a run's optimization records to yaml.
+std::array<std::string, 2> remarkFlags(std::string_view yaml)
+{
+    return { "-fsave-optimization-record=yaml", "-foptimization-record-file=" + std::string(yaml) };
+}
+
 std::expected<std::vector<std::string>, std::string> optCompileArguments(
     const CompileCommand& command, std::string_view objPath, std::string_view yamlPath)
 {
-    const std::array<std::string, 2> remarks{ "-fsave-optimization-record=yaml", "-foptimization-record-file=" + std::string(yamlPath) };
-    return unitCompileArguments(command, UnitOutput::object, remarks, objPath);
+    return unitCompileArguments(command, UnitOutput::object, UnitFlags::analysis, remarkFlags(yamlPath), objPath);
 }
 
 std::string firstErrorLine(std::string_view text)
@@ -1122,26 +1127,6 @@ struct StagedCompile {
     bool clStyle = false;
 };
 
-// The optimizer's (or back end's, when backEnd) run over IR file input: flags, the remarks file
-// yaml, and output written to output.
-std::vector<std::string> stageArguments(const std::vector<std::string>& flags, bool clStyle, bool backEnd, const std::string& input,
-                                        const std::string& yaml, const std::string& output)
-{
-    auto clang = [&](std::string_view flag) { return (clStyle ? "/clang:" : "") + std::string(flag); };
-    std::vector<std::string> arguments{ "--no-default-config" };
-    arguments.insert(arguments.end(), flags.begin(), flags.end());
-    if (backEnd)
-        arguments.insert(arguments.end(), { "-Xclang", "-disable-llvm-passes", clStyle ? "/c" : "-c" });
-    else
-        arguments.insert(arguments.end(), { clang("-S"), clang("-emit-llvm") });
-    arguments.insert(arguments.end(), { clang("-fsave-optimization-record=yaml"), clang("-foptimization-record-file=" + yaml), input });
-    if (clStyle)
-        arguments.push_back("/Fo" + output);
-    else
-        arguments.insert(arguments.end(), { "-o", output });
-    return arguments;
-}
-
 std::expected<StagedCompile, std::string> compileStaged(const std::string& driver, const CompileCommand& command, const std::filesystem::path& directory)
 {
     auto stripped = stripCompileOutputArgs(command, true);
@@ -1159,14 +1144,14 @@ std::expected<StagedCompile, std::string> compileStaged(const std::string& drive
     // for the counterfactuals' spelling; on the kernels of the README the optimized IR is the same
     // with and without them but for names.
     const std::array<std::string, 4> frontEndFlags{ "-gcolumn-info", "-fno-discard-value-names", "-Xclang", "-disable-llvm-passes" };
-    auto arguments = unitCompileArguments(command, UnitOutput::textIr, frontEndFlags, frontEnd);
+    auto arguments = unitCompileArguments(command, UnitOutput::textIr, UnitFlags::analysis, frontEndFlags, frontEnd);
     if (!arguments)
         return std::unexpected(arguments.error());
     if (auto ran = runClang(driver, *arguments, command); !ran)
         return std::unexpected(ran.error());
-    if (auto ran = runClang(driver, stageArguments(*flags, cl, false, frontEnd, optimizerYaml, optimized), command); !ran)
+    if (auto ran = runClang(driver, irStageArguments(*flags, cl, false, remarkFlags(optimizerYaml), frontEnd, optimized), command); !ran)
         return std::unexpected("optimizer: " + ran.error());
-    if (auto ran = runClang(driver, stageArguments(*flags, cl, true, optimized, backEndYaml, pathToUtf8(directory / "unit.obj")), command); !ran)
+    if (auto ran = runClang(driver, irStageArguments(*flags, cl, true, remarkFlags(backEndYaml), optimized, pathToUtf8(directory / "unit.obj")), command); !ran)
         return std::unexpected("back end: " + ran.error());
     StagedCompile staged;
     staged.flags = std::move(*flags);
@@ -1801,7 +1786,7 @@ std::expected<WhatIfReport, std::string> whatIfVariants(const std::string& drive
             text += line + "\n";
         if (auto written = writeFileAtomically(input, text); !written)
             return std::unexpected(written.error());
-        if (auto ran = runClang(driver, stageArguments(staged.flags, staged.clStyle, false, input, pathToUtf8(directory / "whatIf.yaml"), output), unit); !ran)
+        if (auto ran = runClang(driver, irStageArguments(staged.flags, staged.clStyle, false, remarkFlags(pathToUtf8(directory / "whatIf.yaml")), input, output), unit); !ran)
             return std::unexpected(variant.what.name + " variant: " + ran.error());
         auto optimized = readFile(output);
         if (!optimized)
@@ -2134,35 +2119,64 @@ std::expected<StrippedCompileArgs, std::string> stripCompileOutputArgs(const Com
     return stripped;
 }
 
-std::expected<std::vector<std::string>, std::string> unitCompileArguments(const CompileCommand& command, UnitOutput kind,
-                                                                          std::span<const std::string> extra,
-                                                                          std::string_view output)
+std::expected<std::vector<std::string>, std::string> unitCompileArguments(const CompileCommand& command, UnitOutput kind, UnitFlags flags,
+                                                                          std::span<const std::string> extra, std::string_view output,
+                                                                          std::string_view dependencyFile)
 {
-    auto stripped = stripCompileOutputArgs(command, true);
+    auto stripped = stripCompileOutputArgs(command, flags != UnitFlags::asBuilt);
     if (!stripped)
         return std::unexpected(stripped.error());
     std::vector<std::string> result = std::move(stripped->arguments);
-    const std::string_view prefix = stripped->clStyle ? "/clang:" : "";
-    if (kind == UnitOutput::object) {
-        result.push_back(stripped->clStyle ? "/c" : "-c");
-    } else {
-        result.push_back(std::string(prefix) + "-S");
-        result.push_back(std::string(prefix) + "-emit-llvm");
-    }
-    if (!stripped->hasOptLevel)
-        result.push_back(stripped->clStyle ? "/O2" : "-O2");
-    result.push_back(std::string(prefix) + "-gline-tables-only");
+    const bool cl = stripped->clStyle;
+    auto clang = [&](std::string_view flag) { result.push_back((cl ? "/clang:" : "") + std::string(flag)); };
+    if (kind == UnitOutput::textIr)
+        clang("-S");
+    else
+        result.push_back(cl ? "/c" : "-c");
+    if (kind != UnitOutput::object)
+        clang("-emit-llvm");
+    if (flags == UnitFlags::analysisAtO2 || (flags == UnitFlags::analysis && !stripped->hasOptLevel))
+        result.push_back(cl ? "/O2" : "-O2");
+    if (flags != UnitFlags::asBuilt)
+        clang("-gline-tables-only");
     for (const std::string& flag : extra)
-        result.push_back(std::string(prefix) + flag);
-    if (stripped->clStyle) {
-        result.push_back("/Fo" + std::string(output));
-    } else {
-        result.push_back("-o");
-        result.push_back(std::string(output));
+        clang(flag);
+    if (!dependencyFile.empty()) {
+        clang("-MD");
+        if (cl)
+            result.push_back("/clang:-MF" + std::string(dependencyFile));
+        else
+            result.insert(result.end(), { "-MF", std::string(dependencyFile) });
     }
+    if (cl)
+        result.push_back("/Fo" + std::string(output));
+    else
+        result.insert(result.end(), { "-o", std::string(output) });
     const auto tailOffset = static_cast<std::ptrdiff_t>(stripped->tailIndex);
     result.insert(result.end(), command.arguments.begin() + tailOffset, command.arguments.end());
     return result;
+}
+
+std::vector<std::string> irStageArguments(std::span<const std::string> flags, bool clStyle, bool backEnd,
+                                          std::span<const std::string> extra, std::string_view input, std::string_view output)
+{
+    std::vector<std::string> arguments{ "--no-default-config" };
+    auto clang = [&](std::string_view flag) { arguments.push_back((clStyle ? "/clang:" : "") + std::string(flag)); };
+    arguments.insert(arguments.end(), flags.begin(), flags.end());
+    if (backEnd) {
+        arguments.insert(arguments.end(), { "-Xclang", "-disable-llvm-passes", clStyle ? "/c" : "-c" });
+    } else {
+        clang("-S");
+        clang("-emit-llvm");
+    }
+    for (const std::string& flag : extra)
+        clang(flag);
+    arguments.emplace_back(input);
+    if (clStyle)
+        arguments.push_back("/Fo" + std::string(output));
+    else
+        arguments.insert(arguments.end(), { "-o", std::string(output) });
+    return arguments;
 }
 
 int optCommand(std::span<const std::string_view> args, Sink out, Sink err)

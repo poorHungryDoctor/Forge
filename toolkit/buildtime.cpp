@@ -630,29 +630,6 @@ std::expected<BuildtimeReport, std::string> loadTraces(const std::vector<std::st
     return report;
 }
 
-std::expected<std::vector<std::string>, std::string>
-buildtimeCompileArguments(const CompileCommand& command, std::string_view objPath,
-                          std::string_view tracePath)
-{
-    auto stripped = stripCompileOutputArgs(command, false);
-    if (!stripped)
-        return std::unexpected(stripped.error());
-    std::vector<std::string> result = std::move(stripped->arguments);
-    if (stripped->clStyle) {
-        result.push_back("/c");
-        result.push_back("/clang:-ftime-trace=" + std::string(tracePath));
-        result.push_back("/Fo" + std::string(objPath));
-    } else {
-        result.push_back("-c");
-        result.push_back("-ftime-trace=" + std::string(tracePath));
-        result.push_back("-o");
-        result.push_back(std::string(objPath));
-    }
-    const auto tailOffset = static_cast<std::ptrdiff_t>(stripped->tailIndex);
-    result.insert(result.end(), command.arguments.begin() + tailOffset, command.arguments.end());
-    return result;
-}
-
 std::string firstBuildtimeError(std::string_view text)
 {
     std::string first;
@@ -705,7 +682,8 @@ compileTraces(std::span<const DatabaseUnit* const> selected, std::string_view ro
             driver = std::move(*pinned);
         }
         plan.driver = *driver;
-        auto arguments = buildtimeCompileArguments(unit.command, pathToUtf8(obj), plan.tracePath);
+        const std::array<std::string, 1> traceFlag{ "-ftime-trace=" + plan.tracePath };
+        auto arguments = unitCompileArguments(unit.command, UnitOutput::object, UnitFlags::asBuilt, traceFlag, pathToUtf8(obj));
         if (!arguments)
             return std::unexpected(unit.file + ": " + arguments.error());
         plan.arguments = std::move(*arguments);
