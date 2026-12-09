@@ -177,9 +177,9 @@ void helpPrintsUsageToStdoutAndSucceeds()
     CHECK(r.out.find('\x1b') == std::string::npos);
     CHECK(runForge({ "help" }).out == r.out);
     CHECK(runForge({ "help" }).code == 0);
-#ifdef _WIN32
-    CHECK(r.out.find("memory") != std::string::npos);
-#endif
+    // A Windows-only command is listed on every platform, marked "(Windows)": the skill's table
+    // names it everywhere, and off Windows the command answers with a named error.
+    CHECK(r.out.find("  memory ") != std::string::npos);
 }
 
 void helpStylingChangesOnlyPresentation()
