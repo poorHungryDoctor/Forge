@@ -2295,9 +2295,22 @@ std::vector<std::string> irArguments(const CompileCommand& command, bool inlined
 // required to report clangFormatVersion. Returns its path, or a named error.
 std::expected<std::string, std::string> findPinnedClang(const CompileCommand& command);
 
-// Runs the driver clang with arguments in unit's directory. A failure is a named error that names
-// unit.file and carries clang's first error line.
+// Runs clang (a driver from findPinnedClang) with arguments in unit's directory. A failure is a
+// named error that names unit.file and carries clang's first error line.
 std::expected<void, std::string> runClang(std::string_view clang, const std::vector<std::string>& arguments, const CompileCommand& unit);
+
+// Every `!N = ...` record of LLVM IR text by N: what follows `!N = ` and an optional `distinct `,
+// empty where the IR defines none; the views point into ir. A named error for an implausibly large
+// N.
+std::expected<std::vector<std::string_view>, std::string> readMetadataRecords(std::string_view ir);
+// The value of key in the field list of a record such as `!DILocation(line: 7, scope: !10)`, as
+// written (a string keeps its quotes), or empty when absent. Fields are read in order, so a quoted
+// string holding ", scope: " is not mistaken for a field.
+std::string_view metadataField(std::string_view record, std::string_view key);
+// N of `!N`, or -1 when text is not a metadata reference.
+long parseReference(std::string_view text);
+// A quoted metadata string without its quotes, with \\ and \XX (two hex digits) escapes decoded.
+std::string unquote(std::string_view text);
 
 // A compiled unit's IR. fromCache: true when no compiler ran.
 struct UnitIr {
@@ -2785,6 +2798,22 @@ struct StrippedCompileArgs {
 
 std::expected<StrippedCompileArgs, std::string> stripCompileOutputArgs(const CompileCommand& command,
                                                                        bool stripOptRemarks = false);
+
+// What unitCompileArguments compiles a unit to: an object file (-c) or textual LLVM IR (-S
+// -emit-llvm; with -c too, clang warns that -c is unused, an error under the unit's -Werror).
+enum class UnitOutput {
+    object,
+    textIr
+};
+
+// command (with its optimization-record flags stripped) as a compile of its one unit to output: its
+// own arguments without output and dependency options, then -c or -S -emit-llvm as kind says, -O2
+// unless it names a level, -gline-tables-only, each of extra (clang flags, spelled /clang:<flag>
+// for a clang-cl command), the output option, and the arguments after its "--". Used by forge opt
+// and forge cache gaps.
+std::expected<std::vector<std::string>, std::string> unitCompileArguments(const CompileCommand& command, UnitOutput kind,
+                                                                          std::span<const std::string> extra,
+                                                                          std::string_view output);
 
 // Dynamically loaded libclang module shared by keys, layout, odr, headers, and traits.
 struct LibClangSymbolSlot {

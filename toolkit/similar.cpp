@@ -461,9 +461,8 @@ std::size_t skipQuoted(std::string_view text, std::size_t start)
     return std::min(i + 1, text.size());
 }
 
-// The value of key in the field list of a record such as `!DILocation(line: 7, scope: !10)`, as
-// written (a string keeps its quotes), or empty when absent. Fields are read in order, so a quoted
-// string holding ", scope: " is not mistaken for a field.
+} // namespace
+
 std::string_view metadataField(std::string_view record, std::string_view key)
 {
     std::size_t i = record.find('(');
@@ -503,7 +502,6 @@ std::string_view metadataField(std::string_view record, std::string_view key)
     return {};
 }
 
-// N of `!N`, or -1 when text is not a metadata reference.
 long parseReference(std::string_view text)
 {
     if (text.size() < 2 || text[0] != '!' || !isDigit(text[1]))
@@ -514,7 +512,6 @@ long parseReference(std::string_view text)
     return id;
 }
 
-// A quoted metadata string without its quotes, with \\ and \XX (two hex digits) escapes decoded.
 std::string unquote(std::string_view text)
 {
     if (text.size() < 2 || text.front() != '"')
@@ -536,7 +533,31 @@ std::string unquote(std::string_view text)
     return out;
 }
 
-} // namespace
+std::expected<std::vector<std::string_view>, std::string> readMetadataRecords(std::string_view ir)
+{
+    std::vector<std::string_view> records;
+    for (std::string_view line : splitLines(ir)) {
+        long id = parseReference(line);
+        if (id < 0)
+            continue;
+        std::size_t equals = line.find(" = ");
+        if (equals == std::string_view::npos)
+            continue;
+        // Records live in a table indexed by id, so a corrupt id must not size it. retro.cpp's IR,
+        // the largest unit's, has 75,200 records, highest id 75,195; 2^26 is about 890 times that.
+        if (id > (1 << 26))
+            return std::unexpected("metadata id !" + std::to_string(id) + " is implausibly large");
+        std::string_view body = line.substr(equals + 3);
+        if (body.starts_with("distinct "))
+            body.remove_prefix(9);
+        while (!body.empty() && (body.back() == '\r' || body.back() == ' '))
+            body.remove_suffix(1);
+        if (records.size() <= static_cast<std::size_t>(id))
+            records.resize(static_cast<std::size_t>(id) + 1);
+        records[static_cast<std::size_t>(id)] = body;
+    }
+    return records;
+}
 
 std::string normalizedPath(std::string path)
 {

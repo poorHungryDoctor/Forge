@@ -537,31 +537,8 @@ std::string formatOptText(const OptReport& report, const std::vector<LoopReport>
 std::expected<std::vector<std::string>, std::string> optCompileArguments(
     const CompileCommand& command, std::string_view objPath, std::string_view yamlPath)
 {
-    auto stripped = stripCompileOutputArgs(command, true);
-    if (!stripped)
-        return std::unexpected(stripped.error());
-    std::vector<std::string> result = std::move(stripped->arguments);
-    if (stripped->clStyle) {
-        result.push_back("/c");
-        if (!stripped->hasOptLevel)
-            result.push_back("/O2");
-        result.push_back("/clang:-gline-tables-only");
-        result.push_back("/clang:-fsave-optimization-record=yaml");
-        result.push_back("/clang:-foptimization-record-file=" + std::string(yamlPath));
-        result.push_back("/Fo" + std::string(objPath));
-    } else {
-        result.push_back("-c");
-        if (!stripped->hasOptLevel)
-            result.push_back("-O2");
-        result.push_back("-gline-tables-only");
-        result.push_back("-fsave-optimization-record=yaml");
-        result.push_back("-foptimization-record-file=" + std::string(yamlPath));
-        result.push_back("-o");
-        result.push_back(std::string(objPath));
-    }
-    const auto tailOffset = static_cast<std::ptrdiff_t>(stripped->tailIndex);
-    result.insert(result.end(), command.arguments.begin() + tailOffset, command.arguments.end());
-    return result;
+    const std::array<std::string, 2> remarks{ "-fsave-optimization-record=yaml", "-foptimization-record-file=" + std::string(yamlPath) };
+    return unitCompileArguments(command, UnitOutput::object, remarks, objPath);
 }
 
 std::string firstErrorLine(std::string_view text)
@@ -2152,6 +2129,37 @@ std::expected<StrippedCompileArgs, std::string> stripCompileOutputArgs(const Com
     }
     stripped.tailIndex = end;
     return stripped;
+}
+
+std::expected<std::vector<std::string>, std::string> unitCompileArguments(const CompileCommand& command, UnitOutput kind,
+                                                                          std::span<const std::string> extra,
+                                                                          std::string_view output)
+{
+    auto stripped = stripCompileOutputArgs(command, true);
+    if (!stripped)
+        return std::unexpected(stripped.error());
+    std::vector<std::string> result = std::move(stripped->arguments);
+    const std::string_view prefix = stripped->clStyle ? "/clang:" : "";
+    if (kind == UnitOutput::object) {
+        result.push_back(stripped->clStyle ? "/c" : "-c");
+    } else {
+        result.push_back(std::string(prefix) + "-S");
+        result.push_back(std::string(prefix) + "-emit-llvm");
+    }
+    if (!stripped->hasOptLevel)
+        result.push_back(stripped->clStyle ? "/O2" : "-O2");
+    result.push_back(std::string(prefix) + "-gline-tables-only");
+    for (const std::string& flag : extra)
+        result.push_back(std::string(prefix) + flag);
+    if (stripped->clStyle) {
+        result.push_back("/Fo" + std::string(output));
+    } else {
+        result.push_back("-o");
+        result.push_back(std::string(output));
+    }
+    const auto tailOffset = static_cast<std::ptrdiff_t>(stripped->tailIndex);
+    result.insert(result.end(), command.arguments.begin() + tailOffset, command.arguments.end());
+    return result;
 }
 
 int optCommand(std::span<const std::string_view> args, Sink out, Sink err)

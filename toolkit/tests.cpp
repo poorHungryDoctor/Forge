@@ -14144,6 +14144,89 @@ void cacheRunsWithoutAReportAreNamedErrors(const std::string& program, const std
     }
 }
 
+// forge cache gaps against a unit whose functions each hold one kind of memory operation, counted
+// by hand from the source.
+void cacheGapsCountsWhatTheHooksCannotSee(const std::string& dir)
+{
+    constexpr std::string_view source = "typedef float Wide __attribute__((vector_size(32)));\n"
+                                        "typedef int WideMask __attribute__((vector_size(32)));\n"
+                                        "typedef float Four __attribute__((vector_size(16)));\n"
+                                        "void wide(Wide* to, const Wide* from) { *to = *from + *from; }\n"
+                                        "void four(Four* to, const Four* from) { *to = *from; }\n"
+                                        "__attribute__((target(\"avx\"))) void masked(Wide* to, const Wide* from, const WideMask* mask)\n"
+                                        "{\n"
+                                        "    *to = __builtin_ia32_maskloadps256(from, *mask);\n"
+                                        "}\n"
+                                        "int scalar(const int* p, int* q) { q[1] = p[0] + p[2]; return q[0]; }\n"
+                                        "void copy(char* to, const char* from, unsigned long n) { __builtin_memcpy(to, from, n); }\n"
+                                        "long count(long* counter) { return __atomic_fetch_add(counter, 1, __ATOMIC_SEQ_CST); }\n"
+                                        "__attribute__((no_sanitize(\"coverage\"))) int skipped(const int* p) { return p[0]; }\n"
+                                        "__attribute__((no_sanitize(\"coverage\"))) void skippedFour(Four* to, const Four* from) { *to = *from; }\n";
+    writeFixture(dir + "gaps.c", source);
+    // Two C++ units that both compile a member function their header defines: it counts once, by
+    // its qualified name.
+    writeFixture(dir + "box.h", "namespace ns {\n"
+                                "struct Box {\n"
+                                "    int value;\n"
+                                "    __attribute__((noinline)) int sum() const { return value; }\n"
+                                "};\n"
+                                "}\n");
+    writeFixture(dir + "one.cpp", "#include \"box.h\"\nint one(const ns::Box* box) { return box->sum(); }\n");
+    writeFixture(dir + "two.cpp", "#include \"box.h\"\nint two(const ns::Box* box) { return box->sum(); }\n");
+    // Warnings are errors, as in many real builds: a flag the IR compile leaves unused fails it.
+    JsonWriter db;
+    db.beginArray();
+    for (std::string_view file : { "gaps.c", "one.cpp", "two.cpp" }) {
+        db.beginObject().key("directory").string(slashes(dir)).key("file").string(file).key("arguments").beginArray();
+#ifdef _WIN32
+        db.string("clang-cl").string("/WX").string("/c").string(file);
+#else
+        db.string(file.ends_with(".c") ? "clang" : "clang++").string("-Werror").string("-c").string(file);
+#endif
+        db.endArray().endObject();
+    }
+    db.endArray();
+    writeFixture(dir + "compile_commands.json", db.text());
+    withCurrentDirectory(dir, [&] {
+        Result result = runForge({ "cache", "gaps", "--all", "--compile-commands", "compile_commands.json" });
+        CHECK(result.code == 0);
+        if (result.code != 0)
+            std::fprintf(stderr, "%s", result.err.c_str());
+        auto report = parseJson(result.out);
+        CHECK(report && report->get("units") && report->get("units")->intOr() == 3 && report->get("functions")->intOr() == 11);
+        if (!report || !report->get("unseen") || !report->get("top"))
+            return;
+        // wide: a 32-byte load and store. four: a 16-byte load and store, which have hooks. masked:
+        // the mask's 32-byte load, the masked load, the 32-byte store. scalar: three 4-byte loads
+        // and a store, all hooked. copy: one memcpy of unknown size. count: one atomicrmw.
+        // skipped: a 4-byte load in a function without hooks; skippedFour: a 16-byte load and store
+        // there, not wide. ns::Box::sum: one 4-byte load.
+        const JsonValue& unseen = *report->get("unseen");
+        CHECK(report->get("hooked")->intOr() == 7 && unseen.get("wide")->intOr() == 4 && unseen.get("masked")->intOr() == 1);
+        CHECK(unseen.get("bulk")->intOr() == 1 && unseen.get("atomic")->intOr() == 1 && unseen.get("other")->intOr() == 3);
+        using Place = std::pair<std::string, std::int64_t>; // file and line
+        std::map<std::string, std::vector<std::int64_t>> counts;
+        std::map<std::string, Place> places;
+        for (const JsonValue& function : report->get("top")->arrVal) {
+            const std::string name(function.get("function")->strOr());
+            for (std::string_view key : { "hooked", "wide", "masked", "bulk", "atomic", "other" })
+                counts[name].push_back(function.get(key)->intOr(-1));
+            places[name] = { std::string(function.get("file")->strOr()), function.get("line")->intOr(-1) };
+        }
+        CHECK(counts["wide"] == std::vector<std::int64_t>({ 0, 2, 0, 0, 0, 0 }));
+        CHECK(counts["four"] == std::vector<std::int64_t>({ 2, 0, 0, 0, 0, 0 }));
+        CHECK(counts["masked"] == std::vector<std::int64_t>({ 0, 2, 1, 0, 0, 0 }));
+        CHECK(counts["scalar"] == std::vector<std::int64_t>({ 4, 0, 0, 0, 0, 0 }));
+        CHECK(counts["copy"] == std::vector<std::int64_t>({ 0, 0, 0, 1, 0, 0 }));
+        CHECK(counts["count"] == std::vector<std::int64_t>({ 0, 0, 0, 0, 1, 0 }));
+        CHECK(counts["skipped"] == std::vector<std::int64_t>({ 0, 0, 0, 0, 0, 1 }));
+        CHECK(counts["skippedFour"] == std::vector<std::int64_t>({ 0, 0, 0, 0, 0, 2 }));
+        CHECK(counts["ns::Box::sum"] == std::vector<std::int64_t>({ 1, 0, 0, 0, 0, 0 }));
+        CHECK(places["wide"] == Place("gaps.c", 4) && places["masked"] == Place("gaps.c", 6));
+        CHECK(places["skipped"] == Place("gaps.c", 13) && places["ns::Box::sum"] == Place("box.h", 4));
+    });
+}
+
 int runCacheTests()
 {
     const int before = checks, failedBefore = failures;
@@ -14174,6 +14257,7 @@ int runCacheTests()
             if (buildCacheFixture(*flagsReport, *clang, dir, dir + "fixture.c", unhooked, false))
                 cacheRunsWithoutAReportAreNamedErrors(program, unhooked);
         }
+        cacheGapsCountsWhatTheHooksCannotSee(dir);
     }
     removeAll(dir);
     std::fprintf(stderr, "cache: %d checks, %d failures\n", checks - before, failures - failedBefore);

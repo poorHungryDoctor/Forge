@@ -1,20 +1,25 @@
 // forge cache (toolkit/README.md, "forge cache"): simulated caches for a program compiled with
 // clang's load and store hooks. The simulation runs inside the program, in cacheRuntime.c, which
 // forge embeds and compiles with the pinned clang on first use. This file prints the flags, runs
-// the program, and merges and symbolises the runtime's reports.
+// the program, merges and symbolises the runtime's reports, and counts in a unit's IR what the
+// hooks cannot see.
 #include "forge.h"
 
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cctype>
 #include <charconv>
 #include <cstdio>
 #include <filesystem>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
+#include <thread>
 #include <tuple>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -22,8 +27,8 @@ namespace {
 // The clang options that make each load and store of 1, 2, 4, 8 or 16 bytes call the runtime's
 // `__sanitizer_cov_load<N>` or `__sanitizer_cov_store<N>` just before it. clang inserts no hook
 // unless a coverage kind is named, and func without a trace-pc option inserts nothing else (clang
-// 23.1.1's IR shows only the hook calls). An access of another size calls no hook;
-// prefer-vector-width=128 keeps vectorised loops at 16-byte accesses, which do.
+// 23.1.1's IR shows only the hook calls). An access of another size calls no hook (forge cache gaps
+// counts those); prefer-vector-width=128 keeps vectorised loops at 16-byte accesses, which do.
 constexpr std::array<std::string_view, 2> hookFlags{ "-fsanitize-coverage=func,trace-loads,trace-stores",
                                                      "-mprefer-vector-width=128" };
 
@@ -39,6 +44,8 @@ std::string cacheHelp()
     return "usage: forge cache flags [--text]\n"
            "       forge cache run [--geometry <spec>] [--top N] [--text]\n"
            "                       -- <program> [args...]\n"
+           "       forge cache gaps [--changed | --base <rev> | --all | <path>...]\n"
+           "                        [--compile-commands <p>] [-j N] [--top N] [--text]\n"
            "\n"
            "Simulate a program's caches: misses per level and per access site, reuse\n"
            "distances, how much of each fetched line is used, and memory lines that\n"
@@ -47,12 +54,17 @@ std::string cacheHelp()
            "\n"
            "  flags    Print the compile and linker flags and the runtime object.\n"
            "  run      Run the program and report what the simulated caches saw.\n"
+           "  gaps     Count, per function, the memory operations the hooks miss.\n"
            "\n"
            "  --geometry <spec>  Caches to simulate: L1=48K/12,L2=512K/8,L3=6M/12,line=64\n"
            "                     (bytes/ways; K, M and G are powers of 1024).\n"
            "                     Default: this machine's, as the OS reports them.\n"
-           "  --top N            Sites or sharing lines to list (default 20).\n"
+           "  --top N            Sites, sharing lines or functions to list (default 20).\n"
            "  --text             Print a summary for people instead of JSON.\n"
+           "  --changed | --base <rev> | --all | <path>... | --compile-commands <p>\n"
+           "                     Select the units gaps compiles, as forge opt does.\n"
+           "  -j, --jobs N       Units gaps compiles at once (default: one per hardware\n"
+           "                     thread).\n"
            "  -h, --help         Show this help.\n"
            "\n"
            "Each thread has its own L1 and L2; all threads share the last level.\n"
@@ -818,6 +830,447 @@ int cacheRun(std::span<const std::string_view> args, Sink out, Sink err)
     return 0;
 }
 
+// --- gaps ---
+
+// What one function's IR shows: the loads and stores a hook reports, and the memory operations no
+// hook sees, by kind.
+struct GapCounts {
+    std::uint64_t hooked = 0;
+    std::uint64_t wide = 0;   // loads and stores of more than 16 bytes
+    std::uint64_t masked = 0; // masked, gather and scatter intrinsics
+    std::uint64_t bulk = 0;   // memcpy, memmove and memset, as intrinsics or calls
+    std::uint64_t atomic = 0; // atomicrmw and cmpxchg
+    std::uint64_t other = 0;  // loads and stores of another size, or in a function the hooks skip
+    std::uint64_t unseen() const { return wide + masked + bulk + atomic + other; }
+};
+
+struct GapFunction {
+    std::string key;  // its IR name and source position: a function compiled into many units counts once
+    std::string name; // qualified, as `ns::Box::sum`
+    std::string file; // relative to the root when under it
+    std::uint64_t line = 0;
+    GapCounts counts;
+};
+
+bool isIrNameChar(char c)
+{
+    return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '.' || c == '$' || c == '-';
+}
+
+// The global name at text[at] == '@' (quoted or not) and whether a '(' follows it, as for a
+// function's name in a define or a call.
+std::pair<std::string_view, bool> irGlobalName(std::string_view text, std::size_t at)
+{
+    std::size_t start = at + 1, end = start, after = start;
+    if (start < text.size() && text[start] == '"') {
+        end = text.find('"', start + 1);
+        if (end == std::string_view::npos)
+            return {};
+        ++start;
+        after = end + 1;
+    } else {
+        while (end < text.size() && isIrNameChar(text[end]))
+            ++end;
+        after = end;
+    }
+    return { text.substr(start, end - start), after < text.size() && text[after] == '(' };
+}
+
+// The function a call or invoke names directly (`memcpy`), or empty for an indirect call, inline
+// assembly or any other instruction. op: the instruction from its opcode on. A direct callee is the
+// first global the instruction names, and a '(' follows it; an indirect call's first global, if
+// any, is an argument.
+std::string_view calleeOf(std::string_view op)
+{
+    for (std::string_view prefix : { "tail ", "musttail ", "notail " })
+        if (op.starts_with(prefix))
+            op.remove_prefix(prefix.size());
+    if (!op.starts_with("call ") && !op.starts_with("invoke "))
+        return {};
+    const std::size_t at = op.find('@');
+    if (at == std::string_view::npos)
+        return {};
+    auto [name, called] = irGlobalName(op, at);
+    return called ? name : std::string_view();
+}
+
+// The type a load or store accesses: `<8 x float>` for `load atomic volatile <8 x float>, ptr %p`,
+// `i32` for `store i32 %v, ptr %p`. op: the instruction from its opcode on.
+std::string_view accessedType(std::string_view op)
+{
+    op.remove_prefix(op.find(' ') + 1);
+    for (std::string_view word : { "atomic ", "volatile " })
+        if (op.starts_with(word))
+            op.remove_prefix(word.size());
+    int depth = 0;
+    std::size_t end = 0;
+    for (; end < op.size(); ++end) {
+        const char c = op[end];
+        if (c == '<' || c == '[' || c == '{' || c == '(')
+            ++depth;
+        else if (c == '>' || c == ']' || c == '}' || c == ')')
+            --depth;
+        else if (depth == 0 && (c == ' ' || c == ','))
+            break;
+    }
+    return op.substr(0, end);
+}
+
+// The bits of an IR scalar or fixed-length vector type (`i32`, `double`, `ptr`, `<8 x float>`), or
+// 0 for any other type (an aggregate, a scalable vector). A pointer has 64 bits, as on every target
+// forge builds for.
+std::uint64_t typeBits(std::string_view type)
+{
+    if (type.starts_with('<')) {
+        const std::size_t x = type.find(" x ");
+        if (!type.ends_with('>') || x == std::string_view::npos)
+            return 0;
+        auto count = parseUnsignedInt64(type.substr(1, x - 1));
+        return count ? *count * typeBits(type.substr(x + 3, type.size() - x - 4)) : 0;
+    }
+    if (type.size() > 1 && type[0] == 'i')
+        return parseUnsignedInt64(type.substr(1)).value_or(0);
+    constexpr std::array<std::pair<std::string_view, std::uint64_t>, 8> named{
+        { { "half", 16 }, { "bfloat", 16 }, { "float", 32 }, { "double", 64 }, { "x86_fp80", 80 }, { "fp128", 128 }, { "ppc_fp128", 128 }, { "ptr", 64 } }
+    };
+    for (const auto& [name, bits] : named)
+        if (type == name)
+            return bits;
+    return 0;
+}
+
+enum class Callee {
+    other,
+    hook,
+    bulk,
+    masked
+};
+
+Callee classifyCallee(std::string_view name)
+{
+    if (name.starts_with("__sanitizer_cov_load") || name.starts_with("__sanitizer_cov_store"))
+        return Callee::hook;
+    // Copies and fills: the intrinsics in every overload and form (.inline, element-wise atomic)
+    // and the C library functions.
+    for (std::string_view prefix : { "llvm.memcpy", "llvm.memmove", "llvm.memset" })
+        if (name.starts_with(prefix))
+            return Callee::bulk;
+    if (name == "memcpy" || name == "memmove" || name == "memset")
+        return Callee::bulk;
+    // Masked, gather and scatter accesses: the generic intrinsics, and x86's own.
+    for (std::string_view prefix : { "llvm.masked.", "llvm.vp.load", "llvm.vp.store", "llvm.vp.gather", "llvm.vp.scatter",
+                                     "llvm.experimental.vp.strided." })
+        if (name.starts_with(prefix))
+            return Callee::masked;
+    if (name.starts_with("llvm.x86."))
+        for (std::string_view part : { "maskload", "maskstore", "maskmov", "gather", "scatter" })
+            if (name.find(part) != std::string_view::npos)
+                return Callee::masked;
+    return Callee::other;
+}
+
+// The qualified name of a DISubprogram: its name behind those of the classes and namespaces its
+// scope chain passes through.
+std::string subprogramName(std::string_view subprogram, const std::vector<std::string_view>& records)
+{
+    std::string name = unquote(metadataField(subprogram, "name"));
+    long scope = parseReference(metadataField(subprogram, "scope"));
+    // Scopes nest a few levels; the bound stops a cycle in malformed IR.
+    for (int depth = 0; depth < 256 && scope >= 0 && static_cast<std::size_t>(scope) < records.size(); ++depth) {
+        const std::string_view record = records[static_cast<std::size_t>(scope)];
+        const bool isNamespace = record.starts_with("!DINamespace(");
+        if (!isNamespace && !record.starts_with("!DICompositeType("))
+            break;
+        const std::string part = unquote(metadataField(record, "name"));
+        name = (part.empty() ? isNamespace ? "(anonymous namespace)" : "(anonymous)" : part) + "::" + name;
+        scope = parseReference(metadataField(record, "scope"));
+    }
+    return name;
+}
+
+// The function a define line begins: its names and where its source is.
+GapFunction describeFunction(std::string_view define, const std::vector<std::string_view>& records, std::string_view root,
+                             const std::string& unitFile)
+{
+    GapFunction function;
+    const std::size_t at = define.find('@');
+    const std::string irName(at == std::string_view::npos ? std::string_view() : irGlobalName(define, at).first);
+    const std::size_t dbg = define.find(" !dbg ");
+    const long id = dbg == std::string_view::npos ? -1 : parseReference(define.substr(dbg + 6));
+    const std::string_view subprogram = id >= 0 && static_cast<std::size_t>(id) < records.size() ? records[static_cast<std::size_t>(id)]
+                                                                                                 : std::string_view();
+    if (subprogram.starts_with("!DISubprogram(")) {
+        function.name = subprogramName(subprogram, records);
+        function.line = parseUnsignedInt64(metadataField(subprogram, "line")).value_or(0);
+        const long file = parseReference(metadataField(subprogram, "file"));
+        const std::string_view record = file >= 0 && static_cast<std::size_t>(file) < records.size() ? records[static_cast<std::size_t>(file)]
+                                                                                                     : std::string_view();
+        if (record.starts_with("!DIFile(")) {
+            // A DIFile's filename is relative to its directory unless it is absolute.
+            const std::string filename = unquote(metadataField(record, "filename"));
+            const std::string directory = unquote(metadataField(record, "directory"));
+            const std::string full =
+                pathToUtf8(pathFromUtf8(isAbsolutePath(filename) ? filename : joinPath(directory, filename)).lexically_normal());
+            function.file = slashes(compilePathUnderRoot(full, root).value_or(full));
+        }
+    }
+    if (function.name.empty())
+        function.name = irName;
+    if (function.file.empty())
+        function.file = unitFile;
+    function.key = irName + "\n" + function.file + ":" + std::to_string(function.line);
+    return function;
+}
+
+// The functions an IR unit defines and what the hooks see in each. A load or store is hooked when
+// the instruction before it calls a hook: SanitizerCoverage puts each hook call just before the
+// access it reports, and no later pass moves instructions within a block.
+std::expected<std::vector<GapFunction>, std::string> scanGaps(std::string_view ir, std::string_view root, const std::string& unitFile)
+{
+    auto records = readMetadataRecords(ir);
+    if (!records)
+        return std::unexpected(records.error());
+    std::vector<GapFunction> functions;
+    bool inside = false;
+    Callee pending = Callee::other;
+    for (std::string_view raw : splitLines(ir)) {
+        const std::string_view line = trim(raw);
+        if (!inside) {
+            if (line.starts_with("define ")) {
+                functions.push_back(describeFunction(line, *records, root, unitFile));
+                inside = true;
+                pending = Callee::other;
+            }
+            continue;
+        }
+        if (line == "}") {
+            inside = false;
+            continue;
+        }
+        if (line.empty() || line.starts_with(';') || line.starts_with("#dbg_"))
+            continue;
+        GapCounts& counts = functions.back().counts;
+        std::string_view op = line;
+        if (op.starts_with('%'))
+            if (const std::size_t equals = op.find(" = "); equals != std::string_view::npos)
+                op.remove_prefix(equals + 3);
+        const Callee previous = std::exchange(pending, Callee::other);
+        if (op.starts_with("load ") || op.starts_with("store ")) {
+            if (previous == Callee::hook)
+                ++counts.hooked;
+            else if (typeBits(accessedType(op)) > 128)
+                ++counts.wide;
+            else
+                ++counts.other;
+        } else if (op.starts_with("atomicrmw ") || op.starts_with("cmpxchg ")) {
+            ++counts.atomic;
+        } else {
+            const Callee callee = classifyCallee(calleeOf(op));
+            if (callee == Callee::hook)
+                pending = callee;
+            else if (callee == Callee::bulk)
+                ++counts.bulk;
+            else if (callee == Callee::masked)
+                ++counts.masked;
+        }
+    }
+    return functions;
+}
+
+struct GapsOptions {
+    CompileTargets targets;
+    std::size_t jobs = 0; // 0: one per hardware thread
+    std::size_t top = 20;
+    bool text = false;
+    bool help = false;
+};
+
+std::expected<GapsOptions, std::string> parseGapsArgs(std::span<const std::string_view> args)
+{
+    GapsOptions options;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string_view arg = args[i];
+        if (arg == "--help" || arg == "-h") {
+            options.help = true;
+            return options;
+        }
+        if (auto jobs = parseJobsOption(args, i)) {
+            if (!*jobs)
+                return std::unexpected(jobs->error());
+            options.jobs = **jobs;
+        } else if (auto top = parseTop(args, i)) {
+            if (!*top)
+                return std::unexpected(top->error());
+            options.top = **top;
+        } else if (arg == "--text") {
+            options.text = true;
+        } else if (arg == "--changed") {
+            options.targets.changed = true;
+        } else if (arg == "--all") {
+            options.targets.all = true;
+        } else if (arg == "--base") {
+            if (options.targets.base || i + 1 >= args.size() || args[i + 1].empty() || args[i + 1].starts_with('-'))
+                return std::unexpected("--base requires exactly one local revision");
+            options.targets.base = args[++i];
+        } else if (auto compileCommands = parseCompileCommandsFlag(args, i, options.targets.compileCommands); !compileCommands) {
+            return std::unexpected(compileCommands.error());
+        } else if (*compileCommands) {
+            continue;
+        } else if (arg.starts_with('-')) {
+            return std::unexpected("unknown option " + std::string(arg));
+        } else {
+            options.targets.paths.emplace_back(arg);
+        }
+    }
+    if (options.targets.conflicting())
+        return std::unexpected("give --changed, --base, --all, or file paths, not a mix");
+    return options;
+}
+
+std::string gapsJson(std::size_t units, const std::vector<GapFunction>& functions, const GapCounts& total, std::size_t top)
+{
+    JsonWriter json;
+    json.beginObject().key("units").integer(units).key("functions").integer(functions.size()).key("hooked").integer(total.hooked);
+    json.key("unseen")
+        .beginObject()
+        .key("wide")
+        .integer(total.wide)
+        .key("masked")
+        .integer(total.masked)
+        .key("bulk")
+        .integer(total.bulk)
+        .key("atomic")
+        .integer(total.atomic)
+        .key("other")
+        .integer(total.other)
+        .endObject();
+    json.key("top").beginArray();
+    for (std::size_t k = 0; k < functions.size() && k < top; ++k) {
+        const GapFunction& function = functions[k];
+        json.beginObject().key("function").string(function.name).key("file").string(function.file).key("line").integer(function.line);
+        json.key("hooked").integer(function.counts.hooked).key("wide").integer(function.counts.wide).key("masked").integer(function.counts.masked);
+        json.key("bulk").integer(function.counts.bulk).key("atomic").integer(function.counts.atomic).key("other").integer(function.counts.other);
+        json.endObject();
+    }
+    json.endArray().endObject();
+    return json.text() + "\n";
+}
+
+std::string gapsText(std::size_t units, const std::vector<GapFunction>& functions, const GapCounts& total, std::size_t top)
+{
+    std::string text = "forge cache gaps: " + std::to_string(units) + (units == 1 ? " unit, " : " units, ") +
+                       std::to_string(functions.size()) + " functions; the hooks see " + std::to_string(total.hooked) + " of " +
+                       std::to_string(total.hooked + total.unseen()) + " memory operations\n";
+    text += "unseen: " + std::to_string(total.wide) + " wide, " + std::to_string(total.masked) + " masked, " +
+            std::to_string(total.bulk) + " bulk, " + std::to_string(total.atomic) + " atomic, " + std::to_string(total.other) +
+            " other\n\n  unseen    wide  masked    bulk  atomic   other  hooked  function\n";
+    for (std::size_t k = 0; k < functions.size() && k < top; ++k) {
+        const GapCounts& c = functions[k].counts;
+        char row[80];
+        std::snprintf(row, sizeof row, "%8llu%8llu%8llu%8llu%8llu%8llu%8llu  ", static_cast<unsigned long long>(c.unseen()),
+                      static_cast<unsigned long long>(c.wide), static_cast<unsigned long long>(c.masked),
+                      static_cast<unsigned long long>(c.bulk), static_cast<unsigned long long>(c.atomic),
+                      static_cast<unsigned long long>(c.other), static_cast<unsigned long long>(c.hooked));
+        text += row + functions[k].name + " (" + functions[k].file + ":" + std::to_string(functions[k].line) + ")\n";
+    }
+    return text;
+}
+
+int cacheGaps(std::span<const std::string_view> args, Sink out, Sink err)
+{
+    auto options = parseGapsArgs(args);
+    if (!options)
+        return cacheFail(err, options.error());
+    if (options->help) {
+        sayHelp(out, cacheHelp());
+        return 0;
+    }
+    auto position = compileTargetPosition(options->targets);
+    if (!position)
+        return cacheFail(err, position.error());
+    const std::string& root = position->root;
+    auto database = readDatabaseUnits(root, options->targets.compileCommands);
+    if (!database)
+        return cacheFail(err, database.error());
+    auto selected = selectCompileUnits(*database, *position, options->targets, "forge cache gaps", err);
+    if (!selected)
+        return cacheFail(err, selected.error());
+    if (selected->empty())
+        say(err, "forge cache gaps: no matching translation units\n");
+
+    // One pinned driver per kind of command: clang-cl, clang for C, clang++.
+    std::vector<std::string> drivers(selected->size());
+    std::map<int, std::string> driverOfKind;
+    for (std::size_t i = 0; i < selected->size(); ++i) {
+        const CompileCommand& command = (*selected)[i]->command;
+        const int kind = isClStyle(command) ? 0 : command.file.ends_with(".c") ? 1
+                                                                               : 2;
+        if (!driverOfKind.contains(kind)) {
+            auto clang = findPinnedClang(command);
+            if (!clang)
+                return cacheFail(err, clang.error());
+            driverOfKind[kind] = std::move(*clang);
+        }
+        drivers[i] = driverOfKind[kind];
+    }
+    auto directory = createTempDirectory("forge-cache-gaps");
+    if (!directory)
+        return cacheFail(err, directory.error());
+    const std::vector<std::string> extra(hookFlags.begin(), hookFlags.end());
+    std::vector<std::expected<std::vector<GapFunction>, std::string>> results(selected->size());
+    std::mutex progressLock;
+    std::size_t finished = 0;
+    const std::size_t jobs = options->jobs != 0 ? options->jobs : std::max(1u, std::thread::hardware_concurrency());
+    forEachIndex(selected->size(), static_cast<unsigned>(std::min<std::size_t>(jobs, 1024)), [&](std::size_t i) {
+        const DatabaseUnit& unit = *(*selected)[i];
+        const std::string irPath = pathToUtf8(directory->path / ("unit" + std::to_string(i) + ".ll"));
+        auto scanned = [&]() -> std::expected<std::vector<GapFunction>, std::string> {
+            auto arguments = unitCompileArguments(unit.command, UnitOutput::textIr, extra, irPath);
+            if (!arguments)
+                return std::unexpected(unit.file + ": " + arguments.error());
+            if (auto compiled = runClang(drivers[i], *arguments, unit.command); !compiled)
+                return std::unexpected(compiled.error());
+            auto ir = readFile(irPath);
+            if (!ir)
+                return std::unexpected(ir.error());
+            std::error_code ignored;
+            std::filesystem::remove(pathFromUtf8(irPath), ignored);
+            return scanGaps(*ir, root, unit.file);
+        }();
+        results[i] = std::move(scanned);
+        std::lock_guard lock(progressLock);
+        say(err, "forge cache gaps: [" + std::to_string(++finished) + "/" + std::to_string(selected->size()) + "] " + unit.file + "\n");
+    });
+
+    // In unit order, so the first unit that compiles a function owns it whatever the scheduling.
+    std::vector<GapFunction> functions;
+    std::unordered_set<std::string> seen;
+    GapCounts total;
+    for (auto& result : results) {
+        if (!result)
+            return cacheFail(err, result.error());
+        for (GapFunction& function : *result) {
+            if (!seen.insert(function.key).second)
+                continue;
+            total.hooked += function.counts.hooked;
+            total.wide += function.counts.wide;
+            total.masked += function.counts.masked;
+            total.bulk += function.counts.bulk;
+            total.atomic += function.counts.atomic;
+            total.other += function.counts.other;
+            functions.push_back(std::move(function));
+        }
+    }
+    std::ranges::sort(functions, [](const GapFunction& a, const GapFunction& b) {
+        if (a.counts.unseen() != b.counts.unseen())
+            return a.counts.unseen() > b.counts.unseen();
+        return std::tie(a.file, a.line, a.name) < std::tie(b.file, b.line, b.name);
+    });
+    say(out, options->text ? gapsText(selected->size(), functions, total, options->top)
+                           : gapsJson(selected->size(), functions, total, options->top));
+    return 0;
+}
+
 } // namespace
 
 int cacheCommand(std::span<const std::string_view> args, Sink out, Sink err)
@@ -827,10 +1280,12 @@ int cacheCommand(std::span<const std::string_view> args, Sink out, Sink err)
         return 0;
     }
     if (args.empty())
-        return cacheFail(err, "give flags or run (forge cache --help)");
+        return cacheFail(err, "give flags, run or gaps (forge cache --help)");
     if (args[0] == "flags")
         return cacheFlags(args.subspan(1), out, err);
     if (args[0] == "run")
         return cacheRun(args.subspan(1), out, err);
-    return cacheFail(err, "unknown subcommand " + std::string(args[0]) + "; give flags or run");
+    if (args[0] == "gaps")
+        return cacheGaps(args.subspan(1), out, err);
+    return cacheFail(err, "unknown subcommand " + std::string(args[0]) + "; give flags, run or gaps");
 }
