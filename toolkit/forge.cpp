@@ -887,7 +887,9 @@ std::string formatUsage()
            version + " with the .clang-format at the top of the file's repository,\n"
                      "or forge's built-in style without one, then comment paragraphs reflowed to the\n"
                      "style's column limit, until a pass changes nothing (at most 3), on\n"
-                     ".c .h .cc .cpp .hpp .cu files.\n" +
+                     ".c .h .cc .cpp .hpp .cu files. ReflowComments: false (Never) in the style\n"
+                     "turns the comment reflow off. Paragraphs that are not prose (aligned\n"
+                     "columns, indented lines, lists, code, URLs) are left as written.\n" +
            needs +
            "stdout: each file whose bytes changed.\n"
            "stderr: progress, errors and a summary.\n"

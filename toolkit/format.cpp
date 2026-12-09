@@ -415,8 +415,8 @@ std::string unifiedDiff(std::string_view oldLabel, std::string_view newLabel, st
     return out;
 }
 
-std::expected<int, std::string> commentWidth(std::string_view clangFormat, std::string_view style,
-                                             std::string_view fileName)
+std::expected<std::optional<int>, std::string> commentReflowWidth(std::string_view clangFormat, std::string_view style,
+                                                                  std::string_view fileName)
 {
     if (style == formatStyle)
         return defaultCommentWidth;
@@ -424,7 +424,7 @@ std::expected<int, std::string> commentWidth(std::string_view clangFormat, std::
     // One dump per (style, extension): the language picks the section of a multi-language
     // .clang-format. A mutex over the whole lookup keeps racing workers from dumping twice.
     static std::mutex lock;
-    static std::unordered_map<std::string, int> cache;
+    static std::unordered_map<std::string, std::optional<int>> cache;
     std::size_t dot = fileName.rfind('.');
     std::string key = std::string(style) + '|' + std::string(dot == std::string_view::npos ? "" : fileName.substr(dot));
     std::lock_guard guard(lock);
@@ -440,25 +440,31 @@ std::expected<int, std::string> commentWidth(std::string_view clangFormat, std::
         return std::unexpected("clang-format could not read the style for " + std::string(fileName) + ": exit " +
                                std::to_string(result->exitCode) + ": " + std::string(trim(result->err)));
 
-    std::size_t at = 0;
-    while (at < result->out.size()) {
-        std::size_t end = result->out.find('\n', at);
-        if (end == std::string::npos)
-            end = result->out.size();
-        std::string_view line = std::string_view(result->out).substr(at, end - at);
-        at = end + 1;
-        if (!line.starts_with("ColumnLimit:"))
-            continue;
-        int limit = -1;
-        std::string_view value = trim(line.substr(std::string_view("ColumnLimit:").size()));
-        auto parsed = std::from_chars(value.data(), value.data() + value.size(), limit);
-        if (parsed.ec != std::errc() || limit < 0)
-            break;
-        int width = limit == 0 ? defaultCommentWidth : limit;
-        cache.emplace(key, width);
-        return width;
-    }
-    return std::unexpected("clang-format --dump-config gave no ColumnLimit for " + std::string(fileName));
+    // The top-level value of key in the dump, or nothing.
+    auto value = [&](std::string_view key) -> std::optional<std::string_view> {
+        for (std::string_view line : splitLines(result->out))
+            if (line.starts_with(key) && line.substr(key.size()).starts_with(':'))
+                return trim(line.substr(key.size() + 1));
+        return std::nullopt;
+    };
+    auto columnLimit = value("ColumnLimit");
+    int limit = -1;
+    if (!columnLimit ||
+        std::from_chars(columnLimit->data(), columnLimit->data() + columnLimit->size(), limit).ec != std::errc() ||
+        limit < 0)
+        return std::unexpected("clang-format --dump-config gave no ColumnLimit for " + std::string(fileName));
+    // clang-format 23.1.1 dumps ReflowComments as Never (also what "false" reads as), IndentOnly or
+    // Always. Never turns forge's reflow off too. IndentOnly keeps it on: forge's own style sets
+    // IndentOnly so that clang-format leaves the filling to forge.
+    auto reflow = value("ReflowComments");
+    if (!reflow || (*reflow != "Never" && *reflow != "IndentOnly" && *reflow != "Always"))
+        return std::unexpected("clang-format --dump-config gave no ReflowComments of Never, IndentOnly or Always for " +
+                               std::string(fileName));
+    std::optional<int> width;
+    if (*reflow != "Never")
+        width = limit == 0 ? defaultCommentWidth : limit;
+    cache.emplace(key, width);
+    return width;
 }
 
 namespace
@@ -486,10 +492,12 @@ std::expected<std::string, std::string> runPass(std::string_view clangFormat, st
         return std::unexpected("clang-format failed on " + std::string(fileName) + ": exit " +
                                std::to_string(result->exitCode) + ": " + std::string(trim(result->err)));
     }
-    auto width = commentWidth(clangFormat, style, fileName);
+    auto width = commentReflowWidth(clangFormat, style, fileName);
     if (!width)
         return std::unexpected(width.error());
-    auto reflowed = reflowComments(result->out, changedLines(base, result->out), *width);
+    if (!width->has_value())
+        return std::move(result->out);
+    auto reflowed = reflowComments(result->out, changedLines(base, result->out), **width);
     if (!reflowed)
         return std::unexpected(std::string(fileName) + ": " + reflowed.error());
     return std::move(*reflowed);

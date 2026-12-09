@@ -1186,7 +1186,14 @@ change, through a temporary file, so an interrupted run never leaves a truncated
 The comment width is the effective `ColumnLimit` that `clang-format --dump-config` reports for the file
 (so `BasedOnStyle`, nested files and per-language sections count; one run per style and file extension,
 cached). `ColumnLimit: 0` (no limit, forge's built-in style) reflows comments to 100, since comments need
-some width; the built-in style runs no extra process.
+some width; the built-in style runs no extra process. `ReflowComments: false` (`Never`) turns forge's
+reflow off as well as clang-format's; `IndentOnly` (the built-in style's) and `Always` keep it on.
+
+The reflow fills only prose. A paragraph (comment lines between blank ones) is left as written when
+any line holds aligned columns (`|`, `+--`, an arrow, box drawing, or a gap of two or more spaces
+between words that does not follow `.` `?` `!` or `:`), when a later line starts two or more columns
+right of its first, or when a line is a ruler, code, a numbered or bulleted item, a Doxygen tag, a list intro, a `TODO`-style label or a
+URL; a tool directive (`clang-format off`, `NOLINT`) leaves the whole comment alone.
 
 It needs `git` on `PATH`, and clang-format 23.1.1: on Windows in `%LOCALAPPDATA%\toolchains\llvm-23.1.1\bin`,
 on `PATH`, in `C:\Program Files\LLVM\bin`, or under Visual Studio; on Linux in

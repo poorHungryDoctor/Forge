@@ -1569,11 +1569,12 @@ std::expected<std::string, std::string> reflowComments(std::string_view source, 
 
 // The width comments reflow to under style for fileName: clang-format's effective ColumnLimit
 // (`--dump-config`, so BasedOnStyle, nesting and per-language sections count), or
-// defaultCommentWidth when that is 0. forge's own formatStyle answers without a process. Cached per
+// defaultCommentWidth when that is 0; nothing when the style's ReflowComments is Never ("false"),
+// which turns forge's reflow off. forge's own formatStyle answers without a process. Cached per
 // (style, file extension), so a repository costs one clang-format run per extension. Returns the
-// width, or a named error if clang-format rejects the style.
-std::expected<int, std::string> commentWidth(std::string_view clangFormat, std::string_view style,
-                                             std::string_view fileName);
+// width or nothing, or a named error if clang-format rejects the style.
+std::expected<std::optional<int>, std::string> commentReflowWidth(std::string_view clangFormat, std::string_view style,
+                                                                  std::string_view fileName);
 
 // Formats text: on each pass, the lines that differ from base get clang-format with one
 // "--lines=<first>:<last>" per range (no line differing means clang-format is not run: without

@@ -1967,13 +1967,23 @@ void twoRunsOfDoubleSpacesAreProtectedAsTable()
     CHECK(paragraph->protection == Protection::table);
 }
 
-void oneRunOfDoubleSpacesIsNotProtected()
+// One gap of two spaces aligns a two-column table; two spaces after a sentence's end are prose.
+void oneAlignedGapIsProtectedAsTable()
 {
     auto paragraph = SOLE_PARAGRAPH("// alpha  beta gamma\n");
     if (!paragraph)
         return;
+    CHECK(paragraph->protection == Protection::table);
+}
+
+void doubleSpaceAfterASentenceIsNotATable()
+{
+    auto paragraph = SOLE_PARAGRAPH("// One sentence.  Another one?  A third!  Then: done\n");
+    if (!paragraph)
+        return;
     CHECK(paragraph->protection == Protection::none);
 }
+
 
 void bannerProtectsATenCharRuler()
 {
@@ -2172,7 +2182,17 @@ void realDoxygenParamBlockIsProtected()
     if (units[0].paragraphs.size() != 3)
         return;
     CHECK(units[0].paragraphs[2].lines.size() == 3);
-    CHECK(units[0].paragraphs[2].protection == Protection::doxygen);
+    // The gap aligning "x" with "pos0" and "inv" matches the table rule, which comes before
+    // doxygen.
+    CHECK(units[0].paragraphs[2].protection == Protection::table);
+}
+
+void doxygenProtectsAParamTag()
+{
+    auto paragraph = SOLE_PARAGRAPH("// @param x the input\n");
+    if (!paragraph)
+        return;
+    CHECK(paragraph->protection == Protection::doxygen);
 }
 
 void realNotationTableIsProtected()
@@ -2473,6 +2493,29 @@ void closingTailForcesLastWordToNewLine()
 {
     CHECK_REFLOW("/* " + std::string(90, 'X') + " ab cd */\n",
                  "/* " + std::string(90, 'X') + " ab\n   cd */\n");
+}
+
+// Hand-aligned tables in a block comment, each shape forge's reflow once joined into prose: a
+// formula table, an id table, a definition list.
+void alignedCommentTablesAreLeftAsWritten()
+{
+    const std::string tables = "/*\n"
+                               " * The layer's backward pass:\n"
+                               " *\n"
+                               " *      dx = dy @ w           the forward shape\n"
+                               " *      dw += dy^T @ x        the weight's shape\n"
+                               " *\n"
+                               " * Codes\n"
+                               " *\n"
+                               " *   0 .. 127     ASCII, as is\n"
+                               " *   128          end of input\n"
+                               " *\n"
+                               " * Shapes\n"
+                               " *\n"
+                               " *   op(A) is M x K   (A is K x M when ta)\n"
+                               " *   op(B) is K x N   (B is N x K when tb)\n"
+                               " */\n";
+    CHECK_REFLOW(tables, tables);
 }
 
 void protectedParagraphIsUntouched()
@@ -4441,7 +4484,7 @@ std::string longCommentSource()
 // formatText of the long comment under a .clang-format holding config; returns the formatted text.
 std::string formatLongCommentUnder(std::string_view clangFormat, std::string_view config)
 {
-    std::string dir = makeTempDir(); // its own directory: commentWidth caches per .clang-format path
+    std::string dir = makeTempDir(); // its own directory: commentReflowWidth caches per .clang-format path
     writeFixture(dir + ".clang-format", std::string(config));
     auto result = formatText(clangFormat, "file:" + dir + ".clang-format", dir + "a.cpp", longCommentSource(), std::string());
     CHECK(result.has_value());
@@ -4461,6 +4504,11 @@ void commentsWrapAtTheRepositoryColumnLimit(std::string_view clangFormat)
     // No limit: comments keep 100.
     std::string none = formatLongCommentUnder(clangFormat, "BasedOnStyle: LLVM\nColumnLimit: 0\n");
     CHECK(longestLine(none) <= 100 && longestLine(none) >= 90);
+
+    // ReflowComments: false (Never) turns forge's reflow off as well as clang-format's: the long
+    // comment stays one line.
+    std::string off = formatLongCommentUnder(clangFormat, "BasedOnStyle: LLVM\nColumnLimit: 60\nReflowComments: false\n");
+    CHECK(off == longCommentSource());
 
     // A .clang-format that clang-format rejects is an error, not a silent default.
     std::string dir = makeTempDir();
@@ -21025,7 +21073,8 @@ int runAllTests()
     indentedByTwoColumnsIsProtected();
     indentedByOnlyOneColumnIsNotProtected();
     twoRunsOfDoubleSpacesAreProtectedAsTable();
-    oneRunOfDoubleSpacesIsNotProtected();
+    oneAlignedGapIsProtectedAsTable();
+    doubleSpaceAfterASentenceIsNotATable();
     bannerProtectsATenCharRuler();
     codeProtectsALineEndingInSemicolon();
     numberedProtectsADigitDotItem();
@@ -21041,6 +21090,7 @@ int runAllTests()
     realHardBreakAfterIndependentSentence();
     realHardBreakAfterFormulaColon();
     realDoxygenParamBlockIsProtected();
+    doxygenProtectsAParamTag();
     realNotationTableIsProtected();
     identicalTextsHaveNoChangedLines();
     emptyBaseAgainstTrailingNewlineGivesOneRangeCoveringEveryLine();
@@ -21061,6 +21111,7 @@ int runAllTests()
     hardBreakIsKept();
     wordLongerThanWidthIsAloneOnItsLine();
     closingTailForcesLastWordToNewLine();
+    alignedCommentTablesAreLeftAsWritten();
     protectedParagraphIsUntouched();
     codeOutsideCommentsIsUntouched();
     tabInPrefixIsCopiedAsTab();

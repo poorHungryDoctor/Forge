@@ -306,19 +306,22 @@ bool containsBoxDrawing(std::string_view text)
     return false;
 }
 
-// Whether text has two or more separate runs of 2+ spaces, the mark of aligned columns.
-bool hasTwoSpaceRuns(std::string_view text)
+// Whether text, a comment line's text without its leading and trailing spaces, has a gap of 2+
+// spaces between two words that does not follow a sentence's end (. ? ! or :): the mark of aligned
+// columns. One gap is enough: a two-column table ("0 .. 127     ASCII" over "128          end of input")
+// has only one per row, and the reflow joined such rows into prose. The fill also collapses every gap
+// to one space, so it rewrote spacing that matters, such as a quoted "  \n". Two spaces after a
+// sentence are a typing habit in prose, so they leave the paragraph free to fill. On a 23-file C tree
+// whose comments wrap at about 76 of 80 columns, `forge format --all` under the old rule (two gaps
+// on one line) gave 16 hunks this rule leaves as written: tables, usage lists, boxed section titles,
+// formula lines and a quoted string; none was ordinary prose (2026-12-08).
+bool hasAlignedGap(std::string_view text)
 {
-    int runs = 0;
-    std::size_t i = 0;
-    while (i < text.size())
-    {
-        std::size_t j = i;
-        while (j < text.size() && text[j] == ' ')
-            ++j;
-        if (j - i >= 2 && ++runs == 2)
+    for (std::size_t i = 1; i + 1 < text.size(); ++i) {
+        if (text[i] != ' ' || text[i + 1] != ' ' || text[i - 1] == ' ')
+            continue;
+        if (std::string_view(".?!:").find(text[i - 1]) == std::string_view::npos)
             return true;
-        i = j > i ? j : i + 1;
     }
     return false;
 }
@@ -330,7 +333,7 @@ bool isTableLine(std::string_view t)
     for (std::string_view mark : marks)
         if (t.find(mark) != std::string_view::npos)
             return true;
-    return containsBoxDrawing(t) || hasTwoSpaceRuns(t);
+    return containsBoxDrawing(t) || hasAlignedGap(t);
 }
 
 // The banner/ruler rule: 10 or more consecutive copies of one of =-*/#~_.
