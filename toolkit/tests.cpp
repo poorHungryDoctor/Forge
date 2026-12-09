@@ -20208,14 +20208,145 @@ void optReadsIrStructure()
     CHECK(!missing && missing.error().find("!99") != std::string::npos);
 }
 
+// forge opt --loops end to end on C kernels, where the pinned clang's choices matter: bounds from a
+// hand-written machine file, counterfactual compiles, the errno and spill patterns, and a profile.
+void optAnalysesLoops()
+{
+    const std::string dir = makeTempDir();
+    std::string source = "float dot(const float *x, const float *y, int n)\n"
+                         "{\n"
+                         "    float s = 0;\n"
+                         "    for (int i = 0; i < n; ++i)\n"
+                         "        s += x[i] * y[i];\n"
+                         "    return s;\n"
+                         "}\n"
+                         "void rows(float **r, const float *x, int n)\n"
+                         "{\n"
+                         "    for (int i = 0; i < n; ++i)\n"
+                         "        r[0][i] = x[i] * 2.0f;\n"
+                         "}\n"
+                         "float sinf(float);\n"
+                         "void sines(float *x, int n)\n"
+                         "{\n"
+                         "    for (int i = 0; i < n; ++i)\n"
+                         "        x[i] = sinf(x[i]);\n"
+                         "}\n"
+                         "double spill(const double *x, const double *y, int n)\n"
+                         "{\n";
+    // 24 sums of products with gathered operands: more live values than SSE's 16 registers.
+    std::string sum = "    return 0";
+    for (int k = 0; k < 24; ++k) {
+        source += "    double s" + std::to_string(k) + " = 0;\n";
+        sum += " + s" + std::to_string(k) + " * " + std::to_string(k + 3);
+    }
+    source += "    for (int i = 0; i < n; ++i) {\n";
+    const int spillLine = static_cast<int>(std::ranges::count(source, '\n'));
+    for (int k = 0; k < 24; ++k)
+        source += "        s" + std::to_string(k) + " += x[i + " + std::to_string(k) + "] * y[i * " + std::to_string(k + 1) + " % 97];\n";
+    source += "    }\n" + sum + ";\n}\n";
+    writeFixture(dir + "k.c", source);
+    JsonWriter db;
+    db.beginArray().beginObject().key("directory").string(slashes(dir)).key("file").string("k.c").key("arguments").beginArray();
+    db.string("clang").string("-c").string("-O2").string("-fmath-errno").string("k.c").endArray().endObject().endArray();
+    writeFixture(dir + "compile_commands.json", db.text());
+    writeFixture(dir + "machine.json", R"({"schema":"forge-machine-1","ops":{"fadd.scalar":{"latency":4.25,"perCycle":2},"fmul.scalar":{"latency":4,"perCycle":2},)"
+                                       R"("iadd.scalar":{"latency":1,"perCycle":4}},"load":{"latencyCycles":5},)"
+                                       R"("caches":[{"level":1,"kind":"data","readBytesPerCycle":64}]})");
+    JsonWriter profile;
+    profile.beginObject().key("schemaVersion").integer(3).key("functions").beginArray();
+    for (auto [name, hits, line] : { std::tuple{ "k.exe!sines", 30, 14 }, std::tuple{ "k.exe!dot", 70, 1 }, std::tuple{ "k.exe!rows", 0, 8 } })
+        profile.beginObject().key("name").string(name).key("selfHits").integer(hits).key("sourcePath").string(dir + "k.c").key("sourceLine").integer(line).endObject();
+    profile.endArray().endObject();
+    writeFixture(dir + "profile.json", profile.text());
+
+    withCurrentDirectory(dir, [&] {
+        // A pointer into doc itself: iterating `loops ? loops->arrVal : std::vector<JsonValue>{}`
+        // would iterate a copy, and the pointer would dangle once the loop ends.
+        auto loopAt = [](const std::optional<JsonValue>& doc, int line) -> const JsonValue* {
+            const JsonValue* loops = doc ? doc->get("loops") : nullptr;
+            if (loops != nullptr)
+                for (const JsonValue& loop : loops->arrVal)
+                    if (loop.get("line") && loop.get("line")->intOr() == line)
+                        return &loop;
+            return nullptr;
+        };
+        auto patterns = [](const JsonValue* loop) {
+            std::vector<std::string> names;
+            if (const JsonValue* findings = loop != nullptr ? loop->get("findings") : nullptr)
+                for (const JsonValue& finding : findings->arrVal)
+                    names.emplace_back(finding.get("pattern") ? finding.get("pattern")->strOr() : "");
+            return names;
+        };
+        // The dot product: unrolled four times, one fmuladd chain through the addend: 4 x 4.25 = 17
+        // cycles per 4 elements; ceil(4.25 x 2) = 9 accumulators would keep fadd busy, it has 1.
+        auto run = runForge({ "opt", "k.c", "--machine", "machine.json" });
+        auto doc = parseJson(run.out);
+        CHECK(run.code == 0);
+        const JsonValue* dot = loopAt(doc, 4);
+        const JsonValue* versions = dot != nullptr ? dot->get("versions") : nullptr;
+        const JsonValue* main = nullptr;
+        if (versions != nullptr)
+            for (const JsonValue& version : versions->arrVal)
+                if (version.get("elementsPerIteration") && version.get("elementsPerIteration")->intOr() == 4)
+                    main = &version;
+        const JsonValue* bounds = main != nullptr ? main->get("bounds") : nullptr;
+        CHECK(bounds && bounds->get("recurrence")->numVal == 17 && bounds->get("binds")->strOr() == "recurrence" && bounds->get("cyclesPerElement")->numVal == 4.25);
+        const JsonValue* accumulators = bounds != nullptr ? bounds->get("accumulators") : nullptr;
+        CHECK(accumulators && accumulators->get("class")->strOr() == "fadd.scalar" && accumulators->get("needed")->intOr() == 9 && accumulators->get("chosen")->intOr() == 1);
+        CHECK(patterns(dot).empty());
+        CHECK(patterns(loopAt(doc, 16)) == std::vector<std::string>{ "errnoCall" });
+        CHECK(patterns(loopAt(doc, spillLine)) == std::vector<std::string>{ "spills" });
+
+        // Counterfactuals: reassociation vectorizes the sum, a trip count that is a multiple of the
+        // unrolled 4 leaves no remainder loop, and `__restrict` vectorizes the copy through r[0].
+        auto whatIf = [&](std::string_view where, int line) -> std::optional<JsonValue> {
+            auto result = runForge({ "opt", "--what-if", where });
+            CHECK(result.code == 0);
+            auto parsed = parseJson(result.out);
+            const JsonValue* loop = loopAt(parsed, line);
+            const JsonValue* found = loop != nullptr ? loop->get("whatIf") : nullptr;
+            CHECK(found && found->get("base") && found->get("base")->get("vectorWidth")->intOr() == 1);
+            return found != nullptr ? std::optional<JsonValue>(*found) : std::nullopt;
+        };
+        auto changed = [](const std::optional<JsonValue>& found, std::string_view name) -> const JsonValue* {
+            if (const JsonValue* list = found ? found->get("changed") : nullptr)
+                for (const JsonValue& entry : list->arrVal)
+                    if (entry.get("name") && entry.get("name")->strOr() == name)
+                        return &entry;
+            return nullptr;
+        };
+        auto sum = whatIf("k.c:4", 4);
+        const JsonValue* reassociate = changed(sum, "reassociate");
+        CHECK(reassociate && reassociate->get("vectorWidth")->intOr() == 4 && reassociate->get("changesResults")->boolVal);
+        const JsonValue* multiple = changed(sum, "tripMultiple");
+        CHECK(sum && sum->get("base")->get("versions")->intOr() == 2 && multiple && multiple->get("versions")->intOr() == 1);
+        auto copy = whatIf("k.c:10", 10);
+        const JsonValue* noalias = changed(copy, "noalias");
+        CHECK(noalias && noalias->get("vectorWidth")->intOr() == 4 && !noalias->get("changesResults")->boolVal);
+        auto missing = runForge({ "opt", "--what-if", "k.c:3" });
+        CHECK(missing.code == 2 && missing.err.find("no loop") != std::string::npos);
+
+        // A profile keeps the loops of functions with samples, the most sampled first.
+        auto ranked = runForge({ "opt", "k.c", "--profile", "profile.json" });
+        auto rankedDoc = parseJson(ranked.out);
+        const JsonValue* loops = rankedDoc ? rankedDoc->get("loops") : nullptr;
+        CHECK(ranked.code == 0 && loops && loops->arrVal.size() == 2);
+        CHECK(loops && loops->arrVal.size() == 2 && loops->arrVal[0].get("line")->intOr() == 4 && loops->arrVal[0].get("samples")->intOr() == 70 &&
+              loops->arrVal[1].get("line")->intOr() == 16);
+    });
+    removeAll(dir);
+}
+
 } // namespace
 
 int runLlvmCommandTests(std::string_view command)
 {
     const int before = failures;
     failures += command == "tidy" ? runTidyTests() : runOptTests();
-    if (command == "opt")
+    if (command == "opt") {
         optReadsIrStructure();
+        optAnalysesLoops();
+    }
 #ifdef _WIN32
     if (command == "tidy")
         tidyKeepsClangClOpenMp();

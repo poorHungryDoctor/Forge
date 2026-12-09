@@ -2020,6 +2020,10 @@ std::string joinPath(std::string_view directory, std::string_view name);
 // Whether path starts with a separator or has a drive letter.
 bool isAbsolutePath(std::string_view path);
 
+// path in the form two spellings of one file compare equal in: / separators, and on Windows lower
+// case.
+std::string normalizedPath(std::string path);
+
 // The hash behind forge similar's and forge keys' cache keys: FNV-1a over 64 bits. A cache key is
 // not a security boundary and nobody forges inputs against it: a collision (two different input
 // states with one key, chance about 2^-64 for each pair of states one unit passes through) only

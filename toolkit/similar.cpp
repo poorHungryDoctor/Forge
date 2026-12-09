@@ -536,8 +536,8 @@ std::string unquote(std::string_view text)
     return out;
 }
 
-// A path in the form two spellings of one file compare equal in: / separators, and on Windows lower
-// case.
+} // namespace
+
 std::string normalizedPath(std::string path)
 {
     path = slashes(std::move(path));
@@ -547,6 +547,8 @@ std::string normalizedPath(std::string path)
 #endif
     return path;
 }
+
+namespace {
 
 // Every `!N = ...` record of ir by N, or a named error for an implausibly large N.
 std::expected<MetadataTable, std::string> metadataRecords(std::string_view ir)

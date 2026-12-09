@@ -2048,10 +2048,12 @@ as checked.
 ## forge opt
 
 ```bash
-forge opt [--changed|--base <rev>|--all|<path>...] [--missed-only|--all-remarks] [--pass <name>] [--loops] [--machine <file>] [--text]
+forge opt [--changed|--base <rev>|--all|<path>...] [--missed-only|--all-remarks] [--pass <name>] [--loops] [--machine <file>] [--what-if <file>:<line>] [--profile <file>] [--text]
 forge opt src/main.cpp --pass loop-vectorize --text
 forge opt --base main --all-remarks
 forge opt src/kernels.c --machine machine.json --text
+forge opt --what-if src/kernels.c:13 --text
+forge opt --all --profile cpu.json --machine machine.json --text
 ```
 
 Recompiles each selected unit with pinned Clang 23.1.1 and reads its optimization record. Objects
@@ -2081,18 +2083,37 @@ the IR does not record (`-fsanitize`, profile use, `-flto`) is an error.
 A loop is a natural loop of the optimized IR: a back edge to a block that dominates its source, found
 through `immediateDominators`. Its versions (vector body, remainder, unrolled copies) share its source
 position, the first location of its `!llvm.loop` node as LLVM's `Loop::getStartLoc` takes it. Each
-loop gives `file`, `line`, `column`, `versions`, and `remarks`: the loop vectorizer's and unroller's,
-on the innermost loop whose lines hold them. Each version gives:
+loop gives `file`, `line`, `column`, `versions`, `findings`, and `remarks`: those of `loop-vectorize`,
+`loop-unroll` and the register allocator's spill counts, on the innermost loop whose lines hold them.
+Each version gives:
 
 - `function`, `depth` (1 for an outermost loop), `blocks`, `instructions` (in its own blocks, inner
   loops excluded), `vectorWidth` (lanes of its widest vector type), `elementsPerIteration` (its
   induction's step), `operations` (counts by opcode or intrinsic), `properties` (of its `!llvm.loop`
   node).
-- `tripCount`: a `constant`, or the `bound` its exit compare tests and the `parameter` that comes from.
+- `tripCount`: a `constant`, or the `bound` its exit compare tests and the `parameter` that comes from
+  through casts and arithmetic with literals (none when a phi, such as an outer loop's counter, is on
+  the way).
 - `cycles`: its loop-carried dependences, the strongly connected components of the def-use graph that
   pass through a phi of the header. `kind`: `induction`, `reduction` (one associative operation family
   chained through one value), `memory` (it loads: a pointer chase) or `recurrence`; `operations`;
-  `line`, its first source line.
+  `line`, its first source line. A call's operand bundles are not read: a value used only in one is
+  in no cycle.
+
+`findings` name a pattern that keeps the optimizer from widening or simplifying the loop, with the
+`line` it is on (0 when the IR has no location for it), a `detail` and the `fix`:
+
+| Pattern | Fires on | Fix |
+| --- | --- | --- |
+| `invariantDivision` | `fdiv` by a value the loop does not change, without `arcp` | multiply by the reciprocal, or `-freciprocal-math`; results can differ in the last bit |
+| `errnoCall` | a call that may write errno (`memory(errnomem: write)`: math functions under `-fmath-errno`) | `-fno-math-errno` |
+| `indirectCall` | a call through a pointer | make the target known so it can be inlined |
+| `invoke` | a call that may throw, so it keeps a landing pad | `noexcept`, or no exceptions |
+| `spills` | the register allocator's `LoopSpillReloadCopies` remark | keep fewer values live across the body |
+
+Spills come from the register allocator's remark, not from the unit's assembly: the allocator counts
+what it inserted in each loop, folded spills and reloads included, where reading assembly would have
+to map instructions back to loops and tell spill slots from other stack traffic.
 
 ### Bounds (--machine)
 
@@ -2117,6 +2138,69 @@ version, in cycles per iteration, and each cycle's `latency`:
 The bound is per run of the loop. It has no cache misses beyond L1, no front end, no branch
 mispredictions, no dependences through memory, no ports shared between classes, and no overlap of
 one run of a short loop with the next.
+
+### Counterfactuals (--what-if)
+
+`--what-if <file>:<line>` compiles the unit again once for each promise below, added alone to the
+front end's IR of the function that holds the loop at that line, and adds `whatIf` to that loop.
+`changed` lists the promises that change its shape, each with its `spelling` in the source, its
+`promise`, `changesResults`, and the new shape; `base` is the shape without one; `unchanged` names
+the promises that leave it as it is; `notTried` says why a promise does not apply. A shape is the
+loop's `versions`, `vectorWidth`, `interleave` (the elements per iteration of the version with the
+most, over its vector width) and `instructionsPerElement` (that version's instructions over its
+elements per iteration). The edit goes in before the optimizer, where the source change would put
+it: every pass sees it. An edit of the optimized IR would come after the passes that decide
+vectorizing and unrolling.
+
+| Name | IR edit | Source change | Promise |
+| --- | --- | --- | --- |
+| `noalias` | `noalias` on each pointer parameter | `__restrict` | no two of the pointers, nor any other, reach the same memory while the function runs |
+| `reassociate` | `reassoc` on the loop's `fadd`, `fsub`, `fmul`, `fdiv`, `fmuladd` and `fma` | `#pragma clang fp reassociate(on)` | the operations may run in any order; results change |
+| `aligned` | an `llvm.assume` with an `align` bundle for each pointer parameter | `__builtin_assume_aligned(p, 64)` | each pointer is 64-byte aligned |
+| `tripMultiple` | an `llvm.assume` that the trip count's parameter is a multiple of the main body's elements per iteration | `__builtin_assume(n % k == 0)` | no remainder is left |
+| `const` | `memory(none) nounwind willreturn` on each callee the unit only declares | `[[gnu::const]]` | the callee reads and writes no memory and always returns |
+
+### Profiles (--profile)
+
+`--profile <file>` reads a `forge cpu --out` profile and keeps the loops of functions with self samples,
+most first; each loop gives `samples`. A function matches by its name without module, scopes and
+parameters, and by source file, the nearest first line deciding between overloads. The samples are
+the functions', not the loop's: two loops of one function show the same count, and a loop inlined
+into several functions (a header's) sums theirs.
+
+### Accuracy
+
+Measured on an i5-1035G4 (4 cores, 2 threads each, Windows 11) with that machine's `forge hardware
+measure` file, for C kernels compiled at `-O2` for the default x86-64 target (SSE2), in cycles per
+element of the main version. Each timing, about 10^5 cycles after one untimed call, sits between two
+chains of 10^5 dependent adds (one cycle each) and counts when the two agree within 1%; a run takes
+6,001 rounds of one timing per kernel. Other builds ran throughout, so each timing had its core's
+other hyperthread either idle or busy: `idle` is the 5th percentile of a run in which more than 5%
+of the timings had it idle, `busy` that of a run in which almost none did.
+
+| Kernel | Main version | Binds | Predicted | Idle | Busy |
+| --- | --- | --- | --- | --- | --- |
+| dot, n = 2048 | scalar, unrolled 4, one sum | `fadd` chain | 4.22 | 3.85 | 3.86 |
+| pointer chase, 512 nodes in L1 | scalar | load latency | 5.12 | 5.09 | 5.26 |
+| matrix product ijk, n = 48 | k loop: scalar, unrolled 2, one sum | `fadd` chain | 4.22 | 2.70 | 3.66 |
+| dot, n = 48 | scalar, unrolled 4, one sum | `fadd` chain | 4.22 | 1.79 | 2.58 |
+| saxpy, n = 2048 | 4 lanes, 8 elements | L1 loads | 0.145 | 0.339 | 0.444 |
+| matrix product ikj, n = 48 | j loop: 4 lanes, 8 elements | L1 loads | 0.145 | 0.525 | 0.753 |
+| 5-point stencil, 64 x 64 | j loop: 4 lanes, 4 elements | `fadd.v128` | 0.50 | 1.87 | 2.86 |
+| dot, n = 2048, `reassociate` | 4 lanes, 8 elements, two sums | `fadd.v128` chains | 0.50 | 0.484 | 0.515 |
+| dot, n = 2048, `tripMultiple` | scalar, unrolled 4, one sum, no remainder | `fadd` chain | 4.22 | 3.85 | 3.85 |
+
+The last two rows are the dot product with the two changes `--what-if` names for it: reassociation
+runs 7.5 to 8 times faster, and a trip count that is a multiple of 4 removes the remainder loop and
+no time, both as the bounds predict. Long recurrences land within 9% of their bound. The dot
+product's timings center on 4.0 (medians 3.97 to 4.04 over eight runs), 5% under the machine
+file's `fadd` latency of 4.22: the file's clock and this harness's differ by about that much
+(reasoned). A short recurrence runs faster than its bound, as out-of-order execution overlaps the
+next run's independent chain (the dot product over 48 elements, 1.79 idle), and slower when the
+other hyperthread takes the units that overlap needs. The vector loops take 2.3 to 3.7 times their
+bound (idle): the model has no issue width. Their IR instructions per element over 5 per cycle come
+to 0.40, 0.53 and 1.65 (guess: 5 is the allocation width this core is documented with, not
+measured, and IR instructions are not machine instructions).
 
 ## forge layout
 

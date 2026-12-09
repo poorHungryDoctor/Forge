@@ -14,6 +14,8 @@ struct OptOptions {
     bool text = false;
     bool loops = false;
     std::optional<std::string> machine;
+    std::optional<std::pair<std::string, int>> whatIf; // file, line
+    std::optional<std::string> profile;
 };
 
 // One optimization remark. args: its named arguments (`VectorizationFactor`, `NumSpills`) with
@@ -46,7 +48,8 @@ std::string optHelp()
 {
     return "usage: forge opt [--changed | --base <rev> | --all | <path>...]\n"
            "                 [--missed-only | --all-remarks] [--pass <name>] [--loops]\n"
-           "                 [--machine <file>] [--text]\n"
+           "                 [--machine <file>] [--what-if <file>:<line>]\n"
+           "                 [--profile <file>] [--text]\n"
            "\n"
            "Compile C/C++ units with Clang " +
            std::string(clangFormatVersion) + " and report optimization remarks.\n"
@@ -56,6 +59,16 @@ std::string optHelp()
                                              "  --machine <file> Bound each loop version's cycles per iteration by its\n"
                                              "                   slowest cycle and its busiest operation class, from a\n"
                                              "                   forge-machine-1 file (forge hardware measure). Implies\n"
+                                             "                   --loops.\n"
+                                             "  --what-if <file>:<line>\n"
+                                             "                   Compile the loop at that line again with one promise\n"
+                                             "                   each (__restrict, reassociation, alignment, a trip\n"
+                                             "                   count multiple, [[gnu::const]] callees) and list those\n"
+                                             "                   that change its vector width, interleave count,\n"
+                                             "                   versions or instructions per element. Selects the\n"
+                                             "                   file's unit when no other is named. Implies --loops.\n"
+                                             "  --profile <file> Keep the loops of functions with samples in a profile\n"
+                                             "                   from forge cpu --out, most sampled first. Implies\n"
                                              "                   --loops.\n"
                                              "  --changed        Select units changed from HEAD plus untracked units\n"
                                              "                   (default).\n"
@@ -118,6 +131,23 @@ std::expected<OptOptions, std::string> parseOptArgs(std::span<const std::string_
                 return std::unexpected("--machine requires one forge-machine-1 file");
             opts.machine = std::string(args[++i]);
             opts.loops = true;
+        } else if (arg == "--what-if") {
+            std::string_view where = i + 1 < args.size() ? args[i + 1] : std::string_view();
+            std::size_t colon = where.rfind(':');
+            int line = 0;
+            if (colon != std::string_view::npos)
+                std::from_chars(where.data() + colon + 1, where.data() + where.size(), line);
+            if (opts.whatIf || colon == std::string_view::npos || colon == 0 || line <= 0 ||
+                std::to_string(line) != where.substr(colon + 1))
+                return std::unexpected("--what-if requires one <file>:<line>, the line of a loop");
+            opts.whatIf = std::pair{ std::string(where.substr(0, colon)), line };
+            opts.loops = true;
+            ++i;
+        } else if (arg == "--profile") {
+            if (opts.profile || i + 1 >= args.size() || args[i + 1].empty() || args[i + 1].starts_with('-'))
+                return std::unexpected("--profile requires one file that forge cpu --out wrote");
+            opts.profile = std::string(args[++i]);
+            opts.loops = true;
         } else if (auto cc = parseCompileCommandsFlag(args, i, opts.targets.compileCommands); !cc) {
             return std::unexpected(cc.error());
         } else if (*cc) {
@@ -131,6 +161,9 @@ std::expected<OptOptions, std::string> parseOptArgs(std::span<const std::string_
 
     if (opts.targets.conflicting())
         return std::unexpected("give --changed, --base, --all, or file paths, not a mix");
+    // A loop to try counterfactuals on names its unit when nothing else does.
+    if (opts.whatIf && !opts.targets.changed && !opts.targets.all && !opts.targets.base && opts.targets.paths.empty())
+        opts.targets.paths.push_back(opts.whatIf->first);
     return opts;
 }
 
@@ -374,6 +407,15 @@ std::vector<OptRemark> parseOptYaml(std::string_view yaml)
     return remarks;
 }
 
+// file as a report names it: resolved against directory when relative, then relative to root when
+// under it.
+std::string reportPath(std::string_view file, std::string_view directory, std::string_view root)
+{
+    auto path = pathFromUtf8(isAbsolutePath(file) ? file : joinPath(directory, file)).lexically_normal();
+    std::string full = pathToUtf8(path);
+    return compilePathUnderRoot(full, root).value_or(std::move(full));
+}
+
 void appendOptRemarks(OptReport& report, std::vector<OptRemark> remarks,
                       const std::optional<std::string>& passFilter, bool missedOnly,
                       std::string_view directory = {}, std::string_view root = {})
@@ -395,11 +437,8 @@ void appendOptRemarks(OptReport& report, std::vector<OptRemark> remarks,
             continue;
         if (!r.file.empty() && !directory.empty()) {
             auto [location, newFile] = locations.try_emplace(r.file);
-            if (newFile) {
-                auto path = pathFromUtf8(isAbsolutePath(r.file) ? r.file : joinPath(directory, r.file)).lexically_normal();
-                std::string full = pathToUtf8(path);
-                location->second = compilePathUnderRoot(full, root).value_or(std::move(full));
-            }
+            if (newFile)
+                location->second = reportPath(r.file, directory, root);
             r.file = location->second;
         }
         report.remarks.push_back(std::move(r));
@@ -745,6 +784,34 @@ struct VersionBounds {
     int accumulators = 0;
 };
 
+// A pattern the optimizer leaves in a loop, with the source change that removes it. pattern:
+// invariantDivision, errnoCall, indirectCall, invoke or spills. line: where. detail: what was
+// found. fix: the change, and what it costs.
+struct LoopFinding {
+    std::string pattern;
+    int line = 0;
+    std::string detail;
+    std::string fix;
+    bool operator==(const LoopFinding&) const = default;
+};
+
+// Whether attributes let a function write errno (`memory(..., errnomem: write)`), as clang marks
+// the math functions that may set it under -fmath-errno.
+bool writesErrno(std::string_view attributes)
+{
+    return attributes.find("errnomem: write") != std::string_view::npos || attributes.find("errnomem: readwrite") != std::string_view::npos;
+}
+
+// name without its sigil and quotes, as the source spells it (`%x` -> `x`, `@"f"` -> `f`).
+std::string sourceName(std::string_view name)
+{
+    if (name.starts_with('%') || name.starts_with('@'))
+        name.remove_prefix(1);
+    if (name.size() >= 2 && name.starts_with('"') && name.ends_with('"'))
+        name = name.substr(1, name.size() - 2);
+    return std::string(name);
+}
+
 // One IR loop: a version of a source loop (a vector body, a scalar remainder, an unrolled copy).
 // location: as LLVM's Loop::getStartLoc finds it: the first DILocation of its `!llvm.loop` node,
 // else the terminator of the preheader (the only predecessor outside the loop, when it branches to
@@ -764,6 +831,7 @@ struct LoopVersion {
     std::optional<TripCount> tripCount;
     std::vector<LoopCycle> cycles;
     std::map<std::string, int> operations;
+    std::vector<LoopFinding> findings;
     std::optional<VersionBounds> bounds;
 };
 
@@ -810,7 +878,7 @@ std::expected<std::vector<LoopVersion>, std::string> loopVersions(const IrModule
 
         for (std::size_t k = 0; k < loops->size(); ++k) {
             const NaturalLoop& loop = (*loops)[k];
-            LoopVersion version{ f, function.name, loop, {}, {}, {}, 0, 1, {}, {}, {}, {}, {} };
+            LoopVersion version{ f, function.name, loop, {}, {}, {}, 0, 1, {}, {}, {}, {}, {}, {} };
             auto inLoop = [&](std::size_t block) { return std::ranges::binary_search(loop.blocks, block); };
             auto invariant = [&](const std::string& value) {
                 auto found = value.starts_with('%') ? definition.find(value) : definition.end();
@@ -824,6 +892,33 @@ std::expected<std::vector<LoopVersion>, std::string> loopVersions(const IrModule
                     ++version.instructions;
                     ++version.operations[operationName(instruction)];
                     version.vectorWidth = std::max(version.vectorWidth, vectorLanes(instruction.type));
+                }
+
+            // Patterns in the loop's own blocks that keep the optimizer from widening or
+            // simplifying it.
+            for (std::size_t b : version.own)
+                for (const IrInstruction& instruction : function.blocks[b].instructions) {
+                    const int line = instruction.location.line;
+                    const bool call = instruction.opcode == "call" || instruction.opcode == "invoke";
+                    if (instruction.opcode == "fdiv" && instruction.operands.size() == 2 && invariant(instruction.operands[1].value) &&
+                        std::ranges::count(instruction.flags, "arcp") + std::ranges::count(instruction.flags, "fast") == 0)
+                        version.findings.push_back({ "invariantDivision", line, "divides by " + instruction.operands[1].value + ", which the loop does not change",
+                                                     "multiply by its reciprocal, computed once before the loop, or allow that with -freciprocal-math "
+                                                     "(`arcp`); x/d and x*(1/d) can differ in the last bit" });
+                    if (call && instruction.callee.starts_with('@')) {
+                        auto declared = module.declarations.find(sourceName(instruction.callee));
+                        if ((declared != module.declarations.end() && writesErrno(declared->second)) || writesErrno(instruction.attributes))
+                            version.findings.push_back({ "errnoCall", line, "`" + sourceName(instruction.callee) + "` may set errno, so it stays a scalar call",
+                                                         "compile with -fno-math-errno: math functions then leave errno alone and become intrinsics the "
+                                                         "vectorizer can widen" });
+                    }
+                    if (call && instruction.callee.starts_with('%'))
+                        version.findings.push_back({ "indirectCall", line, "calls through " + instruction.callee + ", a target the compiler does not know",
+                                                     "make the target known (a direct call, a final class, a template parameter) so the call can be "
+                                                     "inlined" });
+                    if (instruction.opcode == "invoke")
+                        version.findings.push_back({ "invoke", line, "`" + sourceName(instruction.callee) + "` may throw, so the call keeps a landing pad",
+                                                     "declare it noexcept, or compile without exceptions" });
                 }
 
             // Location (LLVM's Loop::getStartLoc).
@@ -967,7 +1062,10 @@ std::expected<std::vector<LoopVersion>, std::string> loopVersions(const IrModule
                     else if ((predicate == "ult" || predicate == "slt") && !exitOnTrue && distance > 0 && *cycle.step > 0)
                         trips.constant = (distance + *cycle.step - 1) / *cycle.step;
                 }
-                // The bound's parameter, through casts and arithmetic with a literal.
+                // The bound's parameter, through casts and integer arithmetic of one value with
+                // literals. A phi ends the walk: in SSA every cycle of definitions passes through
+                // one, so the walk cannot go around a cycle (an inner loop running to an outer
+                // loop's induction would, through its phi and increment).
                 for (std::string value = bound; !value.empty();) {
                     if (std::ranges::any_of(module.functions[f].parameters, [&](const IrOperand& parameter) { return parameter.value == value; })) {
                         trips.parameter = value;
@@ -977,11 +1075,15 @@ std::expected<std::vector<LoopVersion>, std::string> loopVersions(const IrModule
                     if (found == definition.end())
                         break;
                     const IrInstruction& producer = at(found->second);
-                    std::string next;
-                    for (const IrOperand& operand : producer.operands)
-                        if (operand.value.starts_with('%'))
-                            next = next.empty() ? operand.value : "";
-                    value = irCastOpcode(producer.opcode) || std::ranges::all_of(producer.operands, [](const IrOperand& operand) { return operand.value.starts_with('%') || integerLiteral(operand.value).has_value(); }) ? next : "";
+                    const std::string name = operationName(producer);
+                    const bool arithmetic = irCastOpcode(producer.opcode) ||
+                                            std::ranges::count(std::array<std::string_view, 17>{ "add", "sub", "mul", "shl", "lshr", "ashr", "and", "or", "xor", "udiv", "sdiv",
+                                                                                                 "urem", "srem", "umin", "umax", "smin", "smax" },
+                                                               name) > 0;
+                    auto named = std::ranges::find_if(producer.operands, [](const IrOperand& operand) { return operand.value.starts_with('%'); });
+                    const bool oneNamed = named != producer.operands.end() &&
+                                          std::ranges::all_of(producer.operands, [&](const IrOperand& operand) { return &operand == &*named || integerLiteral(operand.value).has_value(); });
+                    value = arithmetic && oneNamed ? named->value : "";
                 }
                 version.tripCount = std::move(trips);
                 break;
@@ -996,8 +1098,11 @@ std::expected<std::vector<LoopVersion>, std::string> loopVersions(const IrModule
 
 // The command's flags that steer the optimizer and back end: optimization levels, vectorizing and
 // unrolling switches, floating-point and target options, -mllvm options; -O2 (/O2) when it names no
-// level, as forge opt's remarks compile does. A flag that adds passes the IR does not record
-// (sanitizers, profile use, LTO) is a named error: the staged compile would leave them out.
+// level, as forge opt's remarks compile does. The target goes along because a compile of IR
+// replaces the module's target triple with the driver's. A flag that adds passes the IR does not
+// record (sanitizers, profile use, LTO) is a named error: the staged compile would leave them out.
+// arguments: the command's flags, without the compiler, its input and its outputs. clStyle: they
+// are clang-cl's. hasOptLevel: they name an optimization level.
 std::expected<std::vector<std::string>, std::string> stagedFlags(const std::vector<std::string>& arguments, bool clStyle, bool hasOptLevel)
 {
     std::vector<std::string> flags;
@@ -1008,7 +1113,7 @@ std::expected<std::vector<std::string>, std::string> stagedFlags(const std::vect
         for (std::string_view unsupported : { "-fsanitize", "/fsanitize", "-fprofile-instr-use", "-fprofile-use", "-fprofile-sample-use", "-flto" })
             if (bare.starts_with(unsupported))
                 return std::unexpected(arguments[i] + " adds passes the IR does not record, so the loop analysis cannot compile in stages");
-        if (bare == "-mllvm" && i + 1 < arguments.size()) {
+        if ((bare == "-mllvm" || bare == "-target") && i + 1 < arguments.size()) {
             flags.push_back(arguments[i]);
             flags.push_back(arguments[++i]);
             continue;
@@ -1017,7 +1122,8 @@ std::expected<std::vector<std::string>, std::string> stagedFlags(const std::vect
                       bare == "-fno-vectorize" || bare == "-fslp-vectorize" || bare == "-fno-slp-vectorize" || bare == "-funroll-loops" ||
                       bare == "-fno-unroll-loops" || bare.starts_with("-ffp-contract=") || bare == "-ffast-math" || bare == "-fno-fast-math" ||
                       (clStyle && bare.starts_with("/fp:")) || bare.starts_with("-march=") || bare.starts_with("-mcpu=") || bare.starts_with("-mtune=") ||
-                      (clStyle && bare.starts_with("/arch:"));
+                      (clStyle && bare.starts_with("/arch:")) || bare.starts_with("--target=") || bare == "-m32" || bare == "-m64" ||
+                      bare.starts_with("-fveclib=");
         if (steers)
             flags.push_back(arguments[i]);
     }
@@ -1035,6 +1141,8 @@ struct StagedCompile {
     std::string frontEnd;
     std::string optimized;
     std::vector<OptRemark> remarks;
+    std::vector<std::string> flags; // stagedFlags', for further optimizer runs
+    bool clStyle = false;
 };
 
 // The optimizer's (or back end's, when backEnd) run over IR file input: flags, the remarks file
@@ -1073,7 +1181,9 @@ std::expected<StagedCompile, std::string> compileStaged(const std::string& drive
     std::vector<std::string> arguments = stripped->arguments;
     if (!stripped->hasOptLevel)
         arguments.push_back(cl ? "/O2" : "-O2");
-    for (std::string_view flag : { "-S", "-emit-llvm", "-gline-tables-only", "-gcolumn-info" })
+    // Value names keep the source's parameter names for the counterfactuals' spelling; on the
+    // kernels of the README the optimized IR is the same with and without them but for names.
+    for (std::string_view flag : { "-S", "-emit-llvm", "-gline-tables-only", "-gcolumn-info", "-fno-discard-value-names" })
         arguments.push_back((cl ? "/clang:" : "") + std::string(flag));
     arguments.insert(arguments.end(), { "-Xclang", "-disable-llvm-passes" });
     if (cl)
@@ -1088,6 +1198,8 @@ std::expected<StagedCompile, std::string> compileStaged(const std::string& drive
     if (auto ran = runClang(driver, stageArguments(*flags, cl, true, optimized, backEndYaml, pathToUtf8(directory / "unit.obj")), command); !ran)
         return std::unexpected("back end: " + ran.error());
     StagedCompile staged;
+    staged.flags = std::move(*flags);
+    staged.clStyle = cl;
     for (auto [path, text] : { std::pair{ &frontEnd, &staged.frontEnd }, std::pair{ &optimized, &staged.optimized } }) {
         auto read = readFile(*path);
         if (!read)
@@ -1104,18 +1216,46 @@ std::expected<StagedCompile, std::string> compileStaged(const std::string& drive
     return staged;
 }
 
-// file as a report names it: resolved against directory when relative, then relative to root when
-// under it.
-std::string reportPath(std::string_view file, std::string_view directory, std::string_view root)
-{
-    auto path = pathFromUtf8(isAbsolutePath(file) ? file : joinPath(directory, file)).lexically_normal();
-    std::string full = pathToUtf8(path);
-    return compilePathUnderRoot(full, root).value_or(std::move(full));
-}
-
 // A source loop: the IR loops (versions) whose locations share one file and line, with the remarks
 // of `loop-vectorize`, `loop-unroll` and `regalloc` about it. firstLine, lastLine: the span of its
 // versions' own instructions in its file, which a remark's line must fall in.
+// What the optimizer made of one source loop. versions: its IR loops. vectorWidth: the most lanes
+// among them. For the version that covers the most elements per iteration (the main body):
+// interleave, its elements per iteration over its lanes (copies of the body per iteration), and
+// instructionsPerElement, its instructions over its elements per iteration.
+struct LoopShape {
+    std::size_t versions = 0;
+    int vectorWidth = 1;
+    long long interleave = 1;
+    double instructionsPerElement = 0;
+    bool operator==(const LoopShape&) const = default;
+};
+
+// One counterfactual: a promise the source could make, added to the front end's IR. name: its key
+// (noalias, reassociate, aligned, tripMultiple, const). spelling: the source change. promise: what
+// the change asserts, which the program must then keep. changesResults: whether the program may
+// compute different values (reassociation changes rounding). shape: the loop's shape when the
+// optimizer has the promise.
+struct WhatIf {
+    std::string name;
+    std::string spelling;
+    std::string promise;
+    bool changesResults = false;
+    LoopShape shape;
+};
+
+// The counterfactuals of one loop. base: its shape as compiled. changed: the variants whose shape
+// differs. unchanged: the names of those that compile to the same shape. notTried: a variant's name
+// and why it does not apply.
+struct WhatIfReport {
+    LoopShape base;
+    std::vector<WhatIf> changed;
+    std::vector<std::string> unchanged;
+    std::vector<std::pair<std::string, std::string>> notTried;
+};
+
+// findings: its versions' patterns, and spills. whatIf: its counterfactuals (--what-if). samples:
+// the profile's self samples in the functions its versions are in (--profile).
 struct LoopReport {
     std::string file;
     int line = 0;
@@ -1124,6 +1264,9 @@ struct LoopReport {
     int lastLine = 0;
     std::vector<LoopVersion> versions;
     std::vector<OptRemark> remarks;
+    std::vector<LoopFinding> findings;
+    std::optional<WhatIfReport> whatIf;
+    long long samples = 0;
 };
 
 // Groups versions into source loops, ordered by file and line, and attaches to each the remarks of
@@ -1173,6 +1316,25 @@ std::vector<LoopReport> sourceLoops(const IrModule& module, std::vector<LoopVers
         }
         if (best != nullptr)
             best->remarks.push_back(remark);
+    }
+    for (LoopReport& loop : loops) {
+        for (const LoopVersion& version : loop.versions)
+            for (const LoopFinding& finding : version.findings)
+                if (std::ranges::find(loop.findings, finding) == loop.findings.end())
+                    loop.findings.push_back(finding);
+        // The register allocator counts the spill code it put in each loop, inner loops included.
+        long long spills = 0, reloads = 0;
+        for (const OptRemark& remark : loop.remarks)
+            if (remark.name == "LoopSpillReloadCopies")
+                for (const auto& [key, value] : remark.args) {
+                    const long long count = integerLiteral(value).value_or(0);
+                    spills += key == "NumSpills" || key == "NumFoldedSpills" ? count : 0;
+                    reloads += key == "NumReloads" || key == "NumFoldedReloads" ? count : 0;
+                }
+        if (spills + reloads > 0)
+            loop.findings.push_back({ "spills", loop.line, std::format("{} spills and {} reloads in the loop and the loops inside it", spills, reloads),
+                                      "keep fewer values live across the body: fewer accumulators, a smaller unroll, values recomputed rather "
+                                      "than kept" });
     }
     return loops;
 }
@@ -1449,6 +1611,330 @@ void writeBounds(JsonWriter& w, const VersionBounds& bounds, std::optional<long 
     w.endObject();
 }
 
+// --- Counterfactual compiles (--what-if) ---
+
+// The shape of the versions whose location matches picks.
+LoopShape loopShape(const std::vector<LoopVersion>& versions, const std::function<bool(const IrLocation&)>& matches)
+{
+    LoopShape shape;
+    const LoopVersion* main = nullptr;
+    for (const LoopVersion& version : versions) {
+        if (!matches(version.location))
+            continue;
+        ++shape.versions;
+        shape.vectorWidth = std::max(shape.vectorWidth, version.vectorWidth);
+        if (main == nullptr || version.step.value_or(1) > main->step.value_or(1))
+            main = &version;
+    }
+    if (main != nullptr) {
+        const long long step = std::max(1LL, main->step.value_or(1));
+        shape.interleave = std::max(1LL, step / main->vectorWidth);
+        shape.instructionsPerElement = static_cast<double>(main->instructions) / static_cast<double>(step);
+    }
+    return shape;
+}
+
+// "`a`, `b` and `c`" for names.
+std::string nameList(const std::vector<std::string>& names)
+{
+    std::string out;
+    for (std::size_t i = 0; i < names.size(); ++i)
+        out += (i == 0 ? "" : i + 1 == names.size() ? " and "
+                                                    : ", ") +
+               ("`" + names[i] + "`");
+    return out;
+}
+
+// define, the `define` line of function name, with `noalias` on each `ptr` parameter without it.
+std::string withNoalias(std::string_view define, std::string_view name)
+{
+    std::size_t open = define.find("@" + std::string(name) + "(");
+    if (open == std::string_view::npos)
+        open = define.find("@\"" + std::string(name) + "\"(");
+    if (open == std::string_view::npos)
+        return std::string(define);
+    open = define.find('(', open);
+    std::vector<std::pair<std::size_t, std::size_t>> parameters;
+    int depth = 0;
+    for (std::size_t i = open, start = open + 1; i < define.size(); ++i) {
+        const char c = define[i];
+        if (c == '(' || c == '[' || c == '{' || c == '<')
+            ++depth;
+        else if ((c == ')' || c == ']' || c == '}' || c == '>') && --depth == 0) {
+            parameters.emplace_back(start, i);
+            break;
+        } else if (c == ',' && depth == 1) {
+            parameters.emplace_back(start, i);
+            start = i + 1;
+        }
+    }
+    std::string out(define);
+    for (auto parameter = parameters.rbegin(); parameter != parameters.rend(); ++parameter) {
+        std::size_t begin = parameter->first;
+        while (begin < parameter->second && define[begin] == ' ')
+            ++begin;
+        std::string_view text = define.substr(begin, parameter->second - begin);
+        if (text.starts_with("ptr ") && text.find("noalias") == std::string_view::npos)
+            out.insert(begin + 4, "noalias ");
+    }
+    return out;
+}
+
+// The counterfactuals of the loop whose location matches picks, in the unit compiled to staged and
+// optimized to versions. Each adds one promise to the front end's IR and runs the same optimizer:
+// noalias on the loop function's pointer parameters (`__restrict`), reassoc on the loop's
+// floating-point operations (`#pragma clang fp reassociate(on)`), an alignment assumption for each
+// pointer parameter (`__builtin_assume_aligned`), an assumption that the parameter the trip count
+// comes from is a multiple of the main body's elements per iteration (`__builtin_assume`), and
+// `memory(none)` on each function the loop calls that the unit only declares (`[[gnu::const]]`).
+// driver, unit: the compiler and the unit's command. directory: for the variants' files.
+std::expected<WhatIfReport, std::string> whatIfVariants(const std::string& driver, const CompileCommand& unit, const StagedCompile& staged,
+                                                        const std::vector<LoopVersion>& versions, const std::function<bool(const IrLocation&)>& matches,
+                                                        const std::filesystem::path& directory)
+{
+    WhatIfReport report;
+    report.base = loopShape(versions, matches);
+    auto frontEnd = readIrModule(staged.frontEnd);
+    if (!frontEnd)
+        return std::unexpected("front-end IR: " + frontEnd.error());
+    auto frontEndLoops = loopVersions(*frontEnd);
+    if (!frontEndLoops)
+        return std::unexpected("front-end IR: " + frontEndLoops.error());
+    auto source = std::ranges::find_if(*frontEndLoops, [&](const LoopVersion& version) { return matches(version.location); });
+    if (source == frontEndLoops->end())
+        return std::unexpected(std::string("the front end's IR has no loop there"));
+    const IrDefinition& function = frontEnd->functions[source->function];
+    const std::string functionName = function.subprogram.empty() ? sourceName(function.name) : function.subprogram;
+    std::vector<std::string> lines;
+    for (std::string_view line : splitLines(staged.frontEnd))
+        lines.emplace_back(line.ends_with('\r') ? line.substr(0, line.size() - 1) : line);
+
+    // Code inserted at the start of the function goes after its `define` line and entry label.
+    std::size_t entry = function.irLine + 1;
+    if (entry < lines.size() && !lines[entry].empty() && lines[entry][0] != ' ' && lines[entry].find(':') != std::string::npos)
+        ++entry;
+    auto withAssumptions = [&](const std::vector<std::string>& code) {
+        std::vector<std::string> edited = lines;
+        edited.insert(edited.begin() + static_cast<std::ptrdiff_t>(entry), code.begin(), code.end());
+        if (!frontEnd->declarations.contains("llvm.assume"))
+            edited.emplace_back("declare void @llvm.assume(i1 noundef)");
+        return edited;
+    };
+    std::vector<std::string> pointers, pointerNames;
+    for (const IrOperand& parameter : function.parameters)
+        if (parameter.type == "ptr") {
+            pointers.push_back(parameter.value);
+            pointerNames.push_back(sourceName(parameter.value));
+        }
+    struct Variant {
+        WhatIf what;
+        std::vector<std::string> lines;
+    };
+    std::vector<Variant> variants;
+
+    if (std::ranges::any_of(function.parameters, [](const IrOperand& p) { return p.type == "ptr" && p.attributes.find("noalias") == std::string::npos; })) {
+        std::vector<std::string> edited = lines;
+        edited[function.irLine] = withNoalias(lines[function.irLine], function.name);
+        std::string promise = pointers.size() == 1 ? "`" + pointerNames[0] + "` reaches memory no other pointer reaches while `" + functionName + "` runs"
+                                                   : "no two of " + nameList(pointerNames) + ", nor any other pointer, reach the same memory while `" +
+                                                         functionName + "` runs";
+        variants.push_back({ { "noalias", "`__restrict` on " + nameList(pointerNames) + " in `" + functionName + "`", std::move(promise), false, {} },
+                             std::move(edited) });
+    } else
+        report.notTried.emplace_back("noalias", pointers.empty() ? "the function has no pointer parameter" : "its pointer parameters are noalias already");
+
+    {
+        std::vector<std::string> edited = lines;
+        bool any = false;
+        for (std::size_t b : source->loop.blocks)
+            for (const IrInstruction& instruction : function.blocks[b].instructions) {
+                const std::string name = operationName(instruction);
+                const bool arithmetic = name == "fadd" || name == "fsub" || name == "fmul" || name == "fdiv";
+                if ((!arithmetic && name != "fmuladd" && name != "fma") || std::ranges::count(instruction.flags, "reassoc") > 0)
+                    continue;
+                std::string& line = edited[instruction.irLine];
+                const std::string word = arithmetic ? " " + name + " " : " call ";
+                if (std::size_t at = line.find(word); at != std::string::npos) {
+                    line.insert(at + word.size(), "reassoc ");
+                    any = true;
+                }
+            }
+        if (any)
+            variants.push_back({ { "reassociate", "`#pragma clang fp reassociate(on)` at the top of the loop's body", "the loop's floating-point operations may be evaluated in any order", true, {} },
+                                 std::move(edited) });
+        else
+            report.notTried.emplace_back("reassociate", "the loop has no floating-point operation to reorder");
+    }
+
+    if (!pointers.empty()) {
+        std::vector<std::string> code;
+        for (const std::string& pointer : pointers)
+            code.push_back("  call void @llvm.assume(i1 true) [ \"align\"(ptr " + pointer + ", i64 64) ]");
+        variants.push_back({ { "aligned", "`p = __builtin_assume_aligned(p, 64);` at the top of `" + functionName + "` for each p of " + nameList(pointerNames), nameList(pointerNames) + (pointers.size() == 1 ? " is" : " are") + " 64-byte aligned", false, {} },
+                             withAssumptions(code) });
+    } else
+        report.notTried.emplace_back("aligned", "the function has no pointer parameter");
+
+    {
+        // A trip count that is a multiple of the main body's elements per iteration leaves no
+        // remainder for a scalar loop to run.
+        const LoopVersion* main = nullptr;
+        for (const LoopVersion& version : versions)
+            if (matches(version.location) && (main == nullptr || version.step.value_or(1) > main->step.value_or(1)))
+                main = &version;
+        const long long multiple = main != nullptr ? main->step.value_or(1) : 1;
+        const std::string parameter = main != nullptr && main->tripCount ? main->tripCount->parameter : std::string();
+        auto declared = std::ranges::find(function.parameters, parameter, &IrOperand::value);
+        if (multiple <= 1 || !std::has_single_bit(static_cast<unsigned long long>(multiple)))
+            report.notTried.emplace_back("tripMultiple", "the main body runs one element per iteration");
+        else if (parameter.empty() || declared == function.parameters.end() || main->functionName != function.name)
+            report.notTried.emplace_back("tripMultiple", "the trip count is not computed from a parameter of `" + functionName + "`");
+        else {
+            const std::string m = std::to_string(multiple);
+            variants.push_back({ { "tripMultiple", "`__builtin_assume(" + sourceName(parameter) + " % " + m + " == 0);` at the top of `" + functionName + "`", "`" + sourceName(parameter) + "` is a multiple of " + m, false, {} },
+                                 withAssumptions({ "  %forge.rem = and " + declared->type + " " + parameter + ", " + std::to_string(multiple - 1),
+                                                   "  %forge.multiple = icmp eq " + declared->type + " %forge.rem, 0",
+                                                   "  call void @llvm.assume(i1 %forge.multiple)" }) });
+        }
+    }
+
+    {
+        std::vector<std::string> edited = lines;
+        std::vector<std::string> callees;
+        for (std::size_t b : source->loop.blocks)
+            for (const IrInstruction& instruction : function.blocks[b].instructions) {
+                if ((instruction.opcode != "call" && instruction.opcode != "invoke") || !instruction.callee.starts_with('@') ||
+                    instruction.callee.starts_with("@llvm.") || !frontEnd->declarations.contains(sourceName(instruction.callee)) ||
+                    std::ranges::count(callees, sourceName(instruction.callee)) > 0)
+                    continue;
+                for (std::string& line : edited)
+                    if (line.starts_with("declare ") && line.find(instruction.callee + "(") != std::string::npos) {
+                        line += " memory(none) nounwind willreturn";
+                        callees.push_back(sourceName(instruction.callee));
+                        break;
+                    }
+            }
+        const bool one = callees.size() == 1;
+        if (!callees.empty())
+            variants.push_back({ { "const", "`[[gnu::const]]` on the declaration of " + nameList(callees), nameList(callees) + (one ? " reads and writes no memory, always returns, and depends only on its arguments" : " read and write no memory, always return, and depend only on their arguments"), false, {} },
+                                 std::move(edited) });
+        else
+            report.notTried.emplace_back("const", "the loop calls no function the unit only declares");
+    }
+
+    for (Variant& variant : variants) {
+        const std::string input = pathToUtf8(directory / ("whatIf." + variant.what.name + ".ll"));
+        const std::string output = pathToUtf8(directory / ("whatIf." + variant.what.name + ".opt.ll"));
+        std::string text;
+        for (const std::string& line : variant.lines)
+            text += line + "\n";
+        if (auto written = writeFileAtomically(input, text); !written)
+            return std::unexpected(written.error());
+        if (auto ran = runClang(driver, stageArguments(staged.flags, staged.clStyle, false, input, pathToUtf8(directory / "whatIf.yaml"), output), unit); !ran)
+            return std::unexpected(variant.what.name + " variant: " + ran.error());
+        auto optimized = readFile(output);
+        if (!optimized)
+            return std::unexpected(optimized.error());
+        auto module = readIrModule(*optimized);
+        if (!module)
+            return std::unexpected(variant.what.name + " variant: " + module.error());
+        auto variantVersions = loopVersions(*module);
+        if (!variantVersions)
+            return std::unexpected(variant.what.name + " variant: " + variantVersions.error());
+        variant.what.shape = loopShape(*variantVersions, matches);
+        if (variant.what.shape == report.base)
+            report.unchanged.push_back(variant.what.name);
+        else
+            report.changed.push_back(std::move(variant.what));
+    }
+    return report;
+}
+
+void writeShape(JsonWriter& w, const LoopShape& shape)
+{
+    w.key("versions").integer(shape.versions).key("vectorWidth").integer(shape.vectorWidth).key("interleave").integer(shape.interleave);
+    w.key("instructionsPerElement").number(shape.instructionsPerElement, 3);
+}
+
+std::string shapeText(const LoopShape& shape)
+{
+    return std::format("{} version{}, vector width {}, interleave {}, {:.2f} instructions per element", shape.versions, shape.versions == 1 ? "" : "s",
+                       shape.vectorWidth, shape.interleave, shape.instructionsPerElement);
+}
+
+// --- Profiles (--profile) ---
+
+// One function's samples in a `forge cpu --out` profile. name: its short name, without module,
+// scopes or parameters. file: its source path, as normalizedPath gives it. line: its first line.
+// samples: its self samples, those taken in its own code (code inlined into it included).
+struct ProfiledFunction {
+    std::string name;
+    std::string file;
+    long long line = 0;
+    long long samples = 0;
+};
+
+// A profiler's function name without its module, scopes and parameters:
+// `forge.exe!ns::Type::run(int)` -> `run`.
+std::string shortFunctionName(std::string_view name)
+{
+    if (std::size_t bang = name.find('!'); bang != std::string_view::npos)
+        name.remove_prefix(bang + 1);
+    int depth = 0;
+    std::size_t start = 0;
+    for (std::size_t i = 0; i < name.size(); ++i) {
+        const char c = name[i];
+        if (c == '<')
+            ++depth;
+        else if (c == '>')
+            --depth;
+        else if (c == '(' && depth == 0 && !name.substr(0, i).ends_with("operator")) {
+            name = name.substr(0, i);
+            break;
+        } else if (c == ':' && depth == 0 && i + 1 < name.size() && name[i + 1] == ':')
+            start = i + 2;
+    }
+    return std::string(name.substr(std::min(start, name.size())));
+}
+
+// The functions with self samples in text, the JSON `forge cpu --out` writes; a named error for
+// other JSON.
+std::expected<std::vector<ProfiledFunction>, std::string> readProfile(std::string_view text)
+{
+    auto json = parseJson(text);
+    const JsonValue* functions = json ? json->get("functions") : nullptr;
+    if (functions == nullptr || !functions->isArray())
+        return std::unexpected(std::string("not a forge cpu profile: it has no \"functions\" array"));
+    std::vector<ProfiledFunction> profile;
+    for (const JsonValue& function : functions->arrVal) {
+        const JsonValue* name = function.get("name");
+        const JsonValue* self = function.get("selfHits");
+        if (name == nullptr || self == nullptr || !name->isString() || !self->isNumber())
+            return std::unexpected(std::string("not a forge cpu profile: a function without a name and selfHits"));
+        if (self->intOr() <= 0)
+            continue;
+        const JsonValue* path = function.get("sourcePath");
+        const JsonValue* line = function.get("sourceLine");
+        profile.push_back({ shortFunctionName(name->strOr()), normalizedPath(std::string(path != nullptr ? path->strOr() : "")),
+                            line != nullptr ? line->intOr() : 0, self->intOr() });
+    }
+    return profile;
+}
+
+// The self samples of definition in profile: those of the profiled function with its name and
+// source file, the nearest by first line when several are, 0 when none is.
+long long functionSamples(const IrDefinition& definition, const std::vector<ProfiledFunction>& profile)
+{
+    const std::string name = definition.subprogram.empty() ? sourceName(definition.name) : definition.subprogram;
+    const std::string file = normalizedPath(definition.location.file);
+    const ProfiledFunction* best = nullptr;
+    for (const ProfiledFunction& function : profile)
+        if (function.name == name && function.file == file &&
+            (best == nullptr || std::llabs(function.line - definition.location.line) < std::llabs(best->line - definition.location.line)))
+            best = &function;
+    return best == nullptr ? 0 : best->samples;
+}
+
 void writeLoopReports(JsonWriter& w, const std::vector<LoopReport>& loops)
 {
     w.key("loops").beginArray();
@@ -1517,7 +2003,31 @@ void writeLoopReports(JsonWriter& w, const std::vector<LoopReport>& loops)
         w.endArray().key("remarks").beginArray();
         for (const OptRemark& remark : loop.remarks)
             w.beginObject().key("kind").string(remark.kind).key("pass").string(remark.pass).key("name").string(remark.name).key("line").integer(remark.line).key("column").integer(remark.column).key("reason").string(remark.reason).endObject();
-        w.endArray().endObject();
+        w.endArray().key("findings").beginArray();
+        for (const LoopFinding& finding : loop.findings)
+            w.beginObject().key("pattern").string(finding.pattern).key("line").integer(finding.line).key("detail").string(finding.detail).key("fix").string(finding.fix).endObject();
+        w.endArray();
+        if (loop.samples > 0)
+            w.key("samples").integer(loop.samples);
+        if (const auto& whatIf = loop.whatIf) {
+            w.key("whatIf").beginObject().key("base").beginObject();
+            writeShape(w, whatIf->base);
+            w.endObject().key("changed").beginArray();
+            for (const WhatIf& variant : whatIf->changed) {
+                w.beginObject().key("name").string(variant.name).key("spelling").string(variant.spelling).key("promise").string(variant.promise);
+                w.key("changesResults").boolean(variant.changesResults);
+                writeShape(w, variant.shape);
+                w.endObject();
+            }
+            w.endArray().key("unchanged").beginArray();
+            for (const std::string& name : whatIf->unchanged)
+                w.string(name);
+            w.endArray().key("notTried").beginArray();
+            for (const auto& [name, reason] : whatIf->notTried)
+                w.beginObject().key("name").string(name).key("reason").string(reason).endObject();
+            w.endArray().endObject();
+        }
+        w.endObject();
     }
     w.endArray();
 }
@@ -1536,7 +2046,7 @@ std::string formatLoopText(const std::vector<LoopReport>& loops)
     std::string out;
     for (const LoopReport& loop : loops) {
         out += loop.file + ":" + std::to_string(loop.line) + ":" + std::to_string(loop.column) + ": loop, " + std::to_string(loop.versions.size()) +
-               (loop.versions.size() == 1 ? " version\n" : " versions\n");
+               (loop.versions.size() == 1 ? " version" : " versions") + (loop.samples > 0 ? ", " + std::to_string(loop.samples) + " samples\n" : "\n");
         for (const LoopVersion& version : loop.versions) {
             out += "  " + version.functionName + ": depth " + std::to_string(version.loop.depth) + ", vector width " + std::to_string(version.vectorWidth) +
                    ", " + (version.step ? std::to_string(*version.step) : std::string("?")) + " elements per iteration, " +
@@ -1570,6 +2080,22 @@ std::string formatLoopText(const std::vector<LoopReport>& loops)
         }
         for (const OptRemark& remark : loop.remarks)
             out += "  " + remark.kind + " [" + remark.pass + "/" + remark.name + "] line " + std::to_string(remark.line) + ": " + remark.reason + "\n";
+        for (const LoopFinding& finding : loop.findings)
+            out += "  " + finding.pattern + " at line " + std::to_string(finding.line) + ": " + finding.detail + "\n    fix: " + finding.fix + "\n";
+        if (const auto& whatIf = loop.whatIf) {
+            out += "  what if, from " + shapeText(whatIf->base) + ":\n";
+            for (const WhatIf& variant : whatIf->changed)
+                out += "    " + variant.name + ": " + shapeText(variant.shape) + "\n      change: " + variant.spelling + "\n      promise: " + variant.promise +
+                       (variant.changesResults ? " (changes results)\n" : "\n");
+            if (!whatIf->unchanged.empty()) {
+                out += "    same code:";
+                for (const std::string& name : whatIf->unchanged)
+                    out += " " + name;
+                out += "\n";
+            }
+            for (const auto& [name, reason] : whatIf->notTried)
+                out += "    not tried, " + name + ": " + reason + "\n";
+        }
     }
     return out;
 }
@@ -1665,6 +2191,23 @@ int optCommand(std::span<const std::string_view> args, Sink out, Sink err)
             return fail(*opts->machine + ": " + model.error());
         machine = std::move(*model);
     }
+    std::optional<std::vector<ProfiledFunction>> profile;
+    if (opts->profile) {
+        auto text = readFile(*opts->profile);
+        if (!text)
+            return fail(text.error());
+        auto read = readProfile(*text);
+        if (!read)
+            return fail(*opts->profile + ": " + read.error());
+        profile = std::move(*read);
+    }
+
+    std::string whatIfFile;
+    bool whatIfDone = false;
+    if (opts->whatIf) {
+        std::error_code ec;
+        whatIfFile = reportPath(opts->whatIf->first, pathToUtf8(std::filesystem::current_path(ec)), root);
+    }
 
     OptReport report;
     report.units = selected->size();
@@ -1708,8 +2251,27 @@ int optCommand(std::span<const std::string_view> args, Sink out, Sink err)
                 for (OptRemark& remark : located)
                     if (!remark.file.empty())
                         remark.file = reportPath(remark.file, unit.command.directory, root);
-                for (LoopReport& loop : sourceLoops(*module, std::move(*versions), located, unit.command.directory, root))
+                for (LoopReport& loop : sourceLoops(*module, std::move(*versions), located, unit.command.directory, root)) {
+                    if (profile) {
+                        std::set<std::size_t> functions;
+                        for (const LoopVersion& version : loop.versions)
+                            if (functions.insert(version.function).second)
+                                loop.samples += functionSamples(module->functions[version.function], *profile);
+                    }
+                    if (opts->whatIf && !whatIfDone && loop.file == whatIfFile && loop.line == opts->whatIf->second) {
+                        say(err, "forge opt: what if, at " + loop.file + ":" + std::to_string(loop.line) + "\n");
+                        auto matches = [&](const IrLocation& location) {
+                            return location.line == opts->whatIf->second && !location.file.empty() &&
+                                   reportPath(location.file, unit.command.directory, root) == whatIfFile;
+                        };
+                        auto variants = whatIfVariants(*driver, unit.command, *staged, loop.versions, matches, tempDir->path);
+                        if (!variants)
+                            return fail(unit.file + ": what if at line " + std::to_string(loop.line) + ": " + variants.error());
+                        loop.whatIf = std::move(*variants);
+                        whatIfDone = true;
+                    }
                     loops.push_back(std::move(loop));
+                }
                 appendOptRemarks(report, std::move(staged->remarks), opts->passFilter, opts->missedOnly, unit.command.directory, root);
                 continue;
             }
@@ -1734,6 +2296,23 @@ int optCommand(std::span<const std::string_view> args, Sink out, Sink err)
             if (ec)
                 return fail(yamlPath + ": " + ec.message());
         }
+    }
+
+    if (opts->whatIf && !whatIfDone) {
+        std::string lines;
+        for (const LoopReport& loop : loops)
+            if (loop.file == whatIfFile)
+                lines += (lines.empty() ? "" : ", ") + std::to_string(loop.line);
+        return fail("no loop at " + whatIfFile + ":" + std::to_string(opts->whatIf->second) + " in the selected units" +
+                    (lines.empty() ? std::string(" (none in that file)") : "; loops there start at lines " + lines));
+    }
+
+    if (profile) {
+        // Only the loops of sampled functions, the most sampled first.
+        std::erase_if(loops, [](const LoopReport& loop) { return loop.samples == 0; });
+        std::ranges::stable_sort(loops, std::greater<>(), &LoopReport::samples);
+        if (loops.empty())
+            say(err, "forge opt: no loop is in a function the profile sampled\n");
     }
 
     const std::vector<LoopReport>* loopReport = opts->loops ? &loops : nullptr;
@@ -1884,6 +2463,19 @@ int runOptTests()
 
         auto unknown = parseOptArgs(std::vector<std::string_view>{ "--bogus" });
         OPT_CHECK(!unknown.has_value());
+
+        // --what-if splits at the last colon, so a drive letter stays in the file, and selects that
+        // file's unit when nothing else is named; a line must be a positive number.
+        auto whatIf = parseOptArgs(std::vector<std::string_view>{ "--what-if", "C:/src/k.c:12" });
+        OPT_CHECK(whatIf && whatIf->loops && whatIf->whatIf && whatIf->whatIf->first == "C:/src/k.c" && whatIf->whatIf->second == 12 &&
+                  whatIf->targets.paths == std::vector<std::string>{ "C:/src/k.c" });
+        auto whatIfAll = parseOptArgs(std::vector<std::string_view>{ "--what-if", "k.c:3", "--all" });
+        OPT_CHECK(whatIfAll && whatIfAll->targets.all && whatIfAll->targets.paths.empty());
+        for (std::string_view bad : { "k.c", "k.c:0", "k.c:-2", "k.c:4x", ":4" })
+            OPT_CHECK(!parseOptArgs(std::vector<std::string_view>{ "--what-if", bad }));
+        auto profile = parseOptArgs(std::vector<std::string_view>{ "--profile", "cpu.json" });
+        OPT_CHECK(profile && profile->loops && profile->profile == "cpu.json");
+        OPT_CHECK(!parseOptArgs(std::vector<std::string_view>{ "--profile" }) && !parseOptArgs(std::vector<std::string_view>{ "--profile", "--text" }));
     }
 
     // 4. --help via optCommand.
@@ -1961,6 +2553,24 @@ int runOptTests()
                                         "exit:\n"
                                         "  ret i64 %c.next\n"
                                         "}\n"
+                                        "define void @triangle(i64 %n) {\n"
+                                        "entry:\n"
+                                        "  br label %outer\n"
+                                        "outer:\n"
+                                        "  %i = phi i64 [ 1, %entry ], [ %i.next, %latch ]\n"
+                                        "  br label %inner\n"
+                                        "inner:\n"
+                                        "  %j = phi i64 [ 0, %outer ], [ %j.next, %inner ]\n"
+                                        "  %j.next = add nuw i64 %j, 1\n"
+                                        "  %jd = icmp eq i64 %j.next, %i\n"
+                                        "  br i1 %jd, label %latch, label %inner\n"
+                                        "latch:\n"
+                                        "  %i.next = add i64 %i, 1\n"
+                                        "  %id = icmp ult i64 %i.next, %n\n"
+                                        "  br i1 %id, label %outer, label %exit\n"
+                                        "exit:\n"
+                                        "  ret void\n"
+                                        "}\n"
                                         "define void @tangle(i1 %c) {\n"
                                         "entry:\n"
                                         "  br i1 %c, label %a, label %b\n"
@@ -1982,7 +2592,7 @@ int runOptTests()
         std::vector<LoopVersion> versions;
         if (auto found = module ? loopVersions(*module) : std::unexpected(module.error()); found)
             versions = std::move(*found);
-        OPT_CHECK(versions.size() == 4);
+        OPT_CHECK(versions.size() == 6);
         auto find = [&](std::string_view function, int depth) -> const LoopVersion* {
             for (const LoopVersion& version : versions)
                 if (version.functionName == function && version.loop.depth == depth)
@@ -2016,6 +2626,9 @@ int runOptTests()
 
         const LoopVersion* chase = find("chase", 1);
         OPT_CHECK(chase && cycle(chase, "memory") && cycle(chase, "induction") && !chase->tripCount && chase->location.line == 0);
+        // The inner loop runs to the outer loop's induction, which no parameter gives.
+        const LoopVersion* toOuter = find("triangle", 2);
+        OPT_CHECK(toOuter && toOuter->tripCount && toOuter->tripCount->bound == "%i" && toOuter->tripCount->parameter.empty() && !toOuter->tripCount->constant);
         OPT_CHECK(!find("tangle", 1));
     }
 
@@ -2057,13 +2670,34 @@ int runOptTests()
                   "exit:\n"
                   "  ret float %s2\n"
                   "}\n";
-        ir += "declare float @llvm.fmuladd.f32(float, float, float)\n"
+        // y = y*c + x[i] carries y through a multiplicand: a linear recurrence, no reduction,
+        // though its other operands vary as a reduction's do; the path waits for the fmul and the
+        // fadd, 4 + 4.25 = 8.25.
+        ir += "define float @filter(ptr %x, float %c, i64 %n) #0 {\n"
+              "entry:\n"
+              "  br label %loop\n"
+              "loop:\n"
+              "  %i = phi i64 [ 0, %entry ], [ %i.next, %loop ]\n"
+              "  %y = phi float [ 0.0, %entry ], [ %y1, %loop ]\n"
+              "  %px = getelementptr float, ptr %x, i64 %i\n"
+              "  %xi = load float, ptr %px, align 4\n"
+              "  %y1 = call float @llvm.fmuladd.f32(float %y, float %c, float %xi)\n"
+              "  %i.next = add nuw i64 %i, 1\n"
+              "  %done = icmp eq i64 %i.next, %n\n"
+              "  br i1 %done, label %exit, label %loop\n"
+              "exit:\n"
+              "  ret float %y1\n"
+              "}\n"
+              "declare float @llvm.fmuladd.f32(float, float, float)\n"
               "attributes #0 = { \"target-features\"=\"+sse2\" }\n"
               "attributes #1 = { \"target-features\"=\"+avx,+fma\" }\n";
         auto module = readIrModule(ir);
         auto versions = module ? loopVersions(*module) : std::unexpected(module.error());
-        OPT_CHECK(versions && versions->size() == 2);
-        if (machine && versions && versions->size() == 2) {
+        OPT_CHECK(versions && versions->size() == 3);
+        if (machine && versions && versions->size() == 3) {
+            const VersionBounds filter = versionBounds((*versions)[2], module->functions[2], *machine);
+            const LoopCycle* product = filter.cycle >= 0 ? &(*versions)[2].cycles[static_cast<std::size_t>(filter.cycle)] : nullptr;
+            OPT_CHECK(product && product->kind == "recurrence" && filter.recurrence == 8.25 && filter.accumulatorsNeeded == 0);
             const VersionBounds dot = versionBounds((*versions)[0], module->functions[0], *machine);
             const VersionBounds fma = versionBounds((*versions)[1], module->functions[1], *machine);
             const LoopCycle* sum = dot.cycle >= 0 ? &(*versions)[0].cycles[static_cast<std::size_t>(dot.cycle)] : nullptr;
@@ -2085,6 +2719,115 @@ int runOptTests()
         wide.opcode = "add";
         wide.type = "<8 x i32>";
         OPT_CHECK((resourceUses(wide, { "+avx" }) == std::vector<ResourceUse>{ { "iadd.v128", 2.0 } }));
+    }
+
+    // 8. Patterns the optimizer leaves in a loop, each beside a near miss that must not fire: a
+    // division by an invariant (by a varying value; with `arcp`), a call that may set errno (one
+    // that touches no memory), an indirect call (a direct one), an invoke (a call); and spills the
+    // register allocator reports for the loop (not those it reports for the whole function).
+    {
+        constexpr std::string_view ir = "define void @patterns(ptr %x, float %d, ptr %fp, i64 %n) personality ptr @personality !dbg !3 {\n"
+                                        "entry:\n"
+                                        "  br label %loop\n"
+                                        "loop:\n"
+                                        "  %i = phi i64 [ 0, %entry ], [ %i.next, %next ]\n"
+                                        "  %p = getelementptr float, ptr %x, i64 %i\n"
+                                        "  %v = load float, ptr %p, align 4\n"
+                                        "  %q1 = fdiv float %v, %d, !dbg !5\n"
+                                        "  %q2 = fdiv float %d, %v\n"
+                                        "  %q3 = fdiv arcp float %v, %d\n"
+                                        "  %s1 = call float @sinf(float %q1)\n"
+                                        "  %s2 = call float @cosf(float %q2)\n"
+                                        "  %r1 = call float %fp(float %s1)\n"
+                                        "  %r2 = call float @direct(float %s2)\n"
+                                        "  invoke void @mayThrow(float %r1)\n"
+                                        "          to label %next unwind label %pad\n"
+                                        "next:\n"
+                                        "  store float %r2, ptr %p, align 4\n"
+                                        "  %i.next = add i64 %i, 1\n"
+                                        "  %done = icmp eq i64 %i.next, %n\n"
+                                        "  br i1 %done, label %exit, label %loop, !llvm.loop !6\n"
+                                        "pad:\n"
+                                        "  %lp = landingpad { ptr, i32 }\n"
+                                        "          cleanup\n"
+                                        "  resume { ptr, i32 } %lp\n"
+                                        "exit:\n"
+                                        "  ret void\n"
+                                        "}\n"
+                                        "declare float @sinf(float) #0\n"
+                                        "declare float @cosf(float) #1\n"
+                                        "declare float @direct(float)\n"
+                                        "declare void @mayThrow(float)\n"
+                                        "declare i32 @personality(...)\n"
+                                        "attributes #0 = { nounwind memory(errnomem: write) }\n"
+                                        "attributes #1 = { nounwind memory(none) }\n"
+                                        "!1 = !DIFile(filename: \"p.c\", directory: \"/src\")\n"
+                                        "!3 = distinct !DISubprogram(name: \"patterns\", scope: !1, file: !1, line: 1)\n"
+                                        "!5 = !DILocation(line: 7, column: 9, scope: !3)\n"
+                                        "!6 = distinct !{!6, !7}\n"
+                                        "!7 = !DILocation(line: 4, column: 5, scope: !3)\n";
+        auto module = readIrModule(ir);
+        OPT_CHECK(module.has_value());
+        std::vector<LoopVersion> versions;
+        if (auto found = module ? loopVersions(*module) : std::unexpected(module.error()); found)
+            versions = std::move(*found);
+        OPT_CHECK(versions.size() == 1 && versions[0].loop.blocks.size() == 2);
+        std::vector<std::string> patterns;
+        if (!versions.empty())
+            for (const LoopFinding& finding : versions[0].findings)
+                patterns.push_back(finding.pattern + " " + std::to_string(finding.line) + " " + finding.detail);
+        const std::vector<std::string> expected{ "invariantDivision 7 divides by %d, which the loop does not change",
+                                                 "errnoCall 0 `sinf` may set errno, so it stays a scalar call",
+                                                 "indirectCall 0 calls through %fp, a target the compiler does not know",
+                                                 "invoke 0 `mayThrow` may throw, so the call keeps a landing pad" };
+        OPT_CHECK(patterns == expected);
+
+        const std::string file = reportPath("/src/p.c", "/src", "/src");
+        auto remark = [&](std::string name, std::string function, std::vector<std::pair<std::string, std::string>> args) {
+            return OptRemark{ "missed", "regalloc", std::move(name), std::move(function), file, 4, 5, "", std::move(args) };
+        };
+        const std::vector<OptRemark> remarks{ remark("LoopSpillReloadCopies", "patterns", { { "NumSpills", "2" }, { "String", " spills " }, { "NumFoldedSpills", "1" }, { "NumReloads", "3" } }),
+                                              remark("SpillReloadCopies", "patterns", { { "NumSpills", "40" }, { "NumReloads", "40" } }),
+                                              remark("LoopSpillReloadCopies", "other", { { "NumSpills", "7" } }) };
+        std::vector<LoopReport> loops = module ? sourceLoops(*module, versions, remarks, "/src", "/src") : std::vector<LoopReport>{};
+        OPT_CHECK(loops.size() == 1 && loops[0].file == file && loops[0].line == 4 && loops[0].findings.size() == 5);
+        OPT_CHECK(!loops.empty() && !loops[0].findings.empty() && loops[0].findings.back().pattern == "spills" &&
+                  loops[0].findings.back().detail.starts_with("3 spills and 3 reloads"));
+    }
+
+    // 9. The flags the staged compile's later runs keep, the counterfactual IR edits and the
+    // profile's names.
+    {
+        auto kept = stagedFlags({ "-O3", "-Iinclude", "-DX=1", "-mllvm", "-unroll-count=2", "-target", "aarch64-linux-gnu", "-march=armv8-a", "-fno-math-errno",
+                                  "-fveclib=SVML" },
+                                false, true);
+        const std::vector<std::string> steering{ "-O3", "-mllvm", "-unroll-count=2", "-target", "aarch64-linux-gnu", "-march=armv8-a", "-fveclib=SVML" };
+        OPT_CHECK(kept && *kept == steering);
+        auto defaulted = stagedFlags({ "/clang:-ffast-math", "/Iinclude" }, true, false);
+        const std::vector<std::string> clDefault{ "/clang:-ffast-math", "/O2" };
+        OPT_CHECK(defaulted && *defaulted == clDefault);
+        OPT_CHECK(!stagedFlags({ "-O2", "-fsanitize=address" }, false, true) && !stagedFlags({ "/clang:-flto=thin" }, true, false));
+
+        OPT_CHECK(withNoalias("define void @f(ptr noundef %a, i32 %n, ptr noalias %b, ptr %c) #0 {", "f") ==
+                  "define void @f(ptr noalias noundef %a, i32 %n, ptr noalias %b, ptr noalias %c) #0 {");
+        OPT_CHECK(withNoalias("define nonnull ptr @\"?g@@YAPEAHPEAH@Z\"(ptr %a) {", "?g@@YAPEAHPEAH@Z") == "define nonnull ptr @\"?g@@YAPEAHPEAH@Z\"(ptr noalias %a) {");
+        OPT_CHECK(shortFunctionName("forge.exe!ns::Type<a::b>::run(int, char)") == "run");
+        OPT_CHECK(shortFunctionName("k!Type::operator()(int)") == "operator()");
+        OPT_CHECK(shortFunctionName("dot") == "dot");
+        // Two functions named dot in one file (overloads): the nearer first line decides.
+        auto profile = readProfile(R"({"functions":[{"name":"k.exe!dot","selfHits":5,"sourcePath":"C:\\src\\k.c","sourceLine":3},)"
+                                   R"({"name":"k.exe!dot","selfHits":9,"sourcePath":"C:/src/k.c","sourceLine":30},)"
+                                   R"({"name":"k.exe!idle","selfHits":0,"sourcePath":"C:/src/k.c","sourceLine":40}]})");
+        OPT_CHECK(profile && profile->size() == 2);
+        OPT_CHECK(!readProfile(R"({"functions":[{"selfHits":1}]})") && !readProfile(R"({"loops":[]})"));
+        IrDefinition dot;
+        dot.subprogram = "dot";
+        dot.location = IrLocation{ "C:/src/k.c", 28, 0 };
+        OPT_CHECK(profile && functionSamples(dot, *profile) == 9);
+        dot.location.line = 4;
+        OPT_CHECK(profile && functionSamples(dot, *profile) == 5);
+        dot.subprogram = "idle";
+        OPT_CHECK(profile && functionSamples(dot, *profile) == 0);
     }
 
 #undef OPT_CHECK
