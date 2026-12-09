@@ -2176,6 +2176,10 @@ std::vector<std::string> irArguments(const CompileCommand& command, bool inlined
 // required to report clangFormatVersion. Returns its path, or a named error.
 std::expected<std::string, std::string> findPinnedClang(const CompileCommand& command);
 
+// Runs the driver clang with arguments in unit's directory. A failure is a named error that names
+// unit.file and carries clang's first error line.
+std::expected<void, std::string> runClang(std::string_view clang, const std::vector<std::string>& arguments, const CompileCommand& unit);
+
 // A compiled unit's IR. fromCache: true when no compiler ran.
 struct UnitIr {
     std::string ir;
@@ -2211,6 +2215,99 @@ struct IrFunction {
 // resolved against its directory; compared with / separators, and on Windows case-insensitively.
 // Malformed IR, or a unitPath that no DIFile in it names, is a named error.
 std::expected<std::vector<IrFunction>, std::string> readIrFunctions(std::string_view ir, std::string_view unitPath);
+
+// --- Structural reader for textual LLVM IR (forge opt's loop analysis) ---
+
+// A source position from debug metadata. file: the DIFile's filename, joined to its directory when
+// relative, '/' separators. line, column: 1-based, 0 where the IR records none.
+struct IrLocation {
+    std::string file;
+    int line = 0;
+    int column = 0;
+};
+
+// One operand as written. type: its type, or for an operand written without one the type it shares
+// (the second operand of `fadd float %a, %b`); empty where none applies. attributes: the words
+// between the type and the value (parameters and call arguments). value: `%name` for an SSA value
+// or parameter, `@name` for a global, otherwise the constant as written.
+struct IrOperand {
+    std::string type;
+    std::string attributes;
+    std::string value;
+};
+
+// One instruction. result: `%name`, empty when it has none. opcode: as written; `call` also for a
+// tail, musttail or notail call. flags: the words between the opcode and the first operand: `nuw`,
+// `inbounds`, fast-math flags, a compare's predicate. type: what it computes in: the operand type
+// of arithmetic, compares, selects and phis, a call's return type, a load's result type, a store's
+// value type, a cast's result type, a getelementptr's source element type; empty for a terminator
+// other than invoke and callbr.
+// operands: in order, typed; a call's arguments; a phi's incoming values; a branch's condition (its
+// labels are in blocks). blocks: a phi's incoming block for each operand; a terminator's successors
+// in operand order, an `unwind` successor last. callee: a call's or invoke's `@name`, or the
+// `%value` of an indirect call. attributes: a call's function attributes as written, attribute
+// groups replaced by their contents. location: where `!dbg` puts it. loop: N of `!llvm.loop !N`, -1
+// when absent. irLine: the 0-based line of the IR text it starts on.
+struct IrInstruction {
+    std::string result;
+    std::string opcode;
+    std::vector<std::string> flags;
+    std::string type;
+    std::vector<IrOperand> operands;
+    std::vector<std::string> blocks;
+    std::string callee;
+    std::string attributes;
+    IrLocation location;
+    long loop = -1;
+    std::size_t irLine = 0;
+};
+
+// One basic block. label: without '%' or quotes; a block without one (the entry block, when the IR
+// names none) gets the number LLVM implies for it.
+struct IrBlock {
+    std::string label;
+    std::vector<IrInstruction> instructions;
+};
+
+// One function definition. name: its linkage name without '@'. parameters: type, attributes and
+// `%name`. attributes: the function attributes as written after the parameters, attribute groups
+// replaced by their contents. subprogram: the DISubprogram's name ("" without one); location: its
+// file and line. irLine: the 0-based line of its `define`.
+struct IrDefinition {
+    std::string name;
+    std::vector<IrOperand> parameters;
+    std::string attributes;
+    std::string subprogram;
+    IrLocation location;
+    std::vector<IrBlock> blocks;
+    std::size_t irLine = 0;
+};
+
+// An `!llvm.loop` node. start: its first DILocation, the loop's position in the source (line 0 when
+// the node has none). properties: the names of its property nodes, such as
+// `llvm.loop.isvectorized`.
+struct IrLoopMetadata {
+    IrLocation start;
+    std::vector<std::string> properties;
+};
+
+// A module: its definitions in order; for each declared function (by name without '@') its
+// attributes, groups replaced by their contents; its `!llvm.loop` nodes by N.
+struct IrModule {
+    std::vector<IrDefinition> functions;
+    std::unordered_map<std::string, std::string> declarations;
+    std::unordered_map<long, IrLoopMetadata> loops;
+};
+
+// The structure of textual LLVM IR as clang writes it (`-S -emit-llvm`): functions, blocks and
+// instructions, debug locations resolved through DILocation, its scopes and DIFile. Operand bundles
+// are not read. ir: the module text. A function without its closing brace, an instruction or
+// definition that cannot be split into its parts, or a reference to metadata the module does not
+// define or of the wrong kind is a named error.
+std::expected<IrModule, std::string> readIrModule(std::string_view ir);
+
+// Whether opcode names one of LLVM's cast instructions (`zext`, `bitcast`, ...).
+bool irCastOpcode(std::string_view opcode);
 
 // The shortest repeat, in tokens, that is a finding (similar design, "Matching"). The probe chose 4
 // and did not tune it ("Limits of this evidence"): the labelled fixtures pass with it, which shows

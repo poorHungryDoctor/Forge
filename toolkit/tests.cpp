@@ -20055,10 +20055,167 @@ void tidyResolvesARelativeDatabaseDirectory()
 
 } // namespace
 
+// --- forge opt: the structural IR reader and the loop analysis ---
+
+namespace {
+
+// A hand-written unit for readIrModule. Expected values below are read off this text: three unnamed
+// parameters make the unlabelled entry block %3; !18 is a call inlined from a header whose DIFile
+// names an absolute path, so its directory is ignored; !16 sits in a lexical block of !8. The
+// invoke's destinations and the landingpad's clause sit on lines of their own, as clang prints
+// them.
+const char* const irStructure = R"IR(
+define dso_local float @dot(ptr noalias noundef %0, ptr noundef %1, i32 noundef %2) local_unnamed_addr #0 !dbg !8 {
+  %4 = icmp sgt i32 %2, 0, !dbg !15
+  br i1 %4, label %5, label %20, !dbg !16
+
+5:                                                ; preds = %3
+  %6 = zext nneg i32 %2 to i64, !dbg !15
+  br label %7
+
+7:                                                ; preds = %7, %5
+  %8 = phi i64 [ 0, %5 ], [ %14, %7 ]
+  %9 = phi float [ 0.000000e+00, %5 ], [ %13, %7 ]
+  %10 = getelementptr inbounds nuw [4 x i8], ptr %0, i64 %8, !dbg !17
+  %11 = load float, ptr %10, align 4, !dbg !17
+  %12 = tail call float @llvm.fmuladd.f32(float %11, float %11, float %9), !dbg !18
+  %13 = fadd reassoc nsz float %12, 1.000000e+00, !dbg !19
+  %14 = add nuw nsw i64 %8, 1, !dbg !20
+  %15 = icmp eq i64 %14, %6, !dbg !16
+  br i1 %15, label %16, label %7, !dbg !16, !llvm.loop !21
+
+16:
+  %17 = call float %1(float %13) #2
+  store float %17, ptr %0, align 4
+  invoke void @thrower()
+          to label %18 unwind label %19
+
+18:
+  ret float %17
+
+19:
+  %lp = landingpad { ptr, i32 }
+          cleanup
+  resume { ptr, i32 } %lp
+
+20:
+  ret float 0.000000e+00
+}
+
+declare float @llvm.fmuladd.f32(float, float, float) #1
+declare void @thrower() #2
+
+attributes #0 = { nounwind "target-features"="+avx,+fma" }
+attributes #1 = { memory(none) }
+attributes #2 = { nounwind memory(none) }
+
+!1 = !DIFile(filename: "k.c", directory: "C:\\proj")
+!2 = !DIFile(filename: "C:\\proj\\inc\\h.h", directory: "C:\\elsewhere")
+!8 = distinct !DISubprogram(name: "dot", scope: !1, file: !1, line: 1, scopeLine: 2)
+!9 = distinct !DILexicalBlock(scope: !8, file: !1, line: 4, column: 5)
+!10 = distinct !DISubprogram(name: "inl", scope: !2, file: !2, line: 30)
+!15 = !DILocation(line: 4, column: 23, scope: !8)
+!16 = !DILocation(line: 4, column: 5, scope: !9)
+!17 = !DILocation(line: 5, column: 14, scope: !9)
+!18 = !DILocation(line: 31, column: 7, scope: !10, inlinedAt: !17)
+!19 = !DILocation(line: 5, column: 11, scope: !9)
+!20 = !DILocation(line: 4, column: 28, scope: !9)
+!21 = distinct !{!21, !16, !22, !23}
+!22 = !DILocation(line: 5, column: 24, scope: !9)
+!23 = !{!"llvm.loop.mustprogress"}
+)IR";
+
+bool sameLocation(const IrLocation& location, std::string_view file, int line, int column)
+{
+    return location.file == file && location.line == line && location.column == column;
+}
+
+std::vector<std::string> operandValues(const IrInstruction& instruction)
+{
+    std::vector<std::string> values;
+    for (const IrOperand& operand : instruction.operands)
+        values.push_back(operand.value);
+    return values;
+}
+
+// readIrModule's fields, each checked against irStructure as written.
+void optReadsIrStructure()
+{
+    auto module = readIrModule(irStructure);
+    CHECK(module.has_value());
+    if (!module || module->functions.size() != 1) {
+        CHECK(!module || module->functions.size() == 1);
+        return;
+    }
+    const IrDefinition& dot = module->functions[0];
+    CHECK(dot.name == "dot" && dot.parameters.size() == 3);
+    CHECK(dot.parameters[0].type == "ptr" && dot.parameters[0].attributes == "noalias noundef" && dot.parameters[0].value == "%0");
+    CHECK(dot.parameters[2].type == "i32" && dot.parameters[2].value == "%2");
+    CHECK(dot.attributes == "local_unnamed_addr nounwind \"target-features\"=\"+avx,+fma\"");
+    CHECK(dot.subprogram == "dot" && sameLocation(dot.location, "C:/proj/k.c", 1, 0));
+    std::vector<std::string> labels;
+    for (const IrBlock& block : dot.blocks)
+        labels.push_back(block.label);
+    CHECK((labels == std::vector<std::string>{ "3", "5", "7", "16", "18", "19", "20" }));
+    if (labels.size() != 7)
+        return;
+
+    const IrInstruction& compare = dot.blocks[0].instructions[0];
+    CHECK(compare.result == "%4" && compare.opcode == "icmp" && compare.flags == std::vector<std::string>{ "sgt" });
+    CHECK(compare.type == "i32" && operandValues(compare) == (std::vector<std::string>{ "%2", "0" }) && compare.operands[1].type == "i32");
+    CHECK(sameLocation(compare.location, "C:/proj/k.c", 4, 23));
+    const IrInstruction& branch = dot.blocks[0].instructions[1];
+    CHECK(branch.opcode == "br" && branch.type.empty() && operandValues(branch) == std::vector<std::string>{ "%4" });
+    CHECK((branch.blocks == std::vector<std::string>{ "5", "20" }));
+    const IrInstruction& widen = dot.blocks[1].instructions[0];
+    CHECK(widen.opcode == "zext" && widen.type == "i64" && widen.flags == std::vector<std::string>{ "nneg" });
+    CHECK(widen.operands.size() == 1 && widen.operands[0].type == "i32" && widen.operands[0].value == "%2");
+
+    const std::vector<IrInstruction>& body = dot.blocks[2].instructions;
+    CHECK(body.size() == 9);
+    if (body.size() != 9)
+        return;
+    CHECK(body[0].opcode == "phi" && body[0].type == "i64" && operandValues(body[0]) == (std::vector<std::string>{ "0", "%14" }));
+    CHECK((body[0].blocks == std::vector<std::string>{ "5", "7" }));
+    CHECK(body[2].opcode == "getelementptr" && body[2].type == "[4 x i8]" && (body[2].flags == std::vector<std::string>{ "inbounds", "nuw" }));
+    CHECK(operandValues(body[2]) == (std::vector<std::string>{ "%0", "%8" }) && body[2].operands[1].type == "i64");
+    CHECK(body[3].opcode == "load" && body[3].type == "float" && operandValues(body[3]) == std::vector<std::string>{ "%10" });
+    CHECK(body[4].opcode == "call" && body[4].callee == "@llvm.fmuladd.f32" && body[4].type == "float");
+    CHECK(operandValues(body[4]) == (std::vector<std::string>{ "%11", "%11", "%9" }) && body[4].operands[2].type == "float");
+    CHECK(sameLocation(body[4].location, "C:/proj/inc/h.h", 31, 7));
+    CHECK(body[5].opcode == "fadd" && (body[5].flags == std::vector<std::string>{ "reassoc", "nsz" }) && body[5].type == "float");
+    CHECK(operandValues(body[5]) == (std::vector<std::string>{ "%12", "1.000000e+00" }) && body[5].operands[1].type == "float");
+    CHECK(sameLocation(body[5].location, "C:/proj/k.c", 5, 11));
+    CHECK(body[8].opcode == "br" && (body[8].blocks == std::vector<std::string>{ "16", "7" }) && body[8].loop == 21);
+    auto loop = module->loops.find(21);
+    CHECK(loop != module->loops.end() && sameLocation(loop->second.start, "C:/proj/k.c", 4, 5));
+    CHECK(loop != module->loops.end() && loop->second.properties == std::vector<std::string>{ "llvm.loop.mustprogress" });
+
+    const std::vector<IrInstruction>& exit = dot.blocks[3].instructions;
+    CHECK(exit.size() == 3 && exit[0].callee == "%1" && exit[0].attributes == "nounwind memory(none)");
+    CHECK(exit.size() == 3 && exit[1].opcode == "store" && exit[1].type == "float" && operandValues(exit[1]) == (std::vector<std::string>{ "%17", "%0" }));
+    const std::vector<std::string> normalAndUnwind{ "18", "19" };
+    CHECK(exit.size() == 3 && exit[2].opcode == "invoke" && exit[2].callee == "@thrower" && exit[2].blocks == normalAndUnwind);
+    CHECK(module->declarations["thrower"] == "nounwind memory(none)" && module->declarations["llvm.fmuladd.f32"] == "memory(none)");
+
+    std::string text = irStructure;
+    std::string unterminated = text.substr(0, text.rfind("}\n\ndeclare")) + text.substr(text.rfind("}\n\ndeclare") + 1);
+    auto open = readIrModule(unterminated);
+    CHECK(!open && open.error().find("unterminated function @dot") != std::string::npos);
+    std::string dangling = text;
+    dangling.replace(dangling.find("!dbg !19"), 8, "!dbg !99");
+    auto missing = readIrModule(dangling);
+    CHECK(!missing && missing.error().find("!99") != std::string::npos);
+}
+
+} // namespace
+
 int runLlvmCommandTests(std::string_view command)
 {
     const int before = failures;
     failures += command == "tidy" ? runTidyTests() : runOptTests();
+    if (command == "opt")
+        optReadsIrStructure();
 #ifdef _WIN32
     if (command == "tidy")
         tidyKeepsClangClOpenMp();

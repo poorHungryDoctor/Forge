@@ -548,6 +548,49 @@ std::string normalizedPath(std::string path)
     return path;
 }
 
+// Every `!N = ...` record of ir by N, or a named error for an implausibly large N.
+std::expected<MetadataTable, std::string> metadataRecords(std::string_view ir)
+{
+    MetadataTable records;
+    for (std::string_view line : splitLines(ir)) {
+        long id = parseReference(line);
+        if (id < 0)
+            continue;
+        std::size_t equals = line.find(" = ");
+        if (equals == std::string_view::npos)
+            continue;
+        // Records live in a table indexed by id, so a corrupt id must not size it. retro.cpp's IR,
+        // the largest unit's, has 75,200 records, highest id 75,195; 2^26 is about 890 times that.
+        if (id > (1 << 26))
+            return std::unexpected("metadata id !" + std::to_string(id) + " is implausibly large");
+        std::string_view body = line.substr(equals + 3);
+        if (body.starts_with("distinct "))
+            body.remove_prefix(9);
+        while (!body.empty() && (body.back() == '\r' || body.back() == ' '))
+            body.remove_suffix(1);
+        if (records.size() <= static_cast<std::size_t>(id))
+            records.resize(static_cast<std::size_t>(id) + 1);
+        records[static_cast<std::size_t>(id)] = body;
+    }
+    return records;
+}
+
+// The record !id of records, or a named error when the IR defines none.
+std::expected<std::string_view, std::string> metadataRecord(const MetadataTable& records, long id)
+{
+    if (id < 0 || static_cast<std::size_t>(id) >= records.size() || records[static_cast<std::size_t>(id)].empty())
+        return std::unexpected("!" + std::to_string(id) + " refers to metadata that does not exist");
+    return records[static_cast<std::size_t>(id)];
+}
+
+// The path a `!DIFile(...)` record names: its filename, joined to its directory unless absolute.
+std::string diFilePath(std::string_view record)
+{
+    std::string filename = unquote(metadataField(record, "filename"));
+    std::string directory = unquote(metadataField(record, "directory"));
+    return isAbsolutePath(filename) ? filename : joinPath(directory, filename);
+}
+
 // What the IR's debug metadata says about the unit: its records, which DIFile is the unit itself,
 // and (memoised) what each location resolves to.
 class UnitMetadata
@@ -557,12 +600,7 @@ public:
     static std::expected<UnitMetadata, std::string> read(std::string_view ir, std::string_view unitPath);
 
     // The record !id, or a named error when the IR defines none.
-    std::expected<std::string_view, std::string> record(long id) const
-    {
-        if (id < 0 || static_cast<std::size_t>(id) >= records.size() || records[static_cast<std::size_t>(id)].empty())
-            return std::unexpected("!" + std::to_string(id) + " refers to metadata that does not exist");
-        return records[static_cast<std::size_t>(id)];
-    }
+    std::expected<std::string_view, std::string> record(long id) const { return metadataRecord(records, id); }
 
     // Whether the function whose !dbg is the DISubprogram !id is defined in the unit itself.
     std::expected<bool, std::string> isOwnFunction(long id) const
@@ -606,34 +644,16 @@ std::expected<UnitMetadata, std::string> UnitMetadata::read(std::string_view ir,
 {
     UnitMetadata metadata;
     std::string unit = normalizedPath(std::string(unitPath));
-    for (std::string_view line : splitLines(ir)) {
-        long id = parseReference(line);
-        if (id < 0)
+    auto records = metadataRecords(ir);
+    if (!records)
+        return std::unexpected(records.error());
+    metadata.records = std::move(*records);
+    for (std::size_t id = 0; id < metadata.records.size(); ++id) {
+        if (!metadata.records[id].starts_with("!DIFile("))
             continue;
-        std::size_t equals = line.find(" = ");
-        if (equals == std::string_view::npos)
-            continue;
-        // Records live in a table indexed by id, so a corrupt id must not size it. retro.cpp's IR,
-        // the largest unit's, has 75,200 records, highest id 75,195; 2^26 is about 890 times that.
-        if (id > (1 << 26))
-            return std::unexpected("metadata id !" + std::to_string(id) + " is implausibly large");
-        std::string_view body = line.substr(equals + 3);
-        if (body.starts_with("distinct "))
-            body.remove_prefix(9);
-        while (!body.empty() && (body.back() == '\r' || body.back() == ' '))
-            body.remove_suffix(1);
-        if (metadata.records.size() <= static_cast<std::size_t>(id))
-            metadata.records.resize(static_cast<std::size_t>(id) + 1);
-        metadata.records[static_cast<std::size_t>(id)] = body;
-        if (body.starts_with("!DIFile(")) {
-            // A DIFile's filename is relative to its directory unless it is absolute.
-            std::string filename = unquote(metadataField(body, "filename"));
-            std::string directory = unquote(metadataField(body, "directory"));
-            std::string full = isAbsolutePath(filename) ? filename : joinPath(directory, filename);
-            bool own = normalizedPath(full) == unit;
-            metadata.ownFiles[id] = own;
-            metadata.foundUnit = metadata.foundUnit || own;
-        }
+        bool own = normalizedPath(diFilePath(metadata.records[id])) == unit;
+        metadata.ownFiles[static_cast<long>(id)] = own;
+        metadata.foundUnit = metadata.foundUnit || own;
     }
     return metadata;
 }
@@ -727,10 +747,12 @@ std::expected<UnitMetadata::Origin, std::string> UnitMetadata::origin(long id) c
 }
 
 // One basic block: its label (empty for an unlabelled entry) and its instructions, each one line of
-// text (a switch's cases are joined onto its line).
+// text (a switch's cases are joined onto its line). lines: the body line each instruction starts
+// on.
 struct Block {
     std::string label;
     std::vector<std::string> instructions;
+    std::vector<std::size_t> lines;
 };
 
 // The text with a trailing `; comment` removed. A semicolon inside a quoted string is not one.
@@ -767,6 +789,31 @@ int openBrackets(std::string_view text)
             --open;
     }
     return open;
+}
+
+// The blocks of a function body: a line that starts in the first column is a block label, an
+// indented line an instruction. Comments are dropped and a switch's case lines joined onto it.
+// body: the lines between the `define` line and the closing brace.
+std::vector<Block> bodyBlocks(std::span<const std::string_view> body)
+{
+    std::vector<Block> blocks;
+    for (std::size_t i = 0; i < body.size(); ++i) {
+        std::string_view text = withoutComment(body[i]);
+        if (trim(text).empty())
+            continue;
+        if (text[0] != ' ' && text[0] != '\t') {
+            blocks.push_back(Block{ blockLabel(text), {}, {} });
+            continue;
+        }
+        if (blocks.empty())
+            blocks.push_back(Block{ std::string(), {}, {} });
+        blocks.back().lines.push_back(i);
+        std::string instruction(trim(text));
+        while (openBrackets(instruction) > 0 && i + 1 < body.size())
+            instruction += " " + std::string(trim(withoutComment(body[++i])));
+        blocks.back().instructions.push_back(std::move(instruction));
+    }
+    return blocks;
 }
 
 // The blocks a terminator passes control to in normal execution, in operand order (`label %7`,
@@ -1377,7 +1424,8 @@ std::optional<std::vector<IrFunction>> readTokenCache(std::string_view tokPath)
     return functions;
 }
 
-// Runs clang for unit. The error names the unit and carries clang's first error line.
+} // namespace
+
 std::expected<void, std::string> runClang(std::string_view clang, const std::vector<std::string>& arguments, const CompileCommand& unit)
 {
     auto compiled = runProcess(clang, arguments, "", unit.directory);
@@ -1389,6 +1437,8 @@ std::expected<void, std::string> runClang(std::string_view clang, const std::vec
     }
     return {};
 }
+
+namespace {
 
 // One unit's bitcode as the front end leaves it: made by whichever of the unit's two passes misses
 // its cache first, read by the optimiser run of each pass that misses, and deleted when both passes
@@ -1602,28 +1652,581 @@ std::expected<std::vector<IrFunction>, std::string> readIrFunctions(std::string_
         if (!*own)
             continue;
 
-        std::vector<Block> blocks;
-        for (std::size_t i = 0; i < body.size(); ++i) {
-            std::string_view text = withoutComment(body[i]);
-            if (trim(text).empty())
-                continue;
-            if (text[0] != ' ' && text[0] != '\t') {
-                blocks.push_back(Block{ blockLabel(text), {} });
-                continue;
-            }
-            if (blocks.empty())
-                blocks.push_back(Block{ std::string(), {} });
-            std::string instruction(trim(text));
-            while (openBrackets(instruction) > 0 && i + 1 < body.size())
-                instruction += " " + std::string(trim(withoutComment(body[++i])));
-            blocks.back().instructions.push_back(std::move(instruction));
-        }
-        auto tokens = canonicalTokens(*metadata, blocks);
+        auto tokens = canonicalTokens(*metadata, bodyBlocks(body));
         if (!tokens)
             return std::unexpected("function @" + name + ": " + tokens.error());
         functions.push_back(IrFunction{ std::move(name), std::move(*tokens) });
     }
     return functions;
+}
+
+// --- Structural reader (forge opt's loop analysis) ---
+
+bool irCastOpcode(std::string_view opcode)
+{
+    for (std::string_view cast : { "trunc", "zext", "sext", "fptrunc", "fpext", "fptoui", "fptosi", "uitofp", "sitofp", "ptrtoint", "ptrtoaddr", "inttoptr", "bitcast", "addrspacecast" })
+        if (opcode == cast)
+            return true;
+    return false;
+}
+
+namespace {
+
+using IrTokens = std::vector<std::string_view>;
+
+bool irPunctuation(char c)
+{
+    return std::string_view("()[]{}<>,=*").find(c) != std::string_view::npos;
+}
+
+// The tokens of one instruction or definition line: each of ( ) [ ] { } < > , = * alone; a quoted
+// string with its `c` prefix if it has one; a sigil (% @ ! # $) with the name or quoted string
+// after it; any other run of characters up to whitespace, punctuation or a quote.
+IrTokens irTokens(std::string_view text)
+{
+    IrTokens tokens;
+    std::size_t i = 0;
+    while (i < text.size()) {
+        char c = text[i];
+        if (c == ' ' || c == '\t' || c == '\r') {
+            ++i;
+            continue;
+        }
+        std::size_t start = i;
+        if (irPunctuation(c))
+            ++i;
+        else if (c == '"' || (c == 'c' && i + 1 < text.size() && text[i + 1] == '"'))
+            i = skipQuoted(text, c == '"' ? i : i + 1);
+        else if (std::string_view("%@!#$").find(c) != std::string_view::npos) {
+            ++i;
+            if (i < text.size() && text[i] == '"')
+                i = skipQuoted(text, i);
+            else
+                while (i < text.size() && isNameChar(text[i]))
+                    ++i;
+        } else
+            while (i < text.size() && text[i] != ' ' && text[i] != '\t' && text[i] != '"' && !irPunctuation(text[i]))
+                ++i;
+        tokens.push_back(text.substr(start, i - start));
+    }
+    return tokens;
+}
+
+bool irOpener(std::string_view s)
+{
+    return s == "(" || s == "[" || s == "{" || s == "<";
+}
+
+bool irCloser(std::string_view s)
+{
+    return s == ")" || s == "]" || s == "}" || s == ">";
+}
+
+// The index of the bracket that closes the one at t[open], or end when none before end does.
+std::size_t irClosing(const IrTokens& t, std::size_t open, std::size_t end)
+{
+    int depth = 0;
+    for (std::size_t i = open; i < end; ++i) {
+        if (irOpener(t[i]))
+            ++depth;
+        else if (irCloser(t[i]) && --depth == 0)
+            return i;
+    }
+    return end;
+}
+
+// The index of the bracket that opens the one at t[close], or begin when none after begin does.
+std::size_t irOpening(const IrTokens& t, std::size_t begin, std::size_t close)
+{
+    int depth = 0;
+    for (std::size_t i = close + 1; i-- > begin;) {
+        if (irCloser(t[i]))
+            ++depth;
+        else if (irOpener(t[i]) && --depth == 0)
+            return i;
+    }
+    return begin;
+}
+
+// The text tokens [b, e) span, as written (tokens view one string).
+std::string_view irSpan(const IrTokens& t, std::size_t b, std::size_t e)
+{
+    if (b >= e)
+        return {};
+    return std::string_view(t[b].data(), static_cast<std::size_t>(t[e - 1].data() + t[e - 1].size() - t[b].data()));
+}
+
+// The comma-separated pieces of t[b, e) at bracket depth 0, as [begin, end) index pairs.
+std::vector<std::pair<std::size_t, std::size_t>> irPieces(const IrTokens& t, std::size_t b, std::size_t e)
+{
+    std::vector<std::pair<std::size_t, std::size_t>> pieces;
+    int depth = 0;
+    std::size_t start = b;
+    for (std::size_t i = b; i < e; ++i) {
+        if (irOpener(t[i]))
+            ++depth;
+        else if (irCloser(t[i]))
+            --depth;
+        else if (depth == 0 && t[i] == ",") {
+            pieces.emplace_back(start, i);
+            start = i + 1;
+        }
+    }
+    if (start < e)
+        pieces.emplace_back(start, e);
+    return pieces;
+}
+
+bool irPrimitiveType(std::string_view s)
+{
+    for (std::string_view name : { "void", "half", "bfloat", "float", "double", "x86_fp80", "fp128", "ppc_fp128", "label", "metadata", "token", "x86_amx", "ptr" })
+        if (s == name)
+            return true;
+    return s.size() > 1 && s[0] == 'i' && std::all_of(s.begin() + 1, s.end(), isDigit);
+}
+
+// The index after the type that starts at t[i] (before end), or i when none does. A `%name` counts
+// as a named type. A function type's parameter list is left to the caller.
+std::size_t irTypeEnd(const IrTokens& t, std::size_t i, std::size_t end)
+{
+    if (i >= end)
+        return i;
+    std::size_t j;
+    if (t[i] == "<" || t[i] == "[" || t[i] == "{") {
+        j = irClosing(t, i, end);
+        if (j == end)
+            return i;
+        ++j;
+    } else if (irPrimitiveType(t[i])) {
+        j = i + 1;
+        if (t[i] == "ptr" && j + 1 < end && t[j] == "addrspace" && t[j + 1] == "(")
+            j = std::min(irClosing(t, j + 1, end) + 1, end);
+    } else if (t[i].size() > 1 && t[i][0] == '%')
+        j = i + 1;
+    else
+        return i;
+    while (j < end && t[j] == "*")
+        ++j;
+    return j;
+}
+
+// One operand from the piece t[b, e): `type [attributes] value`, a type alone (value empty), or a
+// value alone, which takes shared as its type. The value is the piece's last token, or the
+// bracketed group it ends with.
+IrOperand irOperand(const IrTokens& t, std::size_t b, std::size_t e, std::string_view shared)
+{
+    IrOperand operand;
+    if (b >= e)
+        return operand;
+    std::size_t typeEnd = e - b == 1 ? b : irTypeEnd(t, b, e);
+    if (typeEnd == b) {
+        operand.type = shared;
+        operand.value = irSpan(t, b, e);
+        return operand;
+    }
+    operand.type = irSpan(t, b, typeEnd);
+    if (typeEnd == e)
+        return operand;
+    std::size_t valueStart = irCloser(t[e - 1]) ? irOpening(t, typeEnd, e - 1) : e - 1;
+    operand.attributes = irSpan(t, typeEnd, valueStart);
+    operand.value = irSpan(t, valueStart, e);
+    return operand;
+}
+
+bool irFlagWord(std::string_view s)
+{
+    for (std::string_view flag : { "nuw", "nsw", "exact", "disjoint", "nneg", "samesign", "inbounds", "nusw", "volatile", "atomic", "fast", "nnan", "ninf", "nsz", "arcp", "contract", "afn", "reassoc" })
+        if (s == flag)
+            return true;
+    return false;
+}
+
+bool irTerminator(std::string_view s)
+{
+    for (std::string_view op : { "br", "switch", "indirectbr", "invoke", "callbr", "ret", "resume", "unreachable", "catchswitch", "catchret", "cleanupret" })
+        if (s == op)
+            return true;
+    return false;
+}
+
+// A terminator's successors: branchTargets' blocks, then its `unwind label` block if it has one. A
+// loop analysis needs the unwind edge: a handler that resumes the loop makes its blocks part of it.
+std::vector<std::string> irSuccessors(std::string_view terminator)
+{
+    std::vector<std::string> blocks = branchTargets(terminator);
+    if (std::size_t at = terminator.find("unwind label %"); at != std::string_view::npos)
+        blocks.push_back(branchTargets(terminator.substr(at + 7)).front());
+    return blocks;
+}
+
+// text with each attribute group reference `#N` outside quotes replaced by the contents of
+// groups["#N"].
+std::string irAttributes(std::string_view text, const std::unordered_map<std::string, std::string>& groups)
+{
+    std::string out;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '"') {
+            std::size_t end = skipQuoted(text, i);
+            out.append(text.substr(i, end - i));
+            i = end - 1;
+            continue;
+        }
+        if (text[i] == '#' && i + 1 < text.size() && isDigit(text[i + 1])) {
+            std::size_t end = i + 1;
+            while (end < text.size() && isDigit(text[end]))
+                ++end;
+            if (auto group = groups.find(std::string(text.substr(i, end - i))); group != groups.end()) {
+                out += group->second;
+                i = end - 1;
+                continue;
+            }
+        }
+        out += text[i];
+    }
+    return out;
+}
+
+// The parts of one instruction (IrInstruction). dbg: set to N of its `!dbg !N`, -1 without one.
+std::expected<IrInstruction, std::string> irInstruction(std::string_view text, const std::unordered_map<std::string, std::string>& groups, long& dbg)
+{
+    IrInstruction instruction;
+    IrTokens t = irTokens(text);
+    std::size_t i = 0;
+    std::size_t end = t.size();
+    if (end >= 2 && t[0].starts_with('%') && t[1] == "=") {
+        instruction.result = t[0];
+        i = 2;
+    }
+    if (i < end && (t[i] == "tail" || t[i] == "musttail" || t[i] == "notail"))
+        ++i;
+    if (i >= end)
+        return std::unexpected("no opcode");
+    instruction.opcode = t[i++];
+    // Metadata attachments (`!dbg !12`) are the pieces from the first that starts with '!'.
+    dbg = -1;
+    auto pieces = irPieces(t, i, end);
+    for (std::size_t k = 0; k < pieces.size(); ++k) {
+        auto [b, e] = pieces[k];
+        if (e - b != 2 || !t[b].starts_with('!'))
+            continue;
+        for (std::size_t m = k; m < pieces.size(); ++m) {
+            std::string_view name = t[pieces[m].first];
+            long id = pieces[m].second - pieces[m].first == 2 ? parseReference(t[pieces[m].first + 1]) : -1;
+            if (name == "!dbg")
+                dbg = id;
+            else if (name == "!llvm.loop")
+                instruction.loop = id;
+        }
+        end = b - 1;
+        break;
+    }
+    while (i < end && irFlagWord(t[i]))
+        instruction.flags.emplace_back(t[i++]);
+    if ((instruction.opcode == "icmp" || instruction.opcode == "fcmp") && i < end)
+        instruction.flags.emplace_back(t[i++]);
+    const std::string& opcode = instruction.opcode;
+    if (opcode == "call" || opcode == "invoke" || opcode == "callbr") {
+        // A calling convention and return attributes come before the return type.
+        while (i < end && irTypeEnd(t, i, end) == i)
+            i = i + 1 < end && t[i + 1] == "(" ? irClosing(t, i + 1, end) + 1 : i + 1;
+        std::size_t typeEnd = irTypeEnd(t, i, end);
+        if (typeEnd == i)
+            return std::unexpected("a call without a return type");
+        instruction.type = irSpan(t, i, typeEnd);
+        i = typeEnd;
+        if (i < end && t[i] == "(")
+            i = irClosing(t, i, end) + 1;
+        if (i < end && (t[i].starts_with('@') || t[i].starts_with('%')))
+            instruction.callee = t[i++];
+        else if (i < end && t[i] == "asm") {
+            instruction.callee = "asm";
+            while (i < end && t[i] != "(")
+                ++i;
+        }
+        if (instruction.callee.empty() || i >= end || t[i] != "(")
+            return std::unexpected("a call without a callee and arguments");
+        std::size_t close = irClosing(t, i, end);
+        if (close == end)
+            return std::unexpected("a call whose arguments are not closed");
+        for (auto [b, e] : irPieces(t, i + 1, close))
+            instruction.operands.push_back(irOperand(t, b, e, ""));
+        i = close + 1;
+        std::size_t attributesEnd = i;
+        while (attributesEnd < end && t[attributesEnd] != "[" && t[attributesEnd] != "to")
+            ++attributesEnd;
+        instruction.attributes = irAttributes(irSpan(t, i, attributesEnd), groups);
+        if (opcode != "call")
+            instruction.blocks = irSuccessors(text);
+        return instruction;
+    }
+    if (opcode == "phi") {
+        std::size_t typeEnd = irTypeEnd(t, i, end);
+        instruction.type = irSpan(t, i, typeEnd);
+        for (auto [b, e] : irPieces(t, typeEnd, end)) {
+            auto incoming = t[b] == "[" && t[e - 1] == "]" ? irPieces(t, b + 1, e - 1) : decltype(pieces){};
+            if (incoming.size() != 2 || incoming[1].second - incoming[1].first != 1)
+                return std::unexpected("a phi whose incoming pair is not `[ value, %block ]`");
+            instruction.operands.push_back(IrOperand{ instruction.type, "", std::string(irSpan(t, incoming[0].first, incoming[0].second)) });
+            std::size_t after;
+            instruction.blocks.emplace_back(sigilName(t[incoming[1].first], 0, after));
+        }
+        return instruction;
+    }
+    pieces = irPieces(t, i, end);
+    const bool terminator = irTerminator(opcode);
+    std::string shared;
+    for (std::size_t k = 0; k < pieces.size(); ++k) {
+        auto [b, e] = pieces[k];
+        if (t[b] == "align" || (opcode == "ret" && t[b] == "void"))
+            continue;
+        if (irCastOpcode(opcode)) {
+            std::size_t to = b;
+            while (to < e && t[to] != "to")
+                ++to;
+            if (to + 1 >= e)
+                return std::unexpected("a cast without `to <type>`");
+            instruction.operands.push_back(irOperand(t, b, to, ""));
+            instruction.type = irSpan(t, to + 1, e);
+            continue;
+        }
+        if (k == 0 && (opcode == "load" || opcode == "getelementptr" || opcode == "alloca")) {
+            // A type alone: a load's result, the element type of a getelementptr or an alloca. One
+            // token (`float`) would read as a value alone to irOperand.
+            instruction.type = irSpan(t, b, e);
+            continue;
+        }
+        IrOperand operand = irOperand(t, b, e, shared);
+        if (operand.value.empty()) {
+            if (k == 0)
+                instruction.type = operand.type;
+            continue;
+        }
+        if (terminator && operand.type == "label")
+            continue;
+        shared = operand.type;
+        instruction.operands.push_back(std::move(operand));
+    }
+    if (terminator)
+        instruction.blocks = irSuccessors(text);
+    else if (instruction.type.empty() && !instruction.operands.empty() && !irCastOpcode(opcode))
+        instruction.type = instruction.operands[opcode == "select" && instruction.operands.size() > 1 ? 1 : 0].type;
+    return instruction;
+}
+
+// Resolves debug locations, scopes and files of one module's metadata, remembering each answer.
+struct IrMetadata {
+    const MetadataTable& records;
+    std::unordered_map<long, IrLocation> locations;
+
+    // The file of scope !id: the first DIFile its chain of `scope:` records names in a `file:`.
+    std::expected<std::string, std::string> scopeFile(long id) const
+    {
+        // Scopes nest a few levels (lexical blocks inside a function); the bound stops a cycle.
+        for (int depth = 0; depth < 4096; ++depth) {
+            auto record = metadataRecord(records, id);
+            if (!record)
+                return std::unexpected(record.error());
+            if (record->starts_with("!DIFile("))
+                return slashes(diFilePath(*record));
+            long file = parseReference(metadataField(*record, "file"));
+            if (file >= 0) {
+                auto fileRecord = metadataRecord(records, file);
+                if (!fileRecord)
+                    return std::unexpected(fileRecord.error());
+                if (!fileRecord->starts_with("!DIFile("))
+                    return std::unexpected("!" + std::to_string(file) + " is not a DIFile");
+                return slashes(diFilePath(*fileRecord));
+            }
+            id = parseReference(metadataField(*record, "scope"));
+            if (id < 0)
+                return std::unexpected("a scope chain that names no file");
+        }
+        return std::unexpected("a cyclic scope chain");
+    }
+
+    // Where DILocation !id points: its own line and column (the innermost frame, so inlined code
+    // keeps the file and line it was written at) in the file of its scope.
+    std::expected<IrLocation, std::string> location(long id)
+    {
+        if (auto found = locations.find(id); found != locations.end())
+            return found->second;
+        auto record = metadataRecord(records, id);
+        if (!record)
+            return std::unexpected(record.error());
+        if (!record->starts_with("!DILocation("))
+            return std::unexpected("!" + std::to_string(id) + " is not a DILocation");
+        auto file = scopeFile(parseReference(metadataField(*record, "scope")));
+        if (!file)
+            return std::unexpected("!" + std::to_string(id) + ": " + file.error());
+        IrLocation result{ std::move(*file), metadataInteger(metadataField(*record, "line")), metadataInteger(metadataField(*record, "column")) };
+        locations.emplace(id, result);
+        return result;
+    }
+
+    static int metadataInteger(std::string_view text)
+    {
+        int value = 0;
+        std::from_chars(text.data(), text.data() + text.size(), value);
+        return value;
+    }
+};
+
+// The `@name(...)` of a define or declare line: the function's name without '@', its parameters,
+// what follows the parameters up to the first metadata attachment or the body's brace, and N of its
+// `!dbg !N` (-1 without one).
+struct IrSignature {
+    std::string name;
+    std::vector<IrOperand> parameters;
+    std::string attributes;
+    long subprogram = -1;
+};
+
+std::expected<IrSignature, std::string> irSignature(std::string_view line, const std::unordered_map<std::string, std::string>& groups)
+{
+    IrTokens t = irTokens(line);
+    std::size_t at = 0;
+    while (at + 1 < t.size() && !(t[at].starts_with('@') && t[at + 1] == "("))
+        ++at;
+    if (at + 1 >= t.size())
+        return std::unexpected("a definition without `@name(`");
+    IrSignature signature;
+    std::size_t after;
+    signature.name = sigilName(t[at], 0, after);
+    std::size_t close = irClosing(t, at + 1, t.size());
+    if (close == t.size())
+        return std::unexpected("@" + signature.name + ": parameters not closed");
+    for (auto [b, e] : irPieces(t, at + 2, close))
+        if (t[b] != "...")
+            signature.parameters.push_back(irOperand(t, b, e, ""));
+    std::size_t rest = close + 1;
+    std::size_t attributesEnd = rest;
+    while (attributesEnd < t.size() && !t[attributesEnd].starts_with('!') && t[attributesEnd] != "{")
+        ++attributesEnd;
+    signature.attributes = irAttributes(irSpan(t, rest, attributesEnd), groups);
+    for (std::size_t k = attributesEnd; k + 1 < t.size(); ++k)
+        if (t[k] == "!dbg")
+            signature.subprogram = parseReference(t[k + 1]);
+    return signature;
+}
+
+} // namespace
+
+std::expected<IrModule, std::string> readIrModule(std::string_view ir)
+{
+    auto records = metadataRecords(ir);
+    if (!records)
+        return std::unexpected(records.error());
+    IrMetadata metadata{ *records, {} };
+    std::vector<std::string_view> lines = splitLines(ir);
+    for (std::string_view& line : lines)
+        if (line.ends_with('\r'))
+            line.remove_suffix(1);
+    // Attribute groups (`attributes #0 = { ... }`) follow the functions that name them.
+    std::unordered_map<std::string, std::string> groups;
+    for (std::string_view line : lines) {
+        if (!line.starts_with("attributes #"))
+            continue;
+        std::size_t equals = line.find(" = {");
+        std::size_t close = line.rfind('}');
+        if (equals == std::string_view::npos || close == std::string_view::npos || close < equals + 4)
+            return std::unexpected("malformed attribute group: " + std::string(line));
+        groups.emplace(std::string(line.substr(11, equals - 11)), std::string(trim(line.substr(equals + 4, close - equals - 4))));
+    }
+
+    IrModule module;
+    for (std::size_t n = 0; n < lines.size(); ++n) {
+        std::string_view line = lines[n];
+        if (line.starts_with("declare ")) {
+            auto signature = irSignature(line, groups);
+            if (!signature)
+                return std::unexpected("IR line " + std::to_string(n + 1) + ": " + signature.error());
+            module.declarations[signature->name] = std::move(signature->attributes);
+            continue;
+        }
+        if (!line.starts_with("define "))
+            continue;
+        auto signature = irSignature(line, groups);
+        if (!signature)
+            return std::unexpected("IR line " + std::to_string(n + 1) + ": " + signature.error());
+        IrDefinition definition{ std::move(signature->name), std::move(signature->parameters), std::move(signature->attributes), {}, {}, {}, n };
+        std::string where = "function @" + definition.name;
+        if (signature->subprogram >= 0) {
+            auto record = metadataRecord(*records, signature->subprogram);
+            if (!record || !record->starts_with("!DISubprogram("))
+                return std::unexpected(where + ": !dbg !" + std::to_string(signature->subprogram) + " is not a DISubprogram");
+            definition.subprogram = unquote(metadataField(*record, "name"));
+            auto file = metadata.scopeFile(signature->subprogram);
+            if (!file)
+                return std::unexpected(where + ": " + file.error());
+            definition.location = IrLocation{ std::move(*file), IrMetadata::metadataInteger(metadataField(*record, "line")), 0 };
+        }
+        std::size_t first = n + 1;
+        std::size_t last = first;
+        while (last < lines.size() && lines[last] != "}")
+            ++last;
+        if (last == lines.size())
+            return std::unexpected("unterminated " + where);
+        // An unlabelled entry block takes the next number after the unnamed parameters.
+        std::size_t unnamed = 0;
+        for (const IrOperand& parameter : definition.parameters)
+            unnamed += parameter.value.size() > 1 && parameter.value[0] == '%' && std::all_of(parameter.value.begin() + 1, parameter.value.end(), isDigit);
+        for (Block& block : bodyBlocks(std::span(lines).subspan(first, last - first))) {
+            // Clang prints an invoke's or callbr's destinations and a landingpad's clauses on lines
+            // of their own; each belongs to the instruction before it.
+            for (std::size_t k = block.instructions.size(); k-- > 1;) {
+                const std::string& text = block.instructions[k];
+                if (text.starts_with("to label ") || text == "cleanup" || text.starts_with("catch ") || text.starts_with("filter ")) {
+                    block.instructions[k - 1] += " " + text;
+                    block.instructions.erase(block.instructions.begin() + static_cast<std::ptrdiff_t>(k));
+                    block.lines.erase(block.lines.begin() + static_cast<std::ptrdiff_t>(k));
+                }
+            }
+            IrBlock irBlock{ block.label.empty() && definition.blocks.empty() ? std::to_string(unnamed) : std::move(block.label), {} };
+            for (std::size_t k = 0; k < block.instructions.size(); ++k) {
+                if (block.instructions[k].starts_with("#dbg_"))
+                    continue;
+                std::size_t irLine = first + block.lines[k];
+                long dbg = -1;
+                auto instruction = irInstruction(block.instructions[k], groups, dbg);
+                if (!instruction)
+                    return std::unexpected(where + ", IR line " + std::to_string(irLine + 1) + ": " + instruction.error());
+                instruction->irLine = irLine;
+                if (dbg >= 0) {
+                    auto location = metadata.location(dbg);
+                    if (!location)
+                        return std::unexpected(where + ", IR line " + std::to_string(irLine + 1) + ": " + location.error());
+                    instruction->location = std::move(*location);
+                }
+                if (instruction->loop >= 0 && !module.loops.contains(instruction->loop)) {
+                    auto node = metadataRecord(*records, instruction->loop);
+                    if (!node || !node->starts_with("!{"))
+                        return std::unexpected(where + ": !llvm.loop !" + std::to_string(instruction->loop) + " is not a metadata tuple");
+                    IrLoopMetadata loop;
+                    for (std::size_t at = node->find('!', 1); at != std::string_view::npos; at = node->find('!', at + 1)) {
+                        long element = parseReference(node->substr(at));
+                        if (element < 0 || element == instruction->loop)
+                            continue;
+                        auto record = metadataRecord(*records, element);
+                        if (!record)
+                            return std::unexpected(where + ": " + record.error());
+                        if (record->starts_with("!DILocation(") && loop.start.line == 0) {
+                            auto start = metadata.location(element);
+                            if (!start)
+                                return std::unexpected(where + ": " + start.error());
+                            loop.start = std::move(*start);
+                        } else if (record->starts_with("!{!\""))
+                            loop.properties.push_back(unquote(record->substr(3, skipQuoted(*record, 3) - 3)));
+                    }
+                    module.loops.emplace(instruction->loop, std::move(loop));
+                }
+                irBlock.instructions.push_back(std::move(*instruction));
+            }
+            definition.blocks.push_back(std::move(irBlock));
+        }
+        module.functions.push_back(std::move(definition));
+        n = last;
+    }
+    return module;
 }
 
 // --- Matching (similar design, "Matching") ---
