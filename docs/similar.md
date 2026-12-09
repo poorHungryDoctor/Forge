@@ -122,6 +122,15 @@ matching of the whole corpus. On Forge's 44 units (1.07 million tokens,
 edit to `similar.cpp`, one of its largest sources, 17.2 to 17.4 s in all
 (two runs).
 
+A first run, or an edit to a header every unit includes, compiles
+everything. `--one-front-end` (experimental, off unless given) runs each
+unit's front end once and the optimiser on its bitcode for each pass, in
+place of two whole compiles. On those 44 units an empty cache took 142.3
+and 144.7 s with it against 177.9, 183.3 and 203.0 s without, the output
+byte-identical; the one-file edit above took 16.9 and 18.9 s, no faster. It
+keeps its own cache entries, so switching between the two compiles again.
+Its limits are in the command reference.
+
 The compilation database defines coverage. Standalone headers, uninstantiated
 templates, inactive preprocessor paths, and code optimized away may be absent.
 The IR score is evidence of repetition, not a byte-size estimate or proof of

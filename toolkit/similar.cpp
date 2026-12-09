@@ -368,7 +368,18 @@ std::vector<std::string> dependencyPaths(std::string_view text)
 
 // Version of the canonicalizer + binary token cache format. Bumping this invalidates stale
 // build/similar/ entries automatically, so tokens from an older canonicalizer are never mixed in.
-constexpr std::uint32_t similarTokenFormatVersion = 2;
+// 3: a quoted name is a type only when it is a struct, class or union (`isTypeName`).
+constexpr std::uint32_t similarTokenFormatVersion = 3;
+
+// `--one-front-end`: each unit's front end runs once and the optimiser runs on its bitcode for each
+// pass, in place of two whole compiles. similarCommand sets it before any compile. Every cache key
+// and the manifest carry it, so the two routes never read each other's entries.
+bool oneFrontEnd = false;
+
+std::uint32_t tokenFormat()
+{
+    return similarTokenFormatVersion + (oneFrontEnd ? 0x10000u : 0u);
+}
 
 // The cache key of a unit: its format version, IR arguments (output paths left out), the contents
 // of each file in the dependency list (resolved against command.directory when relative), the
@@ -380,10 +391,12 @@ std::expected<std::string, std::string> cacheKey(const CompileCommand& command, 
                                                  std::vector<std::string>* outResolvedDeps = nullptr)
 {
     Hasher hasher;
-    hasher.add(static_cast<std::uint64_t>(similarTokenFormatVersion));
+    hasher.add(static_cast<std::uint64_t>(tokenFormat()));
     hasher.add(command.directory);
-    for (const std::string& argument : irArguments(command, inlined, "", ""))
-        hasher.add(argument);
+    for (IrStage stage : { IrStage::Whole, IrStage::FrontEnd, IrStage::Optimise })
+        if ((stage == IrStage::Whole) != oneFrontEnd)
+            for (const std::string& argument : irArguments(command, inlined, "", "", stage))
+                hasher.add(argument);
     std::vector<std::string> resolvedDeps;
     resolvedDeps.reserve(dependencies.size());
     for (const std::string& dependency : dependencies) {
@@ -831,10 +844,16 @@ std::string_view sigilName(std::string_view text, std::size_t at, std::size_t& a
 }
 
 // Whether the '%' at text[at] starts a named type (`%"class.X"`, `%struct.X`) rather than a value.
+// A quoted name is not always a type: for bitcode input clang keeps the names the optimiser gives
+// values and blocks, and one made from a mangled name is quoted (`%"?f@@YAHXZ.exit"`). Counting
+// every quoted name as a type gave the `--one-front-end` route other tokens for the same
+// instructions (fixtures, 2026-12-08).
 bool isTypeName(std::string_view text, std::size_t at)
 {
     std::string_view rest = text.substr(at + 1);
-    return rest.starts_with('"') || rest.starts_with("struct.") || rest.starts_with("class.") || rest.starts_with("union.");
+    if (rest.starts_with('"'))
+        rest.remove_prefix(1);
+    return rest.starts_with("struct.") || rest.starts_with("class.") || rest.starts_with("union.");
 }
 
 // The token of a call or invoke ("call <linkage name>", "call indirect") or empty when text is
@@ -1149,11 +1168,18 @@ std::expected<std::vector<CompileCommand>, std::string> parseCompileCommands(std
     return commands;
 }
 
-std::vector<std::string> irArguments(const CompileCommand& command, bool inlined, std::string_view irPath, std::string_view depPath)
+std::vector<std::string> irArguments(const CompileCommand& command, bool inlined, std::string_view irPath, std::string_view depPath,
+                                     IrStage stage, std::string_view bitcodePath)
 {
     std::vector<std::string> result;
     const bool clStyle = isClStyle(command);
-    for (std::size_t i = 1; i < command.arguments.size(); ++i) {
+    if (stage == IrStage::Optimise) {
+        // The bitcode holds what the command's flags decided (language, macros, includes, target),
+        // so none is repeated, and no configuration file may add one.
+        result.push_back("--no-default-config");
+        result.push_back(std::string(bitcodePath));
+    }
+    for (std::size_t i = 1; i < command.arguments.size() && stage != IrStage::Optimise; ++i) {
         std::string argument = slashedOpenMp(command.arguments[i], clStyle);
         if (argument == "/c" || argument == "-c" || argument.starts_with("/Fo") || argument.starts_with("/Fe") || argument.starts_with("-o")) {
             if (argument == "-o")
@@ -1166,21 +1192,37 @@ std::vector<std::string> irArguments(const CompileCommand& command, bool inlined
     // unrolled bodies): the optimiser's choice of code size, not the computation. With them on, a
     // 3-line loop that turns '\\' into '/' was 270 tokens and the top group of this repository; the
     // vector and remainder copies of one loop also matched each other (2026-10-21).
+    // A clang flag as this driver takes it.
+    auto add = [&](std::string_view flag) { result.push_back((clStyle ? "/clang:" : "") + std::string(flag)); };
+    result.push_back(clStyle ? "/O2" : "-O2");
+    for (const char* flag : { "-fno-vectorize", "-fno-slp-vectorize", "-fno-unroll-loops" })
+        add(flag);
+    if (stage != IrStage::FrontEnd)
+        add("-S");
+    add("-emit-llvm");
+    add("-gline-tables-only");
+    if (stage != IrStage::Optimise) {
+        add("-MD");
+        if (clStyle) {
+            result.push_back("/clang:-MF" + std::string(depPath));
+        } else {
+            result.push_back("-MF");
+            result.push_back(std::string(depPath));
+        }
+    }
+    if (stage == IrStage::FrontEnd) {
+        result.push_back("-Xclang");
+        result.push_back("-disable-llvm-passes");
+        result.push_back(clStyle ? "/c" : "-c");
+    } else if (!inlined && stage == IrStage::Whole) {
+        add("-fno-inline");
+    } else if (!inlined) {
+        add("-mllvm");
+        add("-force-attribute=noinline");
+    }
     if (clStyle) {
-        for (const char* flag : { "/O2", "/clang:-fno-vectorize", "/clang:-fno-slp-vectorize", "/clang:-fno-unroll-loops", "/clang:-S",
-                                  "/clang:-emit-llvm", "/clang:-gline-tables-only", "/clang:-MD" })
-            result.push_back(flag);
-        result.push_back("/clang:-MF" + std::string(depPath));
-        if (!inlined)
-            result.push_back("/clang:-fno-inline");
         result.push_back("/Fo" + std::string(irPath));
     } else {
-        for (const char* flag : { "-O2", "-fno-vectorize", "-fno-slp-vectorize", "-fno-unroll-loops", "-S", "-emit-llvm", "-gline-tables-only",
-                                  "-MD", "-MF" })
-            result.push_back(flag);
-        result.push_back(std::string(depPath));
-        if (!inlined)
-            result.push_back("-fno-inline");
         result.push_back("-o");
         result.push_back(std::string(irPath));
     }
@@ -1341,6 +1383,30 @@ std::optional<std::vector<IrFunction>> readTokenCache(std::string_view tokPath)
     return functions;
 }
 
+// Runs clang for unit. The error names the unit and carries clang's first error line.
+std::expected<void, std::string> runClang(std::string_view clang, const std::vector<std::string>& arguments, const CompileCommand& unit)
+{
+    auto compiled = runProcess(clang, arguments, "", unit.directory);
+    if (!compiled)
+        return std::unexpected(compiled.error());
+    if (compiled->exitCode != 0) {
+        std::string line = firstErrorLine(compiled->err);
+        return std::unexpected(unit.file + ": " + (line.empty() ? "clang exited with code " + std::to_string(compiled->exitCode) : line));
+    }
+    return {};
+}
+
+// One unit's bitcode as the front end leaves it, under `--one-front-end`: made by whichever of the
+// unit's two passes misses its cache first, read by the optimiser run of each pass that misses, and
+// deleted when both passes are done.
+struct UnitFrontEnd {
+    std::mutex lock;
+    bool attempted = false; // the front end has run
+    std::string error;      // why it failed; empty when it did not
+    std::string deps;       // the dependency file it wrote
+    int done = 0;           // passes finished, from the cache or not
+};
+
 } // namespace
 
 std::expected<UnitIr, std::string> compileUnitIr(std::string_view clang, const CompileCommand& unit, bool inlined, std::string_view cacheRoot)
@@ -1365,13 +1431,8 @@ std::expected<UnitIr, std::string> compileUnitIr(std::string_view clang, const C
     // A compile that fails part-way must not leave a key that matches the files it left.
     std::filesystem::remove(pathFromUtf8(keyPath), ec);
 
-    auto compiled = runProcess(clang, irArguments(unit, inlined, irPath, depPath), "", unit.directory);
-    if (!compiled)
-        return std::unexpected(compiled.error());
-    if (compiled->exitCode != 0) {
-        std::string line = firstErrorLine(compiled->err);
-        return std::unexpected(unit.file + ": " + (line.empty() ? "clang exited with code " + std::to_string(compiled->exitCode) : line));
-    }
+    if (auto ran = runClang(clang, irArguments(unit, inlined, irPath, depPath), unit); !ran)
+        return std::unexpected(ran.error());
     auto ir = readFile(irPath);
     if (!ir)
         return std::unexpected(unit.file + ": clang wrote no IR: " + ir.error());
@@ -1391,13 +1452,30 @@ std::expected<UnitIr, std::string> compileUnitIr(std::string_view clang, const C
 
 std::expected<UnitTokens, std::string> compileUnitTokensCached(std::string_view clang, const CompileCommand& unit, bool inlined,
                                                                std::string_view cacheRoot, std::string_view unitPath,
-                                                               ValidationCache* cache, std::vector<std::string>* outResolvedDeps)
+                                                               ValidationCache* cache, std::vector<std::string>* outResolvedDeps,
+                                                               UnitFrontEnd* shared)
 {
     std::string slot = cacheSlotPrefix(unit, inlined, cacheRoot);
     std::string tokPath = slot + ".tok";
     std::string irPath = slot + ".ll";
     std::string depPath = slot + ".d";
     std::string keyPath = slot + ".key";
+    // shared: under `--one-front-end` the state both passes of the unit are called with, once each;
+    // null for a whole compile. The bitcode goes when the second pass returns.
+    const std::string bitcodePath = shared != nullptr ? cacheSlotPrefix(unit, true, cacheRoot) + ".bc" : std::string();
+    struct PassDone {
+        UnitFrontEnd* shared;
+        const std::string& bitcodePath;
+        ~PassDone()
+        {
+            if (shared == nullptr)
+                return;
+            std::lock_guard<std::mutex> guard(shared->lock);
+            std::error_code ignored;
+            if (++shared->done == 2 && shared->attempted)
+                std::filesystem::remove(pathFromUtf8(bitcodePath), ignored);
+        }
+    } passDone{ shared, bitcodePath };
 
     auto cachedKey = readFile(keyPath);
     auto cachedDeps = readFile(depPath);
@@ -1419,13 +1497,33 @@ std::expected<UnitTokens, std::string> compileUnitTokensCached(std::string_view 
     std::filesystem::remove(pathFromUtf8(keyPath), ec);
     std::filesystem::remove(pathFromUtf8(tokPath), ec);
 
-    auto compiled = runProcess(clang, irArguments(unit, inlined, irPath, depPath), "", unit.directory);
-    if (!compiled)
-        return std::unexpected(compiled.error());
-    if (compiled->exitCode != 0) {
+    if (shared != nullptr) {
+        {
+            // The unit's other pass waits here while the front end runs, then reads its result.
+            std::lock_guard<std::mutex> guard(shared->lock);
+            if (!shared->attempted) {
+                shared->attempted = true;
+                const std::string bitcodeDeps = bitcodePath + ".d";
+                if (auto ran = runClang(clang, irArguments(unit, true, bitcodePath, bitcodeDeps, IrStage::FrontEnd), unit); !ran)
+                    shared->error = ran.error();
+                else if (auto made = readFile(bitcodeDeps); !made)
+                    shared->error = unit.file + ": clang wrote no dependency file: " + made.error();
+                else
+                    shared->deps = std::move(*made);
+                std::filesystem::remove(pathFromUtf8(bitcodeDeps), ec);
+            }
+            if (!shared->error.empty())
+                return std::unexpected(shared->error);
+        }
+        // The pass's own dependency file, which the next run's validation reads.
+        if (auto wrote = writeFileAtomically(depPath, shared->deps); !wrote)
+            return std::unexpected(wrote.error());
+    }
+    const std::vector<std::string> arguments = shared != nullptr ? irArguments(unit, inlined, irPath, "", IrStage::Optimise, bitcodePath)
+                                                                 : irArguments(unit, inlined, irPath, depPath);
+    if (auto ran = runClang(clang, arguments, unit); !ran) {
         std::filesystem::remove(pathFromUtf8(irPath), ec);
-        std::string line = firstErrorLine(compiled->err);
-        return std::unexpected(unit.file + ": " + (line.empty() ? "clang exited with code " + std::to_string(compiled->exitCode) : line));
+        return std::unexpected(ran.error());
     }
     auto ir = readFile(irPath);
     std::filesystem::remove(pathFromUtf8(irPath), ec);
@@ -1453,7 +1551,7 @@ std::expected<UnitTokens, std::string> compileUnitTokensCached(std::string_view 
 std::expected<UnitTokens, std::string> compileUnitTokens(std::string_view clang, const CompileCommand& unit, bool inlined,
                                                          std::string_view cacheRoot, std::string_view unitPath)
 {
-    return compileUnitTokensCached(clang, unit, inlined, cacheRoot, unitPath, nullptr, nullptr);
+    return compileUnitTokensCached(clang, unit, inlined, cacheRoot, unitPath, nullptr, nullptr, nullptr);
 }
 
 std::expected<std::vector<IrFunction>, std::string> readIrFunctions(std::string_view ir, std::string_view unitPath)
@@ -2440,6 +2538,10 @@ std::string similarHelp()
            "                         <signature>  [<match> <coverage> missing <words>].\n"
            "  --compile-commands P   explicit compile_commands.json path or directory\n"
            "                         (otherwise checks repo root, cwd, and build/).\n"
+           "  --one-front-end        IR modes, experimental: run each unit's front end\n"
+           "                         once and the optimiser on its bitcode for each\n"
+           "                         pass, in place of two whole compiles. Its cache\n"
+           "                         entries are its own (README, forge similar).\n"
            "\n"
            "triage options (exact clone modes only):\n"
            "  --top N         show at most N rows across the whole run (0 for counts only).\n"
@@ -2874,7 +2976,7 @@ std::optional<CorpusManifestResult> validateCorpusManifest(std::string_view path
     std::size_t pos = 4;
     std::uint32_t tokVersion = 0;
     std::uint64_t savedTimeU = 0, racyWindowU = 0;
-    if (!readU32(bytes, pos, tokVersion) || tokVersion != similarTokenFormatVersion ||
+    if (!readU32(bytes, pos, tokVersion) || tokVersion != tokenFormat() ||
         !readU64(bytes, pos, savedTimeU) || !readU64(bytes, pos, racyWindowU))
         return std::nullopt;
     const std::int64_t savedTimeTicks = static_cast<std::int64_t>(savedTimeU);
@@ -3059,7 +3161,7 @@ void saveCorpusManifest(std::string_view path, std::string_view root, std::int64
     std::string bytes;
     bytes.reserve(65536);
     bytes.append(manifestTag);
-    appendU32(bytes, similarTokenFormatVersion);
+    appendU32(bytes, tokenFormat());
     appendU64(bytes, static_cast<std::uint64_t>(savedTimeTicks));
     appendU64(bytes, static_cast<std::uint64_t>(racyGuardWindowTicks()));
 
@@ -5570,10 +5672,13 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
     }
     if (!args.empty() && args.front() == "--explain")
         return similarExplainCommand(args.subspan(1), out, err);
+    oneFrontEnd = false;
     for (std::size_t i = 0; i < args.size(); ++i) {
         std::string_view argument = args[i];
         if (argument == "--all")
             all = true;
+        else if (argument == "--one-front-end")
+            oneFrontEnd = true;
         else if (argument == "--changed")
             changed = true;
         else if (argument == "--like")
@@ -5684,6 +5789,10 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
     }
     if (!exclusions.empty() && !findQuery) {
         say(err, name + "--exclude is only for --find\n");
+        return 2;
+    }
+    if (oneFrontEnd && findQuery) {
+        say(err, name + "--one-front-end is only for the IR modes: --find compiles nothing\n");
         return 2;
     }
 
@@ -6106,12 +6215,18 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
     ValidationCache validationCache;
     std::vector<PassResult> results(jobs);
     std::atomic<std::size_t> nextJob{ 0 };
+    // Whole compiles: a unit's two passes are neighbours. One front end: every unit's as-built pass
+    // comes first, so a -fno-inline pass finds its unit's bitcode made or being made; it holds a
+    // worker waiting only when few units compile, when a worker is free anyway.
+    std::vector<UnitFrontEnd> frontEnds(oneFrontEnd ? units.size() : 0);
     auto work = [&] {
         for (std::size_t job = nextJob++; job < jobs; job = nextJob++) {
-            const DatabaseUnit& unit = units[job / 2];
-            PassResult& result = results[job];
-            auto tok = compileUnitTokensCached(clangs[job / 2], unit.command, job % 2 == 0, root, unit.absolute,
-                                               &validationCache, &result.resolvedDeps);
+            const std::size_t u = oneFrontEnd ? job % units.size() : job / 2;
+            const std::size_t pass = oneFrontEnd ? job / units.size() : job % 2;
+            const DatabaseUnit& unit = units[u];
+            PassResult& result = results[2 * u + pass];
+            auto tok = compileUnitTokensCached(clangs[u], unit.command, pass == 0, root, unit.absolute, &validationCache,
+                                               &result.resolvedDeps, oneFrontEnd ? &frontEnds[u] : nullptr);
             if (!tok) {
                 result.error = tok.error();
                 continue;

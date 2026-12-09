@@ -1453,6 +1453,30 @@ and limits: [`docs/similar.md`](../docs/similar.md).
   rows across the entire report (`0` for counts only). With triage options, the report includes
   `total` after filters, `returned`, and `truncated` to show whether the cap hid rows. Use
   `--text` for a compact ranked report.
+- `--one-front-end` (IR modes; experimental, off unless given): each unit's front end runs once,
+  to bitcode (`-Xclang -disable-llvm-passes`), and the optimiser runs on that bitcode for each
+  pass, the `-fno-inline` pass by `-mllvm -force-attribute=noinline`, which marks every function
+  as `-fno-inline` does in the front end. The as-built passes are queued first, so a
+  `-fno-inline` pass finds its unit's bitcode made; the bitcode is deleted when both passes are
+  done. The route is part of every cache key and of the manifest, so the two never read each
+  other's entries. Measured on this repository's 44 units (i5-1035G4, 8 workers, 2026-12-08,
+  empty cache, two interleaved runs each): 142.3 and 144.7 s against 183.3 and 203.0 s for two
+  whole compiles per unit (a third whole run took 177.9 s); `--all` byte-identical in every run
+  and all 88 token files identical between the routes. A one-file edit (two compiles and the
+  matching) took 16.9 and 18.9 s against 17.2 and 17.4 s: no gain there, because the two whole
+  compiles already run side by side. Outside forge, the same three clang runs per unit queued
+  as separate jobs took 115.8 s against 177.4 s (one run each); why forge's own run is slower
+  than that is not profiled. The optimiser run takes none of the unit's flags, so a pass that a
+  flag adds to the pipeline (a sanitizer, profile counters, a unit's own `-mllvm` options) does
+  not run and its code is not read. Measured on the ten test fixtures only, which give 618 and
+  658 tokens and 27 groups as plain builds: with `-fsanitize=address` in every command two whole
+  compiles read 1,642 and 1,793 tokens and report 55 groups, 12 of them at the places of the
+  plain build's 27, and this route reads 620 and 658 and reports 26, 25 of them at those places;
+  with `-fprofile-generate`, 992 and 1,059 tokens and 60 groups against this route's 618, 658
+  and 27. With `-flto` or `-flto=thin` in the commands the two whole compiles fail (`clang wrote
+  no IR`, exit 2) and this route gives the plain build's result. A gcc-style database has been
+  run on the same fixtures only (`clang++ -std=c++23 -O2 -g -c`): same `--all` output and the
+  same 20 token files from both routes.
 - `--like <file>:<first>-<last> ... [--top N]`: compares functions via IDF-weighted 4-token
   shingles over IR-BPE-compressed tokens across both passes, catching edited/reordered clones and
   shared loop skeletons even when exact contiguous runs break.

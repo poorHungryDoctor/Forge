@@ -2159,7 +2159,15 @@ std::expected<std::vector<const DatabaseUnit*>, std::string> selectCompileUnits(
 // gcc-style: -O2 -S -emit-llvm -gline-tables-only -MD -MF <depPath> [-fno-inline] -o <irPath>
 // cl-style is decided from the database compiler's file name (cl, cl.exe, clang-cl, clang-cl.exe;
 // case-insensitive).
-std::vector<std::string> irArguments(const CompileCommand& command, bool inlined, std::string_view irPath, std::string_view depPath);
+// stage: Whole is the above. FrontEnd stops before the optimiser (-Xclang -disable-llvm-passes)
+// and writes bitcode to irPath, the same for both passes; Optimise takes no flag of the command,
+// reads bitcodePath and writes the IR text of one pass, !inlined by -mllvm
+// -force-attribute=noinline, which marks every function as -fno-inline does in the front end.
+enum class IrStage { Whole,
+                     FrontEnd,
+                     Optimise };
+std::vector<std::string> irArguments(const CompileCommand& command, bool inlined, std::string_view irPath, std::string_view depPath,
+                                     IrStage stage = IrStage::Whole, std::string_view bitcodePath = {});
 
 // The pinned clang driver that compiles command: clang-cl when the database's compiler is cl-style,
 // else clang for a .c file and clang++ for the rest, found by the same search as clang-format and

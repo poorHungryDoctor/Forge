@@ -8124,6 +8124,19 @@ void irArgumentsForAClStyleCompiler()
     CHECK(irArguments(command, true, "ir.ll", "dep.d") == expected);
     expected.insert(expected.end() - 1, "/clang:-fno-inline");
     CHECK(irArguments(command, false, "ir.ll", "dep.d") == expected);
+    // `--one-front-end`: the front end keeps the command's flags and stops before the optimiser;
+    // an optimiser run has none of them, and forces noinline where the whole compile has
+    // -fno-inline.
+    const Strings frontEnd = { "/nologo", "/DFORGE_TESTS", "/openmp", "a.cpp", "/O2", "/clang:-fno-vectorize", "/clang:-fno-slp-vectorize",
+                               "/clang:-fno-unroll-loops", "/clang:-emit-llvm", "/clang:-gline-tables-only", "/clang:-MD", "/clang:-MFdep.d",
+                               "-Xclang", "-disable-llvm-passes", "/c", "/Foa.bc" };
+    CHECK(irArguments(command, true, "a.bc", "dep.d", IrStage::FrontEnd) == frontEnd);
+    CHECK(irArguments(command, false, "a.bc", "dep.d", IrStage::FrontEnd) == frontEnd);
+    Strings optimise = { "--no-default-config", "a.bc", "/O2", "/clang:-fno-vectorize", "/clang:-fno-slp-vectorize", "/clang:-fno-unroll-loops",
+                         "/clang:-S", "/clang:-emit-llvm", "/clang:-gline-tables-only", "/Foir.ll" };
+    CHECK(irArguments(command, true, "ir.ll", "", IrStage::Optimise, "a.bc") == optimise);
+    optimise.insert(optimise.end() - 1, { "/clang:-mllvm", "/clang:-force-attribute=noinline" });
+    CHECK(irArguments(command, false, "ir.ll", "", IrStage::Optimise, "a.bc") == optimise);
 }
 
 void irArgumentsForAGccStyleCompiler()
@@ -8133,6 +8146,12 @@ void irArgumentsForAGccStyleCompiler()
     CHECK(irArguments(command, true, "ir.ll", "dep.d") == expected);
     expected.insert(expected.end() - 2, "-fno-inline");
     CHECK(irArguments(command, false, "ir.ll", "dep.d") == expected);
+    const Strings frontEnd = { "-std=c++23", "-DX", "a.cpp", "-O2", "-fno-vectorize", "-fno-slp-vectorize", "-fno-unroll-loops", "-emit-llvm",
+                               "-gline-tables-only", "-MD", "-MF", "dep.d", "-Xclang", "-disable-llvm-passes", "-c", "-o", "a.bc" };
+    CHECK(irArguments(command, false, "a.bc", "dep.d", IrStage::FrontEnd) == frontEnd);
+    const Strings optimise = { "--no-default-config", "a.bc", "-O2", "-fno-vectorize", "-fno-slp-vectorize", "-fno-unroll-loops", "-S", "-emit-llvm",
+                               "-gline-tables-only", "-mllvm", "-force-attribute=noinline", "-o", "ir.ll" };
+    CHECK(irArguments(command, false, "ir.ll", "", IrStage::Optimise, "a.bc") == optimise);
 }
 
 void irArgumentsDecideTheStyleFromTheCompilerName()
@@ -8276,6 +8295,50 @@ define i32 @k(i32 %0) !dbg !10 {
     CHECK(tokenTexts(functions[0]) == tokenTexts(functions[1]));
     CHECK(tokenTexts(functions[2]) == tokenTexts(functions[3]));
     CHECK(tokenTexts(functions[2]).size() == 6);
+}
+
+// A value or block the optimiser named is a value however it is spelled. clang numbers them all
+// when it compiles a source file, but keeps the optimiser's names when its input is bitcode
+// (`--one-front-end`), some of them quoted because they hold a mangled name: f is g as the first
+// prints it, g as the second. Only a struct, class or union name is a type.
+void namedValuesAndBlocksAreValuesNotTypes()
+{
+    auto functions = readUnit(R"IR(
+define i32 @f(ptr %0, i32 %1) !dbg !10 {
+  %3 = getelementptr inbounds %"class.std::pair", ptr %0, i64 0, i32 1, !dbg !20
+  %4 = load i32, ptr %3, align 4, !dbg !20
+  %5 = icmp slt i32 %4, %1, !dbg !20
+  br i1 %5, label %6, label %8, !dbg !20
+
+6:                                                ; preds = %2
+  %7 = mul i32 %4, 3, !dbg !20
+  br label %8, !dbg !20
+
+8:                                                ; preds = %6, %2
+  %9 = phi i32 [ %7, %6 ], [ 0, %2 ], !dbg !20
+  ret i32 %9, !dbg !20
+}
+
+define i32 @g(ptr %0, i32 %1) !dbg !11 {
+  %.sroa.0.copyload = getelementptr inbounds %"class.std::pair", ptr %0, i64 0, i32 1, !dbg !22
+  %"?value@@3HA.load" = load i32, ptr %.sroa.0.copyload, align 4, !dbg !22
+  %cmp = icmp slt i32 %"?value@@3HA.load", %1, !dbg !22
+  br i1 %cmp, label %"??$max@H@std@@YAHHH@Z.exit", label %"??$max@H@std@@YAHHH@Z.exit.thread", !dbg !22
+
+"??$max@H@std@@YAHHH@Z.exit":                     ; preds = %2
+  %mul = mul i32 %"?value@@3HA.load", 3, !dbg !22
+  br label %"??$max@H@std@@YAHHH@Z.exit.thread", !dbg !22
+
+"??$max@H@std@@YAHHH@Z.exit.thread":              ; preds = %"??$max@H@std@@YAHHH@Z.exit", %2
+  %.0 = phi i32 [ %mul, %"??$max@H@std@@YAHHH@Z.exit" ], [ 0, %2 ], !dbg !22
+  ret i32 %.0, !dbg !22
+}
+)IR");
+    CHECK(functions.size() == 2);
+    if (functions.size() != 2)
+        return;
+    CHECK(tokenTexts(functions[0]).size() == 8 && tokenTexts(functions[0])[0] == "%v = getelementptr inbounds %T, ptr %v, i64 N, i32 N");
+    CHECK(tokenTexts(functions[0]) == tokenTexts(functions[1]));
 }
 
 void aReversedComparisonIsADifferentToken()
@@ -9874,6 +9937,39 @@ void irBpeCompressesFrequentIdiomsAndLeavesRareClonesIntact()
     CHECK(compressedRare.size() == 6); // 2-copy clone completely untouched
 }
 
+// `--one-front-end` gives the tokens and groups of two whole compiles per unit from one front-end
+// run and an optimiser run on its bitcode for each pass, the -fno-inline pass by forcing noinline.
+// Its cache entries are its own (it compiles again after a whole-compile run, then reuses what it
+// wrote) and it leaves no bitcode. (On this repository's 44 units the IR of the two routes differed
+// in nothing but the number ending ten references to global names, 2026-12-08.)
+void oneFrontEndGivesTheTokensOfTwoWholeCompiles()
+{
+    SimilarRepo repo = makeSimilarRepo();
+    writeSimilarDatabase(repo, {});
+    withCurrentDirectory(repo.dir, [&] {
+        // "<n> tokens as built and <m>" of the summary line.
+        auto tokens = [](const std::string& err) {
+            const std::size_t first = err.find("the cache, ");
+            const std::size_t last = err.find(" with -fno-inline", first);
+            return first == std::string::npos || last == std::string::npos ? std::string("no summary") : err.substr(first, last - first);
+        };
+        Result whole = runForge({ "similar", "--all" });
+        Result once = runForge({ "similar", "--all", "--one-front-end" });
+        CHECK(whole.code == 0 && once.code == 0);
+        CHECK(!whole.out.empty() && once.out == whole.out);
+        CHECK(tokens(whole.err) != "no summary" && tokens(once.err) == tokens(whole.err));
+        CHECK(once.err.find(": 0 of ") != std::string::npos);
+        Result again = runForge({ "similar", "--all", "--one-front-end" });
+        CHECK(again.code == 0 && again.out == whole.out && again.err.find(": 0 of ") == std::string::npos);
+        bool bitcodeLeft = false;
+        for (const std::string& name : filesInDir(repo.dir + "build/similar/"))
+            bitcodeLeft = bitcodeLeft || name.find(".bc") != std::string::npos;
+        CHECK(!bitcodeLeft);
+        CHECK(runForge({ "similar", "--find", "helper", "--one-front-end" }).code == 2);
+    });
+    removeAll(repo.dir);
+}
+
 // The groups do not depend on how many threads score the repeats. The corpus is pseudo-random over
 // twelve token texts, so each pair of them occurs often enough for IR-BPE to merge (about 80 times
 // against its minimum of 8), four-token runs repeat by chance with two to a few occurrences, and a
@@ -11105,6 +11201,8 @@ int runSimilarTests()
     similarBaseOnlyMatchesBranchCodeAgainstExistingCode();
     floatAndHexConstantsAreNormalizedInCanonicalTokens();
     irBpeCompressesFrequentIdiomsAndLeavesRareClonesIntact();
+    namedValuesAndBlocksAreValuesNotTypes();
+    oneFrontEndGivesTheTokensOfTwoWholeCompiles();
     theGroupsDoNotDependOnTheWorkerCount();
     dominantLineClusterPreventsGiantInlinedBoundingBoxes();
     dropNestedGroupsCollapsesOffByOneJitterOverlaps();
