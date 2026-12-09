@@ -889,7 +889,7 @@ std::string formatUsage()
                      "style's column limit, until a pass changes nothing (at most 3), on\n"
                      ".c .h .cc .cpp .hpp .cu files. ReflowComments: false (Never) in the style\n"
                      "turns the comment reflow off. Paragraphs that are not prose (aligned\n"
-                     "columns, indented lines, lists, code, URLs) are left as written.\n" +
+                     "columns, indented blocks, lists, code, URLs) are left as written.\n" +
            needs +
            "stdout: each file whose bytes changed.\n"
            "stderr: progress, errors and a summary.\n"

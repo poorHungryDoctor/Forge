@@ -1191,9 +1191,14 @@ reflow off as well as clang-format's; `IndentOnly` (the built-in style's) and `A
 
 The reflow fills only prose. A paragraph (comment lines between blank ones) is left as written when
 any line holds aligned columns (`|`, `+--`, an arrow, box drawing, or a gap of two or more spaces
-between words that does not follow `.` `?` `!` or `:`), when a later line starts two or more columns
-right of its first, or when a line is a ruler, code, a numbered or bulleted item, a Doxygen tag, a list intro, a `TODO`-style label or a
-URL; a tool directive (`clang-format off`, `NOLINT`) leaves the whole comment alone.
+between words that does not follow `.` `?` `!` or `:`), when it is an indented block (its first line
+starts two or more columns right of the comment's body text, as commands and formulas set off from
+prose do; such a paragraph is neither filled nor broken, even past the limit), when a later line
+starts two or more columns right of its first, or when a line is a ruler, code, a numbered or
+bulleted item, a Doxygen tag, a list intro, a `TODO`-style label or a URL; a tool directive
+(`clang-format off`, `NOLINT`) leaves the whole comment alone. clang-format's own
+`ReflowComments: Always` (LLVM's default) still breaks any comment line over the limit, indented or
+not, and joins the rest into the next line; `IndentOnly` leaves that to forge.
 
 It needs `git` on `PATH`, and clang-format 23.1.1: on Windows in `%LOCALAPPDATA%\toolchains\llvm-23.1.1\bin`,
 on `PATH`, in `C:\Program Files\LLVM\bin`, or under Visual Studio; on Linux in

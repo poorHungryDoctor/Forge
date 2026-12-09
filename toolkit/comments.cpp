@@ -426,15 +426,22 @@ bool isDirectiveLine(std::string_view t)
 }
 
 // The paragraph's protection from the per-line rules: the first rule, in Protection's order from
-// indented to url, that any of its lines matches. lines: the paragraph's lines.
-Protection classifyParagraph(const std::vector<UnitLine>& lines)
+// indented to url, that any of its lines matches. lines: the paragraph's lines. unitColumn: the
+// smallest textColumn in the paragraph's unit, where the comment's body text starts. A paragraph
+// whose first line starts 2+ columns right of that is an indented block, as in Markdown: commands,
+// formulas and code set off from the prose, which the fill joined and split. Such a paragraph is
+// indented, as is one with a later line 2+ columns right of its own first line. The owner's call
+// (2026-12-08): leaving an indented prose paragraph unfilled is harmless, joining commands is not.
+// On a 23-file C tree this kept two build commands and a formula intact and left five indented
+// prose list items unfilled.
+Protection classifyParagraph(const std::vector<UnitLine>& lines, int unitColumn)
 {
     auto lineMatches = [&](Protection rule, std::size_t k)
     {
         std::string_view t = lines[k].text;
         switch (rule)
         {
-        case Protection::indented: return k > 0 && lines[k].textColumn >= lines[0].textColumn + 2;
+        case Protection::indented: return lines[k].textColumn >= (k == 0 ? unitColumn : lines[0].textColumn) + 2;
         case Protection::table: return isTableLine(t);
         case Protection::banner: return isBanner(t);
         case Protection::code: return isCodeLine(t);
@@ -491,12 +498,17 @@ void computeHardBreaks(std::string_view source, Paragraph& paragraph)
 void finishUnit(std::string_view source, CommentUnit& unit, bool mixedPrefix)
 {
     bool directive = false;
+    int unitColumn = std::numeric_limits<int>::max();
     for (const Paragraph& p : unit.paragraphs)
-        for (const UnitLine& line : p.lines)
+        for (const UnitLine& line : p.lines) {
             directive = directive || isDirectiveLine(line.text);
+            unitColumn = std::min(unitColumn, line.textColumn);
+        }
     for (Paragraph& p : unit.paragraphs)
     {
-        p.protection = directive ? Protection::directive : mixedPrefix ? Protection::mixedPrefix : classifyParagraph(p.lines);
+        p.protection = directive     ? Protection::directive
+                       : mixedPrefix ? Protection::mixedPrefix
+                                     : classifyParagraph(p.lines, unitColumn);
         computeHardBreaks(source, p);
     }
 }

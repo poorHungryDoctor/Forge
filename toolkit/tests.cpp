@@ -1967,6 +1967,22 @@ void twoRunsOfDoubleSpacesAreProtectedAsTable()
     CHECK(paragraph->protection == Protection::table);
 }
 
+// A paragraph set 2+ columns deeper than the comment's body text is an indented block, left as
+// written; the body's own paragraphs are not.
+void paragraphIndentedPastTheCommentsTextIsProtected()
+{
+    std::vector<CommentUnit> units = lexUnits("/* Usage\n"
+                                              " *\n"
+                                              " *   run --fast input output\n"
+                                              " *   run --slow input output\n"
+                                              " */\n");
+    CHECK(units.size() == 1 && units[0].paragraphs.size() == 2);
+    if (units.size() == 1 && units[0].paragraphs.size() == 2) {
+        CHECK(units[0].paragraphs[0].protection == Protection::none);
+        CHECK(units[0].paragraphs[1].protection == Protection::indented);
+    }
+}
+
 // One gap of two spaces aligns a two-column table; two spaces after a sentence's end are prose.
 void oneAlignedGapIsProtectedAsTable()
 {
@@ -2516,6 +2532,24 @@ void alignedCommentTablesAreLeftAsWritten()
                                " *   op(B) is K x N   (B is N x K when tb)\n"
                                " */\n";
     CHECK_REFLOW(tables, tables);
+}
+
+// Indented commands and an indented formula at an 80-column limit: the fill joined the commands
+// into one another and split the formula, whose line is over the limit, mid-expression.
+void indentedBlocksAreNeitherFilledNorBroken()
+{
+    const std::string source =
+        "/* build.c: how to build the tool.\n"
+        " *\n"
+        " *   cl /nologo /std:c11 /O2 /openmp /DTOOL_PROFILE build.c core.c /Fe:buildtool.exe\n"
+        " *   cc -O2 -std=c11 -fopenmp -DTOOL_PROFILE -o build build.c core.c -lm\n"
+        " *\n"
+        " * The kernel computes, for every j below n,\n"
+        " *\n"
+        " *      c[j] = (load ? c[j] : 0) + sum over k in [k0,k1) of A[k*ak] * B[k*bk + j]\n"
+        " */\n";
+    auto result = reflowComments(source, wholeFileRange, 80);
+    CHECK(result && *result == source);
 }
 
 void protectedParagraphIsUntouched()
@@ -21073,6 +21107,7 @@ int runAllTests()
     indentedByTwoColumnsIsProtected();
     indentedByOnlyOneColumnIsNotProtected();
     twoRunsOfDoubleSpacesAreProtectedAsTable();
+    paragraphIndentedPastTheCommentsTextIsProtected();
     oneAlignedGapIsProtectedAsTable();
     doubleSpaceAfterASentenceIsNotATable();
     bannerProtectsATenCharRuler();
@@ -21112,6 +21147,7 @@ int runAllTests()
     wordLongerThanWidthIsAloneOnItsLine();
     closingTailForcesLastWordToNewLine();
     alignedCommentTablesAreLeftAsWritten();
+    indentedBlocksAreNeitherFilledNorBroken();
     protectedParagraphIsUntouched();
     codeOutsideCommentsIsUntouched();
     tabInPrefixIsCopiedAsTab();
