@@ -2048,9 +2048,10 @@ as checked.
 ## forge opt
 
 ```bash
-forge opt [--changed|--base <rev>|--all|<path>...] [--missed-only|--all-remarks] [--pass <name>] [--text]
+forge opt [--changed|--base <rev>|--all|<path>...] [--missed-only|--all-remarks] [--pass <name>] [--loops] [--machine <file>] [--text]
 forge opt src/main.cpp --pass loop-vectorize --text
 forge opt --base main --all-remarks
+forge opt src/kernels.c --machine machine.json --text
 ```
 
 Recompiles each selected unit with pinned Clang 23.1.1 and reads its optimization record. Objects
@@ -2064,6 +2065,58 @@ remarks are listed by default, but summary counts cover all kinds. `--all-remark
 successful and analysis remarks. `--pass` filters both the list and the counts by exact pass name,
 ignoring case. Some passes do not report a source location. Exit 0 means the scan completed,
 including when it reports missed optimizations; exit 2 means invalid input or a tool/compile failure.
+
+### Loops
+
+`--loops` adds `loops`: each loop of the selected units as the optimizer left it. A unit is compiled
+in three runs of the pinned Clang with its command's flags: the front end alone
+(`-Xclang -disable-llvm-passes`, with line tables and the source's value names), the optimizer on
+that IR, and the back end on the optimizer's output; the last two write the remarks. The front end
+runs at the command's level, not `-O0`, which would leave out the type-based aliasing metadata the
+optimizer uses. On five C kernels (saxpy, a dot product, two loop orders of a matrix product, a
+5-point stencil, a pointer chase) the optimized IR is the same as one whole `-O2` compile's, local
+names aside (809 lines each), and the same with and without the value names. A flag that adds passes
+the IR does not record (`-fsanitize`, profile use, `-flto`) is an error.
+
+A loop is a natural loop of the optimized IR: a back edge to a block that dominates its source, found
+through `immediateDominators`. Its versions (vector body, remainder, unrolled copies) share its source
+position, the first location of its `!llvm.loop` node as LLVM's `Loop::getStartLoc` takes it. Each
+loop gives `file`, `line`, `column`, `versions`, and `remarks`: the loop vectorizer's and unroller's,
+on the innermost loop whose lines hold them. Each version gives:
+
+- `function`, `depth` (1 for an outermost loop), `blocks`, `instructions` (in its own blocks, inner
+  loops excluded), `vectorWidth` (lanes of its widest vector type), `elementsPerIteration` (its
+  induction's step), `operations` (counts by opcode or intrinsic), `properties` (of its `!llvm.loop`
+  node).
+- `tripCount`: a `constant`, or the `bound` its exit compare tests and the `parameter` that comes from.
+- `cycles`: its loop-carried dependences, the strongly connected components of the def-use graph that
+  pass through a phi of the header. `kind`: `induction`, `reduction` (one associative operation family
+  chained through one value), `memory` (it loads: a pointer chase) or `recurrence`; `operations`;
+  `line`, its first source line.
+
+### Bounds (--machine)
+
+`--machine <file>` reads a `forge-machine-1` file (`forge hardware measure`) and adds `bounds` to each
+version, in cycles per iteration, and each cycle's `latency`:
+
+- `recurrence`: the slowest loop-carried cycle, the longest path of operation latencies from the
+  header phi back to it. An `fmuladd` without FMA hardware is a multiply and an add; a chain through
+  its addend waits only for the add.
+- `resource`: the busiest operation class, its uses over its `perCycle`. Classes are `fadd`, `fmul`,
+  `fdiv`, `fma`, `iadd` and `imul` at `scalar`, `v128` or `v256` width (a vector wider than the
+  target's registers counts once per register), and `load`, bytes over the L1 data cache's
+  `readBytesPerCycle`.
+- `predicted`, the larger; `binds`, which one; `cyclesPerElement`, predicted over elements per
+  iteration.
+- `unmeasured`: operations the file has no figure for (compares, stores, calls). Both bounds leave
+  them out.
+- `accumulators`, for a reduction that binds: `needed` = ceil(latency x perCycle) of its class, the
+  independent chains that keep that unit busy (Little's law), against `chosen`, the chains the
+  compiler made: the vectorizer's interleave count, each chain `vectorWidth` lanes wide.
+
+The bound is per run of the loop. It has no cache misses beyond L1, no front end, no branch
+mispredictions, no dependences through memory, no ports shared between classes, and no overlap of
+one run of a short loop with the next.
 
 ## forge layout
 

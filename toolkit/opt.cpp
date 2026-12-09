@@ -12,8 +12,12 @@ struct OptOptions {
     bool missedOnly = true;
     std::optional<std::string> passFilter;
     bool text = false;
+    bool loops = false;
+    std::optional<std::string> machine;
 };
 
+// One optimization remark. args: its named arguments (`VectorizationFactor`, `NumSpills`) with
+// their values; reason: every argument's value, concatenated.
 struct OptRemark {
     std::string kind; // "missed", "passed", "analysis"
     std::string pass;
@@ -23,6 +27,7 @@ struct OptRemark {
     int line = 0;
     int column = 0;
     std::string reason;
+    std::vector<std::pair<std::string, std::string>> args;
 };
 
 struct OptSummary {
@@ -40,11 +45,18 @@ struct OptReport {
 std::string optHelp()
 {
     return "usage: forge opt [--changed | --base <rev> | --all | <path>...]\n"
-           "                 [--missed-only | --all-remarks] [--pass <name>] [--text]\n"
+           "                 [--missed-only | --all-remarks] [--pass <name>] [--loops]\n"
+           "                 [--machine <file>] [--text]\n"
            "\n"
            "Compile C/C++ units with Clang " +
            std::string(clangFormatVersion) + " and report optimization remarks.\n"
                                              "\n"
+                                             "  --loops          Also report each loop: its versions in the optimized IR,\n"
+                                             "                   their loop-carried cycles, trip counts and operations.\n"
+                                             "  --machine <file> Bound each loop version's cycles per iteration by its\n"
+                                             "                   slowest cycle and its busiest operation class, from a\n"
+                                             "                   forge-machine-1 file (forge hardware measure). Implies\n"
+                                             "                   --loops.\n"
                                              "  --changed        Select units changed from HEAD plus untracked units\n"
                                              "                   (default).\n"
                                              "  --base <rev>     Select units changed between the merge base and HEAD;\n"
@@ -99,6 +111,13 @@ std::expected<OptOptions, std::string> parseOptArgs(std::span<const std::string_
             opts.passFilter = std::string(args[++i]);
         } else if (arg == "--text") {
             opts.text = true;
+        } else if (arg == "--loops") {
+            opts.loops = true;
+        } else if (arg == "--machine") {
+            if (opts.machine || i + 1 >= args.size() || args[i + 1].empty() || args[i + 1].starts_with('-'))
+                return std::unexpected("--machine requires one forge-machine-1 file");
+            opts.machine = std::string(args[++i]);
+            opts.loops = true;
         } else if (auto cc = parseCompileCommandsFlag(args, i, opts.targets.compileCommands); !cc) {
             return std::unexpected(cc.error());
         } else if (*cc) {
@@ -312,8 +331,9 @@ std::vector<OptRemark> parseOptYaml(std::string_view yaml)
                     std::string_view item = trim(trimmed.substr(2));
                     std::size_t colon = item.find(':');
                     if (colon != std::string_view::npos) {
-                        std::string_view val = item.substr(colon + 1);
-                        current.reason += unquoteYamlScalar(val);
+                        std::string value = unquoteYamlScalar(item.substr(colon + 1));
+                        current.reason += value;
+                        current.args.emplace_back(trim(item.substr(0, colon)), std::move(value));
                     }
                 }
                 // Nested keys like DebugLoc: { ... } under an Arg item are ignored.
@@ -386,7 +406,12 @@ void appendOptRemarks(OptReport& report, std::vector<OptRemark> remarks,
     }
 }
 
-std::string formatOptJson(const OptReport& report)
+struct LoopReport;
+void writeLoopReports(JsonWriter& w, const std::vector<LoopReport>& loops);
+std::string formatLoopText(const std::vector<LoopReport>& loops);
+
+// The report as one JSON object; loops: the loop report, written as `loops` when given.
+std::string formatOptJson(const OptReport& report, const std::vector<LoopReport>* loops)
 {
     JsonWriter w;
     w.beginObject()
@@ -423,14 +448,16 @@ std::string formatOptJson(const OptReport& report)
         .integer(report.summary.passed)
         .key("analysis")
         .integer(report.summary.analysis)
-        .endObject()
         .endObject();
+    if (loops != nullptr)
+        writeLoopReports(w, *loops);
+    w.endObject();
     return w.text();
 }
 
-std::string formatOptText(const OptReport& report)
+std::string formatOptText(const OptReport& report, const std::vector<LoopReport>* loops)
 {
-    std::string out;
+    std::string out = loops != nullptr ? formatLoopText(*loops) : std::string();
     for (const OptRemark& r : report.remarks) {
         if (!r.file.empty()) {
             out += r.file;
@@ -509,6 +536,1042 @@ std::string firstErrorLine(std::string_view text)
             first = line;
     }
     return first.empty() ? "compilation failed" : std::string(first);
+}
+
+// --- Loops (natural loops, their dependence cycles and trip counts) ---
+
+// A natural loop: a header and the blocks that reach the source of a back edge to it without
+// passing through it. A back edge u->h is one whose head h dominates u. blocks: ascending, the
+// header included. latches: the back edges' sources. parent: the innermost enclosing loop's index
+// in the function's list, -1 when outermost. depth: 1 when outermost.
+struct NaturalLoop {
+    std::size_t header = 0;
+    std::vector<std::size_t> blocks;
+    std::vector<std::size_t> latches;
+    int parent = -1;
+    int depth = 1;
+};
+
+// The natural loops of function, those with one header merged, or a named error for a branch to a
+// block the function does not have. An irreducible cycle (no header dominating its blocks) has no
+// back edge and is not a loop here, as for LLVM's LoopInfo.
+std::expected<std::vector<NaturalLoop>, std::string> naturalLoops(const IrDefinition& function)
+{
+    const std::size_t n = function.blocks.size();
+    std::unordered_map<std::string_view, std::size_t> index;
+    for (std::size_t i = 0; i < n; ++i)
+        index.emplace(function.blocks[i].label, i);
+    std::vector<std::vector<std::size_t>> successors(n), predecessors(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        if (function.blocks[i].instructions.empty())
+            return std::unexpected("@" + function.name + ": block %" + function.blocks[i].label + " has no instructions");
+        for (const std::string& target : function.blocks[i].instructions.back().blocks) {
+            auto found = index.find(target);
+            if (found == index.end())
+                return std::unexpected("@" + function.name + ": a branch to unknown block %" + target);
+            successors[i].push_back(found->second);
+            predecessors[found->second].push_back(i);
+        }
+    }
+    std::vector<NaturalLoop> loops;
+    if (n == 0)
+        return loops;
+    const std::vector<std::size_t> idom = immediateDominators(successors, 0);
+    auto dominates = [&](std::size_t a, std::size_t b) {
+        if (idom[b] == dominatorUnreachable)
+            return false;
+        for (std::size_t v = b;; v = idom[v]) {
+            if (v == a)
+                return true;
+            if (v == idom[v])
+                return false;
+        }
+    };
+    std::map<std::size_t, NaturalLoop> byHeader;
+    for (std::size_t u = 0; u < n; ++u)
+        for (std::size_t s : successors[u])
+            if (dominates(s, u)) {
+                NaturalLoop& loop = byHeader[s];
+                loop.header = s;
+                if (std::ranges::find(loop.latches, u) == loop.latches.end())
+                    loop.latches.push_back(u);
+            }
+    for (auto& [header, loop] : byHeader) {
+        std::vector<char> inside(n, 0);
+        inside[header] = 1;
+        std::vector<std::size_t> stack;
+        for (std::size_t latch : loop.latches)
+            if (!inside[latch]) {
+                inside[latch] = 1;
+                stack.push_back(latch);
+            }
+        while (!stack.empty()) {
+            std::size_t v = stack.back();
+            stack.pop_back();
+            for (std::size_t p : predecessors[v])
+                if (!inside[p] && idom[p] != dominatorUnreachable) {
+                    inside[p] = 1;
+                    stack.push_back(p);
+                }
+        }
+        for (std::size_t i = 0; i < n; ++i)
+            if (inside[i])
+                loop.blocks.push_back(i);
+        loops.push_back(std::move(loop));
+    }
+    for (std::size_t k = 0; k < loops.size(); ++k) {
+        int best = -1;
+        for (std::size_t m = 0; m < loops.size(); ++m)
+            if (m != k && loops[m].blocks.size() > loops[k].blocks.size() && std::ranges::binary_search(loops[m].blocks, loops[k].header) &&
+                (best < 0 || loops[m].blocks.size() < loops[static_cast<std::size_t>(best)].blocks.size()))
+                best = static_cast<int>(m);
+        loops[k].parent = best;
+    }
+    for (NaturalLoop& loop : loops)
+        for (int p = loop.parent; p >= 0; p = loops[static_cast<std::size_t>(p)].parent)
+            ++loop.depth;
+    return loops;
+}
+
+// The lanes of a vector type `<N x T>` or `<vscale x N x T>` (N), 1 for any other type.
+int vectorLanes(std::string_view type)
+{
+    if (!type.starts_with('<') || type.starts_with("<{"))
+        return 1;
+    std::string_view rest = trim(type.substr(1));
+    if (rest.starts_with("vscale x "))
+        rest.remove_prefix(9);
+    int lanes = 0;
+    std::from_chars(rest.data(), rest.data() + rest.size(), lanes);
+    return lanes > 0 ? lanes : 1;
+}
+
+// An integer literal as written, or nothing for any other text.
+std::optional<long long> integerLiteral(std::string_view text)
+{
+    long long value = 0;
+    auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (error != std::errc() || end != text.data() + text.size())
+        return std::nullopt;
+    return value;
+}
+
+// The name an operation goes by in a cycle's or a loop's counts: the opcode, an intrinsic's base
+// name (`@llvm.fmuladd.f32` -> `fmuladd`), or `call` for a call of anything else.
+std::string operationName(const IrInstruction& instruction)
+{
+    if (instruction.opcode != "call" && instruction.opcode != "invoke")
+        return instruction.opcode;
+    std::string_view callee = instruction.callee;
+    if (!callee.starts_with("@llvm."))
+        return instruction.opcode;
+    callee.remove_prefix(6);
+    return std::string(callee.substr(0, callee.find('.')));
+}
+
+// One loop-carried dependence cycle: a strongly connected component of the def-use graph of the
+// loop's instructions that passes through a phi of its header. kind: `memory` when a member loads
+// (a pointer chase); `induction` for one header phi and adds (add, sub, disjoint or, getelementptr)
+// of loop-invariant amounts; `reduction` for one header phi and a chain of one associative
+// operation family (fadd fsub fmuladd fma; fmul; add sub; mul; and; or; xor; the minimum and
+// maximum intrinsics) in which each member takes one cycle value, as the addend of fmuladd and fma
+// and the left operand of a subtraction, and adds a value that varies; otherwise `recurrence`.
+// members: (block, instruction) indexes in the function, sorted. operations: count per
+// operationName, the phis included. line: the first non-phi member's source line. step: an
+// induction's step, when every added amount is a literal.
+struct LoopCycle {
+    std::string kind;
+    std::vector<std::pair<std::size_t, std::size_t>> members;
+    std::map<std::string, int> operations;
+    std::size_t headerPhis = 0;
+    bool throughInnerLoop = false;
+    int line = 0;
+    std::optional<long long> step;
+};
+
+// How many times a loop runs, when its exit test compares an induction with a literal or a
+// loop-invariant value. constant: the count when start, step and bound are literals. bound: the
+// invariant value compared. parameter: the function parameter bound is computed from through casts
+// and literal arithmetic, empty when it is not.
+struct TripCount {
+    std::optional<long long> constant;
+    std::string bound;
+    std::string parameter;
+};
+
+// One operation class's measurements. latency: cycles from an operand to the result. perCycle:
+// independent operations completed per cycle.
+struct OpCost {
+    double latency = 0;
+    double perCycle = 0;
+};
+
+// The numbers of a forge-machine-1 file (`forge hardware measure`) the bounds use. ops: by
+// `<class>.<width>`, class one of fadd fmul fma fdiv iadd imul, width one of scalar v128 v256.
+// loadLatency: cycles from an address to its data on an L1 hit. l1ReadBytesPerCycle: the L1 data
+// cache's read bandwidth. Each is 0 when the file has no measurement.
+struct MachineModel {
+    std::map<std::string, OpCost, std::less<>> ops;
+    double loadLatency = 0;
+    double l1ReadBytesPerCycle = 0;
+};
+
+// A cycle's latency per iteration (cycleLatency). unmeasured: operations on it the machine file has
+// no latency for; latency leaves them out, so it is then a lower bound.
+struct CycleLatency {
+    double latency = 0;
+    std::set<std::string> unmeasured;
+};
+
+// A loop version's bounds on a machine (--machine), in cycles per iteration. cycles: the latency of
+// each of the version's cycles, in order; nothing for one whose period is not one path.
+// recurrence: the largest; cycle: its index, -1 without one. uses: operations per iteration by
+// class (`fadd.v128`; `load` counts bytes). resource: the largest of uses / perCycle (bytes / L1
+// read bandwidth for `load`); resourceClass: that class. unmeasured: operations without a
+// measurement, left out of both bounds (an exit compare, a store). For a reduction cycle that
+// binds: accumulatorClass, the class of its chain; accumulatorsNeeded, ceil(latency x perCycle) of
+// that class, the independent chains that keep it busy (Little's law); accumulators, the reduction
+// cycles of that class the compiler made (parallel phis).
+struct VersionBounds {
+    std::vector<std::optional<CycleLatency>> cycles;
+    double recurrence = 0;
+    int cycle = -1;
+    std::map<std::string, double> uses;
+    double resource = 0;
+    std::string resourceClass;
+    std::set<std::string> unmeasured;
+    std::string accumulatorClass;
+    int accumulatorsNeeded = 0;
+    int accumulators = 0;
+};
+
+// One IR loop: a version of a source loop (a vector body, a scalar remainder, an unrolled copy).
+// location: as LLVM's Loop::getStartLoc finds it: the first DILocation of its `!llvm.loop` node,
+// else the terminator of the preheader (the only predecessor outside the loop, when it branches to
+// nothing else), else the header's terminator. own: the blocks of no inner loop. instructions: own
+// instructions. vectorWidth: the most lanes of any own instruction's type. step: elements per
+// iteration, the literal step of the induction the exit test compares.
+struct LoopVersion {
+    std::size_t function = 0;
+    std::string functionName;
+    NaturalLoop loop;
+    IrLocation location;
+    std::vector<std::string> properties;
+    std::vector<std::size_t> own;
+    std::size_t instructions = 0;
+    int vectorWidth = 1;
+    std::optional<long long> step;
+    std::optional<TripCount> tripCount;
+    std::vector<LoopCycle> cycles;
+    std::map<std::string, int> operations;
+    std::optional<VersionBounds> bounds;
+};
+
+// The reduction family of an operation (LoopCycle), empty for one that cannot accumulate.
+std::string reductionFamily(std::string_view name)
+{
+    if (name == "fadd" || name == "fsub" || name == "fmuladd" || name == "fma")
+        return "fadd";
+    if (name == "add" || name == "sub")
+        return "add";
+    for (std::string_view op : { "fmul", "mul", "and", "or", "xor", "smin", "smax", "umin", "umax", "minnum", "maxnum", "minimum", "maximum" })
+        if (name == op)
+            return std::string(op);
+    return "";
+}
+
+// The loops of every function of module with their cycles, trip counts and operation counts, in
+// function order, then header order. A function the loop finder rejects is a named error.
+std::expected<std::vector<LoopVersion>, std::string> loopVersions(const IrModule& module)
+{
+    std::vector<LoopVersion> versions;
+    for (std::size_t f = 0; f < module.functions.size(); ++f) {
+        const IrDefinition& function = module.functions[f];
+        auto loops = naturalLoops(function);
+        if (!loops)
+            return std::unexpected(loops.error());
+        if (loops->empty())
+            continue;
+        // Where each SSA value is defined, and the innermost loop of each block.
+        std::unordered_map<std::string_view, std::pair<std::size_t, std::size_t>> definition;
+        for (std::size_t b = 0; b < function.blocks.size(); ++b)
+            for (std::size_t i = 0; i < function.blocks[b].instructions.size(); ++i)
+                if (const std::string& result = function.blocks[b].instructions[i].result; !result.empty())
+                    definition.emplace(result, std::pair{ b, i });
+        std::vector<int> innermost(function.blocks.size(), -1);
+        for (std::size_t k = 0; k < loops->size(); ++k)
+            for (std::size_t b : (*loops)[k].blocks)
+                if (innermost[b] < 0 || (*loops)[static_cast<std::size_t>(innermost[b])].blocks.size() > (*loops)[k].blocks.size())
+                    innermost[b] = static_cast<int>(k);
+        std::unordered_map<std::string_view, std::size_t> blockIndex;
+        for (std::size_t b = 0; b < function.blocks.size(); ++b)
+            blockIndex.emplace(function.blocks[b].label, b);
+        auto at = [&](std::pair<std::size_t, std::size_t> where) -> const IrInstruction& { return function.blocks[where.first].instructions[where.second]; };
+
+        for (std::size_t k = 0; k < loops->size(); ++k) {
+            const NaturalLoop& loop = (*loops)[k];
+            LoopVersion version{ f, function.name, loop, {}, {}, {}, 0, 1, {}, {}, {}, {}, {} };
+            auto inLoop = [&](std::size_t block) { return std::ranges::binary_search(loop.blocks, block); };
+            auto invariant = [&](const std::string& value) {
+                auto found = value.starts_with('%') ? definition.find(value) : definition.end();
+                return found == definition.end() || !inLoop(found->second.first);
+            };
+            for (std::size_t b : loop.blocks)
+                if (innermost[b] == static_cast<int>(k))
+                    version.own.push_back(b);
+            for (std::size_t b : version.own)
+                for (const IrInstruction& instruction : function.blocks[b].instructions) {
+                    ++version.instructions;
+                    ++version.operations[operationName(instruction)];
+                    version.vectorWidth = std::max(version.vectorWidth, vectorLanes(instruction.type));
+                }
+
+            // Location (LLVM's Loop::getStartLoc).
+            const IrInstruction& headerExit = function.blocks[loop.header].instructions.back();
+            for (std::size_t latch : loop.latches) {
+                const IrInstruction& back = function.blocks[latch].instructions.back();
+                if (auto metadata = back.loop >= 0 ? module.loops.find(back.loop) : module.loops.end(); metadata != module.loops.end()) {
+                    version.properties = metadata->second.properties;
+                    if (metadata->second.start.line > 0)
+                        version.location = metadata->second.start;
+                }
+            }
+            if (version.location.line == 0) {
+                std::vector<std::size_t> outside;
+                for (std::size_t b = 0; b < function.blocks.size(); ++b)
+                    if (!inLoop(b) && std::ranges::count(function.blocks[b].instructions.back().blocks, function.blocks[loop.header].label) > 0)
+                        outside.push_back(b);
+                const IrInstruction* preheader = outside.size() == 1 && function.blocks[outside[0]].instructions.back().blocks.size() == 1
+                                                     ? &function.blocks[outside[0]].instructions.back()
+                                                     : nullptr;
+                version.location = preheader != nullptr && preheader->location.line > 0 ? preheader->location : headerExit.location;
+            }
+
+            // The def-use graph of the loop's instructions with results, and its cycles.
+            std::vector<std::pair<std::size_t, std::size_t>> nodes;
+            std::unordered_map<std::string_view, std::size_t> node;
+            for (std::size_t b : loop.blocks)
+                for (std::size_t i = 0; i < function.blocks[b].instructions.size(); ++i)
+                    if (const std::string& result = function.blocks[b].instructions[i].result; !result.empty()) {
+                        node.emplace(result, nodes.size());
+                        nodes.emplace_back(b, i);
+                    }
+            std::vector<std::vector<std::size_t>> uses(nodes.size());
+            for (std::size_t v = 0; v < nodes.size(); ++v)
+                for (const IrOperand& operand : at(nodes[v]).operands)
+                    if (auto found = node.find(operand.value); found != node.end())
+                        uses[found->second].push_back(v);
+            for (const std::vector<std::size_t>& component : stronglyConnectedComponents(uses)) {
+                LoopCycle cycle;
+                for (std::size_t v : component) {
+                    cycle.members.push_back(nodes[v]);
+                    const IrInstruction& instruction = at(nodes[v]);
+                    cycle.headerPhis += instruction.opcode == "phi" && nodes[v].first == loop.header;
+                    cycle.throughInnerLoop = cycle.throughInnerLoop || innermost[nodes[v].first] != static_cast<int>(k);
+                    ++cycle.operations[operationName(instruction)];
+                }
+                if (cycle.headerPhis == 0 || component.size() < 2)
+                    continue;
+                std::ranges::sort(cycle.members);
+                auto inCycle = [&](const std::string& value) {
+                    auto found = node.find(value);
+                    return found != node.end() && std::ranges::binary_search(cycle.members, nodes[found->second]);
+                };
+                bool loads = false, adds = true, invariantRest = true, chain = true;
+                std::set<std::string> families;
+                long long step = 0;
+                bool literalStep = true;
+                for (auto member : cycle.members) {
+                    const IrInstruction& instruction = at(member);
+                    if (instruction.opcode == "phi")
+                        continue; // header and merge phis join values and compute nothing
+                    if (cycle.line == 0)
+                        cycle.line = instruction.location.line;
+                    const std::string name = operationName(instruction);
+                    loads = loads || instruction.opcode == "load";
+                    adds = adds && (name == "add" || name == "sub" || name == "getelementptr" || (name == "or" && std::ranges::count(instruction.flags, "disjoint") > 0));
+                    std::size_t carried = 0;
+                    for (std::size_t o = 0; o < instruction.operands.size(); ++o) {
+                        const IrOperand& operand = instruction.operands[o];
+                        if (inCycle(operand.value)) {
+                            ++carried;
+                            // a*b + c accumulates through c alone; c - s negates the sum each time.
+                            chain = chain && !((name == "fmuladd" || name == "fma") && o != 2) && !((name == "sub" || name == "fsub") && o != 0);
+                            continue;
+                        }
+                        if (!invariant(operand.value))
+                            invariantRest = false;
+                        else if (auto literal = integerLiteral(operand.value); literal && name != "getelementptr")
+                            step += name == "sub" ? -*literal : *literal;
+                        else
+                            literalStep = false;
+                    }
+                    chain = chain && carried == 1 && !reductionFamily(name).empty();
+                    families.insert(reductionFamily(name));
+                }
+                const bool single = cycle.headerPhis == 1;
+                cycle.kind = loads                                                       ? "memory"
+                             : single && adds && invariantRest                           ? "induction"
+                             : single && chain && !invariantRest && families.size() == 1 ? "reduction"
+                                                                                         : "recurrence";
+                if (cycle.kind == "induction" && literalStep)
+                    cycle.step = step;
+                version.cycles.push_back(std::move(cycle));
+            }
+
+            // The trip count: the exit test of the only exiting block.
+            std::vector<std::size_t> exiting;
+            for (std::size_t b : loop.blocks)
+                for (const std::string& target : function.blocks[b].instructions.back().blocks)
+                    if (auto found = blockIndex.find(target); found != blockIndex.end() && !inLoop(found->second)) {
+                        exiting.push_back(b);
+                        break;
+                    }
+            const IrInstruction* exitBranch = exiting.size() == 1 ? &function.blocks[exiting[0]].instructions.back() : nullptr;
+            const IrInstruction* test = nullptr;
+            if (exitBranch != nullptr && exitBranch->opcode == "br" && exitBranch->operands.size() == 1 && exitBranch->blocks.size() == 2)
+                if (auto found = node.find(exitBranch->operands[0].value); found != node.end() && at(nodes[found->second]).opcode == "icmp")
+                    test = &at(nodes[found->second]);
+            for (const LoopCycle& cycle : version.cycles) {
+                if (test == nullptr || test->operands.size() != 2 || cycle.kind != "induction" || !cycle.step || *cycle.step == 0)
+                    continue;
+                int side = -1;
+                bool post = false;
+                for (int s = 0; s < 2; ++s)
+                    if (auto found = node.find(test->operands[static_cast<std::size_t>(s)].value); found != node.end() && std::ranges::count(cycle.members, nodes[found->second]) > 0) {
+                        side = s;
+                        post = at(nodes[found->second]).opcode != "phi";
+                    }
+                const std::string& bound = side < 0 ? std::string() : test->operands[static_cast<std::size_t>(1 - side)].value;
+                if (side < 0 || !invariant(bound))
+                    continue;
+                version.step = cycle.step;
+                TripCount trips;
+                trips.bound = bound;
+                // The induction's start: the header phi's value from outside the loop.
+                const IrInstruction* phi = nullptr;
+                for (auto member : cycle.members)
+                    if (at(member).opcode == "phi" && member.first == loop.header)
+                        phi = &at(member);
+                std::optional<long long> start;
+                for (std::size_t p = 0; phi != nullptr && p < phi->blocks.size(); ++p)
+                    if (auto from = blockIndex.find(phi->blocks[p]); from != blockIndex.end() && !inLoop(from->second))
+                        start = integerLiteral(phi->operands[p].value);
+                const std::string& predicate = test->flags.empty() ? std::string() : test->flags.back();
+                const bool exitOnTrue = blockIndex.contains(exitBranch->blocks[0]) && !inLoop(blockIndex.at(exitBranch->blocks[0]));
+                auto limit = integerLiteral(bound);
+                if (start && limit && post && side == 0) {
+                    long long distance = *limit - *start;
+                    if (((predicate == "eq" && exitOnTrue) || (predicate == "ne" && !exitOnTrue)) && distance % *cycle.step == 0 && distance / *cycle.step > 0)
+                        trips.constant = distance / *cycle.step;
+                    else if ((predicate == "ult" || predicate == "slt") && !exitOnTrue && distance > 0 && *cycle.step > 0)
+                        trips.constant = (distance + *cycle.step - 1) / *cycle.step;
+                }
+                // The bound's parameter, through casts and arithmetic with a literal.
+                for (std::string value = bound; !value.empty();) {
+                    if (std::ranges::any_of(module.functions[f].parameters, [&](const IrOperand& parameter) { return parameter.value == value; })) {
+                        trips.parameter = value;
+                        break;
+                    }
+                    auto found = definition.find(value);
+                    if (found == definition.end())
+                        break;
+                    const IrInstruction& producer = at(found->second);
+                    std::string next;
+                    for (const IrOperand& operand : producer.operands)
+                        if (operand.value.starts_with('%'))
+                            next = next.empty() ? operand.value : "";
+                    value = irCastOpcode(producer.opcode) || std::ranges::all_of(producer.operands, [](const IrOperand& operand) { return operand.value.starts_with('%') || integerLiteral(operand.value).has_value(); }) ? next : "";
+                }
+                version.tripCount = std::move(trips);
+                break;
+            }
+            versions.push_back(std::move(version));
+        }
+    }
+    return versions;
+}
+
+// --- The staged compile and the loop report ---
+
+// The command's flags that steer the optimizer and back end: optimization levels, vectorizing and
+// unrolling switches, floating-point and target options, -mllvm options; -O2 (/O2) when it names no
+// level, as forge opt's remarks compile does. A flag that adds passes the IR does not record
+// (sanitizers, profile use, LTO) is a named error: the staged compile would leave them out.
+std::expected<std::vector<std::string>, std::string> stagedFlags(const std::vector<std::string>& arguments, bool clStyle, bool hasOptLevel)
+{
+    std::vector<std::string> flags;
+    for (std::size_t i = 0; i < arguments.size(); ++i) {
+        std::string_view bare = arguments[i];
+        if (clStyle && bare.starts_with("/clang:"))
+            bare.remove_prefix(7);
+        for (std::string_view unsupported : { "-fsanitize", "/fsanitize", "-fprofile-instr-use", "-fprofile-use", "-fprofile-sample-use", "-flto" })
+            if (bare.starts_with(unsupported))
+                return std::unexpected(arguments[i] + " adds passes the IR does not record, so the loop analysis cannot compile in stages");
+        if (bare == "-mllvm" && i + 1 < arguments.size()) {
+            flags.push_back(arguments[i]);
+            flags.push_back(arguments[++i]);
+            continue;
+        }
+        bool steers = (bare.starts_with("-O") && !bare.starts_with("-ObjC")) || (clStyle && bare.starts_with("/O")) || bare == "-fvectorize" ||
+                      bare == "-fno-vectorize" || bare == "-fslp-vectorize" || bare == "-fno-slp-vectorize" || bare == "-funroll-loops" ||
+                      bare == "-fno-unroll-loops" || bare.starts_with("-ffp-contract=") || bare == "-ffast-math" || bare == "-fno-fast-math" ||
+                      (clStyle && bare.starts_with("/fp:")) || bare.starts_with("-march=") || bare.starts_with("-mcpu=") || bare.starts_with("-mtune=") ||
+                      (clStyle && bare.starts_with("/arch:"));
+        if (steers)
+            flags.push_back(arguments[i]);
+    }
+    if (!hasOptLevel)
+        flags.push_back(clStyle ? "/O2" : "-O2");
+    return flags;
+}
+
+// One unit compiled in three runs of its driver, so that counterfactual compiles can share the
+// first: the front end alone (`-Xclang -disable-llvm-passes`) writes frontEnd, the optimizer turns
+// it into optimized, and the back end compiles that to an object. On the kernels of the README the
+// optimized IR equals a whole compile's but for value names. remarks: the optimizer's and the back
+// end's optimization records.
+struct StagedCompile {
+    std::string frontEnd;
+    std::string optimized;
+    std::vector<OptRemark> remarks;
+};
+
+// The optimizer's (or back end's, when backEnd) run over IR file input: flags, the remarks file
+// yaml, and output written to output.
+std::vector<std::string> stageArguments(const std::vector<std::string>& flags, bool clStyle, bool backEnd, const std::string& input,
+                                        const std::string& yaml, const std::string& output)
+{
+    auto clang = [&](std::string_view flag) { return (clStyle ? "/clang:" : "") + std::string(flag); };
+    std::vector<std::string> arguments{ "--no-default-config" };
+    arguments.insert(arguments.end(), flags.begin(), flags.end());
+    if (backEnd)
+        arguments.insert(arguments.end(), { "-Xclang", "-disable-llvm-passes", clStyle ? "/c" : "-c" });
+    else
+        arguments.insert(arguments.end(), { clang("-S"), clang("-emit-llvm") });
+    arguments.insert(arguments.end(), { clang("-fsave-optimization-record=yaml"), clang("-foptimization-record-file=" + yaml), input });
+    if (clStyle)
+        arguments.push_back("/Fo" + output);
+    else
+        arguments.insert(arguments.end(), { "-o", output });
+    return arguments;
+}
+
+std::expected<StagedCompile, std::string> compileStaged(const std::string& driver, const CompileCommand& command, const std::filesystem::path& directory)
+{
+    auto stripped = stripCompileOutputArgs(command, true);
+    if (!stripped)
+        return std::unexpected(stripped.error());
+    const bool cl = stripped->clStyle;
+    auto flags = stagedFlags(stripped->arguments, cl, stripped->hasOptLevel);
+    if (!flags)
+        return std::unexpected(flags.error());
+    const std::string frontEnd = pathToUtf8(directory / "unit.fe.ll");
+    const std::string optimized = pathToUtf8(directory / "unit.opt.ll");
+    const std::string optimizerYaml = pathToUtf8(directory / "optimizer.yaml");
+    const std::string backEndYaml = pathToUtf8(directory / "backend.yaml");
+    std::vector<std::string> arguments = stripped->arguments;
+    if (!stripped->hasOptLevel)
+        arguments.push_back(cl ? "/O2" : "-O2");
+    for (std::string_view flag : { "-S", "-emit-llvm", "-gline-tables-only", "-gcolumn-info" })
+        arguments.push_back((cl ? "/clang:" : "") + std::string(flag));
+    arguments.insert(arguments.end(), { "-Xclang", "-disable-llvm-passes" });
+    if (cl)
+        arguments.push_back("/Fo" + frontEnd);
+    else
+        arguments.insert(arguments.end(), { "-o", frontEnd });
+    arguments.insert(arguments.end(), command.arguments.begin() + static_cast<std::ptrdiff_t>(stripped->tailIndex), command.arguments.end());
+    if (auto ran = runClang(driver, arguments, command); !ran)
+        return std::unexpected(ran.error());
+    if (auto ran = runClang(driver, stageArguments(*flags, cl, false, frontEnd, optimizerYaml, optimized), command); !ran)
+        return std::unexpected("optimizer: " + ran.error());
+    if (auto ran = runClang(driver, stageArguments(*flags, cl, true, optimized, backEndYaml, pathToUtf8(directory / "unit.obj")), command); !ran)
+        return std::unexpected("back end: " + ran.error());
+    StagedCompile staged;
+    for (auto [path, text] : { std::pair{ &frontEnd, &staged.frontEnd }, std::pair{ &optimized, &staged.optimized } }) {
+        auto read = readFile(*path);
+        if (!read)
+            return std::unexpected(read.error());
+        *text = std::move(*read);
+    }
+    for (const std::string* yaml : { &optimizerYaml, &backEndYaml }) {
+        auto read = readFile(*yaml);
+        if (!read)
+            return std::unexpected(read.error());
+        std::vector<OptRemark> parsed = parseOptYaml(*read);
+        staged.remarks.insert(staged.remarks.end(), std::make_move_iterator(parsed.begin()), std::make_move_iterator(parsed.end()));
+    }
+    return staged;
+}
+
+// file as a report names it: resolved against directory when relative, then relative to root when
+// under it.
+std::string reportPath(std::string_view file, std::string_view directory, std::string_view root)
+{
+    auto path = pathFromUtf8(isAbsolutePath(file) ? file : joinPath(directory, file)).lexically_normal();
+    std::string full = pathToUtf8(path);
+    return compilePathUnderRoot(full, root).value_or(std::move(full));
+}
+
+// A source loop: the IR loops (versions) whose locations share one file and line, with the remarks
+// of `loop-vectorize`, `loop-unroll` and `regalloc` about it. firstLine, lastLine: the span of its
+// versions' own instructions in its file, which a remark's line must fall in.
+struct LoopReport {
+    std::string file;
+    int line = 0;
+    int column = 0;
+    int firstLine = 0;
+    int lastLine = 0;
+    std::vector<LoopVersion> versions;
+    std::vector<OptRemark> remarks;
+};
+
+// Groups versions into source loops, ordered by file and line, and attaches to each the remarks of
+// the passes that report on loops (loop-vectorize, loop-unroll, and regalloc's
+// LoopSpillReloadCopies) whose function is one of its versions' and whose line falls in its span,
+// the innermost span when several do. A version without a location is a source loop of its own, at
+// line 0. module: where versions were found. remarks: the unit's, with files as reportPath gives
+// them. directory, root: for reportPath.
+std::vector<LoopReport> sourceLoops(const IrModule& module, std::vector<LoopVersion> versions, std::span<const OptRemark> remarks,
+                                    std::string_view directory, std::string_view root)
+{
+    std::map<std::tuple<std::string, int, std::size_t>, LoopReport> byLine;
+    for (std::size_t v = 0; v < versions.size(); ++v) {
+        LoopVersion& version = versions[v];
+        LoopReport& report = byLine[{ version.location.file, version.location.line, version.location.line > 0 ? 0 : v }];
+        if (report.versions.empty()) {
+            report.file = version.location.file.empty() ? std::string() : reportPath(version.location.file, directory, root);
+            report.line = version.location.line;
+        }
+        report.column = report.column == 0 ? version.location.column : std::min(report.column, std::max(version.location.column, 1));
+        const IrDefinition& function = module.functions[version.function];
+        for (std::size_t b : version.own)
+            for (const IrInstruction& instruction : function.blocks[b].instructions)
+                if (instruction.location.line > 0 && instruction.location.file == version.location.file) {
+                    report.firstLine = report.firstLine == 0 ? instruction.location.line : std::min(report.firstLine, instruction.location.line);
+                    report.lastLine = std::max(report.lastLine, instruction.location.line);
+                }
+        report.versions.push_back(std::move(version));
+    }
+    std::vector<LoopReport> loops;
+    for (auto& [key, report] : byLine)
+        loops.push_back(std::move(report));
+    std::ranges::stable_sort(loops, [](const LoopReport& a, const LoopReport& b) { return std::tie(a.file, a.line) < std::tie(b.file, b.line); });
+    auto span = [](const LoopReport& loop) {
+        return std::pair{ loop.firstLine > 0 ? std::min(loop.line, loop.firstLine) : loop.line, std::max(loop.line, loop.lastLine) };
+    };
+    for (const OptRemark& remark : remarks) {
+        if (remark.pass != "loop-vectorize" && remark.pass != "loop-unroll" && !(remark.pass == "regalloc" && remark.name == "LoopSpillReloadCopies"))
+            continue;
+        LoopReport* best = nullptr;
+        for (LoopReport& loop : loops) {
+            bool ours = std::ranges::any_of(loop.versions, [&](const LoopVersion& version) { return version.functionName == remark.function; });
+            auto [first, last] = span(loop);
+            if (ours && loop.line > 0 && loop.file == remark.file && remark.line >= first && remark.line <= last &&
+                (best == nullptr || last - first < span(*best).second - span(*best).first))
+                best = &loop;
+        }
+        if (best != nullptr)
+            best->remarks.push_back(remark);
+    }
+    return loops;
+}
+
+// --- Bounds from a machine file (--machine) ---
+
+// text, a forge-machine-1 file, as a MachineModel; a named error for any other text or for an
+// operation without a positive latency and perCycle.
+std::expected<MachineModel, std::string> readMachineModel(std::string_view text)
+{
+    auto json = parseJson(text);
+    const JsonValue* schema = json ? json->get("schema") : nullptr;
+    if (schema == nullptr || schema->strOr() != "forge-machine-1")
+        return std::unexpected(std::string("not a forge-machine-1 file: its \"schema\" is not \"forge-machine-1\""));
+    MachineModel model;
+    if (const JsonValue* ops = json->get("ops"); ops != nullptr && ops->isObject())
+        for (std::size_t i = 0; i < ops->objKeys.size(); ++i) {
+            const JsonValue* latency = ops->objVals[i].get("latency");
+            const JsonValue* perCycle = ops->objVals[i].get("perCycle");
+            if (latency == nullptr || perCycle == nullptr || !latency->isNumber() || !perCycle->isNumber() || latency->numVal <= 0 || perCycle->numVal <= 0)
+                return std::unexpected("ops." + ops->objKeys[i] + " needs a positive latency and perCycle");
+            model.ops.emplace(ops->objKeys[i], OpCost{ latency->numVal, perCycle->numVal });
+        }
+    if (const JsonValue* load = json->get("load"))
+        if (const JsonValue* latency = load->get("latencyCycles"); latency != nullptr && latency->isNumber())
+            model.loadLatency = latency->numVal;
+    if (const JsonValue* caches = json->get("caches"); caches != nullptr && caches->isArray())
+        for (const JsonValue& cache : caches->arrVal) {
+            const JsonValue* level = cache.get("level");
+            const JsonValue* kind = cache.get("kind");
+            const JsonValue* bandwidth = cache.get("readBytesPerCycle");
+            if (level != nullptr && level->intOr() == 1 && kind != nullptr && kind->strOr() == "data" && bandwidth != nullptr && bandwidth->isNumber())
+                model.l1ReadBytesPerCycle = bandwidth->numVal;
+        }
+    return model;
+}
+
+// The features of a function's `"target-features"` attribute (`+avx`, `-sse4a`).
+std::set<std::string, std::less<>> targetFeatures(std::string_view attributes)
+{
+    std::set<std::string, std::less<>> features;
+    constexpr std::string_view key = "\"target-features\"=\"";
+    std::size_t at = attributes.find(key);
+    if (at == std::string_view::npos)
+        return features;
+    at += key.size();
+    std::string_view list = attributes.substr(at, attributes.find('"', at) - at);
+    while (!list.empty()) {
+        std::size_t comma = list.find(',');
+        features.emplace(list.substr(0, comma));
+        list = comma == std::string_view::npos ? std::string_view() : list.substr(comma + 1);
+    }
+    return features;
+}
+
+// The bits of one element of type (`float`, `<4 x i32>`, `ptr`), 0 for a type without one here.
+int elementBits(std::string_view type)
+{
+    if (type.starts_with('<')) {
+        std::size_t x = type.find(" x ");
+        type = x == std::string_view::npos || !type.ends_with('>') ? std::string_view() : trim(type.substr(x + 3, type.size() - x - 4));
+    }
+    if (type == "half" || type == "bfloat")
+        return 16;
+    if (type == "float")
+        return 32;
+    if (type == "double" || type == "ptr")
+        return 64;
+    int bits = 0;
+    if (type.starts_with('i'))
+        std::from_chars(type.data() + 1, type.data() + type.size(), bits);
+    return bits;
+}
+
+// One use of an execution resource: its class (`fadd.v128`, `load`) and how much: register
+// operations, or bytes for `load`.
+using ResourceUse = std::pair<std::string, double>;
+
+// The resources instruction uses on a target with features. fadd and fsub use fadd, fmul fmul, fdiv
+// fdiv, the fma intrinsic fma, fmuladd fma with `+fma` and fmul then fadd without it, add, sub and
+// disjoint or iadd, mul imul, each at the width of the register its type fills (256 bits for
+// floating point with `+avx` and for integers with `+avx2`, otherwise 128), once per register a
+// wider type needs. A load uses `load` for its bytes. Phis, getelementptr (folded into addressing)
+// and branches use nothing; any other operation returns its operationName with 0: the model does
+// not measure it.
+std::vector<ResourceUse> resourceUses(const IrInstruction& instruction, const std::set<std::string, std::less<>>& features)
+{
+    const std::string name = operationName(instruction);
+    if (name == "phi" || name == "getelementptr" || name == "br")
+        return {};
+    if (name == "load") {
+        const int bits = elementBits(instruction.type);
+        return { { "load", bits == 0 ? 0.0 : vectorLanes(instruction.type) * bits / 8.0 } };
+    }
+    std::vector<std::string> classes;
+    if (name == "fadd" || name == "fsub")
+        classes = { "fadd" };
+    else if (name == "fmul" || name == "fdiv")
+        classes = { name };
+    else if (name == "fma" || (name == "fmuladd" && features.contains("+fma")))
+        classes = { "fma" };
+    else if (name == "fmuladd")
+        classes = { "fmul", "fadd" };
+    else if (name == "add" || name == "sub" || (name == "or" && std::ranges::count(instruction.flags, "disjoint") > 0))
+        classes = { "iadd" };
+    else if (name == "mul")
+        classes = { "imul" };
+    else
+        return { { name, 0.0 } };
+    const int registerBits = features.contains(classes[0][0] == 'f' ? "+avx" : "+avx2") ? 256 : 128;
+    std::string width = "scalar";
+    double count = 1;
+    if (instruction.type.starts_with('<')) {
+        const int bits = vectorLanes(instruction.type) * elementBits(instruction.type);
+        width = bits > 128 && registerBits == 256 ? "v256" : "v128";
+        count = std::max(1.0, std::ceil(static_cast<double>(bits) / registerBits));
+    }
+    std::vector<ResourceUse> uses;
+    for (const std::string& c : classes)
+        uses.emplace_back(c + "." + width, count);
+    return uses;
+}
+
+// The latency per iteration of a cycle of loop in function: the longest path from its header phi
+// back to it, each member adding its classes' latencies (a load the L1 latency, getelementptr an
+// integer add; fmuladd without `+fma` only its fadd when the path enters through the addend).
+// Nothing when the cycle has more than one header phi or runs through an inner loop, whose period
+// is not one path.
+std::optional<CycleLatency> cycleLatency(const IrDefinition& function, const NaturalLoop& loop, const LoopCycle& cycle, const MachineModel& model,
+                                         const std::set<std::string, std::less<>>& features)
+{
+    if (cycle.headerPhis != 1 || cycle.throughInnerLoop)
+        return std::nullopt;
+    auto at = [&](std::pair<std::size_t, std::size_t> where) -> const IrInstruction& { return function.blocks[where.first].instructions[where.second]; };
+    std::unordered_map<std::string_view, std::size_t> member;
+    std::size_t phi = 0;
+    for (std::size_t m = 0; m < cycle.members.size(); ++m) {
+        member.emplace(at(cycle.members[m]).result, m);
+        if (cycle.members[m].first == loop.header && at(cycle.members[m]).opcode == "phi")
+            phi = m;
+    }
+    CycleLatency result;
+    // The latency instruction adds to a path that enters it through its operand-th operand.
+    auto latency = [&](const IrInstruction& instruction, std::size_t operand) {
+        const std::string name = operationName(instruction);
+        if (name == "phi")
+            return 0.0;
+        if (name == "load") {
+            if (model.loadLatency <= 0)
+                result.unmeasured.insert("load");
+            return model.loadLatency;
+        }
+        IrInstruction add;
+        add.opcode = "add";
+        add.type = "i64";
+        std::vector<ResourceUse> uses = resourceUses(name == "getelementptr" ? add : instruction, features);
+        if (name == "fmuladd" && uses.size() == 2 && operand == 2)
+            uses.erase(uses.begin());
+        double sum = 0;
+        for (const auto& [cost, count] : uses)
+            if (auto found = model.ops.find(cost); count > 0 && found != model.ops.end())
+                sum += found->second.latency;
+            else
+                result.unmeasured.insert(cost);
+        return sum;
+    };
+    // Longest paths by relaxation; the graph without the edges into the phi has no cycle, so
+    // members.size() rounds settle it, and a change after them means it has one.
+    constexpr double unreached = -1;
+    std::vector<double> arrival(cycle.members.size(), unreached);
+    arrival[phi] = 0;
+    for (std::size_t round = 0;; ++round) {
+        bool changed = false;
+        for (std::size_t m = 0; m < cycle.members.size(); ++m) {
+            const IrInstruction& instruction = at(cycle.members[m]);
+            for (std::size_t o = 0; m != phi && o < instruction.operands.size(); ++o) {
+                auto found = member.find(instruction.operands[o].value);
+                if (found == member.end() || arrival[found->second] == unreached)
+                    continue;
+                if (double reach = arrival[found->second] + latency(instruction, o); reach > arrival[m]) {
+                    arrival[m] = reach;
+                    changed = true;
+                }
+            }
+        }
+        if (!changed)
+            break;
+        if (round == cycle.members.size())
+            return std::nullopt;
+    }
+    for (const IrOperand& incoming : at(cycle.members[phi]).operands)
+        if (auto found = member.find(incoming.value); found != member.end())
+            result.latency = std::max(result.latency, arrival[found->second]);
+    return result;
+}
+
+// version's bounds on model; function: the function version is in.
+VersionBounds versionBounds(const LoopVersion& version, const IrDefinition& function, const MachineModel& model)
+{
+    const auto features = targetFeatures(function.attributes);
+    VersionBounds bounds;
+    for (std::size_t c = 0; c < version.cycles.size(); ++c) {
+        bounds.cycles.push_back(cycleLatency(function, version.loop, version.cycles[c], model, features));
+        if (const auto& latency = bounds.cycles.back()) {
+            bounds.unmeasured.insert(latency->unmeasured.begin(), latency->unmeasured.end());
+            if (bounds.cycle < 0 || latency->latency > bounds.recurrence) {
+                bounds.recurrence = latency->latency;
+                bounds.cycle = static_cast<int>(c);
+            }
+        }
+    }
+    for (std::size_t b : version.own)
+        for (const IrInstruction& instruction : function.blocks[b].instructions)
+            for (const auto& [cost, count] : resourceUses(instruction, features)) {
+                if (count == 0)
+                    bounds.unmeasured.insert(cost);
+                else
+                    bounds.uses[cost] += count;
+            }
+    for (const auto& [cost, count] : bounds.uses) {
+        const auto found = model.ops.find(cost);
+        const double perCycle = cost == "load" ? model.l1ReadBytesPerCycle : found == model.ops.end() ? 0
+                                                                                                      : found->second.perCycle;
+        if (perCycle <= 0) {
+            bounds.unmeasured.insert(cost);
+            continue;
+        }
+        if (count / perCycle > bounds.resource) {
+            bounds.resource = count / perCycle;
+            bounds.resourceClass = cost;
+        }
+    }
+    // A reduction that binds: the chains its class needs (Little's law) against those it has.
+    if (bounds.cycle >= 0 && bounds.recurrence >= bounds.resource && version.cycles[static_cast<std::size_t>(bounds.cycle)].kind == "reduction") {
+        auto chainClass = [&](const LoopCycle& cycle) {
+            for (auto [b, i] : cycle.members)
+                if (const IrInstruction& instruction = function.blocks[b].instructions[i]; instruction.opcode != "phi") {
+                    std::vector<ResourceUse> uses = resourceUses(instruction, features);
+                    return uses.empty() ? std::string() : uses.back().first; // fmuladd without `+fma` accumulates in its fadd
+                }
+            return std::string();
+        };
+        bounds.accumulatorClass = chainClass(version.cycles[static_cast<std::size_t>(bounds.cycle)]);
+        if (auto found = model.ops.find(bounds.accumulatorClass); found != model.ops.end()) {
+            bounds.accumulatorsNeeded = static_cast<int>(std::ceil(found->second.latency * found->second.perCycle));
+            for (const LoopCycle& cycle : version.cycles)
+                bounds.accumulators += cycle.kind == "reduction" && chainClass(cycle) == bounds.accumulatorClass;
+        }
+    }
+    return bounds;
+}
+
+// The bounds of a version as JSON members of the open object; step: elements per iteration.
+void writeBounds(JsonWriter& w, const VersionBounds& bounds, std::optional<long long> step)
+{
+    const double predicted = std::max(bounds.recurrence, bounds.resource);
+    w.key("bounds").beginObject().key("recurrence").number(bounds.recurrence, 3).key("resource").number(bounds.resource, 3);
+    w.key("resourceClass").string(bounds.resourceClass).key("predicted").number(predicted, 3);
+    w.key("binds").string(bounds.cycle >= 0 && bounds.recurrence >= bounds.resource ? "recurrence" : "resource");
+    w.key("cyclesPerElement");
+    if (step && *step > 0)
+        w.number(predicted / static_cast<double>(*step), 3);
+    else
+        w.null();
+    w.key("unmeasured").beginArray();
+    for (const std::string& name : bounds.unmeasured)
+        w.string(name);
+    w.endArray().key("uses").beginObject();
+    for (const auto& [cost, count] : bounds.uses)
+        w.key(cost).number(count, 3);
+    w.endObject();
+    if (bounds.accumulatorsNeeded > 0)
+        w.key("accumulators").beginObject().key("class").string(bounds.accumulatorClass).key("needed").integer(bounds.accumulatorsNeeded).key("chosen").integer(bounds.accumulators).endObject();
+    w.endObject();
+}
+
+void writeLoopReports(JsonWriter& w, const std::vector<LoopReport>& loops)
+{
+    w.key("loops").beginArray();
+    for (const LoopReport& loop : loops) {
+        w.beginObject().key("file").string(loop.file).key("line").integer(loop.line).key("column").integer(loop.column);
+        w.key("versions").beginArray();
+        for (const LoopVersion& version : loop.versions) {
+            w.beginObject().key("function").string(version.functionName).key("depth").integer(version.loop.depth);
+            w.key("blocks").integer(version.loop.blocks.size()).key("instructions").integer(version.instructions);
+            w.key("vectorWidth").integer(version.vectorWidth).key("elementsPerIteration");
+            if (version.step)
+                w.integer(*version.step);
+            else
+                w.null();
+            w.key("tripCount");
+            if (!version.tripCount)
+                w.null();
+            else {
+                w.beginObject().key("constant");
+                if (version.tripCount->constant)
+                    w.integer(*version.tripCount->constant);
+                else
+                    w.null();
+                w.key("bound").string(version.tripCount->bound).key("parameter");
+                if (version.tripCount->parameter.empty())
+                    w.null();
+                else
+                    w.string(version.tripCount->parameter);
+                w.endObject();
+            }
+            w.key("properties").beginArray();
+            for (const std::string& property : version.properties)
+                w.string(property);
+            w.endArray().key("operations").beginObject();
+            for (const auto& [name, count] : version.operations)
+                w.key(name).integer(count);
+            w.endObject().key("cycles").beginArray();
+            for (std::size_t c = 0; c < version.cycles.size(); ++c) {
+                const LoopCycle& cycle = version.cycles[c];
+                w.beginObject().key("kind").string(cycle.kind).key("line").integer(cycle.line).key("operations").beginObject();
+                for (const auto& [name, count] : cycle.operations)
+                    w.key(name).integer(count);
+                w.endObject().key("step");
+                if (cycle.step)
+                    w.integer(*cycle.step);
+                else
+                    w.null();
+                w.key("throughInnerLoop").boolean(cycle.throughInnerLoop);
+                if (version.bounds) {
+                    w.key("latency");
+                    if (const auto& latency = version.bounds->cycles[c]) {
+                        w.beginObject().key("cycles").number(latency->latency, 3).key("unmeasured").beginArray();
+                        for (const std::string& name : latency->unmeasured)
+                            w.string(name);
+                        w.endArray().endObject();
+                    } else
+                        w.null();
+                }
+                w.endObject();
+            }
+            w.endArray();
+            if (version.bounds)
+                writeBounds(w, *version.bounds, version.step);
+            w.endObject();
+        }
+        w.endArray().key("remarks").beginArray();
+        for (const OptRemark& remark : loop.remarks)
+            w.beginObject().key("kind").string(remark.kind).key("pass").string(remark.pass).key("name").string(remark.name).key("line").integer(remark.line).key("column").integer(remark.column).key("reason").string(remark.reason).endObject();
+        w.endArray().endObject();
+    }
+    w.endArray();
+}
+
+// "name count, name count" for counts.
+std::string countList(const std::map<std::string, int>& counts)
+{
+    std::string out;
+    for (const auto& [name, count] : counts)
+        out += (out.empty() ? "" : ", ") + name + " " + std::to_string(count);
+    return out;
+}
+
+std::string formatLoopText(const std::vector<LoopReport>& loops)
+{
+    std::string out;
+    for (const LoopReport& loop : loops) {
+        out += loop.file + ":" + std::to_string(loop.line) + ":" + std::to_string(loop.column) + ": loop, " + std::to_string(loop.versions.size()) +
+               (loop.versions.size() == 1 ? " version\n" : " versions\n");
+        for (const LoopVersion& version : loop.versions) {
+            out += "  " + version.functionName + ": depth " + std::to_string(version.loop.depth) + ", vector width " + std::to_string(version.vectorWidth) +
+                   ", " + (version.step ? std::to_string(*version.step) : std::string("?")) + " elements per iteration, " +
+                   std::to_string(version.instructions) + " instructions";
+            if (version.tripCount && version.tripCount->constant)
+                out += ", " + std::to_string(*version.tripCount->constant) + " iterations";
+            else if (version.tripCount)
+                out += ", runs to " + version.tripCount->bound + (version.tripCount->parameter.empty() ? "" : " (from parameter " + version.tripCount->parameter + ")");
+            out += "\n";
+            for (const LoopCycle& cycle : version.cycles)
+                out += "    " + cycle.kind + " at line " + std::to_string(cycle.line) + ": " + countList(cycle.operations) + "\n";
+            if (const auto& bounds = version.bounds) {
+                const bool recurrence = bounds->cycle >= 0 && bounds->recurrence >= bounds->resource;
+                out += std::format("    predicts {:.2f} cycles per iteration: ", std::max(bounds->recurrence, bounds->resource));
+                if (recurrence)
+                    out += std::format("the {} at line {} takes {:.2f} per iteration", version.cycles[static_cast<std::size_t>(bounds->cycle)].kind,
+                                       version.cycles[static_cast<std::size_t>(bounds->cycle)].line, bounds->recurrence);
+                else
+                    out += std::format("{} is busy {:.2f} cycles", bounds->resourceClass, bounds->resource);
+                out += "\n";
+                if (!bounds->unmeasured.empty()) {
+                    out += "    left out, not measured:";
+                    for (const std::string& name : bounds->unmeasured)
+                        out += " " + name;
+                    out += "\n";
+                }
+                if (bounds->accumulatorsNeeded > 0)
+                    out += std::format("    the reduction has {} {} chain{}; {} keep it busy\n", bounds->accumulators, bounds->accumulatorClass,
+                                       bounds->accumulators == 1 ? "" : "s", bounds->accumulatorsNeeded);
+            }
+        }
+        for (const OptRemark& remark : loop.remarks)
+            out += "  " + remark.kind + " [" + remark.pass + "/" + remark.name + "] line " + std::to_string(remark.line) + ": " + remark.reason + "\n";
+    }
+    return out;
 }
 
 } // namespace
@@ -592,9 +1655,20 @@ int optCommand(std::span<const std::string_view> args, Sink out, Sink err)
     auto selected = selectCompileUnits(*database, *position, opts->targets, "forge opt", err);
     if (!selected)
         return fail(selected.error());
+    std::optional<MachineModel> machine;
+    if (opts->machine) {
+        auto text = readFile(*opts->machine);
+        if (!text)
+            return fail(text.error());
+        auto model = readMachineModel(*text);
+        if (!model)
+            return fail(*opts->machine + ": " + model.error());
+        machine = std::move(*model);
+    }
 
     OptReport report;
     report.units = selected->size();
+    std::vector<LoopReport> loops;
     if (selected->empty()) {
         say(err, "forge opt: no matching translation units\n");
     } else {
@@ -616,6 +1690,28 @@ int optCommand(std::span<const std::string_view> args, Sink out, Sink err)
                 if (!clang)
                     return fail(clang.error());
                 driver = std::move(*clang);
+            }
+            if (opts->loops) {
+                auto staged = compileStaged(*driver, unit.command, tempDir->path);
+                if (!staged)
+                    return fail(staged.error());
+                auto module = readIrModule(staged->optimized);
+                if (!module)
+                    return fail(unit.file + ": " + module.error());
+                auto versions = loopVersions(*module);
+                if (!versions)
+                    return fail(unit.file + ": " + versions.error());
+                if (machine)
+                    for (LoopVersion& version : *versions)
+                        version.bounds = versionBounds(version, module->functions[version.function], *machine);
+                std::vector<OptRemark> located = staged->remarks;
+                for (OptRemark& remark : located)
+                    if (!remark.file.empty())
+                        remark.file = reportPath(remark.file, unit.command.directory, root);
+                for (LoopReport& loop : sourceLoops(*module, std::move(*versions), located, unit.command.directory, root))
+                    loops.push_back(std::move(loop));
+                appendOptRemarks(report, std::move(staged->remarks), opts->passFilter, opts->missedOnly, unit.command.directory, root);
+                continue;
             }
             auto compileArgs = optCompileArguments(unit.command, objPath, yamlPath);
             if (!compileArgs)
@@ -640,10 +1736,11 @@ int optCommand(std::span<const std::string_view> args, Sink out, Sink err)
         }
     }
 
+    const std::vector<LoopReport>* loopReport = opts->loops ? &loops : nullptr;
     if (opts->text)
-        say(out, formatOptText(report));
+        say(out, formatOptText(report, loopReport));
     else
-        say(out, formatOptJson(report) + "\n");
+        say(out, formatOptJson(report, loopReport) + "\n");
     return 0;
 }
 
@@ -750,7 +1847,7 @@ int runOptTests()
         OPT_CHECK(missedOnlyAll.summary.passed == 1);
         OPT_CHECK(missedOnlyAll.summary.analysis == 1);
 
-        std::string jsonText = formatOptJson(missedInline);
+        std::string jsonText = formatOptJson(missedInline, nullptr);
         auto json = parseJson(jsonText);
         OPT_CHECK(json.has_value());
         if (json) {
@@ -803,6 +1900,191 @@ int runOptTests()
     {
         auto cl = optCompileArguments(CompileCommand{ "C:/b", "a.c", { "clang-cl", "-openmp", "/clang:-openmp", "/c", "a.c" } }, "a.obj", "a.yaml");
         OPT_CHECK(cl && std::ranges::count(*cl, std::string("/openmp")) == 1 && std::ranges::count(*cl, std::string("/clang:-openmp")) == 0);
+    }
+
+    // 6. Natural loops, their nesting, cycles and trip counts, on hand-written IR: a sum over a
+    // 16-element row nested in a loop to `n`, a vector body, a pointer chase, and a cycle with two
+    // entries, which no block dominates and so is no loop.
+    {
+        constexpr std::string_view ir = "define float @nest(ptr %a, i64 %n) !dbg !3 {\n"
+                                        "entry:\n"
+                                        "  br label %outer\n"
+                                        "outer:\n"
+                                        "  %i = phi i64 [ 0, %entry ], [ %i.next, %latch ]\n"
+                                        "  %s = phi float [ 0.0, %entry ], [ %t.next, %latch ]\n"
+                                        "  br label %inner\n"
+                                        "inner:\n"
+                                        "  %j = phi i64 [ 0, %outer ], [ %j.next, %inner ]\n"
+                                        "  %t = phi float [ %s, %outer ], [ %t.next, %inner ]\n"
+                                        "  %p = getelementptr float, ptr %a, i64 %j\n"
+                                        "  %x = load float, ptr %p, align 4\n"
+                                        "  %t.next = fadd float %t, %x, !dbg !6\n"
+                                        "  %j.next = add nuw nsw i64 %j, 1\n"
+                                        "  %jd = icmp eq i64 %j.next, 16\n"
+                                        "  br i1 %jd, label %latch, label %inner, !llvm.loop !7\n"
+                                        "latch:\n"
+                                        "  %i.next = add i64 %i, 1\n"
+                                        "  %id = icmp ult i64 %i.next, %n\n"
+                                        "  br i1 %id, label %outer, label %exit, !llvm.loop !9\n"
+                                        "exit:\n"
+                                        "  ret float %t.next\n"
+                                        "}\n"
+                                        "define void @vector(ptr %a, i32 %count) {\n"
+                                        "entry:\n"
+                                        "  %wide = zext nneg i32 %count to i64\n"
+                                        "  %n = and i64 %wide, 4294967288\n"
+                                        "  br label %body\n"
+                                        "body:\n"
+                                        "  %index = phi i64 [ 0, %entry ], [ %index.next, %body ]\n"
+                                        "  %ind = phi <4 x i32> [ <i32 0, i32 1, i32 2, i32 3>, %entry ], [ %ind.next, %body ]\n"
+                                        "  %acc = phi <4 x float> [ zeroinitializer, %entry ], [ %acc.next, %body ]\n"
+                                        "  %p = getelementptr float, ptr %a, i64 %index\n"
+                                        "  %v = load <4 x float>, ptr %p, align 4\n"
+                                        "  %acc.next = fadd reassoc <4 x float> %acc, %v\n"
+                                        "  %ind.next = add <4 x i32> %ind, splat (i32 4)\n"
+                                        "  %index.next = add nuw i64 %index, 8\n"
+                                        "  %done = icmp eq i64 %index.next, %n\n"
+                                        "  br i1 %done, label %exit, label %body\n"
+                                        "exit:\n"
+                                        "  ret void\n"
+                                        "}\n"
+                                        "define i64 @chase(ptr %p) {\n"
+                                        "entry:\n"
+                                        "  br label %loop\n"
+                                        "loop:\n"
+                                        "  %q = phi ptr [ %p, %entry ], [ %next, %loop ]\n"
+                                        "  %c = phi i64 [ 0, %entry ], [ %c.next, %loop ]\n"
+                                        "  %next = load ptr, ptr %q, align 8\n"
+                                        "  %c.next = add i64 %c, 1\n"
+                                        "  %done = icmp eq ptr %next, null\n"
+                                        "  br i1 %done, label %exit, label %loop\n"
+                                        "exit:\n"
+                                        "  ret i64 %c.next\n"
+                                        "}\n"
+                                        "define void @tangle(i1 %c) {\n"
+                                        "entry:\n"
+                                        "  br i1 %c, label %a, label %b\n"
+                                        "a:\n"
+                                        "  br label %b\n"
+                                        "b:\n"
+                                        "  br label %a\n"
+                                        "}\n"
+                                        "!1 = !DIFile(filename: \"k.c\", directory: \"/src\")\n"
+                                        "!3 = distinct !DISubprogram(name: \"nest\", scope: !1, file: !1, line: 1)\n"
+                                        "!6 = !DILocation(line: 5, column: 13, scope: !3)\n"
+                                        "!7 = distinct !{!7, !8}\n"
+                                        "!8 = !DILocation(line: 4, column: 9, scope: !3)\n"
+                                        "!9 = distinct !{!9, !10, !11}\n"
+                                        "!10 = !DILocation(line: 3, column: 5, scope: !3)\n"
+                                        "!11 = !{!\"llvm.loop.mustprogress\"}\n";
+        auto module = readIrModule(ir);
+        OPT_CHECK(module.has_value());
+        std::vector<LoopVersion> versions;
+        if (auto found = module ? loopVersions(*module) : std::unexpected(module.error()); found)
+            versions = std::move(*found);
+        OPT_CHECK(versions.size() == 4);
+        auto find = [&](std::string_view function, int depth) -> const LoopVersion* {
+            for (const LoopVersion& version : versions)
+                if (version.functionName == function && version.loop.depth == depth)
+                    return &version;
+            return nullptr;
+        };
+        auto cycle = [](const LoopVersion* version, std::string_view kind) -> const LoopCycle* {
+            if (version != nullptr)
+                for (const LoopCycle& c : version->cycles)
+                    if (c.kind == kind)
+                        return &c;
+            return nullptr;
+        };
+        const LoopVersion* outer = find("nest", 1);
+        const LoopVersion* inner = find("nest", 2);
+        OPT_CHECK(outer && outer->loop.blocks == std::vector<std::size_t>({ 1, 2, 3 }) && outer->loop.latches == std::vector<std::size_t>{ 3 } && outer->own == std::vector<std::size_t>({ 1, 3 }));
+        OPT_CHECK(outer && outer->location.line == 3 && outer->location.column == 5 && outer->properties == std::vector<std::string>{ "llvm.loop.mustprogress" });
+        OPT_CHECK(outer && outer->tripCount && !outer->tripCount->constant && outer->tripCount->bound == "%n" && outer->tripCount->parameter == "%n" && outer->step == 1);
+        OPT_CHECK(outer && outer->cycles.size() == 2 && cycle(outer, "induction") && cycle(outer, "induction")->step == 1);
+        const LoopCycle* sum = cycle(outer, "reduction");
+        OPT_CHECK(sum && sum->throughInnerLoop && sum->members.size() == 3 && sum->line == 5);
+        OPT_CHECK(inner && inner->loop.parent == 0 && inner->loop.blocks == std::vector<std::size_t>{ 2 } && inner->location.line == 4);
+        OPT_CHECK(inner && inner->tripCount && inner->tripCount->constant == 16 && inner->tripCount->parameter.empty());
+        const LoopCycle* row = cycle(inner, "reduction");
+        const std::map<std::string, int> addAndPhi{ { "fadd", 1 }, { "phi", 1 } };
+        OPT_CHECK(row && !row->throughInnerLoop && row->operations == addAndPhi && row->line == 5);
+
+        const LoopVersion* vector = find("vector", 1);
+        OPT_CHECK(vector && vector->vectorWidth == 4 && vector->step == 8 && vector->tripCount && vector->tripCount->parameter == "%count");
+        OPT_CHECK(vector && vector->cycles.size() == 3 && std::ranges::count(vector->cycles, std::string("induction"), &LoopCycle::kind) == 2 && cycle(vector, "reduction"));
+
+        const LoopVersion* chase = find("chase", 1);
+        OPT_CHECK(chase && cycle(chase, "memory") && cycle(chase, "induction") && !chase->tripCount && chase->location.line == 0);
+        OPT_CHECK(!find("tangle", 1));
+    }
+
+    // 7. Bounds from a machine file, derived by hand for a dot product unrolled twice: one sum
+    // through two fmuladds (without `+fma` each is an fmul feeding an fadd, and the sum enters
+    // through the addend: 2 x 4.25 = 8.5 cycles per iteration; with `+fma`, 2 x 5 = 10). Little's
+    // law: ceil(4.25 x 2) = 9 and ceil(5 x 2) = 10 chains keep the units busy; there is 1.
+    {
+        constexpr std::string_view machineText =
+            R"({"schema":"forge-machine-1","ops":{"fadd.scalar":{"latency":4.25,"perCycle":2},"fmul.scalar":{"latency":4,"perCycle":2},)"
+            R"("fma.scalar":{"latency":5,"perCycle":2},"iadd.scalar":{"latency":1,"perCycle":4}},"load":{"latencyCycles":5},)"
+            R"("caches":[{"level":1,"kind":"data","bytes":49152,"readBytesPerCycle":64}]})";
+        auto machine = readMachineModel(machineText);
+        OPT_CHECK(machine && machine->loadLatency == 5 && machine->l1ReadBytesPerCycle == 64 && machine->ops.size() == 4);
+        OPT_CHECK(!readMachineModel(R"({"schema":"forge-machine-2"})"));
+        OPT_CHECK(!readMachineModel(R"({"schema":"forge-machine-1","ops":{"fadd.scalar":{"latency":4}}})"));
+        std::string ir;
+        for (std::string_view name : { "dot", "dotFma" })
+            ir += "define float @" + std::string(name) + "(ptr %x, ptr %y, i64 %n) " + (name == "dot" ? "#0" : "#1") +
+                  " {\n"
+                  "entry:\n"
+                  "  br label %loop\n"
+                  "loop:\n"
+                  "  %i = phi i64 [ 0, %entry ], [ %i.next, %loop ]\n"
+                  "  %s = phi float [ 0.0, %entry ], [ %s2, %loop ]\n"
+                  "  %px = getelementptr float, ptr %x, i64 %i\n"
+                  "  %py = getelementptr float, ptr %y, i64 %i\n"
+                  "  %a0 = load float, ptr %px, align 4\n"
+                  "  %b0 = load float, ptr %py, align 4\n"
+                  "  %s1 = call float @llvm.fmuladd.f32(float %a0, float %b0, float %s)\n"
+                  "  %px1 = getelementptr i8, ptr %px, i64 4\n"
+                  "  %py1 = getelementptr i8, ptr %py, i64 4\n"
+                  "  %a1 = load float, ptr %px1, align 4\n"
+                  "  %b1 = load float, ptr %py1, align 4\n"
+                  "  %s2 = call float @llvm.fmuladd.f32(float %a1, float %b1, float %s1)\n"
+                  "  %i.next = add nuw i64 %i, 2\n"
+                  "  %done = icmp eq i64 %i.next, %n\n"
+                  "  br i1 %done, label %exit, label %loop\n"
+                  "exit:\n"
+                  "  ret float %s2\n"
+                  "}\n";
+        ir += "declare float @llvm.fmuladd.f32(float, float, float)\n"
+              "attributes #0 = { \"target-features\"=\"+sse2\" }\n"
+              "attributes #1 = { \"target-features\"=\"+avx,+fma\" }\n";
+        auto module = readIrModule(ir);
+        auto versions = module ? loopVersions(*module) : std::unexpected(module.error());
+        OPT_CHECK(versions && versions->size() == 2);
+        if (machine && versions && versions->size() == 2) {
+            const VersionBounds dot = versionBounds((*versions)[0], module->functions[0], *machine);
+            const VersionBounds fma = versionBounds((*versions)[1], module->functions[1], *machine);
+            const LoopCycle* sum = dot.cycle >= 0 ? &(*versions)[0].cycles[static_cast<std::size_t>(dot.cycle)] : nullptr;
+            OPT_CHECK(sum && sum->kind == "reduction" && dot.recurrence == 8.5 && fma.recurrence == 10);
+            OPT_CHECK(dot.resource == 1 && dot.resourceClass == "fadd.scalar" && fma.resource == 1 && fma.resourceClass == "fma.scalar");
+            const std::map<std::string, double> uses{ { "fadd.scalar", 2 }, { "fmul.scalar", 2 }, { "iadd.scalar", 1 }, { "load", 16 } };
+            OPT_CHECK(dot.uses == uses && dot.unmeasured == std::set<std::string>{ "icmp" });
+            OPT_CHECK(dot.accumulatorClass == "fadd.scalar" && dot.accumulatorsNeeded == 9 && dot.accumulators == 1);
+            OPT_CHECK(fma.accumulatorClass == "fma.scalar" && fma.accumulatorsNeeded == 10 && fma.accumulators == 1);
+            const auto induction = std::ranges::find((*versions)[0].cycles, std::string("induction"), &LoopCycle::kind) - (*versions)[0].cycles.begin();
+            OPT_CHECK(dot.cycles.size() == 2 && dot.cycles[static_cast<std::size_t>(induction)] && dot.cycles[static_cast<std::size_t>(induction)]->latency == 1);
+        }
+        // A vector wider than the register counts once per register.
+        IrInstruction wide;
+        wide.opcode = "fadd";
+        wide.type = "<8 x float>";
+        OPT_CHECK((resourceUses(wide, {}) == std::vector<ResourceUse>{ { "fadd.v128", 2.0 } }));
+        OPT_CHECK((resourceUses(wide, { "+avx" }) == std::vector<ResourceUse>{ { "fadd.v256", 1.0 } }));
+        wide.opcode = "add";
+        wide.type = "<8 x i32>";
+        OPT_CHECK((resourceUses(wide, { "+avx" }) == std::vector<ResourceUse>{ { "iadd.v128", 2.0 } }));
     }
 
 #undef OPT_CHECK
