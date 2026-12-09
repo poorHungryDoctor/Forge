@@ -41,13 +41,14 @@ struct HeadersOptions {
     std::vector<std::string> extraHeavy;
     std::string costs; // --costs <file>: `forge buildtime --out` JSON
     std::string cut;   // --cut <header>
+    bool pch = false;
 };
 
 std::string headersHelp()
 {
     return "usage: forge headers [--all | --changed | --base <rev> | <path>...]\n"
            "                     [--top <N>] [-j|--jobs <N>] [--heavy <name>...]\n"
-           "                     [--costs <file>] [--cut <header>] [--text]\n"
+           "                     [--costs <file> [--pch]] [--cut <header>] [--text]\n"
            "\n"
            "Find the C/C++ #includes that can go, without recompiling: each unit is parsed\n"
            "once with libclang " +
@@ -71,6 +72,9 @@ std::string headersHelp()
            "                   `forge buildtime --out` writes, instead of by bytes.\n"
            "  --cut <header>   The fewest project #include lines to delete so no unit\n"
            "                   reaches the header (a minimum cut), with what each drops.\n"
+           "  --pch            With --costs: the headers to precompile, the set closed\n"
+           "                   under #include that saves the most parse time net of every\n"
+           "                   unit loading it.\n"
            "  --compile-commands <p>\n"
            "                   Explicit compile_commands.json path or build directory.\n"
            "  --text           Show a human-readable summary instead of compact JSON.\n"
@@ -157,6 +161,8 @@ std::expected<HeadersOptions, std::string> parseHeadersArgs(std::span<const std:
             if (!opts.cut.empty() || i + 1 >= args.size() || args[i + 1].empty() || args[i + 1].starts_with('-'))
                 return std::unexpected("--cut requires one header name");
             opts.cut = args[++i];
+        } else if (arg == "--pch") {
+            opts.pch = true;
         } else if (auto cc = parseCompileCommandsFlag(args, i, opts.targets.compileCommands); !cc) {
             return std::unexpected(cc.error());
         } else if (*cc) {
@@ -170,6 +176,8 @@ std::expected<HeadersOptions, std::string> parseHeadersArgs(std::span<const std:
 
     if (opts.targets.conflicting())
         return std::unexpected("give --changed, --base, --all, or file paths, not a mix");
+    if (opts.pch && opts.costs.empty())
+        return std::unexpected("--pch needs --costs <file>: the parse time a header saves comes from forge buildtime");
     if (!opts.targets.changed && !opts.targets.all && !opts.targets.base && opts.targets.paths.empty())
         opts.targets.all = true;
     return opts;
@@ -1781,6 +1789,16 @@ struct UnitWeightSummary {
     std::size_t removableDirectIncludes = 0;
 };
 
+// The headers to precompile (`--pch`).
+struct PchChoice {
+    std::size_t units = 0;            // the units that would load it
+    std::vector<std::string> headers; // what the PCH includes, which brings in the rest
+    std::size_t files = 0;            // every chosen file
+    std::uint64_t bytes = 0;          // their source
+    double parseMs = 0;               // the parse time they save, over units
+    double loadMs = 0;                // the time loading them adds, over units
+};
+
 // The fewest #include lines to delete so no selected unit reaches a header (`--cut`).
 struct HeaderCut {
     struct Line {
@@ -1824,6 +1842,7 @@ struct HeadersAnalysis {
     std::vector<UnitWeightSummary> heaviestUnits;
     std::vector<std::pair<std::string, std::string>> notReplayed; // (unit, why its #includes cannot be replayed)
     std::optional<HeaderCut> cut;                                 // --cut
+    std::optional<PchChoice> pch;                                 // --pch
 };
 
 // costs: each header's parse time per unit (--costs); null to weigh headers by bytes.
@@ -1988,6 +2007,118 @@ HeadersAnalysis aggregateHeaderReports(const std::vector<UnitHeaderReport>& unit
                       return a.transitiveBytes > b.transitiveBytes;
                   return a.unit < b.unit;
               });
+    return out;
+}
+
+// What loading a precompiled header costs a unit, per MB of the source it holds: the largest load
+// per MB measured (README "forge headers": clang-cl 23.1.1 on an i5-1035G4, forge.h's 5.84 MB of
+// source loaded in 60.4 ms). Loading is far from proportional to the source, so this overcharges a
+// larger set: a header in the PCH pays at least what it costs. A value to measure again on another
+// machine.
+constexpr double pchLoadMsPerSourceMb = 10.3;
+
+// The headers to precompile: Picard's maximum-weight closure, the set closed under #include whose
+// parse time saved (each header's time per unit from costs, in every unit entering it) less the
+// time every unit takes to load its source (pchLoadMsPerSourceMb) is largest. Each file is a node;
+// a positive weight w hangs it from the source by an arc of capacity w, a negative one ties it to
+// the target by one of -w; each #include is an unlimited arc from the including file to the
+// included, and a unit's own file is tied to the target by an unlimited arc, so it is never chosen.
+// The source side of a minimum cut (Dinic) is the set. Capacities are the weights in integer
+// nanoseconds.
+std::expected<PchChoice, std::string> choosePch(const std::vector<UnitHeaderReport>& reports, const HeaderCosts& costs)
+{
+    PchChoice out;
+    out.units = reports.size();
+    std::unordered_map<std::string, std::size_t> node; // file key -> node; 0 the source, 1 the target
+    std::vector<const UnitModel::File*> files{ nullptr, nullptr };
+    std::vector<double> saved{ 0, 0 };
+    std::vector<char> unit{ 0, 0 };
+    struct Include {
+        std::size_t from, to;
+        const std::string* written;
+    };
+    std::vector<Include> includes;
+    for (const UnitHeaderReport& report : reports) {
+        const UnitModel& model = report.model;
+        if (!model.graphComplete)
+            return std::unexpected("--pch needs every unit's include graph; " + report.unitFile + ": " + model.problem);
+        std::vector<std::size_t> id(model.files.size());
+        for (std::size_t f = 0; f < model.files.size(); ++f) {
+            auto [it, added] = node.emplace(model.files[f].key, files.size());
+            if (added) {
+                files.push_back(&model.files[f]);
+                saved.push_back(0);
+                unit.push_back(0);
+            }
+            id[f] = it->second;
+            if (!model.files[f].entries.empty())
+                if (const auto cost = costs.find(model.files[f].key); cost != costs.end())
+                    saved[id[f]] += cost->second;
+        }
+        unit[id[0]] = 1;
+        for (std::size_t d = 0; d < model.directives.size(); ++d)
+            includes.push_back({ id[model.directives[d].from], id[model.directives[d].to], &report.written[d] });
+    }
+    const auto nanoseconds = [](double ms) { return static_cast<i128>(std::llround(ms * 1e6)); };
+    const double loadMsPerByte = static_cast<double>(out.units) * pchLoadMsPerSourceMb / 1e6;
+    Dinic flow(files.size());
+    for (std::size_t v = 2; v < files.size(); ++v) {
+        const double weight = saved[v] - loadMsPerByte * static_cast<double>(files[v]->bytes);
+        if (unit[v] != 0)
+            flow.addEdge(v, 1, 0, true);
+        else if (nanoseconds(weight) > 0)
+            flow.addEdge(0, v, nanoseconds(weight), false);
+        else if (nanoseconds(weight) < 0)
+            flow.addEdge(v, 1, -nanoseconds(weight), false);
+    }
+    for (const Include& include : includes)
+        flow.addEdge(include.from, include.to, 0, true);
+    flow.maxFlow(0, 1);
+    const std::vector<bool> chosen = flow.residualReachable(0);
+    for (std::size_t v = 2; v < files.size(); ++v) {
+        if (!chosen[v])
+            continue;
+        ++out.files;
+        out.bytes += files[v]->bytes;
+        out.parseMs += saved[v];
+        out.loadMs += loadMsPerByte * static_cast<double>(files[v]->bytes);
+    }
+    // What the PCH includes: each chosen file no chosen file includes, and one file of each cycle
+    // of chosen files none of those reaches, as a project file's #include writes it, else by its
+    // path. The rest come in through these.
+    std::vector<std::vector<std::size_t>> inside(files.size()); // chosen file -> the chosen files it includes
+    std::vector<char> included(files.size(), 0);
+    std::vector<const std::string*> spelling(files.size(), nullptr);
+    for (const Include& include : includes) {
+        if (!chosen[include.to])
+            continue;
+        if (chosen[include.from]) {
+            inside[include.from].push_back(include.to);
+            included[include.to] = 1;
+        } else if (spelling[include.to] == nullptr && !include.written->empty()) {
+            spelling[include.to] = include.written;
+        }
+    }
+    std::vector<char> covered(files.size(), 0);
+    const auto list = [&](std::size_t root) {
+        out.headers.push_back(spelling[root] != nullptr ? *spelling[root] : "\"" + files[root]->path + "\"");
+        std::vector<std::size_t> pending{ root };
+        covered[root] = 1;
+        while (!pending.empty()) {
+            const std::size_t v = pending.back();
+            pending.pop_back();
+            for (std::size_t to : inside[v])
+                if (covered[to]++ == 0)
+                    pending.push_back(to);
+        }
+    };
+    for (std::size_t v = 2; v < files.size(); ++v)
+        if (chosen[v] && included[v] == 0)
+            list(v);
+    for (std::size_t v = 2; v < files.size(); ++v)
+        if (chosen[v] && covered[v] == 0)
+            list(v);
+    std::sort(out.headers.begin(), out.headers.end());
     return out;
 }
 
@@ -2361,6 +2492,29 @@ void writeHeadersJson(Sink out, const HeadersAnalysis& analysis, std::span<const
         }
         json.endArray().endObject();
     }
+    if (analysis.pch) {
+        const PchChoice& pch = *analysis.pch;
+        json.key("pch")
+            .beginObject()
+            .key("loadMsPerSourceMb")
+            .number(pchLoadMsPerSourceMb)
+            .key("units")
+            .integer(pch.units)
+            .key("headers")
+            .beginArray();
+        for (const std::string& header : pch.headers)
+            json.string(header);
+        json.endArray()
+            .key("files")
+            .integer(pch.files)
+            .key("bytes")
+            .integer(pch.bytes)
+            .key("parseMsSaved")
+            .number(pch.parseMs)
+            .key("loadMs")
+            .number(pch.loadMs)
+            .endObject();
+    }
     writeFailedUnitsJson(json, failed);
     json.endObject();
     say(out, json.text() + "\n");
@@ -2538,6 +2692,19 @@ void writeHeadersText(Sink out, const HeadersAnalysis& analysis, std::size_t top
         }
     }
 
+    if (analysis.pch) {
+        const PchChoice& pch = *analysis.pch;
+        std::ostringstream numbers;
+        numbers << std::fixed << std::setprecision(1) << pch.parseMs << " ms of parsing for " << pch.loadMs
+                << " ms of loading, at " << pchLoadMsPerSourceMb << " ms per MB of source in each unit";
+        text << "\nPrecompile, for " << pch.units << " unit" << (pch.units == 1 ? "" : "s") << ":";
+        for (const std::string& header : pch.headers)
+            text << " " << header;
+        if (pch.headers.empty())
+            text << " nothing; no header saves more than loading it costs";
+        text << "\n  " << pch.files << " files, " << formatBytesShort(pch.bytes) << ", save " << numbers.str() << "\n";
+    }
+
     say(out, text.str());
 }
 
@@ -2627,6 +2794,12 @@ int headersCommand(std::span<const std::string_view> args, Sink out, Sink err)
         if (!cut)
             return headersFailure(err, cut.error());
         analysis.cut = std::move(*cut);
+    }
+    if (opts.pch) {
+        auto pch = choosePch(parsedReports, *costs);
+        if (!pch)
+            return headersFailure(err, pch.error());
+        analysis.pch = std::move(*pch);
     }
     opts.text ? writeHeadersText(out, analysis, opts.top, failed.size()) : writeHeadersJson(out, analysis, failed);
     reportFailedUnits("forge headers", failed, reports.size(), err);
@@ -3287,6 +3460,58 @@ int runHeadersTests()
                           lines->arrVal[0].get("file")->strOr("") == "u3.cpp" && lines->arrVal[0].get("line")->intOr(0) == 1);
         }
         std::filesystem::remove_all(outside, ec);
+    }
+
+    // 11. The precompiled header is a maximum-weight closure. h4.h saves half of what loading the big
+    //     h5.h it includes costs, so neither goes in; h6.h saves twice what its big h7.h costs, so
+    //     both do; h1.h saves much and h2.h nothing. Weights come from pchLoadMsPerSourceMb.
+    if (!libClangPath(toolchainCacheRoot()).empty()) {
+        const std::string big = "// " + std::string(100000, 'x') + "\n";
+        const std::string units = "#include \"h1.h\"\n#include \"h2.h\"\n#include \"h4.h\"\n#include \"h6.h\"\n";
+        LibClangFixture fixture({ { "u1.cpp", units }, { "u2.cpp", units } },
+                                { { "h1.h", "#pragma once\nint h1;\n" },
+                                  { "h2.h", "#pragma once\nint h2;\n" },
+                                  { "h4.h", "#pragma once\n#include \"h5.h\"\n" },
+                                  { "h5.h", "#pragma once\n" + big },
+                                  { "h6.h", "#pragma once\n#include \"h7.h\"\n" },
+                                  { "h7.h", "#pragma once\n" + big } });
+        // Loading a big header costs every one of the 2 units; the costs file gives each header's
+        // time summed over the 2 units.
+        const double bigLoad = 2 * pchLoadMsPerSourceMb * static_cast<double>(big.size() + 13) / 1e6;
+        std::ofstream("costs.json") << "{\"summary\":{\"headersUnique\":3},\"headers\":["
+                                    << "{\"path\":\"h1.h\",\"selfMs\":100,\"units\":2},"
+                                    << "{\"path\":\"h4.h\",\"selfMs\":" << std::to_string(bigLoad / 2) << ",\"units\":2},"
+                                    << "{\"path\":\"h6.h\",\"selfMs\":" << std::to_string(bigLoad * 2) << ",\"units\":2}]}\n";
+        HeadersSinkBuffer out, err;
+        CHECK_HEADERS(headersCommand(std::array<std::string_view, 4>{ "--all", "--costs", "costs.json", "--pch" },
+                                     out.sink(), err.sink()) == 0);
+        const auto doc = parseJson(out.text);
+        const JsonValue* pch = doc ? doc->get("pch") : nullptr;
+        CHECK_HEADERS(pch != nullptr);
+        if (pch != nullptr) {
+            const JsonValue* headers = pch->get("headers");
+            CHECK_HEADERS(headers->arrVal.size() == 2 && headers->arrVal[0].strOr("") == "\"h1.h\"" &&
+                          headers->arrVal[1].strOr("") == "\"h6.h\"" && pch->get("files")->intOr(0) == 3);
+            // h1.h's 100 ms and h6.h's time, each over both units; h7.h has none. The costs pass
+            // through decimal text, hence the relative tolerance.
+            const double saved = 100 + std::stod(std::to_string(bigLoad * 2));
+            CHECK_HEADERS(std::abs(pch->get("parseMsSaved")->doubleOr(0) - saved) <= 1e-9 * saved);
+        }
+        HeadersSinkBuffer bareOut, bareErr;
+        CHECK_HEADERS(headersCommand(std::array<std::string_view, 2>{ "--all", "--pch" }, bareOut.sink(), bareErr.sink()) == 2);
+    }
+
+    // 11a. A unit's own file never goes into the PCH, though another unit includes it and it saves
+    //      much there.
+    if (!libClangPath(toolchainCacheRoot()).empty()) {
+        LibClangFixture fixture({ { "a.cpp", "#include \"b.cpp\"\n" }, { "b.cpp", "int b;\n" } });
+        std::ofstream("costs.json") << "{\"summary\":{\"headersUnique\":1},\"headers\":[{\"path\":\"b.cpp\",\"selfMs\":100,\"units\":1}]}\n";
+        HeadersSinkBuffer out, err;
+        CHECK_HEADERS(headersCommand(std::array<std::string_view, 4>{ "--all", "--costs", "costs.json", "--pch" },
+                                     out.sink(), err.sink()) == 0);
+        const auto doc = parseJson(out.text);
+        const JsonValue* pch = doc ? doc->get("pch") : nullptr;
+        CHECK_HEADERS(pch != nullptr && pch->get("files")->intOr(-1) == 0 && pch->get("headers")->arrVal.empty());
     }
 
 #undef CHECK_HEADERS

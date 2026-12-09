@@ -2782,10 +2782,10 @@ own traits say the operation is well-formed.
 
 ```bash
 forge headers [--all|--changed|--base <rev>|<path>...] [--top <N>] [-j|--jobs <N>] [--heavy <name>...]
-              [--costs <file>] [--cut <header>] [--text]
+              [--costs <file> [--pch]] [--cut <header>] [--text]
 forge headers --all --text
 forge headers --changed --heavy boost/asio.hpp --text
-forge buildtime --all --top 100000 --out times.json && forge headers --costs times.json --text
+forge buildtime --all --top 100000 --out times.json && forge headers --costs times.json --pch --text
 forge headers --cut windows.h --text
 ```
 
@@ -2838,6 +2838,14 @@ the include graph and the names each file uses, without recompiling:
   that saves (bytes, or ms with `--costs`). Exit 2 when a unit reaches the header only through
   lines that cannot be deleted. The union takes a file's `#include` lines from every unit at once,
   so a line one unit's `#if` hides still counts in that unit (reasoned).
+- **`--pch` (with `--costs`):** the headers to precompile into one PCH that every selected unit
+  loads: of the sets closed under `#include` (a file in the set brings in all it includes), the one
+  whose parse time saved, each header's time per unit in every unit entering it, less what loading
+  it costs every unit, 10.3 ms per MB of its source, is largest. Picard's maximum-weight closure, by
+  Dinic's maximum flow. `pch.headers` is what the PCH includes, each as a project file's `#include`
+  writes it or else by path; the rest come in through these. The set is chosen from costs and the
+  include graph alone: a header that does not compile alone (`notSelfContained`) is not kept out
+  (reasoned).
 - **Heavy-header blast radius:** heavy standard and platform headers (`<regex>`, `<iostream>`,
   `<filesystem>`, `<chrono>`, `<windows.h>`, etc., plus repeatable `--heavy <name>`) pulled into
   project headers: `includedByUnits`, `referencedByUnits` (project code uses a name only the
@@ -2885,16 +2893,33 @@ or, when that end is a macro argument, by the expansion the record lists there; 
 entered twice whose declaration ends in a macro argument at the same place in both cannot be
 placed (verified on a fixture and with a libclang probe of both kinds of end).
 
+PCH load against parse time, measured: clang-cl 23.1.1 on an i5-1035G4 under Windows 11 with
+other builds running, the whole compiler's time (`-ftime-trace`, "Total ExecuteCompiler") of a
+unit that only includes the set, without and with its PCH, less an empty unit's (32.7 ms), the
+minimum of 7 interleaved runs:
+
+| Set | Source | Parse | Load the PCH |
+|---|---|---|---|
+| `<vector>` | 2.03 MB | 504 ms | 7.4 ms |
+| forge.h's standard headers | 5.69 MB | 3618 ms | 43.0 ms |
+| forge.h | 5.84 MB | 4029 ms | 23.7 ms |
+| forge.h and `<windows.h>` | 15.0 MB | 5354 ms | 54.9 ms |
+
+A second run of the loads alone (15 rounds) gave 17.5, 57.3, 60.4 and 67.7 ms: up to 2.5 times
+the first. Loading is far from proportional to the source, so `--pch` charges the largest load per
+MB seen, 10.3 ms (forge.h in the second run), which overcharges larger sets: a header in the PCH
+pays at least what it costs.
+
 `lateUses` counts uses met only by a declaration after them (a template's later specialization,
 say), which a replay only requires to stay declared somewhere.
 
 Stdout is compact JSON (`forwardDeclarationsLeftOut`, `costUnit`, `removable`, `neededOnlyBy`,
 `changesConditions`, `forwardDeclarations`, `notSelfContained`, `unjudgedAlone`, `directiveCosts`,
-`heavyHeaders`, `heaviestUnits`, `notReplayed`, `cut` with `--cut`) or a human-readable table with
-`--text`. Read-only (never edits source files). A unit that fails to parse does not stop the run:
-the others are analysed (`unitsAnalyzed` counts only those), each failure is named with its error on
-stderr and listed in a JSON `failed` array of `{file, error}`. Exit 0 when every unit parsed, 2 on
-invalid arguments or when any unit failed to parse.
+`heavyHeaders`, `heaviestUnits`, `notReplayed`, `cut` with `--cut`, `pch` with `--pch`) or a
+human-readable table with `--text`. Read-only (never edits source files). A unit that fails to parse
+does not stop the run: the others are analysed (`unitsAnalyzed` counts only those), each failure is
+named with its error on stderr and listed in a JSON `failed` array of `{file, error}`. Exit 0 when
+every unit parsed, 2 on invalid arguments or when any unit failed to parse.
 
 ## forge traps
 
