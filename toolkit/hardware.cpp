@@ -3693,8 +3693,7 @@ std::expected<void, std::string> measureOps(const Timing& timing, bool wide, Sin
     if (!clockResult) return std::unexpected(clockResult.error());
     hz = *clockResult;
     model.cyclesPerSecond = hz;
-    model.clockMethod = "minimum over " + std::to_string(timing.rounds) + " interleaved runs of a chain of dependent 64-bit adds, taken as 1 cycle each; spread " +
-                        fixed(probes[0].spread() * 100, 1) + "%; cycles elsewhere use the clock measured in the same phase";
+    model.clockMethod = "minimum over interleaved runs of a chain of dependent 64-bit adds, taken as 1 cycle each; cycles elsewhere use the clock measured in the same phase";
     for (std::size_t n = 0; n < indices.size(); ++n) {
         const Probe& latency = probes[1 + 2 * n];
         const Probe& throughput = probes[2 + 2 * n];
