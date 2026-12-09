@@ -835,7 +835,9 @@ constexpr std::string_view usage =
     "  locks       find processes locking files or build directories\n"
     "  hardware    CPU, RAM, storage, GPU, displays, network, power as JSON (Windows)\n"
     "  cpu         sample a child's stacks, or capture with WPR/xperf\n"
+#ifdef _WIN32
     "  memory      profile an owned process (Windows)\n"
+#endif
     "  watch       monitor long runs: process/GPU/Slurm, log metrics, alerts\n"
     "\n"
     "workflow:\n"
