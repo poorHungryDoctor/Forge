@@ -22783,6 +22783,20 @@ void benchAlternatesPairsAndGatesOnTheInterval()
     const std::string dir = makeTempDir();
     const std::string log = dir + "bench order.txt";
     const std::string worker = testExecutablePath();
+    // Wall time includes process startup, which on a loaded machine is hundreds of ms and varies by
+    // a few hundred ms between launches (measured: 340 to 1870 ms with a busy loop on every logical
+    // CPU, against about 55 to 130 ms idle). A fixed 180 ms delay then falls under the 10% gate in
+    // some pairs and the interval's lower bound drops below it (6 of 12 full runs failed). The
+    // delay is the larger of 180 ms and four times the slowest of five startups measured now, which
+    // exceeds the worst pair-to-pair startup spread plus 10% of a startup.
+    double slowestStartupMs = 0;
+    for (int i = 0; i < 5; ++i) {
+        const std::string echo[] = { "--child", "echo", "0" };
+        const auto start = std::chrono::steady_clock::now();
+        CHECK(runProcessQuiet(worker, echo) == 0);
+        slowestStartupMs = std::max(slowestStartupMs, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+    }
+    const std::string slow = std::to_string(std::max(180, static_cast<int>(4 * slowestStartupMs)));
     auto compare = [&](std::string_view a, std::string_view b) {
         return runForge({ "bench", "--runs", "4", "--warmup", "1", "--max-regression", "10",
                           "--", worker, "--child", "bench", log, "A", a,
@@ -22826,14 +22840,14 @@ void benchAlternatesPairsAndGatesOnTheInterval()
             CHECK(p95 && p95->doubleOr() == sorted.back());
         }
     };
-    checkReport(compare("0", "180"), true, true);
+    checkReport(compare("0", slow), true, true);
     CHECK(readFile(log) == "ABABBAABBA");
-    checkReport(compare("180", "0"), false, false);
+    checkReport(compare(slow, "0"), false, false);
     CHECK(readFile(log) == "ABABBAABBAABABBAABBA");
     const std::string mixed = dir + "bench mixed.txt";
     auto overlap = runForge({ "bench", "--runs", "4", "--warmup", "0", "--max-regression", "10",
-                              "--", worker, "--child", "bench", mixed, "A", "0", "180",
-                              "--vs", worker, "--child", "bench", mixed, "B", "180", "0" });
+                              "--", worker, "--child", "bench", mixed, "A", "0", slow,
+                              "--vs", worker, "--child", "bench", mixed, "B", slow, "0" });
     checkReport(overlap, false, true);
     removeAll(dir);
 }
