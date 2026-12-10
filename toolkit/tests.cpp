@@ -14294,7 +14294,8 @@ void cacheGapsCountsWhatTheHooksCannotSee(const std::string& dir)
                                         "__attribute__((nodebug)) int unplaced(const int* p) { return p[1]; }\n";
     writeFixture(dir + "gaps.c", source);
     // Two C++ units that both compile a member function their header defines: it counts once, by
-    // its qualified name.
+    // its qualified name. Line tables record the namespaces and classes in CodeView (Windows) only,
+    // so elsewhere the name is the bare `sum`.
     writeFixture(dir + "box.h", "namespace ns {\n"
                                 "struct Box {\n"
                                 "    int value;\n"
@@ -14352,10 +14353,15 @@ void cacheGapsCountsWhatTheHooksCannotSee(const std::string& dir)
         CHECK(counts["count"] == std::vector<std::int64_t>({ 0, 0, 0, 0, 1, 0 }));
         CHECK(counts["skipped"] == std::vector<std::int64_t>({ 0, 0, 0, 0, 0, 1 }));
         CHECK(counts["skippedFour"] == std::vector<std::int64_t>({ 0, 0, 0, 0, 0, 2 }));
-        CHECK(counts["ns::Box::sum"] == std::vector<std::int64_t>({ 1, 0, 0, 0, 0, 0 }));
+#ifdef _WIN32
+        const std::string boxSum = "ns::Box::sum";
+#else
+        const std::string boxSum = "sum";
+#endif
+        CHECK(counts[boxSum] == std::vector<std::int64_t>({ 1, 0, 0, 0, 0, 0 }));
         CHECK(counts["unplaced"] == std::vector<std::int64_t>({ 1, 0, 0, 0, 0, 0 }));
         CHECK(places["wide"] == Place("gaps.c", 4) && places["masked"] == Place("gaps.c", 6));
-        CHECK(places["skipped"] == Place("gaps.c", 13) && places["ns::Box::sum"] == Place("box.h", 4));
+        CHECK(places["skipped"] == Place("gaps.c", 13) && places[boxSum] == Place("box.h", 4));
         CHECK(places["unplaced"] == Place("", 0));
         // --text gives a function a place only when its debug information does.
         Result text = runForge({ "cache", "gaps", "--all", "--text", "--compile-commands", "compile_commands.json" });
@@ -21951,9 +21957,12 @@ void optAnalysesLoops()
         source += "        s" + std::to_string(k) + " += x[i + " + std::to_string(k) + "] * y[i * " + std::to_string(k + 1) + " % 97];\n";
     source += "    }\n" + sum + ";\n}\n";
     writeFixture(dir + "k.c", source);
+    // -fno-strict-aliasing, clang's default for Windows targets, everywhere: with type-based alias
+    // analysis (the default elsewhere) a float store cannot change the float* r[0], so rows' copy
+    // vectorizes without `__restrict` and `noalias` has nothing to change.
     JsonWriter db;
     db.beginArray().beginObject().key("directory").string(slashes(dir)).key("file").string("k.c").key("arguments").beginArray();
-    db.string("clang").string("-c").string("-O2").string("-fmath-errno").string("k.c").endArray().endObject().endArray();
+    db.string("clang").string("-c").string("-O2").string("-fmath-errno").string("-fno-strict-aliasing").string("k.c").endArray().endObject().endArray();
     writeFixture(dir + "compile_commands.json", db.text());
     writeFixture(dir + "machine.json", R"({"schema":"forge-machine-1","ops":{"fadd.scalar":{"latency":4.25,"perCycle":2},"fmul.scalar":{"latency":4,"perCycle":2},)"
                                        R"("iadd.scalar":{"latency":1,"perCycle":4}},"issue":{"perCycle":5},)"

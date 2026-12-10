@@ -2511,8 +2511,7 @@ Each version gives:
   the front end's IR, which still defines the functions the optimizer later inlines everywhere and
   drops; remarks name those too, and line tables give a DISubprogram no linkage name to find it by
   in the optimized IR. CodeView (Windows) records the scopes; DWARF line tables (Linux) do not, so
-  there it is the bare name (`sum`: seen in the IR this clang writes with
-  `--target=x86_64-unknown-linux-gnu -gline-tables-only`; not run on Linux). A function without
+  there it is the bare name (`sum`; forge cache gaps' test checks both). A function without
   debug information has none. Remark messages keep LLVM's text, which names callees by linkage name.
 - `tripCount`: a `constant`, or the `bound` its exit compare tests and the `parameter` that comes from
   through casts and arithmetic with literals (none when a phi, such as an outer loop's counter, is on
