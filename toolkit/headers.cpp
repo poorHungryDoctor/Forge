@@ -2035,6 +2035,7 @@ struct UnitWeightSummary {
 struct PchChoice {
     std::size_t units = 0;            // the units that would load it
     std::vector<std::string> headers; // what the PCH includes, which brings in the rest
+    std::vector<std::string> excluded; // paths of the files kept out so every header is one a project file writes
     std::size_t files = 0;            // every chosen file
     std::uint64_t bytes = 0;          // their source
     double parseMs = 0;               // the parse time they save, over units
@@ -2273,14 +2274,18 @@ struct Include {
     const std::string* written;
 };
 
-// What the PCH includes, sorted, each as a project file's #include writes it, else by its path in
-// quotes: one file of each strongly connected component of the chosen files (a cycle, or a lone
-// file) that no arc from another component enters, its lowest-numbered member. Every other chosen
-// file is reached from one of these, so it comes in through it. Nodes 0 and 1 are the flow's source
-// and sink and are never listed; an unchosen file has no arc here. chosen: per node; includes:
-// every directive; paths: each node's path.
-std::vector<std::string> pchListing(const std::vector<bool>& chosen, const std::vector<Include>& includes,
-                                    const std::vector<std::string>& paths)
+// A source of the chosen files: a strongly connected component (a cycle, or a lone file) that no
+// arc from another component enters. Every other chosen file is reached from one, so it comes in
+// through it.
+struct PchSource {
+    std::vector<std::size_t> members;  // ascending
+    const std::string* written = nullptr; // how a project file's #include spells the lowest member that has one, else null
+};
+
+// The sources of the chosen files. Nodes 0 and 1 are the flow's source and sink and are never among
+// them; an unchosen file has no arc here. chosen: per node; includes: every directive. A file's
+// spelling is the first nonempty `written` of a directive from an unchosen file.
+std::vector<PchSource> pchSources(const std::vector<bool>& chosen, const std::vector<Include>& includes)
 {
     std::vector<std::vector<std::size_t>> inside(chosen.size()); // chosen file -> the chosen files it includes
     std::vector<const std::string*> spelling(chosen.size(), nullptr);
@@ -2302,14 +2307,75 @@ std::vector<std::string> pchListing(const std::vector<bool>& chosen, const std::
         for (std::size_t to : inside[v])
             if (component[to] != component[v])
                 entered[component[to]] = 1;
-    std::vector<std::string> listed;
+    std::vector<PchSource> sources;
     for (std::size_t c = 0; c < components.size(); ++c) {
-        const std::size_t root = components[c].front();
-        if (entered[c] == 0 && root >= 2 && chosen[root])
-            listed.push_back(spelling[root] != nullptr ? *spelling[root] : "\"" + paths[root] + "\"");
+        if (entered[c] != 0 || components[c].front() < 2 || !chosen[components[c].front()])
+            continue;
+        PchSource source{ components[c], nullptr };
+        for (std::size_t v : source.members)
+            if (spelling[v] != nullptr) {
+                source.written = spelling[v];
+                break;
+            }
+        sources.push_back(std::move(source));
     }
+    return sources;
+}
+
+// What the PCH includes, sorted: each source's spelling. pchSelect leaves no source without one.
+std::vector<std::string> pchListing(const std::vector<bool>& chosen, const std::vector<Include>& includes)
+{
+    std::vector<std::string> listed;
+    for (const PchSource& source : pchSources(chosen, includes))
+        listed.push_back(*source.written);
     std::sort(listed.begin(), listed.end());
     return listed;
+}
+
+// The files the PCH holds and those kept out of it.
+struct PchSelection {
+    std::vector<bool> chosen;
+    std::vector<bool> excluded;
+};
+
+// Picard's maximum-weight closure (see choosePch), then a repair for what a PCH needs of its first
+// lines: each one must be an #include some project file writes, since a file nothing writes is
+// reached in the units only through headers the set leaves out, and need not compile alone (clang's
+// intrinsic sub-headers such as tbmintrin.h #error unless <x86intrin.h> brought them in). Every
+// source with no member a project file writes is forced out (an unlimited arc to the target) and
+// the closure solved again from scratch, until none is left; the exclusions only grow, so it ends.
+// Each solve is exact given the exclusions, but "a file including it is chosen or a project file
+// writes it" is an OR a closure cannot express, so the result is the best closure that keeps those
+// files out, not a global optimum. weight: per node, integer nanoseconds (nodes 0 and 1 unused);
+// unit: per node, nonzero for a unit's own file, which is never chosen; includes: every directive.
+PchSelection pchSelect(const std::vector<i128>& weight, const std::vector<char>& unit, const std::vector<Include>& includes)
+{
+    PchSelection out;
+    out.excluded.assign(weight.size(), false);
+    for (;;) {
+        Dinic flow(weight.size());
+        for (std::size_t v = 2; v < weight.size(); ++v) {
+            if (unit[v] != 0 || out.excluded[v])
+                flow.addEdge(v, 1, 0, true);
+            else if (weight[v] > 0)
+                flow.addEdge(0, v, weight[v], false);
+            else if (weight[v] < 0)
+                flow.addEdge(v, 1, -weight[v], false);
+        }
+        for (const Include& include : includes)
+            flow.addEdge(include.from, include.to, 0, true);
+        flow.maxFlow(0, 1);
+        out.chosen = flow.residualReachable(0);
+        bool grew = false;
+        for (const PchSource& source : pchSources(out.chosen, includes))
+            if (source.written == nullptr)
+                for (std::size_t v : source.members) {
+                    out.excluded[v] = true;
+                    grew = true;
+                }
+        if (!grew)
+            return out;
+    }
 }
 
 // The headers to precompile: Picard's maximum-weight closure, the set closed under #include whose
@@ -2319,7 +2385,7 @@ std::vector<std::string> pchListing(const std::vector<bool>& chosen, const std::
 // the target by one of -w; each #include is an unlimited arc from the including file to the
 // included, and a unit's own file is tied to the target by an unlimited arc, so it is never chosen.
 // The source side of a minimum cut (Dinic) is the set. Capacities are the weights in integer
-// nanoseconds.
+// nanoseconds. pchSelect then keeps out the files no project #include writes.
 std::expected<PchChoice, std::string> choosePch(const std::vector<UnitHeaderReport>& reports, const HeaderCosts& costs)
 {
     PchChoice out;
@@ -2352,21 +2418,14 @@ std::expected<PchChoice, std::string> choosePch(const std::vector<UnitHeaderRepo
     }
     const auto nanoseconds = [](double ms) { return static_cast<i128>(std::llround(ms * 1e6)); };
     const double loadMsPerByte = static_cast<double>(out.units) * pchLoadMsPerSourceMb / 1e6;
-    Dinic flow(files.size());
+    std::vector<i128> weight(files.size(), 0);
+    for (std::size_t v = 2; v < files.size(); ++v)
+        weight[v] = nanoseconds(saved[v] - loadMsPerByte * static_cast<double>(files[v]->bytes));
+    const PchSelection selection = pchSelect(weight, unit, includes);
+    const std::vector<bool>& chosen = selection.chosen;
     for (std::size_t v = 2; v < files.size(); ++v) {
-        const double weight = saved[v] - loadMsPerByte * static_cast<double>(files[v]->bytes);
-        if (unit[v] != 0)
-            flow.addEdge(v, 1, 0, true);
-        else if (nanoseconds(weight) > 0)
-            flow.addEdge(0, v, nanoseconds(weight), false);
-        else if (nanoseconds(weight) < 0)
-            flow.addEdge(v, 1, -nanoseconds(weight), false);
-    }
-    for (const Include& include : includes)
-        flow.addEdge(include.from, include.to, 0, true);
-    flow.maxFlow(0, 1);
-    const std::vector<bool> chosen = flow.residualReachable(0);
-    for (std::size_t v = 2; v < files.size(); ++v) {
+        if (selection.excluded[v])
+            out.excluded.push_back(files[v]->path);
         if (!chosen[v])
             continue;
         ++out.files;
@@ -2374,10 +2433,8 @@ std::expected<PchChoice, std::string> choosePch(const std::vector<UnitHeaderRepo
         out.parseMs += saved[v];
         out.loadMs += loadMsPerByte * static_cast<double>(files[v]->bytes);
     }
-    std::vector<std::string> paths(files.size());
-    for (std::size_t v = 2; v < files.size(); ++v)
-        paths[v] = files[v]->path;
-    out.headers = pchListing(chosen, includes, paths);
+    std::sort(out.excluded.begin(), out.excluded.end());
+    out.headers = pchListing(chosen, includes);
     return out;
 }
 
@@ -2800,6 +2857,9 @@ void writeHeadersJson(Sink out, const HeadersAnalysis& analysis, std::span<const
             .beginArray();
         for (const std::string& header : pch.headers)
             json.string(header);
+        json.endArray().key("excluded").beginArray();
+        for (const std::string& path : pch.excluded)
+            json.string(path);
         json.endArray()
             .key("files")
             .integer(pch.files)
@@ -3990,18 +4050,28 @@ int runHeadersTests()
     }
 
     // 10a. The PCH lists one file of each include cycle that nothing outside it includes, and no
-    //      file it reaches. Nodes 0 and 1 are the flow's source and sink; the paths are by hand.
-    //      c.h (node 2) is included by b.h, which is in the cycle a.h (3) <-> b.h (4) with a lower
-    //      number than both, so it comes in through the cycle and only a.h is listed. r.h (5)
-    //      includes d.h (6) and is itself written `<r.h>` by the unchosen node 7: only r.h is
-    //      listed, as written.
+    //      file it reaches. Nodes 0 and 1 are the flow's source and sink. c.h (node 2) is included
+    //      by b.h, which is in the cycle a.h (3) <-> b.h (4) with a lower number than both, so it
+    //      comes in through the cycle and only a.h is listed, as the unchosen node 7 writes it.
+    //      r.h (5) includes d.h (6) and node 7 writes r.h `<r.h>`: only r.h is listed.
     {
-        const std::vector<std::string> paths{ "", "", "c.h", "a.h", "b.h", "r.h", "d.h", "u.cpp" };
-        const std::string written = "<r.h>";
-        const std::string none;
-        const std::vector<Include> includes{ { 3, 4, &none }, { 4, 3, &none }, { 4, 2, &none }, { 5, 6, &none }, { 7, 5, &written } };
-        CHECK_HEADERS((pchListing({ false, false, true, true, true, false, false, false }, includes, paths) == std::vector<std::string>{ "\"a.h\"" }));
-        CHECK_HEADERS((pchListing({ false, false, false, false, false, true, true, false }, includes, paths) == std::vector<std::string>{ "<r.h>" }));
+        const std::string none, writtenA = "<a.h>", writtenR = "<r.h>";
+        const std::vector<Include> includes{ { 3, 4, &none }, { 4, 3, &none }, { 4, 2, &none }, { 5, 6, &none }, { 7, 3, &writtenA }, { 7, 5, &writtenR } };
+        CHECK_HEADERS((pchListing({ false, false, true, true, true, false, false, false }, includes) == std::vector<std::string>{ "<a.h>" }));
+        CHECK_HEADERS((pchListing({ false, false, false, false, false, true, true, false }, includes) == std::vector<std::string>{ "<r.h>" }));
+    }
+
+    // 10b. A source no project file writes is kept out and the closure solved again. Nodes: u.h
+    //      (2, weight +10, written by nobody) includes s.h (3, +1); k.h (4, +5) stands apart; node 5
+    //      is a unit's file, which writes s.h and k.h. Node 0 (the source) is always on the source side. Alone, the closure is {u.h, s.h, k.h}, whose
+    //      sources u.h and k.h leave u.h unwritten: u.h goes out and s.h and k.h remain, as written.
+    {
+        const std::string none, writtenS = "\"s.h\"", writtenK = "\"k.h\"";
+        const std::vector<Include> includes{ { 2, 3, &none }, { 5, 3, &writtenS }, { 5, 4, &writtenK } };
+        const PchSelection selection = pchSelect({ 0, 0, 10, 1, 5, 0 }, { 0, 0, 0, 0, 0, 1 }, includes);
+        CHECK_HEADERS((selection.excluded == std::vector<bool>{ false, false, true, false, false, false }));
+        CHECK_HEADERS((selection.chosen == std::vector<bool>{ true, false, false, true, true, false }));
+        CHECK_HEADERS((pchListing(selection.chosen, includes) == std::vector<std::string>{ "\"k.h\"", "\"s.h\"" }));
     }
 
     // 11a. A unit's own file never goes into the PCH, though another unit includes it and it saves

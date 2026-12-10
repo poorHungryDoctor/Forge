@@ -2858,8 +2858,15 @@ the include graph and the names each file uses, without recompiling:
   whose parse time saved, each header's time per unit in every unit entering it, less what loading
   it costs every unit, 10.3 ms per MB of its source, is largest. Picard's maximum-weight closure, by
   Dinic's maximum flow. `pch.headers` is what the PCH includes, each as a project file's `#include`
-  writes it or else by path; the rest come in through these. The set is chosen from costs and the
-  include graph alone: a header that does not compile alone (`notSelfContained`) is not kept out
+  writes it; the rest come in through these. A first-line header that no project file writes is
+  reached in the units only through headers the set leaves out, and need not compile alone: clang's
+  intrinsic sub-headers (`tbmintrin.h`, `avx10_2niintrin.h`) `#error` unless `<immintrin.h>` or
+  `<x86intrin.h>` brought them in. So each such file, and the rest of its include cycle, is forced
+  out (`pch.excluded`, its paths, sorted) and the closure solved again, until none is left. Each
+  solve is exact given the exclusions, but "a file including it is chosen or a project file writes it" is
+  an OR a closure cannot express: the result is the best closure that keeps those files out, not a
+  global optimum. Otherwise the set is chosen from costs and the include graph alone: a header that
+  does not compile alone (`notSelfContained`) and is written by a project file is not kept out
   (reasoned).
 - **Heavy-header blast radius:** heavy standard and platform headers (`<regex>`, `<iostream>`,
   `<filesystem>`, `<chrono>`, `<windows.h>`, etc., plus repeatable `--heavy <name>`) pulled into
