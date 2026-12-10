@@ -2870,17 +2870,26 @@ file at each one.
 
 What it cannot see (reasoned from libclang's interface unless marked):
 
-- Names a template looks up when instantiated (dependent calls, argument-dependent lookup):
-  libclang shows template definitions, not instantiations. Of the overloads a dependent call in a
-  template sees, an operator needs none: the instantiation takes the operator built into a
-  fundamental type, or one argument-dependent lookup finds with the class or enum, so only an
-  operator declared outside its class's namespace is missed. Any other name needs each overload.
+- Names a template looks up when instantiated (dependent calls, argument-dependent lookup): libclang
+  shows template definitions, not instantiations. Of the overloads a dependent call in a template
+  sees, an operator needs none: the instantiation takes the operator built into a fundamental type,
+  or one argument-dependent lookup finds with the class or enum, so only an operator declared
+  outside its class's namespace is missed. Any other name needs each overload, so an `#include` that
+  only adds an overload the instantiation never takes is kept, as needed by the template: MSVC's
+  `<mutex>` calls `std::swap` in a template, and a unit that includes `<array>`, which adds the
+  overload for arrays, before it keeps that line, though it compiles without it (measured).
 - A name found through a `using` declaration: libclang reports the declaration it names. A name a
   namespace qualifies but declared outside it (`std::isfinite`, which MSVC's `<cmath>` brings into
   `std` from the C library with `using ::isfinite;`) also needs a `using` declaration of that name
   in that namespace before it. Not seen: a typedef named that way (`std::size_t`, `std::uint32_t`),
   for which libclang shows no reference at all (probe, libclang 23.1.1); a name used unqualified
   that a `using` declaration or `using namespace` brings in.
+- A function or variable declared again takes on the earlier declaration's default arguments,
+  linkage and attributes, so a redeclaration needs an earlier declaration where the parse met one.
+  Where two headers declare the same function, the `#include` of the first is kept, as needed by the
+  second, though the second alone would do: a unit that includes `<cstdio>`, then `<cstdlib>`, keeps
+  `<cstdio>` for the C library's second declaration of `perror`, though it compiles without it
+  (measured).
 - An `#if` is not evaluated again. A deletion that leaves a macro an `#if` tests undefined there
   leaves the `#include` unjudged (above). A file entered at every `#include` whose later entries
   only test macros its first entry defines (a guard include guard detection misses, such as one
