@@ -836,15 +836,30 @@ void hardwareMeasure()
         // An i5-1035G4 as Windows reports it: k = 5 gives 23170.5 and k = 12 262144 (below 1 MiB,
         // so each spans its footprint); for the 6 MiB L3, k = 17 gives 1482910.4, spanning 2.8 MiB
         // (k = 18, 2 MiB, would span 4 MiB).
-        const std::vector<MachineCache> laptop = { cache(1, "data", 49152), cache(1, "instruction", 32768), cache(2, "unified", 524288),
-                                                   cache(3, "unified", 6291456) };
+        std::vector<MachineCache> laptop = { cache(1, "data", 49152), cache(1, "instruction", 32768), cache(2, "unified", 524288),
+                                             cache(3, "unified", 6291456) };
         auto plan = measurePlan(laptop, false);
         CHECK(plan && plan->levels == std::vector<std::size_t>({ 0, 2, 3 }) && chaseBytes(*plan) == std::vector<std::uint64_t>({ 23040, 262144, 1482752 }));
+        // The plan records each data level's chase size in the table, and the file and the text
+        // table give it from there (README, `caches[]`): written, read back equal, and in a column
+        // of its own under its header, "-" for the instruction cache, which has none.
+        CHECK(laptop[0].chaseBytes == 23040u && !laptop[1].chaseBytes && laptop[2].chaseBytes == 262144u && laptop[3].chaseBytes == 1482752u);
+        MachineModel planned;
+        planned.caches = laptop;
+        auto written = parseJson(machineModelJson(planned));
+        const JsonValue* writtenCaches = written ? written->get("caches") : nullptr;
+        CHECK(writtenCaches && writtenCaches->arrVal.size() == 4 && writtenCaches->arrVal[3].get("chaseBytes") &&
+              writtenCaches->arrVal[3].get("chaseBytes")->intOr(0) == 1482752 && !writtenCaches->arrVal[1].get("chaseBytes"));
+        CHECK(readMachineModel(machineModelJson(planned)) == planned);
+        const std::string text = machineModelText(planned);
+        CHECK(text.find("line  chase bytes  latency (cycles)") != std::string::npos &&
+              text.find("\nL3 unified     6291456    64    1482752      -") != std::string::npos &&
+              text.find("\nL1 instruction 32768      64    -            -") != std::string::npos);
         // A 32 MiB L3, as Windows reports a Ryzen AI MAX+ PRO 395's (one CCD), under Zen 5's 48 KiB
         // L1 data cache and 1 MiB L2: k = 5; k = 14, 524288, spanning half the L2; k = 22, 8 MiB,
         // spanning 16 MiB (k = 23 would span 22.6 MiB).
-        const std::vector<MachineCache> ryzen = { cache(1, "data", 49152), cache(1, "instruction", 32768), cache(2, "unified", 1048576),
-                                                  cache(3, "unified", 33554432) };
+        std::vector<MachineCache> ryzen = { cache(1, "data", 49152), cache(1, "instruction", 32768), cache(2, "unified", 1048576),
+                                            cache(3, "unified", 33554432) };
         auto zen = measurePlan(ryzen, false);
         CHECK(zen && chaseBytes(*zen) == std::vector<std::uint64_t>({ 23040, 524288, 8388608 }));
         CHECK(plan && plan->memoryBytes == 16 * 6291456 && plan->memoryUnmeasured.empty());
@@ -855,15 +870,16 @@ void hardwareMeasure()
         // runners (480 MiB for cpu0), memory is not measured, with the reason, and the levels above
         // keep their sizes (k = 4, 14). The last level's chase is k = 29 (94906265.6 bytes,
         // spanning 181 MiB); the curve's top, 128 MiB, would span 256 MiB, over half of 480.
-        auto table = [&](std::uint64_t last) {
-            return std::vector<MachineCache>{ cache(1, "data", 32768), cache(2, "unified", 1048576), cache(3, "unified", last) };
+        auto planFor = [&](std::uint64_t last, bool quick) {
+            std::vector<MachineCache> caches = { cache(1, "data", 32768), cache(2, "unified", 1048576), cache(3, "unified", last) };
+            return measurePlan(caches, quick);
         };
-        auto runner = measurePlan(table(503316480), false);
+        auto runner = planFor(503316480, false);
         CHECK(runner && chaseBytes(*runner) == std::vector<std::uint64_t>({ 16384, 524288, 94906112 }));
         CHECK(runner && runner->memoryBytes == 0 && runner->memoryUnmeasured == "last level cache of 503316480 bytes is too large to measure memory in 256 MiB");
-        auto largest = measurePlan(table(134217728), true);
+        auto largest = planFor(134217728, true);
         CHECK(largest && largest->memoryBytes == 268435456 && largest->memoryUnmeasured.empty());
-        auto over = measurePlan(table(134217728 + 64), false);
+        auto over = planFor(134217728 + 64, false);
         CHECK(over && over->memoryBytes == 0 && !over->memoryUnmeasured.empty());
         // A table measure cannot use is a named error: no data cache, a line size the chase does
         // not support, a level no curve size fits (an L2 of 48 KiB: the largest point at most half
@@ -900,7 +916,8 @@ void hardwareMeasure()
 
     // JSON: keys and units, and a key the machine cannot measure is absent. readMachineModel reads
     // the file back to an equal model: values have at most three decimals, as the file keeps them,
-    // and the spreads and ways, which the file leaves out, are 0.
+    // and the spreads and ways, which the file leaves out, are 0. Its caches have no chase sizes,
+    // as in a file written before them, and it still reads back.
     {
         MachineModel model;
         model.cpuName = "Test CPU";
@@ -972,6 +989,7 @@ void hardwareMeasure()
         for (auto [text, path] : { std::pair{ R"({"schema":"forge-machine-2"})", "forge-machine-1" },
                                    std::pair{ R"({"schema":"forge-machine-1","cpu":{"name":5}})", "cpu.name" },
                                    std::pair{ R"({"schema":"forge-machine-1","caches":[{"level":1,"latencyCycles":-5}]})", "caches[0].latencyCycles" },
+                                   std::pair{ R"({"schema":"forge-machine-1","caches":[{"level":1,"chaseBytes":1.5}]})", "caches[0].chaseBytes" },
                                    std::pair{ R"({"schema":"forge-machine-1","ops":{"fadd.scalar":{"latency":4}}})", "ops.fadd.scalar" },
                                    std::pair{ R"({"schema":"forge-machine-1","unmeasured":{"memory":5}})", "unmeasured.memory" },
                                    std::pair{ R"({"schema":"forge-machine-1","coreToCore":{"logical":[0,1],"oneWayNs":[[0,40]]}})", "coreToCore.oneWayNs" } }) {
@@ -1020,7 +1038,7 @@ void hardwareMeasure()
         std::int64_t lastLevel = 0;
         for (const JsonValue& cache : caches->arrVal) {
             if (cache.get("kind")->strOr() == "instruction") continue;
-            CHECK(good(cache.get("latencyCycles")) && good(cache.get("readBytesPerCycle")) && good(cache.get("bytes")));
+            CHECK(good(cache.get("latencyCycles")) && good(cache.get("readBytesPerCycle")) && good(cache.get("bytes")) && good(cache.get("chaseBytes")));
             // The first data cache alone has its store bandwidth measured.
             CHECK(good(cache.get("writeBytesPerCycle")) == (l1Cycles == 0.0));
             if (l1Cycles == 0.0 && good(cache.get("latencyCycles"))) l1Cycles = cache.get("latencyCycles")->numVal;

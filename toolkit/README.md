@@ -127,15 +127,18 @@ under a second) is for tests.
   gave 4.99, 4.96 and 5.03.
 - `caches[]` and `load`: load-to-use latency is a pointer chase whose buffer spans at most half the
   level, at the largest curve size that does and is above the next smaller level (why: after the
-  table below). `load.latencyCycles` repeats the first data cache's latency for readers
-  of the file; `forge opt --machine` takes it from `caches`. Below 1 MiB the
+  table below). That size, the bytes the chase reads, is the level's chase size, `chaseBytes` (the
+  `--text` column `chase bytes`; files written before it lack it and still read).
+  `load.latencyCycles` repeats the first data cache's latency for readers of the file;
+  `forge opt --machine` takes it from `caches`. Below 1 MiB the
   chase is one random cycle through every 64-byte line (Sattolo's algorithm; a test walks the
   cycle). From 1 MiB up it is a page-local walk: pages in random order, each page finished before the
   next, one random line from each 128-byte pair in random order (the adjacent-line prefetcher fetches
   the other line of a pair, so none of its fetches is used; the buffer spans twice its footprint, so
   the footprint is at most a quarter of the level: 1482752 bytes for a 6 MiB L3). The
   page-local figures therefore leave out address translation, the full random ones include it (A/B
-  below). Read bandwidth is sequential 256-bit (128-bit without AVX2) loads with 8 accumulators.
+  below). Read bandwidth is sequential 256-bit (128-bit without AVX2) loads with 8 accumulators over
+  the first `chaseBytes` of the chase's buffer.
   `writeBytesPerCycle`, for the first data cache only, is sequential stores of one value at the same
   width, over a buffer of its own of the size the read probe uses (the read probe's buffer holds a
   chase). On the i5-1035G4 five full runs gave 58.8 to 63.4 bytes a cycle, and the level's spread,
@@ -205,9 +208,13 @@ verified, ran it; the Ryzen row measured on that machine):
 With the other cores busy the i5-1035G4's walk is evicted at either span. On the Ryzen the other
 line of a pair was not fetched (two L2-sized probes read slower after the pass than cold), so its
 footprint, not its span, filled half the L3 and the Poisson argument does not explain the 241 to
-257 (open); half the span still read 3 to 6 times lower there.
+257 (open); half the span still read 3 to 6 times lower there. `forge hardware measure` itself on
+the Ryzen, 5 pairs of runs before and after this rule, interleaved, at 1.91 GHz with the training
+job running (measured on that machine): the L3 latency fell from a median of 206.7 cycles (190.5 to
+259.3) to 60.4 (57.2 to 66.5), inside the 39 to 83 above, and its range from run to run from 68.8 to
+9.3 cycles; L1 (4.00 cycles), L2 (15.78), memory (221 to 223 ns) and the clock did not change.
 
-Run on the same machine while other builds used 4 of the 8 logical processors (CPU 56 to 85% busy,
+Run on the i5-1035G4 while other builds used 4 of its 8 logical processors (CPU 56 to 85% busy,
 so not idle): 10.5 to 11.6 s for the whole run; verified. Latency in cycles against published Ice
 Lake figures: `fadd`/`fmul`/`fma` 4.0 to 4.4 (4), `fdiv` 13.8 to 14.9 (13 to 15), `iadd` 1.0 (1),
 `imul.scalar` 3.0 (3), `imul.v128/v256` 5.0 (`pmuludq` 5), L1 5.2 (5, AnandTech's Ice Lake preview),

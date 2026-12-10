@@ -3096,7 +3096,7 @@ std::optional<std::size_t> measurePickLevel(std::span<const std::uint64_t> sizes
     return std::nullopt;
 }
 
-std::expected<MeasurePlan, std::string> measurePlan(std::span<const MachineCache> caches, bool quick)
+std::expected<MeasurePlan, std::string> measurePlan(std::span<MachineCache> caches, bool quick)
 {
     MeasurePlan plan;
     for (std::size_t i = 0; i < caches.size(); ++i)
@@ -3109,10 +3109,11 @@ std::expected<MeasurePlan, std::string> measurePlan(std::span<const MachineCache
     plan.sizes = measureCurveSizes(lastLevel);
     std::uint64_t smaller = 0;
     for (std::size_t level : plan.levels) {
-        const MachineCache& cache = caches[level];
+        MachineCache& cache = caches[level];
         auto pick = measurePickLevel(plan.sizes, plan.lineBytes, cache.bytes, smaller);
         if (!pick) return std::unexpected("no buffer size well inside the L" + std::to_string(cache.level) + " cache of " + std::to_string(cache.bytes) + " bytes");
         plan.picked.push_back(*pick);
+        cache.chaseBytes = plan.sizes[*pick];
         smaller = cache.bytes;
     }
     // Memory is a chase over sixteen times the last level, which leaves about 6% of the loads to
@@ -3146,12 +3147,14 @@ std::string machineModelText(const MachineModel& model)
     }
     if (model.issuePerCycle)
         text += "\nissue: " + fixed(*model.issuePerCycle, 2) + " instructions per cycle\n";
-    text += "\ncache          bytes      line  latency (cycles)  read bytes/cycle  write bytes/cycle  spread\n";
+    text += "\ncache          bytes      line  chase bytes  latency (cycles)  read bytes/cycle  write bytes/cycle  spread\n";
     for (const MachineCache& cache : model.caches) {
         std::string row = "L" + std::to_string(cache.level) + " " + cache.kind;
         row.resize(15, ' ');
         std::string bytes = std::to_string(cache.bytes);
         text += row + bytes + std::string(11 - std::min<std::size_t>(10, bytes.size()), ' ') + std::to_string(cache.lineBytes) + "    ";
+        std::string chase = cache.chaseBytes ? std::to_string(*cache.chaseBytes) : "-";
+        text += chase + std::string(13 - std::min<std::size_t>(12, chase.size()), ' ');
         text += cache.latencyCycles ? fixed(*cache.latencyCycles, 2) : "-";
         text += "  ";
         text += cache.readBytesPerCycle ? fixed(*cache.readBytesPerCycle, 2) : "-";

@@ -3895,6 +3895,7 @@ std::string machineModelJson(const MachineModel& model)
     for (const MachineCache& cache : model.caches) {
         json.beginObject().key("level").integer(cache.level).key("kind").string(cache.kind);
         json.key("bytes").integer(cache.bytes).key("lineBytes").integer(cache.lineBytes);
+        if (cache.chaseBytes) json.key("chaseBytes").integer(*cache.chaseBytes);
         if (cache.latencyCycles) json.key("latencyCycles").number(*cache.latencyCycles, 3);
         if (cache.readBytesPerCycle) json.key("readBytesPerCycle").number(*cache.readBytesPerCycle, 3);
         if (cache.writeBytesPerCycle) json.key("writeBytesPerCycle").number(*cache.writeBytesPerCycle, 3);
@@ -3994,6 +3995,8 @@ std::expected<MachineModel, std::string> readMachineModel(std::string_view text)
             cache.kind = string(at(entry, "kind"), path + ".kind");
             cache.bytes = whole(at(entry, "bytes"), path + ".bytes", std::numeric_limits<std::int64_t>::max());
             cache.lineBytes = static_cast<unsigned>(whole(at(entry, "lineBytes"), path + ".lineBytes", unsignedMost));
+            if (const JsonValue* chase = at(entry, "chaseBytes"))
+                cache.chaseBytes = whole(chase, path + ".chaseBytes", std::numeric_limits<std::int64_t>::max());
             cache.latencyCycles = number(at(entry, "latencyCycles"), path + ".latencyCycles");
             cache.readBytesPerCycle = number(at(entry, "readBytesPerCycle"), path + ".readBytesPerCycle");
             cache.writeBytesPerCycle = number(at(entry, "writeBytesPerCycle"), path + ".writeBytesPerCycle");

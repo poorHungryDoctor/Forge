@@ -216,6 +216,9 @@ struct MachineCache {
     std::uint64_t bytes = 0;
     unsigned lineBytes = 0;
     unsigned ways = 0; // a fully associative cache has bytes / lineBytes; 0 when the OS says none
+    // The chase size: the bytes the latency chase reads (its footprint), as many as the read probe
+    // reads; measurePlan sets it for each data level.
+    std::optional<std::uint64_t> chaseBytes;
     std::optional<double> latencyCycles; // load-to-use, pointer chase well inside the cache
     std::optional<double> readBytesPerCycle;
     std::optional<double> writeBytesPerCycle; // sequential stores; measured for the first data cache alone
@@ -311,10 +314,10 @@ struct MeasurePlan {
     std::uint64_t memoryBytes = 0;    // the memory buffer; 0 when memory is not measured
     std::string memoryUnmeasured;     // why memory is not measured; empty when it is
 };
-// The plan for caches, a table as hardwareCaches gives it. quick: the --quick memory buffer. A
-// named error for a table with no data cache, an unsupported line size, or a level no curve size
-// fits.
-std::expected<MeasurePlan, std::string> measurePlan(std::span<const MachineCache> caches, bool quick);
+// The plan for caches, a table as hardwareCaches gives it, recording each data level's chase size
+// in its chaseBytes. quick: the --quick memory buffer. A named error for a table with no data
+// cache, an unsupported line size, or a level no curve size fits.
+std::expected<MeasurePlan, std::string> measurePlan(std::span<MachineCache> caches, bool quick);
 // Whether the 256-bit and FMA kernels may run, from CPUID leaf 1 ECX, leaf 7 EBX and XCR0: AVX and
 // OSXSAVE set, the OS saving XMM and YMM state, and the AVX2 and FMA bits set.
 bool measureHasAvx2Fma(std::uint32_t ecx1, std::uint32_t ebx7, std::uint64_t xcr0);
