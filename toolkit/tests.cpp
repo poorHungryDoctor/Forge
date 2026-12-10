@@ -132,6 +132,32 @@ FORGE_TEST_NOINLINE std::uint64_t forgeCpuTestRecurse(int depth, std::uint64_t r
     return value + static_cast<std::uint64_t>(frame);
 }
 
+#ifdef _WIN32
+// The comparator `forgeCpuTestLateCaller` hands to msvcrt's `qsort`. On its first call it runs
+// `forgeCpuTestWork`, so every sample of that work has msvcrt's frames between it and the caller.
+// Those frames are in a module the child loads only after it has started, which is what the
+// `cpu-late-dll` child exists to put under the sampler.
+FORGE_TEST_NOINLINE int __cdecl forgeCpuTestLateCompare(const void*, const void*)
+{
+    static bool first = true;
+    if (first) {
+        first = false;
+        std::vector<double> stallsUs;
+        forgeCpuBusySink = forgeCpuTestWork(500000, stallsUs);
+    }
+    return 0;
+}
+
+// Sorts two elements with sort, so that `forgeCpuTestLateCompare` runs with msvcrt's frames between
+// it and this function. sort: msvcrt.dll's `qsort`, as the child loaded it.
+FORGE_TEST_NOINLINE void forgeCpuTestLateCaller(void(__cdecl* sort)(void*, size_t, size_t, int(__cdecl*)(const void*, const void*)))
+{
+    int pair[2] = { 2, 1 };
+    sort(pair, 2, sizeof pair[0], forgeCpuTestLateCompare);
+    forgeCpuBusySink = static_cast<std::uint64_t>(pair[0]);
+}
+#endif
+
 namespace {
 int checks = 0;
 int failures = 0;
@@ -1366,6 +1392,28 @@ int runChildMode(const std::vector<std::string>& args)
         std::printf("%.1f %zu %.1f %d\n", ms, stallsUs.size(), medianUs, static_cast<int>(res & 1));
         return 0;
     }
+#ifdef _WIN32
+    if (mode == "cpu-late-dll") {
+        // Loads msvcrt.dll, which tests.exe does not load eagerly (it imports only ntdll and
+        // kernel32, everything else is delay-loaded), and runs a few hundred ms of work under a
+        // call through it.
+        if (GetModuleHandleW(L"msvcrt.dll")) {
+            std::fputs("msvcrt.dll was loaded before the test loaded it\n", stderr);
+            return 3;
+        }
+        HMODULE crt = LoadLibraryW(L"msvcrt.dll");
+        auto sort = crt ? reinterpret_cast<void(__cdecl*)(void*, size_t, size_t, int(__cdecl*)(const void*, const void*))>(
+                              reinterpret_cast<void*>(GetProcAddress(crt, "qsort")))
+                        : nullptr;
+        if (!sort) {
+            std::fputs("msvcrt.dll qsort not found\n", stderr);
+            return 4;
+        }
+        forgeCpuTestLateCaller(sort);
+        std::fputs("late done\n", stdout);
+        return 0;
+    }
+#endif
     std::fprintf(stderr, "unknown --child mode '%s'\n", mode.c_str());
     return 1;
 }
@@ -23711,7 +23759,7 @@ int runCpuTests()
     // a sampler that walks before it has read the module list fails the walk check in 26 of 30, so
     // it passes three with probability about 0.2%; one that reads the list again only 50 ms after a
     // first read made while the child loads failed it in 53 of 200 on a busy machine, so passes three
-    // with probability about 40%.
+    // with probability about 40%. Test 9 checks the late-load case deterministically.
     for (int round = 0; round < 3; ++round) {
         Result sampled = runForge({ "cpu", "--sample-child", "--max-depth", "256", "--child-log", childLog,
                                     "--", selfExe, "--child", "cpu-deep", "500000", "60" });
@@ -23773,6 +23821,39 @@ int runCpuTests()
             std::fprintf(stderr, "cpu: process start %lld hits, stray frames:%s\n", static_cast<long long>(loaderHits),
                          stray.c_str());
         CHECK(loaderHits > 0 && stray.empty());
+    }
+
+    // 9. A walk through a module loaded after the sampler's last read of the module list is whole.
+    // The child loads msvcrt.dll (delay-loaded, so absent at start) and runs its work under a `qsort`
+    // callback: every sample of the work has msvcrt's frames in its stack, in a module the sampler
+    // knows of only by reading the list again. One profile suffices: the first walk through msvcrt
+    // is truncated unless the sampler reads the list again at once. The child exits 3 if msvcrt was
+    // loaded already, which fails the test, since no module would then be loaded late.
+    // Measured with an i5-1035G4: 30 profiles of the fixed sampler, 0 failed, inclusive hits of the
+    // comparator and its caller 158 to 204 (median 168.5) and equal in every one; with the refresh
+    // before the fix (dbghelp's own read of the list, a read only 50 ms after the last, the
+    // truncated walk kept), 10 of 10 failed, the caller at 146 to 167 against 162 to 184.
+    {
+        Result sampled = runForge({ "cpu", "--sample-child", "--max-depth", "256", "--", selfExe, "--child",
+                                    "cpu-late-dll" });
+        CHECK(sampled.code == 0);
+        auto profile = parseJson(sampled.out);
+        CHECK(profile.has_value());
+        if (profile) CHECK(profile->get("targetExitCode")->intOr(-1) == 0);
+        std::int64_t work = -1, compare = -1, caller = -1, root = -1;
+        if (profile && profile->get("functions"))
+            for (const auto& fn : profile->get("functions")->arrVal) {
+                const std::string_view name = fn.get("name")->strOr();
+                const std::int64_t inclusive = fn.get("inclusiveHits")->intOr();
+                if (name.ends_with("!forgeCpuTestWork")) work = inclusive;
+                if (name.ends_with("!forgeCpuTestLateCompare")) compare = inclusive;
+                if (name.ends_with("!forgeCpuTestLateCaller")) caller = inclusive;
+                if (name.ends_with("!RtlUserThreadStart")) root = inclusive;
+            }
+        std::fprintf(stderr, "cpu: late DLL work %lld, compare %lld, caller %lld, root %lld\n",
+                     static_cast<long long>(work), static_cast<long long>(compare), static_cast<long long>(caller),
+                     static_cast<long long>(root));
+        CHECK(work > 0 && compare >= work && caller >= compare && root >= caller);
     }
 #endif
 
