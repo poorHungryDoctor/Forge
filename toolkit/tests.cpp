@@ -21998,6 +21998,7 @@ void optAnalysesLoops()
                 if (version.get("elementsPerIteration") && version.get("elementsPerIteration")->intOr() == 4)
                     main = &version;
         const JsonValue* bounds = main != nullptr ? main->get("bounds") : nullptr;
+        CHECK(main && main->get("qualifiedName") && main->get("qualifiedName")->strOr() == "dot");
         CHECK(bounds && bounds->get("recurrence")->numVal == 17 && bounds->get("binds")->strOr() == "recurrence" && bounds->get("cyclesPerElement")->numVal == 4.25);
         const JsonValue* issue = bounds != nullptr ? bounds->get("uses")->get("issue") : nullptr;
         CHECK(issue && issue->numVal == 14 && !bounds->get("slotsUnknown"));
@@ -22198,7 +22199,8 @@ int runLlvmCommandTests(std::string_view command)
             CHECK(missed.out.find("src/unit with spaces.cpp:2:") != std::string::npos);
             CHECK(std::filesystem::is_empty(pathFromUtf8(dir + "objects")));
             // A remark names its file from the repository root, not from the compile directory
-            // (`../src/`), with --loops and without.
+            // (`../src/`), with --loops and without; with --loops, also its function as the source
+            // names it.
             for (bool loops : { false, true }) {
                 std::vector<std::string_view> args{ "opt", "unit with spaces.cpp", "--pass", "INLINE" };
                 if (loops)
@@ -22206,8 +22208,9 @@ int runLlvmCommandTests(std::string_view command)
                 auto run = runForge(args);
                 auto doc = parseJson(run.out);
                 const JsonValue* remarks = doc ? doc->get("remarks") : nullptr;
-                CHECK(run.code == 0 && remarks && !remarks->arrVal.empty() && std::ranges::all_of(remarks->arrVal, [](const JsonValue& remark) {
-                          return remark.get("file") && remark.get("file")->strOr() == "src/unit with spaces.cpp";
+                CHECK(run.code == 0 && remarks && !remarks->arrVal.empty() && std::ranges::all_of(remarks->arrVal, [&](const JsonValue& remark) {
+                          return remark.get("file") && remark.get("file")->strOr() == "src/unit with spaces.cpp" &&
+                                 (!loops || (remark.get("qualifiedName") && remark.get("qualifiedName")->strOr() == "sample"));
                       }));
             }
         }
