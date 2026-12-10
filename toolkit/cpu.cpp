@@ -467,17 +467,26 @@ struct RawStackSample {
 // The hardware counters `--counter` samples: the option's name, the Windows profile source that
 // counts it (by the name TraceQueryInformation lists), and the Linux PERF_TYPE_HARDWARE event, by
 // the perf tool's name and its PERF_COUNT_HW_* number (checked against linux/perf_event.h there).
+// windowsBias: the report's note on how far Windows counts of the kind read from the code's own
+// events on an i5-1035G4 (README "Hardware counters"); empty for rare events, whose samples come
+// too seldom for their handling to add much (reasoned; mispredictions read within 0.4%).
 struct CounterKind {
     std::string_view name;
     std::string_view windowsSource;
     std::string_view linuxEvent;
     std::uint64_t linuxConfig;
+    std::string_view windowsBias;
 };
 constexpr std::array<CounterKind, 4> counterKinds{ {
-    { "llc-misses", "LLCMisses", "cache-misses", 3 },
-    { "branch-mispredictions", "BranchMispredictions", "branch-misses", 5 },
-    { "cycles", "UnhaltedCoreCycles", "cycles", 0 },
-    { "instructions", "InstructionRetired", "instructions", 1 },
+    { "llc-misses", "LLCMisses", "cache-misses", 3, "" },
+    { "branch-mispredictions", "BranchMispredictions", "branch-misses", 5, "" },
+    { "cycles", "UnhaltedCoreCycles", "cycles", 0,
+      "cycles include the kernel's handling of each sample and are not exact: on an i5-1035G4 a dot product read up to about "
+      "15% low or high and a chain of dependent adds 0 to 13% high, varying run to run, higher when the machine was busy; not "
+      "corrected" },
+    { "instructions", "InstructionRetired", "instructions", 1,
+      "instructions include the kernel's handling of each sample: on an i5-1035G4 they read 0.1 to 1.2% high (a dot product "
+      "and a chain of dependent adds); not corrected" },
 } };
 
 struct SampleChildOptions {
@@ -1083,6 +1092,7 @@ struct CounterRun {
     std::uint64_t samples = 0;  // every user-mode sample of the target, in a profiled module or not
     std::uint64_t outside = 0;  // of samples, those in no profiled module
     std::uint64_t lost = 0;     // samples the kernel dropped
+    std::string bias;           // how far the counts may be from the target's own events; empty if no gap is known
     std::vector<ModuleSamples> modules;
     CounterTables tables;
     std::string failure;
@@ -1114,7 +1124,8 @@ std::string counterReportJson(const CounterRun& run)
     else
         json.null();
     json.key("stopReason").string(run.reason).key("elapsedMs").number(run.elapsedMs, 1);
-    json.key("samples").integer(run.samples).key("estimatedEvents").integer(run.samples * run.interval);
+    json.key("samples").integer(run.samples).key("estimatedEvents").integer(run.samples * run.interval).key("bias");
+    text(run.bias);
     json.key("outsideModules").integer(run.outside).key("lost").integer(run.lost).key("error");
     text(run.failure.substr(0, 4096));
     json.key("modules").beginArray();
@@ -1206,6 +1217,7 @@ std::string counterText(const CounterRun& run, std::size_t top)
     // ELF symbols name functions only: without a line, the lines repeat the functions.
     if (std::ranges::any_of(run.tables.lines, [](const CounterRow& row) { return !row.file.empty(); }))
         table("Top lines (by samples):", run.tables.lines, true);
+    if (!run.bias.empty()) out << "\nNote: " << run.bias << "\n";
     for (const ModuleSamples& module : run.modules)
         if (!module.error.empty()) out << "\nNote: " << fileNameOf(module.path) << ": " << module.error << "\n";
     if (run.bucketBytes > 1)
@@ -3274,6 +3286,7 @@ int sampleCountersWindows(const SampleChildOptions& options, Sink out, Sink err)
     run.source = std::string(kind.windowsSource);
     run.interval = interval;
     run.bucketBytes = 1u << moduleBucketShift;
+    run.bias = std::string(kind.windowsBias);
     std::optional<Child> child;
     bool resumed = false, settled = false;
     // A module's profile, or why the kernel refused one.

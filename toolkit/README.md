@@ -1022,7 +1022,8 @@ apply; `--interval-ms`, `--max-depth`, `--wall` and `--symbols` are refused.
 
 `--text` prints the run, the estimate, and the functions and lines with most samples
 (`--top`). The JSON (`"mode":"counter"`) gives `counter`, `source`, `interval`,
-`bucketBytes`, `samples`, `estimatedEvents`, `outsideModules` (samples in code no
+`bucketBytes`, `samples`, `estimatedEvents`, `bias` (how far the counts may be from the
+target's own events, below; null where no gap is known), `outsideModules` (samples in code no
 module's profile covered: JIT code, or a DLL before its profile started), `lost`, the
 modules with samples and why their symbols could not be read, `functions` (`name`,
 `address`, `selfHits`, `sourcePath`, `sourceLine`: the function's first line) and
@@ -1031,18 +1032,26 @@ sample landed in, so code inlined into it counts as its own, as in stack samplin
 line names the inlined function. `forge opt --profile` reads the functions as it reads
 a stack profile's.
 
-Sampling adds events of its own. On a chain of 3 billion dependent adds, one cycle and
-one instruction each (1.002 instructions an add with the loop), five runs on the machine
-below estimated 1.110 to 1.127 cycles and 1.010 to 1.011 instructions an add: 11 to 13%
-more cycles and 0.8 to 0.9% more instructions than the code takes. The code's
-instruction count is fixed, so the extra instructions are the sampling's (reasoned: the
-counter also counts the kernel's handling of its interrupt, which always follows an
-overflow, so it always lands in the next sample); the extra cycles may also be the code
-restarting after each interrupt. Rare events show no such excess: the mispredictions check below is within
-0.4%. Each sample also costs the target about 15.5 us: a dot product took 2,319 ms
-alone, 3,184 ms while sampling cycles (55,800 samples) and 3,053 ms while sampling
-instructions (47,470 samples), minimum of 5 interleaved runs each; sampling
-mispredictions or LLC misses, under 20 samples a run there, changed nothing measurable.
+Cycles and instructions are not exact. On the machine below, a chain of 3 billion
+dependent adds, one cycle and one instruction each (1.002 instructions an add with the
+loop), read 1.003 to 1.127 cycles an add in 12 runs. A dot product whose compiled loop is
+one chain of dependent float adds, which forge opt's [accuracy table](#accuracy) times at
+3.85 to 3.86 cycles an element (5th percentiles) and 3.97 to 4.04 (medians), read 3.42 to
+4.47 in 15 runs: up to about 15% low or high. Both read high on a busy machine: 1.107 to
+1.127 and 4.34 to 4.47 in the 21 runs at 67 to 100% CPU where load was recorded, or
+counting at most 1.45 billion cycles a second of the target's run where it was not; 1.003
+to 1.072 and 3.42 to 3.99 in the 6 at 36 to 39%, counting 1.55 to 2.48 billion.
+Instructions read 0.1 to 1.2% high in 19 runs of the two (0.75 to 0.94% on the chain).
+The code's instruction count is fixed, so the extra instructions are the sampling's
+(reasoned: the counter also counts the kernel's handling of its interrupt, which always
+follows an overflow, so it lands in the next sample); why cycles read low, and vary with
+load, is not known. For cycles and instructions on Windows the report says so, in `bias`
+and as a `--text` note; it does not correct the counts. Rare events show no such excess:
+the mispredictions check below is within 0.4%. Each sample also costs the target
+about 15.5 us: a dot product took 2,319 ms alone, 3,184 ms while sampling cycles (55,800
+samples) and 3,053 ms while sampling instructions (47,470 samples), minimum of 5
+interleaved runs each; sampling mispredictions or LLC misses, under 20 samples a run
+there, changed nothing measurable.
 
 One counter per run: two counters sampled together count each other's interrupt
 handling. On the machine below, sampling cycles at the same time as instructions gave a
@@ -1097,32 +1106,32 @@ on; other agents' builds kept the machine at 50 to 100% CPU):
   order, which the hardware prefetches.
 - **Cycles and instructions per element against `forge opt --machine`.** Each kernel of
   [forge opt's accuracy table](#accuracy), alone in its own process on that table's
-  data, about 2 s a run; cycles the minimum of 3 interleaved rounds, instructions the
-  median. Corrected is cycles over the add chain's 1.110 above, which assumes the
-  sampling's excess is the same in this code as in that chain. The bound is the one
-  `forge opt --loops --machine` gives the kernel's hot loop version, per element:
+  data, about 2 s a run, with the machine at 67 to 97% CPU, as busy as the runs above that
+  read high; cycles the minimum of 3 interleaved rounds, instructions the median. The
+  bound is the one `forge opt --loops --machine` gives the kernel's hot loop version, per
+  element:
 
-  | Kernel | Bound | Cycles | Corrected | Instructions | Instructions a cycle at the bound |
-  |---|---:|---:|---:|---:|---:|
-  | saxpy, 2048 | 0.145 | 0.460 | 0.414 | 1.64 | 11.3 |
-  | dot, 2048 | 4.22 | 4.344 | 3.914 | 3.79 | 0.90 |
-  | dot, 48 | 4.22 | 2.486 | 2.240 | 4.23 | 1.00 |
-  | matmul ijk, 48 | 4.22 | 4.264 | 3.841 | 9.41 | 2.23 |
-  | matmul ikj, 48 | 0.145 | 0.958 | 0.863 | 2.72 | 18.7 |
-  | stencil, 64 | 0.498 | 3.449 | 3.107 | 8.31 | 16.7 |
-  | pointer chase, 512 | 5.12 | 6.197 | 5.583 | 4.03 | 0.79 |
-  | dot, reassociated | 0.504 | 0.597 | 0.538 | 1.40 | 2.77 |
-  | dot, trip count a multiple of 4 | 4.22 | 4.437 | 3.997 | 3.79 | 0.90 |
+  | Kernel | Bound | Cycles | Instructions | Instructions a cycle at the bound |
+  |---|---:|---:|---:|---:|
+  | saxpy, 2048 | 0.145 | 0.460 | 1.64 | 11.3 |
+  | dot, 2048 | 4.22 | 4.344 | 3.79 | 0.90 |
+  | dot, 48 | 4.22 | 2.486 | 4.23 | 1.00 |
+  | matmul ijk, 48 | 4.22 | 4.264 | 9.41 | 2.23 |
+  | matmul ikj, 48 | 0.145 | 0.958 | 2.72 | 18.7 |
+  | stencil, 64 | 0.498 | 3.449 | 8.31 | 16.7 |
+  | pointer chase, 512 | 5.12 | 6.197 | 4.03 | 0.79 |
+  | dot, reassociated | 0.504 | 0.597 | 1.40 | 2.77 |
+  | dot, trip count a multiple of 4 | 4.22 | 4.437 | 3.79 | 0.90 |
 
   Where the bound is a latency (the 2048-element dots, reassociated or not, matmul ijk,
-  the chase) the corrected cycles are 0.91 to 1.09 times it. Where it is a unit's
-  throughput (saxpy, matmul ikj, stencil) they are 2.9 to 6.2 times it, and meeting it
-  would take 11 to 19 instructions a cycle, where the most measured here is about 4
-  (saxpy, corrected): the bound counts no issue width. The 48-element dot runs at 0.53 of its
-  bound (reasoned: consecutive calls' independent chains overlap). The accuracy table
-  times the same kernels in cycles another way; the corrected cycles are 0.87 to 1.15
-  times its `busy` column, the 5th percentile with the other hyperthread busy, as it
-  mostly was here (the machine was at 67 to 97% CPU).
+  the chase) the cycles are 1.01 to 1.21 times it, a gap about the size of the counter's
+  error at that load (above). Where it is a unit's throughput (saxpy, matmul ikj, stencil)
+  they are 3.2 to 6.9 times it, and meeting it would take 11 to 19 instructions a cycle,
+  where the most measured here is 3.6 (saxpy): the bound counts no issue width. The
+  48-element dot runs at 0.59 of its bound (reasoned: consecutive calls' independent
+  chains overlap). The accuracy table times the same kernels in cycles another way; these
+  cycles are 0.96 to 1.27 times its `busy` column, the 5th percentile with the other
+  hyperthread busy, as it mostly was here.
 
 ### WPR/xperf system ETW capture (`--capture`, Windows)
 
