@@ -2833,9 +2833,9 @@ constexpr std::string_view depsHelpText =
     "  --mermaid                   Mermaid graph TD diagram\n"
     "  --emit-plan                 Emit a valid forge plan JSON DAG on stdout\n"
     "                              (pipe to forge plan)\n"
-    "  --dsm                       Dependency-structure matrix as JSON: units\n"
-    "                              dependencies first, ties broken by the graph's\n"
-    "                              spectrum, cut into blocks; each wrong-way\n"
+    "  --dsm                       Dependency-structure matrix as JSON: units in\n"
+    "                              blocks found by the graph's spectrum, blocks\n"
+    "                              and units dependencies first; each wrong-way\n"
     "                              (upward) dependency listed with its cycle\n"
     "  --svg <file>                Also draw the matrix to file as SVG, a row\n"
     "                              depending on a column (implies --dsm)\n"
@@ -5336,9 +5336,9 @@ std::expected<DsmResult, std::string> analyzeDsm(std::span<const std::string> la
 
         // Fiedler order: y = D^-1/2 v_1 (the relaxed normalized-cut indicator, Shi and Malik 2000),
         // its sign chosen so that, weighted by count, dependencies get smaller entries than their
-        // dependents and come first. The sign only breaks ties of the topological order below;
-        // where the dependencies are symmetric the balance is rounding and the sign arbitrary,
-        // though the same on every run.
+        // dependents and come first. The sign leaves the contiguous ranges below as they are and
+        // only breaks ties of the topological orders; where the dependencies are symmetric the
+        // balance is rounding and the sign arbitrary, though the same on every run.
         std::vector<double> y(nc);
         for (std::size_t i = 0; i < nc; ++i)
             y[i] = spectrum->pairs[1].vector[i] / std::sqrt(static_cast<double>(degree[i]));
@@ -5355,36 +5355,22 @@ std::expected<DsmResult, std::string> analyzeDsm(std::span<const std::string> la
         for (std::size_t i = 0; i < nc; ++i)
             position[spectral[i]] = i;
 
-        // Order: the units in topological order of their strongly connected components,
-        // dependencies first, the earlier Fiedler position first among those ready (units are
-        // numbered by Fiedler position for that). So every dependency between two strongly
-        // connected sets points to an earlier unit, and the order does not depend on k.
-        std::vector<DsmArc> byPosition;
-        for (const DsmArc& a : inside)
-            byPosition.push_back({ position[a.from], position[a.to], a.count });
-        const DirectedOrder directedOrder = orderByDirection(nc, byPosition);
-        std::vector<std::size_t> order(nc), place(nc); // order: local indices in DSM order; place: its inverse
-        for (std::size_t i = 0; i < nc; ++i) {
-            order[i] = spectral[directedOrder.order[i]];
-            place[order[i]] = i;
-        }
-
-        // Blocks: k contiguous ranges of that order with the least normalized cut, the sum over
-        // blocks B of cut(B) / vol(B), by dynamic programming over the end of the last block. With
-        // blocks ending at b, inner[a] is the weight inside [a, b), updated from the new unit's
-        // edges in O(b) by suffix sums; cut = vol - 2 inner. O(k n^2) time, O(k n) memory. A block
-        // may begin inside a cycle; the cycle stays one, with all its upward dependencies.
+        // Spectral blocks: k contiguous ranges of the Fiedler order with the least normalized cut,
+        // the sum over blocks B of cut(B) / vol(B), by dynamic programming over the end of the last
+        // block, in O(k n^2) time and O(k n) memory. With blocks ending at b, inner[a] is the
+        // weight inside [a, b), updated from the new unit's edges in O(b) by suffix sums; a block's
+        // cut is its volume less twice its inner weight.
         const std::size_t k = comp.k;
         std::vector<std::uint64_t> volume(nc + 1, 0), inner(nc + 1, 0), added(nc, 0);
         for (std::size_t i = 0; i < nc; ++i)
-            volume[i + 1] = volume[i] + degree[order[i]];
+            volume[i + 1] = volume[i] + degree[spectral[i]];
         const double infinity = std::numeric_limits<double>::infinity();
         std::vector<double> best((k + 1) * (nc + 1), infinity);
         std::vector<std::size_t> cutAt((k + 1) * (nc + 1), 0);
         best[0] = 0;
         for (std::size_t b = 0; b < nc; ++b) {
-            for (const auto& [v, w] : neighbors[units[order[b]]]) {
-                const std::size_t t = place[local.at(v)];
+            for (const auto& [v, w] : neighbors[units[spectral[b]]]) {
+                const std::size_t t = position[local.at(v)];
                 if (t < b)
                     added[t] += w;
             }
@@ -5410,25 +5396,70 @@ std::expected<DsmResult, std::string> analyzeDsm(std::span<const std::string> la
                 }
             }
         }
-        std::vector<DsmBlock> componentBlocks(k);
+        std::vector<std::size_t> spectralBlock(nc); // by Fiedler position
         for (std::size_t j = k, b = nc; j > 0; --j) {
             const std::size_t a = cutAt[j * (nc + 1) + b];
-            componentBlocks[j - 1].component = result.components.size();
             for (std::size_t i = a; i < b; ++i)
-                componentBlocks[j - 1].members.push_back(units[order[i]]);
+                spectralBlock[i] = j - 1;
             b = a;
         }
-        result.blocks.insert(result.blocks.end(), std::make_move_iterator(componentBlocks.begin()), std::make_move_iterator(componentBlocks.end()));
-        // Cycles in DSM order, as orderByDirection placed them.
-        for (const auto& [members, exact] : directedOrder.cycles) {
-            DsmCycle cycle;
-            cycle.exact = exact;
-            for (std::size_t p : members)
-                cycle.members.push_back(units[spectral[p]]);
-            result.cycles.push_back(std::move(cycle));
+
+        // Blocks: a Fiedler range need not hold the units on a path between two of its units, so
+        // the spectral blocks' own graph (one depends on another when a unit of it does) can have
+        // cycles the units do not. Each strongly connected set of spectral blocks is merged into
+        // one block, so every cycle of units lies inside a block and the blocks' graph is acyclic.
+        std::vector<DsmArc> byPosition; // the component's dependencies by Fiedler position
+        for (const DsmArc& a : inside)
+            byPosition.push_back({ position[a.from], position[a.to], a.count });
+        std::vector<std::vector<std::size_t>> spectralSucc(k);
+        for (const DsmArc& a : byPosition)
+            if (spectralBlock[a.from] != spectralBlock[a.to])
+                spectralSucc[spectralBlock[a.from]].push_back(spectralBlock[a.to]);
+        const auto mergedSets = stronglyConnectedComponents(spectralSucc);
+        const std::size_t blockCount = mergedSets.size();
+        std::vector<std::size_t> mergedOf(k);
+        for (std::size_t m = 0; m < blockCount; ++m)
+            for (std::size_t s : mergedSets[m])
+                mergedOf[s] = m;
+        std::vector<std::vector<std::size_t>> members(blockCount); // Fiedler positions, ascending
+        std::vector<std::size_t> indexIn(nc);                       // a position's index in members
+        for (std::size_t p = 0; p < nc; ++p) {
+            std::vector<std::size_t>& list = members[mergedOf[spectralBlock[p]]];
+            indexIn[p] = list.size();
+            list.push_back(p);
         }
-        for (std::size_t i : order)
-            comp.units.push_back(units[i]);
+        // The blocks in topological order, dependencies first, the one holding the earliest Fiedler
+        // position first among those ready; each block's units by orderByDirection on its own
+        // dependencies, numbered by Fiedler position. So no dependency between two blocks points
+        // upward, and inside a block only one within a cycle does.
+        std::vector<std::size_t> firstPosition(blockCount);
+        for (std::size_t m = 0; m < blockCount; ++m)
+            firstPosition[m] = members[m].front();
+        std::vector<std::vector<std::size_t>> dependents(blockCount); // dependents[m]: blocks after m
+        std::vector<std::vector<DsmArc>> blockArcs(blockCount);
+        for (const DsmArc& a : byPosition) {
+            const std::size_t ma = mergedOf[spectralBlock[a.from]], mb = mergedOf[spectralBlock[a.to]];
+            if (ma == mb)
+                blockArcs[ma].push_back({ indexIn[a.from], indexIn[a.to], a.count });
+            else
+                dependents[mb].push_back(ma);
+        }
+        for (std::size_t m : topologicalOrder(dependents, firstPosition)) {
+            const DirectedOrder unitOrder = orderByDirection(members[m].size(), blockArcs[m]);
+            DsmBlock block;
+            block.component = result.components.size();
+            for (std::size_t i : unitOrder.order)
+                block.members.push_back(units[spectral[members[m][i]]]);
+            for (const auto& [cycleMembers, exact] : unitOrder.cycles) {
+                DsmCycle cycle;
+                cycle.exact = exact;
+                for (std::size_t i : cycleMembers)
+                    cycle.members.push_back(units[spectral[members[m][i]]]);
+                result.cycles.push_back(std::move(cycle));
+            }
+            comp.units.insert(comp.units.end(), block.members.begin(), block.members.end());
+            result.blocks.push_back(std::move(block));
+        }
         result.order.insert(result.order.end(), comp.units.begin(), comp.units.end());
         result.components.push_back(std::move(comp));
     }

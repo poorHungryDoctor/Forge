@@ -21247,8 +21247,12 @@ double normalizedCut(const std::vector<std::vector<double>>& w, const std::vecto
     return total;
 }
 
-// The dynamic program's blocks against every split of the DSM order into three contiguous parts, on
-// graphs of three planted clusters, for which the eigengap picks three blocks.
+// The dynamic program's blocks against every split of the Fiedler order into three contiguous
+// parts, on graphs of three planted clusters, for which the eigengap picks three blocks. The test
+// takes the Fiedler vector from the same edges, seeds and count as analyzeDsm passes (the labels
+// sort as the nodes do), so it is the same bit for bit, and points every dependency from the later
+// unit in the Fiedler order to the earlier: then no block depends on a later one, none merges, and
+// the order is the Fiedler order itself.
 void dsmBlocksMinimizeNormalizedCut()
 {
     std::mt19937_64 rng(77);
@@ -21256,18 +21260,45 @@ void dsmBlocksMinimizeNormalizedCut()
         std::size_t n = 0;
         const auto edges = randomClusteredGraph(rng, 3, n);
         std::vector<std::string> labels;
-        std::vector<DsmArc> arcs;
+        std::vector<std::uint64_t> seeds;
         std::vector<std::vector<double>> w(n, std::vector<double>(n, 0.0));
-        for (std::size_t i = 0; i < n; ++i)
-            labels.push_back("v" + std::to_string(i));
+        for (std::size_t i = 0; i < n; ++i) {
+            labels.push_back((i < 10 ? "v0" : "v") + std::to_string(i));
+            seeds.push_back(fnv1a64(labels.back()));
+        }
         for (const UndirectedEdge& e : edges) {
-            arcs.push_back({ e.a, e.b, static_cast<std::uint64_t>(e.weight) });
             w[e.a][e.b] += e.weight;
             w[e.b][e.a] += e.weight;
         }
+        std::vector<UndirectedEdge> undirected;
+        for (std::size_t a = 0; a < n; ++a)
+            for (std::size_t b = a + 1; b < n; ++b)
+                if (w[a][b] > 0)
+                    undirected.push_back({ a, b, w[a][b] });
+        auto spectrum = smallestLaplacianEigenpairs(n, undirected, seeds, dsmEigenvalueCount);
+        CHECK(spectrum.has_value());
+        if (!spectrum)
+            continue;
+        std::vector<double> y(n); // D^-1/2 v_1
+        for (std::size_t u = 0; u < n; ++u) {
+            double degree = 0;
+            for (double x : w[u])
+                degree += x;
+            y[u] = spectrum->pairs[1].vector[u] / std::sqrt(degree);
+        }
+        std::vector<std::size_t> fiedler(n), place(n); // nodes by (y, node); place: the inverse
+        std::iota(fiedler.begin(), fiedler.end(), std::size_t{ 0 });
+        std::sort(fiedler.begin(), fiedler.end(), [&](std::size_t a, std::size_t b) { return y[a] < y[b] || (y[a] == y[b] && a < b); });
+        for (std::size_t i = 0; i < n; ++i)
+            place[fiedler[i]] = i;
+        std::vector<DsmArc> arcs;
+        for (const UndirectedEdge& e : edges) {
+            const bool aLater = place[e.a] > place[e.b];
+            arcs.push_back({ aLater ? e.a : e.b, aLater ? e.b : e.a, static_cast<std::uint64_t>(e.weight) });
+        }
         auto r = analyzeDsm(labels, arcs);
-        CHECK(r && r->blocks.size() == 3 && r->order.size() == n);
-        if (!r || r->blocks.size() != 3 || r->order.size() != n)
+        CHECK(r && r->blocks.size() == 3 && r->order == fiedler);
+        if (!r || r->blocks.size() != 3)
             continue;
         double best = std::numeric_limits<double>::infinity();
         for (std::size_t a = 1; a < n; ++a)
@@ -21275,7 +21306,7 @@ void dsmBlocksMinimizeNormalizedCut()
                 std::vector<std::vector<std::size_t>> parts(3);
                 for (std::size_t i = 0; i < n; ++i) {
                     const std::size_t part = i < a ? 0 : (i < b ? 1 : 2);
-                    parts[part].push_back(r->order[i]);
+                    parts[part].push_back(fiedler[i]);
                 }
                 best = std::min(best, normalizedCut(w, parts));
             }
@@ -21331,17 +21362,19 @@ void dsmBackEdge()
     checkUpwardDependenciesAreListed(arcs, *r, __LINE__);
 }
 
-// The Fiedler vector's sign puts dependencies first, and it, not the names, breaks ties. On the
-// path x2 - x1 - x0 - z (x2 depends on x1, x1 and z on x0) y = D^-1/2 v_1 is (1, 1/2, -1/2, -1) up
-// to sign; the sign that gives dependencies the smaller entries ranks z before x1, and the
-// topological order takes the better-ranked of the two once x0 is placed. The other sign, or the
-// name order, would take x1.
+// The Fiedler vector's sign puts dependencies first, and it, not the names, breaks ties. A search
+// over small acyclic graphs found this one, where both matter (numpy): its eigenvalues 0, 0.726,
+// 1.167, 1.5, 1.608 have their largest gap first, so it is one block, in topological order with
+// Fiedler ties; with the sign that gives dependencies the smaller entries, y = D^-1/2 v_1 is 0 for
+// e, 0.228 for d, -0.228 for f, 0.415 for b and -0.415 for c. Of b and c, both ready first, c has
+// the smaller entry; the other sign, or the name order, would take b.
 void dsmSpectralSign()
 {
-    auto labels = dsmLabels({ "z", "x0", "x1", "x2" });
-    std::vector<DsmArc> arcs{ { 3, 2, 1 }, { 2, 1, 1 }, { 0, 1, 1 } };
+    auto labels = dsmLabels({ "e", "d", "f", "b", "c" });
+    std::vector<DsmArc> arcs{ { 0, 2, 1 }, { 0, 3, 1 }, { 0, 1, 1 }, { 0, 4, 1 }, { 1, 3, 1 }, { 2, 4, 1 }, { 1, 2, 1 } };
     auto r = analyzeDsm(labels, arcs);
-    CHECK(r && dsmNames(labels, r->order) == dsmLabels({ "x0", "z", "x1", "x2" }));
+    CHECK(r && r->components.size() == 1 && r->components[0].k == 1);
+    CHECK(r && dsmNames(labels, r->order) == dsmLabels({ "c", "f", "b", "d", "e" }));
 }
 
 // Among units ready at once the earlier in the Fiedler order comes first, whatever order the
@@ -21446,16 +21479,16 @@ void dsmFeedbackOrder()
     CHECK(!analyzeDsm(dsmLabels({ "a", "b" }), badArc));
 }
 
-// The order's contract on random graphs, sparse ones and ones of two or three planted clusters
-// (whose blocks the eigengap finds, so block boundaries fall inside the cycles that span clusters):
-// every dependency between two strongly connected sets points to an earlier unit, so an acyclic
-// graph has no upward dependency and no cycle; each strongly connected set of two or more units is
-// one cycle, consecutive in the order, listing the upward dependencies inside it; and the blocks
-// tile the order.
-void dsmUpwardOnlyInsideCycles()
+// The block order's contract on random graphs, sparse ones and ones of two or three planted
+// clusters (whose blocks the eigengap finds, merged where dependencies run both ways between
+// clusters): the blocks tile the order, 1 to k per component; no dependency between two blocks
+// points upward; each strongly connected set of two or more units is one cycle, consecutive in the
+// order and inside one block, listing the upward dependencies inside it; every other dependency
+// points downward, so an acyclic graph has no upward dependency and no cycle.
+void dsmBlockOrderContract()
 {
     std::mt19937_64 rng(2026);
-    std::uint64_t cyclesSeen = 0, upwardSeen = 0, cutCycles = 0;
+    std::uint64_t cyclesSeen = 0, upwardSeen = 0, merges = 0;
     for (int trial = 0; trial < 40; ++trial) {
         const bool acyclic = trial % 2 == 0;
         std::size_t n = 0;
@@ -21501,45 +21534,53 @@ void dsmUpwardOnlyInsideCycles()
         CHECK(r && r->order.size() == n);
         if (!r || r->order.size() != n)
             continue;
-        std::vector<std::size_t> pos(n), blockOf(n);
+        std::vector<std::size_t> pos(n), blockOf(n), blocksIn(r->components.size(), 0), tiled;
         for (std::size_t i = 0; i < n; ++i)
             pos[r->order[i]] = i;
-        bool downward = true;
-        for (const DsmArc& a : arcs)
-            downward = downward && (sccOf[a.from] == sccOf[a.to] || pos[a.from] > pos[a.to]);
-        CHECK(downward);
-        if (acyclic)
-            CHECK(r->cycles.empty() && dsmUpwardCount(arcs, r->order) == 0);
-        checkUpwardDependenciesAreListed(arcs, *r, __LINE__);
-
-        std::vector<std::size_t> tiled;
-        for (std::size_t b = 0; b < r->blocks.size(); ++b)
+        for (std::size_t b = 0; b < r->blocks.size(); ++b) {
+            ++blocksIn[r->blocks[b].component];
             for (std::size_t u : r->blocks[b].members) {
                 tiled.push_back(u);
                 blockOf[u] = b;
             }
+        }
         tiled.insert(tiled.end(), r->isolated.begin(), r->isolated.end());
         CHECK(tiled == r->order);
+        for (std::size_t c = 0; c < r->components.size(); ++c) {
+            CHECK(blocksIn[c] >= 1 && blocksIn[c] <= r->components[c].k);
+            merges += r->components[c].k - std::min(blocksIn[c], r->components[c].k);
+        }
+
+        bool betweenBlocks = true, betweenSets = true;
+        for (const DsmArc& a : arcs) {
+            betweenBlocks = betweenBlocks && (blockOf[a.from] == blockOf[a.to] || pos[a.from] > pos[a.to]);
+            betweenSets = betweenSets && (sccOf[a.from] == sccOf[a.to] || pos[a.from] > pos[a.to]);
+        }
+        CHECK(betweenBlocks && betweenSets);
+        if (acyclic)
+            CHECK(r->cycles.empty() && dsmUpwardCount(arcs, r->order) == 0);
+        checkUpwardDependenciesAreListed(arcs, *r, __LINE__);
 
         std::set<std::vector<std::size_t>> found;
-        bool consecutive = true, inside = true;
+        bool consecutive = true, oneBlock = true, inside = true;
         for (const DsmCycle& c : r->cycles) {
-            for (std::size_t i = 0; i < c.members.size(); ++i)
+            for (std::size_t i = 0; i < c.members.size(); ++i) {
                 consecutive = consecutive && pos[c.members[i]] == pos[c.members[0]] + i;
+                oneBlock = oneBlock && blockOf[c.members[i]] == blockOf[c.members[0]];
+            }
             auto members = c.members;
             std::sort(members.begin(), members.end());
             for (const DsmArc& a : c.upward)
                 inside = inside && std::binary_search(members.begin(), members.end(), a.from) &&
                          std::binary_search(members.begin(), members.end(), a.to);
             found.insert(members);
-            cutCycles += blockOf[c.members.front()] != blockOf[c.members.back()] ? 1 : 0;
             upwardSeen += c.upward.size();
         }
-        CHECK(found == cyclic && found.size() == r->cycles.size() && consecutive && inside);
+        CHECK(found == cyclic && found.size() == r->cycles.size() && consecutive && oneBlock && inside);
         cyclesSeen += r->cycles.size();
     }
-    // The checks saw cycles, upward dependencies and blocks beginning inside a cycle.
-    CHECK(cyclesSeen > 0 && upwardSeen > 0 && cutCycles > 0);
+    // The checks saw cycles, upward dependencies and merged blocks.
+    CHECK(cyclesSeen > 0 && upwardSeen > 0 && merges > 0);
 }
 
 // forge deps --dsm and --svg on files: the JSON fields other tools read, the directory unit, the
@@ -21624,7 +21665,7 @@ int runDepsTests()
     dsmSpectralSign();
     dsmReadyUnitsInFiedlerOrder();
     dsmFeedbackOrder();
-    dsmUpwardOnlyInsideCycles();
+    dsmBlockOrderContract();
     dsmCommandLine();
     std::fprintf(stderr, "deps: worst eigenvalue error %.3g\n", dsmWorstEigenvalueError);
     std::fprintf(stderr, "deps: %d checks, %d failures\n", checks - before, failures - failedBefore);

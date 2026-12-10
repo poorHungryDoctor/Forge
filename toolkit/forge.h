@@ -1347,7 +1347,7 @@ struct DsmComponent {
     std::vector<std::size_t> units;   // in DSM order
     std::vector<double> eigenvalues;  // the smallest min(dsmEigenvalueCount, units) of its Laplacian
     std::vector<double> residuals;    // ||L v - lambda v|| of each
-    std::size_t k = 1;                // blocks, the eigengap's choice
+    std::size_t k = 1;                // the eigengap's spectral blocks, before merging
     double gap = 0;                   // eigenvalues[k] - eigenvalues[k - 1]; 0 when k is the last index
     bool fiedlerUnique = true;        // lambda_1 is simple: lambda_2 - lambda_1 exceeds their residuals
     std::size_t iterations = 0;       // Lanczos steps
@@ -1363,7 +1363,7 @@ struct DsmBlock {
 };
 
 // A strongly connected set of two or more units, so any order puts some dependency among them
-// upward. Its members are consecutive in the DSM order; a block boundary may fall among them.
+// upward. Its members are consecutive in the DSM order and lie in one block.
 struct DsmCycle {
     std::vector<std::size_t> members; // in DSM order
     bool exact = true;                // its order has the fewest upward dependencies, else heuristic
@@ -1386,11 +1386,12 @@ std::size_t dsmEigengapBlocks(std::span<const double> values, std::span<const do
 
 // The dependency-structure matrix of the units `labels` and their dependencies `arcs` (a self-loop
 // counts as its block's internal dependency and is otherwise ignored). Each connected component of
-// the undirected graph (edge weight: dependencies in either direction) is put in topological order
-// of its strongly connected components, dependencies first, its Fiedler vector breaking ties, and
-// that order is cut into k contiguous blocks of least normalized cut, k from the eigengap. So a
-// dependency points upward only inside a cycle. labels: unit names (start-vector seeds, ties).
-// Errors: an arc naming no unit, the eigensolver's.
+// the undirected graph (edge weight: dependencies in either direction) has its Fiedler order cut
+// into k contiguous blocks of least normalized cut, k from the eigengap; blocks that depend on each
+// other in a cycle are merged, and the blocks, then each block's units, go in topological order,
+// dependencies first, the Fiedler order breaking ties. So no dependency between two blocks points
+// upward, every cycle lies in one block, and a dependency points upward only inside a cycle.
+// labels: unit names (start-vector seeds, ties). Errors: an arc naming no unit, the eigensolver's.
 std::expected<DsmResult, std::string> analyzeDsm(std::span<const std::string> labels, std::span<const DsmArc> arcs);
 
 // --- forge tidy, opt, layout, bloat, buildtime, odr & traits ---

@@ -465,32 +465,37 @@ How the order is found, and what is exact:
   vector having a component along each missing eigenvector, true with probability 1 and not
   proven; `complete` is true when the runs spanned the whole space, so every eigenvalue is known.
   The Lanczos vectors may take 512 MiB (`dsmLanczosBytes`); a component needing more is an error.
-- **Order.** Each component's units go in topological order of their strongly connected
-  components (`stronglyConnectedComponents`, `topologicalOrder`), dependencies first, and among
-  those ready the one first in the Fiedler order comes first. The Fiedler order sorts the units
-  by y = D^-1/2 v_1 (the relaxed normalized-cut indicator of Shi and Malik), its sign chosen so
-  that dependencies get the smaller entries, weighted by count; when l_2 - l_1 is within their
-  residuals the Fiedler vector is not unique and `fiedlerUnique` is false. Inside a strongly
-  connected component (a cycle) the order minimizes the count of upward dependencies, a minimum
-  weighted feedback arc set (NP-hard): exactly, by dynamic programming over subsets, when
-  2^s (s + e) <= 2^26 for s units and e dependencies among them (so s <= 20; at the limit, 20
-  headers with 44 includes, it adds 0.29 s to the run); otherwise by the greedy of Eades, Lin and
-  Smyth followed by single-unit moves to a local minimum, and the cycle says
-  `"order": "heuristic"`. So a dependency points upward only inside a cycle. Components come
+- **Blocks.** The Fiedler order sorts a component's units by y = D^-1/2 v_1 (the relaxed
+  normalized-cut indicator of Shi and Malik), its sign chosen so that dependencies get the
+  smaller entries, weighted by count; when l_2 - l_1 is within their residuals the Fiedler vector
+  is not unique and `fiedlerUnique` is false. k is the number of eigenvalues below the largest
+  gap among l_0..l_15, a gap within the four residual bounds of the largest tying with it and the
+  smaller k winning (`dsmEigengapBlocks`). The Fiedler order is cut into k contiguous blocks of
+  least normalized cut, the sum over blocks B of cut(B) / vol(B), exactly by dynamic programming
+  over the end of the last block: O(k n^2) time and O(k n) memory for n units. A range of the
+  Fiedler order need not hold the units on a path between two of its units, so these blocks' own
+  graph (one depends on another when a unit of it does) can have cycles the units do not; each
+  strongly connected set of blocks (`stronglyConnectedComponents`) is merged into one block. So a
+  component has at most k blocks, and every cycle lies inside one.
+- **Order.** The blocks go in topological order (`topologicalOrder`), dependencies first, and
+  among those ready the one holding the earliest unit of the Fiedler order comes first. Inside a
+  block the units go in topological order of their strongly connected components, the earliest
+  in the Fiedler order first among those ready. Inside a strongly connected component (a cycle)
+  the order minimizes the count of upward dependencies, a minimum weighted feedback arc set
+  (NP-hard): exactly, by dynamic programming over subsets, when 2^s (s + e) <= 2^26 for s units
+  and e dependencies among them (so s <= 20; at the limit, 20 headers with 44 includes, it adds
+  0.29 s to the run); otherwise by the greedy of Eades, Lin and Smyth followed by single-unit
+  moves to a local minimum, and the cycle says `"order": "heuristic"`. So no dependency between
+  two blocks points upward, and inside a block only one within a cycle does. Components come
   largest first; units with no dependency to or from another unit (`isolated`) come last.
-- **Blocks.** k is the number of eigenvalues below the largest gap among l_0..l_15, a gap within
-  the four residual bounds of the largest tying with it and the smaller k winning
-  (`dsmEigengapBlocks`). The order is cut into k contiguous blocks of least normalized cut, the
-  sum over blocks B of cut(B) / vol(B), exactly by dynamic programming over the end of the last
-  block: O(k n^2) time and O(k n) memory for n units. The order does not depend on k, so the cuts
-  add no upward dependency; a cut may fall inside a cycle.
 
 JSON: `summary` (units, dependencies, components, isolated, blocks, cycles, upward), `order`,
-`components` (`k`, the `gap`, `fiedlerUnique`, Lanczos `iterations` and `runs`, `complete`, the
-smallest eigenvalues with their residuals, its block indices), `blocks` (`label`, `members`,
-`internal` and `external` dependency counts), `cycles` (the strongly connected sets of two or
-more units: `order` exact or heuristic, `members` in order, and the `upward` dependencies among
-them with counts; with `--group-by dir` each lists its file pairs), and `isolated`.
+`components` (`k`, the eigengap's block count before merging; the `gap`, `fiedlerUnique`,
+Lanczos `iterations` and `runs`, `complete`, the smallest eigenvalues with their residuals, its
+block indices), `blocks` (`label`, `members`, `internal` and `external` dependency counts),
+`cycles` (the strongly connected sets of two or more units: `order` exact or heuristic, `members`
+in order, and the `upward` dependencies among them with counts; with `--group-by dir` each lists
+its file pairs), and `isolated`.
 
 SVG, no script: units in the matrix order on both axes; a red cell holds an upward dependency, a
 blue one others, darker with log(1 + count); black boxes are blocks (named beside, counts as
@@ -501,27 +506,37 @@ column, so 2,000 units draw as 400 rows of 3 pixels; isolated units are left out
 Measured (i5-1035G4, 4 cores, Windows 11, clang-cl 23.1.1, 2026-12-09; time is the minimum of 5
 interleaved runs while another build compiled on the machine; memory is the peak working set):
 
-| input | units | dependencies | largest component | Lanczos steps / runs | k (gap) | cycles / upward | time: `--dsm`, plain | memory: `--dsm`, plain |
+| input | units | dependencies | largest component | Lanczos steps / runs | k (gap), blocks | cycles / upward | time: `--dsm`, plain | memory: `--dsm`, plain |
 |---|---|---|---|---|---|---|---|---|
-| Forge, files | 138 | 117 | 47 | 19 / 14 | 3 (0.591) | 0 / 0 | 185 ms, 184 ms | 11.3 MiB, 9.9 MiB |
-| Forge, directories | 15 | 20 | 3 | 2 / 1 | 1 (1.000) | 0 / 0 | 193 ms, 189 ms | 9.6 MiB, 11.5 MiB |
-| nektar++ 5.0.3, files | 1,323 | 3,578 | 1,279 | 328 / 2 | 1 (0.034) | 0 / 0 | 756 ms, 356 ms | 10.8 MiB, 9.7 MiB |
-| nektar++ 5.0.3, directories | 121 | 2,151 | 116 | 124 / 2 | 1 (0.258) | 4 / 38 | 397 ms, 407 ms | 7.2 MiB, 9.4 MiB |
-| synthetic, 2,000 headers | 2,000 | 5,960 | 2,000 | 568 / 2 | 2 (0.134) | 2 / 5 | 1,982 ms, 208 ms | 16.3 MiB, 9.5 MiB |
+| Forge, files | 138 | 117 | 47 | 19 / 14 | 3 (0.591), 3 | 0 / 0 | 185 ms, 184 ms | 11.3 MiB, 9.9 MiB |
+| Forge, directories | 15 | 20 | 3 | 2 / 1 | 1 (1.000), 1 | 0 / 0 | 193 ms, 189 ms | 9.6 MiB, 11.5 MiB |
+| nektar++ 5.0.3, files | 1,323 | 3,578 | 1,279 | 328 / 2 | 1 (0.034), 1 | 0 / 0 | 756 ms, 356 ms | 10.8 MiB, 9.7 MiB |
+| nektar++ 5.0.3, directories | 121 | 2,151 | 116 | 124 / 2 | 1 (0.258), 1 | 4 / 38 | 397 ms, 407 ms | 7.2 MiB, 9.4 MiB |
+| synthetic, 2,000 headers | 2,000 | 5,960 | 2,000 | 568 / 2 | 2 (0.134), 1 | 2 / 5 | 1,982 ms, 208 ms | 16.3 MiB, 9.5 MiB |
 
 The synthetic tree has 8 directories of 250 headers, each including 3 headers of its own layer
 or the two below, plus 12 includes from a lower layer to a higher one; its picture draws 5 x 5
 files per cell. Its two cycles, of 69 and 155 files, are ordered by the heuristic with 2 and 3
 upward dependencies; 2 arc-disjoint cycles found in each bound the least possible from below, so
-the first order is the best there is and the second at most 1 from it. On nektar++ files,
-Lanczos takes 97% of the analysis's CPU samples and its reorthogonalization 78% of those
-(`forge cpu --sample-child`). Against numpy's dense `eigh` the eigenvalues found in the largest
-component agree to 1.7e-15 on all four inputs. An independent check in Python finds the same
-strongly connected sets, no dependency between two of them pointing upward, and the order to be
-a topological order of the sets that always places the ready set with the smallest entry of
-numpy's Fiedler vector y, to within 6.1e-16 (y spans 0.033 to 0.53); the blocks equal those of an
-independent normalized-cut DP over the order (Forge's files, the synthetic tree; nektar++ has one
-block per component).
+the first order is the best there is and the second at most 1 from it. Both cycles cross the cut
+of the Fiedler order into the eigengap's two blocks (38 and 31 files, 1 and 154), so the two
+merge into one. On nektar++ files, Lanczos takes 97% of the analysis's CPU samples and its
+reorthogonalization 78% of those (`forge cpu --sample-child`). Against numpy's dense `eigh` the
+eigenvalues found in the largest component agree to 1.7e-15 on all four inputs.
+
+An independent check in Python, with its own Tarjan and numpy's `eigh`, finds on all five inputs
+the same strongly connected sets, each consecutive and inside one block; no dependency between
+two blocks, or between two sets, pointing upward; the listed upward dependencies exactly the
+upward ones; and the blocks, then each block's sets, in a topological order that always places
+the ready one with the smallest entry of numpy's Fiedler vector y, to within 6.1e-16 (either
+sign where the balance that chooses it is rounding, at most 4.4e-15; one component of 5 files,
+whose Fiedler vector is not unique, left out). Replaying the blocks, numpy's Fiedler order cut
+by an independent normalized-cut DP with the tool's k and then merged gives the tool's blocks on
+the synthetic tree and in Forge's file components but one. In that one, 20 of 28 files (the keys
+fixtures) are fixed by a symmetry that swaps the other 8 in two groups of 4, so their entries of
+y are 0 but for rounding (numpy: at most 1.6e-15 against 0.158 for the next), and rounding
+orders them: the cuts among them give normalized cut 1.380 with numpy's rounding and 1.758 with
+the tool's (k = 5 both).
 
 What the spectrum finds on nektar++, whose libraries are layered LibUtilities < StdRegions <
 SpatialDomains < LocalRegions < MultiRegions < SolverUtils < solvers:
@@ -535,28 +550,33 @@ SpatialDomains < LocalRegions < MultiRegions < SolverUtils < solvers:
   first (files: l_1 = 0.034, later gaps at most 0.013; directories: 0.258, later at most 0.078),
   so k = 1 and each component is one block.
 
-Rejected: cutting the Fiedler order into blocks, then ordering the blocks, and each block's
-units, by their dependencies. A contiguous Fiedler range need not hold the units on a path
-between two of its units, so the blocks' own graph had cycles the units do not: on Forge's
-acyclic file graph 1 upward dependency (a test on the file it tests, in another block), and with
-7 blocks on nektar++ (`--blocks 7`, rejected below) 295 between files, which have no cycle, and
-196 between directories, 152 of them joining two different strongly connected sets. Cutting the
-dependency order instead costs normalized cut where that order departs from the Fiedler order:
-0.661 to 1.457 on Forge's largest file component (k = 3), 3.966 to 4.284 on nektar++ directories
-with 7 blocks, 0.225 to 0.246 on the synthetic tree (k = 2); on nektar++ files with 7 blocks it is
-lower, 1.067 to 0.914, as neither family of contiguous cuts contains the other. Time is
-unchanged: `--dsm` took 665 ms before and 673 ms after on nektar++ files, 2,022 and 1,966 ms on
-the synthetic tree (minimum of 5 interleaved pairs while another build ran).
+Rejected: two ways to order blocks without merging them. Ordering the Fiedler order's blocks as
+they are, a cycle among them broken like a cycle of units, left upward dependencies between
+blocks outside every cycle of units: 1 on Forge's acyclic file graph (a test on the file it
+tests, in another block), 47 between the synthetic tree's two blocks, and with 7 blocks on
+nektar++ (`--blocks 7`, rejected below) 295 between files, which have no cycle, and 196 between
+directories, 152 of them joining two different strongly connected sets. Cutting the dependency
+order instead (the topological order with Fiedler ties, cut into k contiguous blocks of least
+normalized cut) adds no upward dependency, but a cut may fall inside a cycle, and it costs
+normalized cut where that order departs from the Fiedler order: 1.457 against 0.661 on Forge's
+largest file component (k = 3 both; the test files split, testsClean.inc alone), 12.995 against
+9.138 summed over Forge's eight file components (24 blocks against 22). For it: on the
+synthetic tree it keeps two blocks, of 1,004 and 996 files with each cycle inside one
+(normalized cut 0.246), where merging leaves one; on nektar++ files with 7 blocks it cut 0.914
+against the Fiedler order's 1.067 before merging, as neither family of contiguous cuts contains
+the other.
 
-Rejected: a mirror order, taken when cheaper. It places each strongly connected set as late as
-its dependents allow, the one last in the Fiedler order last, and replaced the order above when
-its linear-arrangement cost was smaller: the sum over dependencies of count times the distance
-between their units, which is the cut weight summed over every place the order could be cut and
-does not depend on k. It was meant to move testsClean.inc, a block of its own in Forge's largest
-file component, next to tests.cpp, its only dependent. It was cheaper in no component of the five
-inputs (costs and cuts summed over components, the mirror forced by a temporary switch):
+Rejected: a mirror order, taken when cheaper, measured with the dependency order cut into blocks
+(rejected above), which cutting the Fiedler order made moot. It places each strongly connected
+set as late as its dependents allow, the one last in the Fiedler order last, and replaced the
+dependency order when its linear-arrangement cost was smaller: the sum over dependencies of
+count times the distance between their units, which is the cut weight summed over every place
+the order could be cut and does not depend on k. It was meant to move testsClean.inc, a block of
+its own in Forge's largest file component, next to tests.cpp, its only dependent. It was cheaper
+in no component of the five inputs (costs and cuts summed over components, the mirror forced by
+a temporary switch):
 
-| input | arrangement cost: order above, mirror | normalized cut: order above, mirror |
+| input | arrangement cost: dependency order, mirror | normalized cut: dependency order, mirror |
 |---|---|---|
 | Forge, files | 1,423, 1,431 | 12.995, 13.110 |
 | Forge, directories | 21, 21 (the same order) | 0, 0 |
@@ -564,15 +584,15 @@ inputs (costs and cuts summed over components, the mirror forced by a temporary 
 | nektar++ 5.0.3, directories | 69,341, 73,244 | 0, 0 (one block) |
 | synthetic, 2,000 headers | 1,258,668, 1,484,899 | 0.246, 0.266 |
 
-On Forge's largest file component the two orders are the same, so the lone block stays. Its
-cause is not which order: testsClean.inc and testsWatch.inc, each included only by tests.cpp,
+On Forge's largest file component the two orders were the same, so the lone block stayed. Its
+cause was not which order: testsClean.inc and testsWatch.inc, each included only by tests.cpp,
 have the smallest Fiedler entries (-0.489 both, then tests.cpp -0.396, every other file at least
 0.017), so both orders put them first, and tests.cpp waits for forge.h, which lands between them
-(positions 0, 1 and 3, forge.h 2). Cut into the eigengap's k = 3 blocks, the Fiedler order gave
-38 files, these three test files and 6 around libclang.h; the dependency order splits the test
-block, and its least normalized cut into three blocks puts testsClean.inc alone. Replayed against
-numpy's Fiedler vector, each mirror order is one to within 6.1e-16 (Forge's files, nektar++ files
-and directories, the synthetic tree).
+(positions 0, 1 and 3, forge.h 2). Cut into the eigengap's k = 3 blocks, the Fiedler order gives
+38 files, these three test files and 6 around libclang.h (the blocks now); the dependency order
+split the test block, and its least normalized cut into three blocks put testsClean.inc alone.
+Replayed against numpy's Fiedler vector, each mirror order was one to within 6.1e-16 (Forge's
+files, nektar++ files and directories, the synthetic tree).
 
 Rejected: a block-count option, `--blocks K`. The aim is the dependency structure without trial
 and error, and a block count to try is trial and error. On nektar++, the one layered codebase
