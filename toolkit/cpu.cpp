@@ -2725,8 +2725,20 @@ int sampleChildWindows(const SampleChildOptions& options, Sink out, Sink err)
 
         std::map<DWORD64, WinModule> knownModules;
 
-        auto refreshModules = [&] {
-            if (addLoadedModules(targetPid, knownModules)) SymRefreshModuleList(child->process.value);
+        // Reads the target's module list and gives dbghelp, for its unwind tables, each module not
+        // known before; true if there was one. Given one by one, not through
+        // `SymRefreshModuleList`: its own read of the list came back empty in 3 of 40 `cpu-deep`
+        // runs where this one listed the executable and ntdll, and with no unwind tables, walks
+        // stopped after their first frame until a later read found a new module (16 in a profile).
+        auto refreshModules = [&]() -> bool {
+            std::vector<DWORD64> had;
+            had.reserve(knownModules.size());
+            for (const auto& [base, module] : knownModules) had.push_back(base);
+            if (!addLoadedModules(targetPid, knownModules)) return false;
+            for (const auto& [base, module] : knownModules)
+                if (!std::ranges::binary_search(had, base))
+                    SymLoadModuleExW(child->process.value, nullptr, module.path.c_str(), nullptr, base, module.size, nullptr, 0);
+            return true;
         };
 
         auto findKnownModule = [&](DWORD64 addr) -> const WinModule* {
@@ -2842,6 +2854,7 @@ int sampleChildWindows(const SampleChildOptions& options, Sink out, Sink err)
         std::uint64_t ticks = 0;
         auto lastThreadRefresh = startedAt;
         auto lastModuleRefresh = startedAt - std::chrono::seconds(1);
+        bool lastRefreshAdded = false;
         // Minimum CPU cycle delta (~15 us on a 3 GHz CPU) to count a thread as CPU-active and
         // ignore idle worker threads parked in NtWaitForWorkViaWorkerFactory.
         constexpr ULONG64 minActiveCycles = 50000ULL;
@@ -2876,11 +2889,10 @@ int sampleChildWindows(const SampleChildOptions& options, Sink out, Sink err)
             // first tick anyway left every sample ending at a thread's root frame in 1 of 20
             // `loader-spin` and 3 of 20 `cpu-deep` profiles; not walking it, 11 and 19 of 20.
             if (knownModules.empty()) {
-                refreshModules();
+                lastRefreshAdded = refreshModules();
                 lastModuleRefresh = now;
             }
 
-            bool needModuleRefresh = false;
             ++ticks;
             for (auto& [tid, tracked] : trackedThreads) {
                 if (!tracked.handle.value || knownModules.empty()) continue;
@@ -2924,46 +2936,55 @@ int sampleChildWindows(const SampleChildOptions& options, Sink out, Sink err)
                              walkMemory.copyStack(ctx.Rsp);
                 }
                 if (copied) {
-                    activeWalkMemory = &walkMemory;
-                    STACKFRAME64 frame{};
-                    frame.AddrPC.Offset = ctx.Rip;
-                    frame.AddrPC.Mode = AddrModeFlat;
-                    frame.AddrFrame.Offset = ctx.Rbp;
-                    frame.AddrFrame.Mode = AddrModeFlat;
-                    frame.AddrStack.Offset = ctx.Rsp;
-                    frame.AddrStack.Mode = AddrModeFlat;
-                    DWORD64 prevPc = 0, prevSp = 0;
-                    for (std::size_t depth = 0; depth < options.maxDepth; ++depth) {
-                        if (!StackWalk64(IMAGE_FILE_MACHINE_AMD64, child->process.value, tracked.handle.value, &frame,
-                                         &ctx, readWalkMemory, SymFunctionTableAccess64, SymGetModuleBase64, nullptr))
-                            break;
-                        if (frame.AddrPC.Offset == 0) break;
-                        if (depth > 0 && frame.AddrPC.Offset == prevPc && frame.AddrStack.Offset == prevSp) break;
-                        rawPcs.push_back(frame.AddrPC.Offset);
-                        prevPc = frame.AddrPC.Offset;
-                        prevSp = frame.AddrStack.Offset;
-                        if (frame.AddrReturn.Offset == 0) break;
+                    // Walks the copied stack from the held thread's registers into rawPcs.
+                    auto walkCopy = [&] {
+                        rawPcs.clear();
+                        CONTEXT walked = ctx; // `StackWalk64` unwinds the context it is given
+                        activeWalkMemory = &walkMemory;
+                        STACKFRAME64 frame{};
+                        frame.AddrPC.Offset = walked.Rip;
+                        frame.AddrPC.Mode = AddrModeFlat;
+                        frame.AddrFrame.Offset = walked.Rbp;
+                        frame.AddrFrame.Mode = AddrModeFlat;
+                        frame.AddrStack.Offset = walked.Rsp;
+                        frame.AddrStack.Mode = AddrModeFlat;
+                        DWORD64 prevPc = 0, prevSp = 0;
+                        for (std::size_t depth = 0; depth < options.maxDepth; ++depth) {
+                            if (!StackWalk64(IMAGE_FILE_MACHINE_AMD64, child->process.value, tracked.handle.value, &frame,
+                                             &walked, readWalkMemory, SymFunctionTableAccess64, SymGetModuleBase64, nullptr))
+                                break;
+                            if (frame.AddrPC.Offset == 0) break;
+                            if (depth > 0 && frame.AddrPC.Offset == prevPc && frame.AddrStack.Offset == prevSp) break;
+                            rawPcs.push_back(frame.AddrPC.Offset);
+                            prevPc = frame.AddrPC.Offset;
+                            prevSp = frame.AddrStack.Offset;
+                            if (frame.AddrReturn.Offset == 0) break;
+                        }
+                        activeWalkMemory = nullptr;
+                    };
+                    walkCopy();
+                    // A frame in no known module has no unwind tables, so the walk stops at it: its
+                    // module was loaded after the list was last read, as the first read, made while
+                    // the target loads, can list only the executable and ntdll. So the list is read
+                    // again at once and the copy walked again. Reading it only on a tick at least
+                    // 50 ms after the last read, 46 of 200 `cpu-deep` profiles had walks that
+                    // stopped at `BaseThreadInitThunk`, which calls the executable's entry point,
+                    // in a kernel32 not yet listed; reading at once, with the modules given to
+                    // dbghelp one by one, 0 of 200. A read that found nothing new is not repeated
+                    // for 50 ms, so that code in no module, such as just-in-time compiled code,
+                    // does not have the list read at every walk.
+                    const bool unknownFrame = std::ranges::any_of(rawPcs, [&](DWORD64 pc) { return !findKnownModule(pc); });
+                    if (unknownFrame && (lastRefreshAdded || std::chrono::duration<double, std::milli>(now - lastModuleRefresh).count() >= 50.0)) {
+                        lastRefreshAdded = refreshModules();
+                        lastModuleRefresh = now;
+                        if (lastRefreshAdded) walkCopy();
                     }
-                    activeWalkMemory = nullptr;
                 }
 #else
                 throw std::runtime_error("--sample-child on Windows currently supports x64 only");
 #endif
 
-                if (!rawPcs.empty()) {
-                    for (DWORD64 pc : rawPcs) {
-                        if (!findKnownModule(pc)) {
-                            needModuleRefresh = true;
-                            break;
-                        }
-                    }
-                    rawSamples.push_back({ static_cast<std::uint32_t>(tid), rawPcs });
-                }
-            }
-
-            if (needModuleRefresh && std::chrono::duration<double, std::milli>(now - lastModuleRefresh).count() >= 50.0) {
-                refreshModules();
-                lastModuleRefresh = now;
+                if (!rawPcs.empty()) rawSamples.push_back({ static_cast<std::uint32_t>(tid), rawPcs });
             }
 
             if (waitNextTick()) {

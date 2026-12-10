@@ -22750,7 +22750,9 @@ int runCpuTests()
     // walking live memory while holding the thread, held it 6.3 ms per sample; walking cached memory
     // while holding it, 0.64 ms; copying the stack and walking after resume, 0.04 ms. Three profiles:
     // a sampler that walks before it has read the module list fails the walk check in 26 of 30, so
-    // it passes three with probability about 0.2%.
+    // it passes three with probability about 0.2%; one that reads the list again only 50 ms after a
+    // first read made while the child loads failed it in 53 of 200 on a busy machine, so passes three
+    // with probability about 40%.
     for (int round = 0; round < 3; ++round) {
         Result sampled = runForge({ "cpu", "--sample-child", "--max-depth", "256", "--child-log", childLog,
                                     "--", selfExe, "--child", "cpu-deep", "500000", "60" });

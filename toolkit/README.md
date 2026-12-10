@@ -933,7 +933,9 @@ PDB:
   unwinds the copy with `StackWalk64` (deferring PDB reads until sampling stops so ticks
   stay fast), and resolves local PDB symbols, source locations, and PE export names
   offline via `dbghelp` (never contacting a symbol server). Sampling starts once the
-  child's module list can be read, a few milliseconds in. A stack ends at the thread's
+  child's module list can be read, a few milliseconds in; a walk that meets a module
+  loaded since the list was last read reads it again and walks again, as without that
+  module's unwind tables it would stop there. A stack ends at the thread's
   bottom frame (`LdrInitializeThunk` or `RtlUserThreadStart`) and before any frame
   outside every loaded module; a leaf outside every module (JIT code, for example) is
   reported alone, since the walk above it cannot be trusted.
