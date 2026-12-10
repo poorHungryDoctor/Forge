@@ -886,6 +886,8 @@ void hardwareMeasure()
     {
         Result live = runForge({ "hardware", "measure", "--quick" });
         CHECK(live.code == 0);
+        if (live.code != 0)
+            std::fprintf(stderr, "%s", live.err.c_str());
         auto doc = parseJson(live.out);
         CHECK(doc.has_value() && doc->get("schema") && doc->get("schema")->strOr() == "forge-machine-1");
         if (doc && doc->get("ops")) {
