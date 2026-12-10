@@ -36,11 +36,13 @@ Zipf
 AKU
 alignas
 alloca
+atomicrmw
 BLAS
 Cephes
 CFLAGS
 CGTA
 charconv
+combase
 ctest
 EDG
 EISPACK
@@ -60,6 +62,7 @@ MSVC
 NFA
 NOMINMAX
 nproc
+NTFS
 NumPy
 nvcc
 OASST
@@ -70,11 +73,13 @@ ostream
 pathspec
 POSIX
 prefilter
+Radeon
 RAII
 readme
 RTX
 SDK
 smi
+soname
 STL
 TinyShakespeare
 Vulkan
@@ -128,6 +133,7 @@ LSB
 memoization
 memoize
 mesher
+MinHash
 MLM
 NUL
 OOV
@@ -143,6 +149,8 @@ scalarise
 SDF
 SMT
 stringizing
+subcmd
+subcommand
 supremum
 tessellator
 tetrahedralisation
@@ -191,6 +199,7 @@ subgradient
 subtree
 tridiagonal
 uncrashing
+unelevated
 unescaped
 uninsertable
 unmerged
@@ -231,3 +240,5 @@ pmulld
 uops
 skylake
 agner
+cpuid
+ymm

@@ -645,8 +645,9 @@ cause was not which order: testsClean.inc and testsWatch.inc, each included only
 have the smallest Fiedler entries (-0.489 both, then tests.cpp -0.396, every other file at least
 0.017), so both orders put them first, and tests.cpp waits for forge.h, which lands between them
 (positions 0, 1 and 3, forge.h 2). Cut into the eigengap's k = 3 blocks, the Fiedler order gives
-38 files, these three test files and 6 around libclang.h (the blocks now); the dependency order
-split the test block, and its least normalized cut into three blocks put testsClean.inc alone.
+38 files, these three test files and 6 around libclang.h (the blocks until the tests were split
+into one file per source); the dependency order split the test block, and its least normalized
+cut into three blocks put testsClean.inc alone.
 Replayed against numpy's Fiedler vector, each mirror order was one to within 6.1e-16 (Forge's
 files, nektar++ files and directories, the synthetic tree).
 
@@ -2075,10 +2076,10 @@ and limits: [`docs/similar.md`](../docs/similar.md).
   (`newSize`, `newPath`, `newVal` mean the newer value), `rm` is not with `remove` (`RmGetList` is
   Windows Restart Manager), `err` is not with `error` (the `Sink err` parameter of most commands),
   and `help usage` is not a group (`TokenUsage`, `subagentUsage`: resource use). A word is two or
-  more lowercase ASCII letters, the form a part of an identifier takes; `tests.cpp` rejects any
-  other, a one-word group, and a word both filler and in a group. To add a group, for this
-  repository or another, edit the file and rebuild. That mirrors `forge spell`, whose only
-  added words are `toolkit/words.txt` (edited and rebuilt) and the checked files' own
+  more lowercase ASCII letters, the form a part of an identifier takes; `similarTests.cpp`
+  rejects any other, a one-word group, and a word both filler and in a group. To add a group,
+  for this repository or another, edit the file and rebuild. That mirrors `forge spell`, whose
+  only added words are `toolkit/words.txt` (edited and rebuilt) and the checked files' own
   identifiers; neither command reads a word list from the repository it searches.
 
   The bound: no edit below 4 characters, 1 edit for 4 to 7, 2 for 8 or more, of the query (names)
@@ -2172,8 +2173,9 @@ and limits: [`docs/similar.md`](../docs/similar.md).
   blank line between (1 of 34 scopes with a macro above them); a function whose parentheses do
   not balance (one opened in each branch of an `#if`) is skipped, and the scan resumes after its
   body. Raw string literals: the cleaning reads `R"(...)"` as an ordinary string, so a quote or
-  brace inside one unbalances the scan; in this repository's `tests.cpp` nothing between lines
-  6,692 and 7,062 is indexed, before and after. Not measured: JS/TS headers over four lines.
+  brace inside one unbalances the scan; in this repository's `tests.cpp`, before the tests were
+  split into one file per source, nothing between lines 6,692 and 7,062 was indexed, before and
+  after. Not measured: JS/TS headers over four lines.
 
   **Declarations.** In C and C++ a shared helper's doc comment is usually on its declaration in a
   header, and its definition in a source file has none. So for C/C++ files `extractFileFunctions`

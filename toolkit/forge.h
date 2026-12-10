@@ -1599,7 +1599,7 @@ inline constexpr std::string_view clangFormatVersion = "23.1.1";
 // prefix minimum at 0, 23.1.1 writes the namespace end comments it adds as "//namespace", so
 // FixNamespaceComments is off and clang-format adds no comment text of its own.
 // Shared with the tests, which run the real clang-format CLI with this same string to check
-// formatText's output against it, so it lives here rather than duplicated in format.cpp and tests.cpp.
+// formatText's output against it, so it lives here rather than duplicated in format.cpp and formatTests.cpp.
 inline constexpr std::string_view formatStyle =
     "{BasedOnStyle: LLVM, IndentWidth: 4, AccessModifierOffset: -4, ColumnLimit: 0, PointerAlignment: "
     "Left, BreakBeforeBraces: Custom, BraceWrapping: {AfterFunction: true, AfterClass: true, "

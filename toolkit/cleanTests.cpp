@@ -1,4 +1,5 @@
-// Self-contained test suite for `forge clean`, included by tests.cpp.
+// Tests of clean.cpp, run by tests.cpp.
+#include "tests.h"
 
 namespace cleanTests {
 
@@ -305,8 +306,8 @@ void testCleanDryRunStdoutTextCsvAndReport()
     CHECK(ls && ls->get("p90")->intOr() == 21);
     CHECK(ls && ls->get("p99")->intOr() == 21);
 
-    // --out - streams cleaned records to out (not a change: no --apply needed) and the JSON
-    // report to err
+    // --out - streams cleaned records to out (not a change: no --apply needed) and the JSON report
+    // to err
     Result rStdout = runForge({ "clean", txtPath, "--out", "-" });
     CHECK(rStdout.code == 0);
     CHECK(rStdout.out == "first line\nsecond line is longer\n");
@@ -338,4 +339,11 @@ void runCleanTestSuite()
     cleanTests::testCleanEvalContamination();
     cleanTests::testCleanDryRunStdoutTextCsvAndReport();
     std::fprintf(stderr, "clean: %d checks, %d failures\n", checks - before, failures - failedBefore);
+}
+
+int runCleanTests()
+{
+    int before = failures;
+    runCleanTestSuite();
+    return failures == before ? 0 : 1;
 }

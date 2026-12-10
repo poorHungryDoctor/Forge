@@ -6350,7 +6350,7 @@ std::expected<Thesaurus, std::string> parseThesaurus(std::string_view text)
 
 namespace {
 
-// toolkit/synonyms.txt, compiled in by build.sh; tests.cpp's
+// toolkit/synonyms.txt, compiled in by build.sh; similarTests.cpp's
 // thesaurusParsesAndRejectsMalformedGroups fails on any error, so one here is a build that skipped
 // the tests.
 const Thesaurus& compiledThesaurus()

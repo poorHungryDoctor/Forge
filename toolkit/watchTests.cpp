@@ -1,4 +1,5 @@
-// Self-contained test suite for `forge watch`, included by tests.cpp after `runForge` and `CHECK`.
+// Tests of watch.cpp, run by tests.cpp.
+#include "tests.h"
 
 double watchLinearSlopeMbPerMin(std::span<const std::pair<double, double>> samples);
 std::vector<std::string> watchReadLogChunk(std::string_view logPath, std::uint64_t& readOffset, std::string& partialLine,
@@ -6,7 +7,6 @@ std::vector<std::string> watchReadLogChunk(std::string_view logPath, std::uint64
 void watchUpdatePeak(std::optional<std::pair<double, double>>& peak, double value, double atSec);
 
 namespace {
-
 struct WatchTempFile {
     std::filesystem::path path;
     explicit WatchTempFile(std::string_view name)
@@ -391,7 +391,10 @@ void testWatchGpuInstanceNames()
     auto untyped = parseGpuInstance("pid_10224_luid_0x00000000_0x0000FBD2_phys_0_eng_12_engtype_");
     CHECK(untyped && untyped->engine == 12 && untyped->engineType.empty() && untyped->luidLow == 0xFBD2);
 
-    struct Bad { const char* name; const char* part; };
+    struct Bad {
+        const char* name;
+        const char* part;
+    };
     const Bad bad[] = {
         { "pid_x_luid_0x00000000_0x000158b9_phys_0", "pid" },
         { "pid_12_luid_0xZZ_0x000158b9_phys_0", "luid high part" },
@@ -412,12 +415,14 @@ void testWatchGpuInstanceNames()
 void testWatchGpuAggregation()
 {
     const std::string a = "luid_0x00000000_0x000158b9_phys_", b = "luid_0x00000000_0x000178ae_phys_0";
-    // Utilization: A engine 0 is 30 + 25 = 55 over two processes, engine 1 is 40, and engine 0 of the
-    // second physical adapter is 5 (a different engine); the busiest is 55, not the sum 130 nor the
-    // largest single row 40. B has one row of 90; a third adapter has none and is idle.
+    // Utilization: A engine 0 is 30 + 25 = 55 over two processes, engine 1 is 40, and engine 0 of
+    // the second physical adapter is 5 (a different engine); the busiest is 55, not the sum 130 nor
+    // the largest single row 40. B has one row of 90; a third adapter has none and is idle.
     std::vector<GpuCounterRow> engines = {
-        { "pid_100_" + a + "0_eng_0_engtype_3D", 30.0 }, { "pid_200_" + a + "0_eng_0_engtype_3D", 25.0 },
-        { "pid_100_" + a + "0_eng_1_engtype_Copy", 40.0 }, { "pid_100_" + a + "1_eng_0_engtype_3D", 5.0 },
+        { "pid_100_" + a + "0_eng_0_engtype_3D", 30.0 },
+        { "pid_200_" + a + "0_eng_0_engtype_3D", 25.0 },
+        { "pid_100_" + a + "0_eng_1_engtype_Copy", 40.0 },
+        { "pid_100_" + a + "1_eng_0_engtype_3D", 5.0 },
         { "pid_300_" + b + "_eng_0_engtype_3D", 90.0 },
     };
     auto busiestA = gpuBusiestEngine(engines, 0, 0x158b9);
@@ -439,7 +444,10 @@ void testWatchGpuAggregation()
     // Process memory over every adapter: pid 100 holds 4000 on A and 1000 on B, 200 holds 200 on A,
     // 300 holds 77. The tree {100, 200} is 5200; losing a member or an adapter changes it.
     std::vector<GpuCounterRow> processes = {
-        { "pid_100_" + a + "0", 4000.0 }, { "pid_100_" + b, 1000.0 }, { "pid_200_" + a + "0", 200.0 }, { "pid_300_" + a + "0", 77.0 },
+        { "pid_100_" + a + "0", 4000.0 },
+        { "pid_100_" + b, 1000.0 },
+        { "pid_200_" + a + "0", 200.0 },
+        { "pid_300_" + a + "0", 77.0 },
     };
     const std::uint64_t tree[] = { 100, 200 }, root[] = { 100 }, none[] = { 999 };
     auto treeBytes = gpuProcessBytes(processes, tree);
@@ -552,14 +560,14 @@ void testWatchGpuEndToEnd()
 #endif
 
 // The counters can report an engine above 100%: a short interval can receive a long work packet's
-// whole running time. Seen on a Radeon 8060S: one "compute 0" instance at 115.1% in PDH alone, samples
-// of 184.6 at --interval-ms 50. An engine cannot run more than all of the time, so each engine's sum
-// is capped at 100, as Task Manager's is.
+// whole running time. Seen on a Radeon 8060S: one "compute 0" instance at 115.1% in PDH alone,
+// samples of 184.6 at --interval-ms 50. An engine cannot run more than all of the time, so each
+// engine's sum is capped at 100, as Task Manager's is.
 void testWatchGpuEngineCapsAtOneHundred()
 {
     const std::string a = "luid_0x00000000_0x000158b9_phys_0";
-    // One instance of 115.1; two processes of 60 and 70 on one engine (sum 130); a second engine of 40.
-    // The adapter's busiest engine is 100 either way, not 115.1 or 130.
+    // One instance of 115.1; two processes of 60 and 70 on one engine (sum 130); a second engine of
+    // 40. The adapter's busiest engine is 100 either way, not 115.1 or 130.
     auto single = gpuBusiestEngine(std::vector<GpuCounterRow>{ { "pid_1_" + a + "_eng_0_engtype_Compute", 115.1 } }, 0, 0x158b9);
     CHECK(single && *single == 100.0);
     auto summed = gpuBusiestEngine(std::vector<GpuCounterRow>{ { "pid_1_" + a + "_eng_0_engtype_3D", 60.0 },
@@ -590,7 +598,8 @@ void testWatchChildRelativeProgramPath()
     }
 }
 
-// Every sample says when it was taken: seconds since the watch started, the name the summary's peaks use.
+// Every sample says when it was taken: seconds since the watch started, the name the summary's
+// peaks use.
 void testWatchSamplesCarryTime()
 {
 #ifdef _WIN32
@@ -638,8 +647,9 @@ void testWatchJsonSurvivesKill()
 
 // A run's mean utilization is exact by construction: the counters move an engine's running time
 // between intervals but conserve the total. One engine reads 115 then 85 over two one-second
-// intervals (worked by hand: 1.15 s + 0.85 s busy in 2 s = 100%, where capping each reading would give
-// (100 + 85) / 2 = 92.5); another reads 30 twice (30%); a third is two processes of 60 and 70 (130, capped).
+// intervals (worked by hand: 1.15 s + 0.85 s busy in 2 s = 100%, where capping each reading would
+// give (100 + 85) / 2 = 92.5); another reads 30 twice (30%); a third is two processes of 60 and 70
+// (130, capped).
 void testWatchGpuMeanUtilizationIsExact()
 {
     const std::string a = "luid_0x00000000_0x000158b9_phys_0";
@@ -711,7 +721,6 @@ void testWatchSamplesArePeriodic()
     std::ranges::nth_element(latenessMs, middle);
     CHECK(*middle < periodMs / 2);
 }
-
 } // namespace
 
 void runWatchTestSuite()
@@ -742,4 +751,12 @@ void runWatchTestSuite()
 #ifdef _WIN32
     testWatchGpuEndToEnd();
 #endif
+}
+
+int runWatchTests()
+{
+    int before = checks, failedBefore = failures;
+    runWatchTestSuite();
+    std::fprintf(stderr, "watch: %d checks, %d failures\n", checks - before, failures - failedBefore);
+    return failures == failedBefore ? 0 : 1;
 }

@@ -119,6 +119,10 @@ updateGenerated "$output/version.h.tmp" "$output/version.h"
 updateGenerated "$output/embedded.cpp.tmp" "$output/embedded.cpp"
 
 sources=(forge.cpp format.cpp comments.cpp spell.cpp claims.cpp inspect.cpp hardware.cpp memory.cpp cpu.cpp seek.cpp ps.cpp json.cpp plan.cpp deps.cpp du.cpp sort.cpp clean.cpp pack.cpp eval.cpp shrink.cpp shake.cpp watch.cpp bench.cpp grep.cpp retro.cpp similar.cpp similarExplain.cpp tidy.cpp opt.cpp layout.cpp bloat.cpp buildtime.cpp odr.cpp traits.cpp headers.cpp traps.cpp table.cpp run.cpp file.cpp lines.cpp keys.cpp bounds.cpp cache.cpp "$output/embedded.cpp")
+# The tests binary's own sources, each compiled once with the test macro and linked only into it:
+# tests.cpp (main, the check and process helpers, the --child modes), then one file of tests per
+# source, in name order; tests.h declares what they share.
+testSources=(tests.cpp benchTests.cpp boundsTests.cpp cacheTests.cpp claimsTests.cpp cleanTests.cpp commentsTests.cpp cpuTests.cpp depsTests.cpp duTests.cpp evalTests.cpp forgeTests.cpp formatTests.cpp grepTests.cpp hardwareTests.cpp inspectTests.cpp jsonTests.cpp keysTests.cpp layoutTests.cpp memoryTests.cpp optTests.cpp packTests.cpp planTests.cpp psTests.cpp retroTests.cpp seekTests.cpp shakeTests.cpp shrinkTests.cpp similarTests.cpp sortTests.cpp spellTests.cpp tidyTests.cpp traitsTests.cpp watchTests.cpp)
 
 # Fails with a named error unless the pinned LLVM's libclang C header is under the include directory $1
 # (keys design, "Decisions"; fetchLlvm.sh unpacks it).
@@ -130,12 +134,12 @@ requireLibclangHeader() {
 }
 
 # Writes ../compile_commands.json: one production entry per translation unit for clangd and
-# forge similar. tests.cpp is compiled only into the tests binary, so its
-# entry carries the define that binary adds. Arguments: the compiler, its flags, then the
-# compile-only flag (/c or -c).
+# forge similar. The test sources are compiled only into the tests binary, so their entries carry
+# the define that binary adds. Arguments: the compiler, its flags, then the compile-only flag (/c
+# or -c).
 writeCompileCommands() {
-    local compiler="$1" compileOnly="${*: -1}" directory file first=1 value
-    local -a compileFlags=("${@:2:$#-2}") arguments
+    local compiler="$1" compileOnly="${*: -1}" directory file first=1 value i
+    local -a compileFlags=("${@:2:$#-2}") arguments files=("${sources[@]}" "${testSources[@]}")
     directory="$(pwd)"
     if [ "$platform" = windows ]; then
         directory="$(cygpath -m "$directory")"
@@ -151,9 +155,10 @@ writeCompileCommands() {
     done
     {
         echo "["
-        for file in "${sources[@]}" tests.cpp; do
+        for i in "${!files[@]}"; do
+            file="${files[i]}"
             arguments=("$compiler" "${compileFlags[@]}")
-            if [ "$file" = tests.cpp ]; then arguments+=("$testsDefine"); fi
+            if [ "$i" -ge "${#sources[@]}" ]; then arguments+=("$testsDefine"); fi
             arguments+=("$compileOnly" "$file")
             [ "$first" -eq 1 ] || echo ","
             first=0
@@ -307,7 +312,10 @@ buildObjects() {
     mkdir -p "$cache"
 
     local files=() objects=() defines=()
-    testObjects=("$cache/tests.test.obj")
+    testObjects=()
+    for file in "${testSources[@]}"; do
+        testObjects+=("$cache/${file%.cpp}.test.obj")
+    done
     forgeObjects=()
     findTestMacroSources
     for file in "${sources[@]}"; do
@@ -330,9 +338,11 @@ buildObjects() {
         fi
         testObjects+=("$object")
     done
-    files+=(tests.cpp)
-    objects+=("${testObjects[0]}")
-    defines+=("$testsDefine")
+    files+=("${testSources[@]}")
+    for object in "${testObjects[@]:0:${#testSources[@]}}"; do
+        objects+=("$object")
+        defines+=("$testsDefine")
+    done
     local i
     for i in "${!files[@]}"; do
         object="${objects[i]}"
@@ -427,8 +437,9 @@ if [ "$platform" = windows ]; then
     buildObjects
     # Every DLL but kernel32 and ntdll (which every process maps before its entry point) is delay-loaded:
     # loaded at its first call, so a command loads only what it uses. Loaded at startup they cost forge
-    # --version 24 more DLLs and about 10 ms on the development laptop (README "Build"). tests.cpp's
-    # forgeLoadsOnlyKernel32AndNtdllAtStartup fails if one becomes an eager import again.
+    # --version 24 more DLLs and about 10 ms on the development laptop (README "Build").
+    # inspectTests.cpp's forgeLoadsOnlyKernel32AndNtdllAtStartup fails if one becomes an eager import
+    # again.
     delayLoaded=(advapi32 dbghelp user32 shell32 iphlpapi ws2_32 cfgmgr32 powrprof rstrtmgr)
     libs=(ntdll.lib delayimp.lib)
     for dll in "${delayLoaded[@]}"; do libs+=("$dll.lib" "/DELAYLOAD:$dll.dll"); done

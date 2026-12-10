@@ -1455,7 +1455,7 @@ std::string formatGuidLower(const GUID& guid)
     return text;
 }
 
-// Exposed via forge.h (like utf16ToUtf8) rather than kept file-local: tests.cpp's own Windows-only
+// Exposed via forge.h (like utf16ToUtf8) rather than kept file-local: the tests' own Windows-only
 // path fixtures need it too, and one conversion function should serve both.
 std::wstring utf8ToUtf16(std::string_view text)
 {
