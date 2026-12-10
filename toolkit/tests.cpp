@@ -882,9 +882,16 @@ void hardwareMeasure()
         CHECK(both.code == 2 && both.out.empty());
     }
 
-    // Live, --quick: only what is physically certain on any machine.
-    {
-        Result live = runForge({ "hardware", "measure", "--quick" });
+    // Live, --quick: only what is physically certain on any machine. A last level over half the
+    // memory buffer's 256 MiB is refused by name (README, `memory`), and some of GitHub's Linux
+    // runners report a 480 MiB one: there the refusal must name a size that large.
+    const char* tooLarge = "forge hardware measure: last level cache of ";
+    if (Result live = runForge({ "hardware", "measure", "--quick" }); live.code == 1 && live.err.find(tooLarge) != std::string::npos) {
+        const std::string named = live.err.substr(live.err.find(tooLarge) + std::strlen(tooLarge));
+        const auto bytes = parseUnsignedInt64(std::string_view(named).substr(0, named.find(' ')));
+        CHECK(bytes && *bytes > (std::uint64_t{ 128 } << 20) && live.out.empty());
+        std::fprintf(stderr, "hardware: measure refused, as documented: last level cache of %s", named.c_str());
+    } else {
         CHECK(live.code == 0);
         if (live.code != 0)
             std::fprintf(stderr, "%s", live.err.c_str());
