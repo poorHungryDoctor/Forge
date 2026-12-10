@@ -22197,6 +22197,19 @@ int runLlvmCommandTests(std::string_view command)
             CHECK(missed.code == 0 && missed.out.find("missed [inline/NoDefinition]") != std::string::npos);
             CHECK(missed.out.find("src/unit with spaces.cpp:2:") != std::string::npos);
             CHECK(std::filesystem::is_empty(pathFromUtf8(dir + "objects")));
+            // A remark names its file from the repository root, not from the compile directory
+            // (`../src/`), with --loops and without.
+            for (bool loops : { false, true }) {
+                std::vector<std::string_view> args{ "opt", "unit with spaces.cpp", "--pass", "INLINE" };
+                if (loops)
+                    args.push_back("--loops");
+                auto run = runForge(args);
+                auto doc = parseJson(run.out);
+                const JsonValue* remarks = doc ? doc->get("remarks") : nullptr;
+                CHECK(run.code == 0 && remarks && !remarks->arrVal.empty() && std::ranges::all_of(remarks->arrVal, [](const JsonValue& remark) {
+                          return remark.get("file") && remark.get("file")->strOr() == "src/unit with spaces.cpp";
+                      }));
+            }
         }
 
         writeFixture(file, "#include \"missing.h\"\n");

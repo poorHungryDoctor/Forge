@@ -425,16 +425,29 @@ std::string reportPath(std::string_view file, std::string_view directory, std::s
     return compilePathUnderRoot(full, root).value_or(std::move(full));
 }
 
-// Adds remarks to report's summary and, those passFilter and missedOnly keep, to its list.
-// directory, root: for reportPath. sampled: with --profile, the linkage names of the functions the
-// profile sampled; a remark of any other function is counted in report.leftOut instead of listed.
+// Names each remark's file as reportPath does, against directory and root, resolving each distinct
+// file once: reportPath asks the file system, and calling it for each remark took 90% of forge
+// opt's own time on `toolkit/similar.cpp` and `toolkit/forge.cpp`.
+void locateRemarks(std::span<OptRemark> remarks, std::string_view directory, std::string_view root)
+{
+    std::unordered_map<std::string, std::string> located;
+    for (OptRemark& remark : remarks)
+        if (!remark.file.empty()) {
+            auto [found, added] = located.try_emplace(remark.file);
+            if (added)
+                found->second = reportPath(remark.file, directory, root);
+            remark.file = found->second;
+        }
+}
+
+// Adds remarks to report's summary and, those passFilter and missedOnly keep, to its list. sampled:
+// with --profile, the linkage names of the functions the profile sampled; a remark of any other
+// function is counted in report.leftOut instead of listed.
 void appendOptRemarks(OptReport& report, std::vector<OptRemark> remarks,
                       const std::optional<std::string>& passFilter, bool missedOnly,
-                      std::string_view directory = {}, std::string_view root = {},
                       const std::set<std::string, std::less<>>* sampled = nullptr)
 {
     std::string passLower = passFilter ? lowered(*passFilter) : std::string{};
-    std::unordered_map<std::string, std::string> locations;
 
     for (OptRemark& r : remarks) {
         if (passFilter && lowered(r.pass) != passLower)
@@ -451,12 +464,6 @@ void appendOptRemarks(OptReport& report, std::vector<OptRemark> remarks,
         if (sampled != nullptr && !sampled->contains(r.function)) {
             report.leftOut = report.leftOut.value_or(0) + 1;
             continue;
-        }
-        if (!r.file.empty() && !directory.empty()) {
-            auto [location, newFile] = locations.try_emplace(r.file);
-            if (newFile)
-                location->second = reportPath(r.file, directory, root);
-            r.file = location->second;
         }
         report.remarks.push_back(std::move(r));
     }
@@ -2673,11 +2680,8 @@ int optCommand(std::span<const std::string_view> args, Sink out, Sink err)
                 for (OptRemark& remark : staged->remarks)
                     if (auto found = names->find(remark.function); found != names->end())
                         remark.qualifiedName = found->second;
-                std::vector<OptRemark> located = staged->remarks;
-                for (OptRemark& remark : located)
-                    if (!remark.file.empty())
-                        remark.file = reportPath(remark.file, unit.command.directory, root);
-                for (LoopReport& loop : sourceLoops(*module, std::move(*versions), located, unit.command.directory, root)) {
+                locateRemarks(staged->remarks, unit.command.directory, root);
+                for (LoopReport& loop : sourceLoops(*module, std::move(*versions), staged->remarks, unit.command.directory, root)) {
                     std::set<std::size_t> functions;
                     for (const LoopVersion& version : loop.versions)
                         if (functions.insert(version.function).second)
@@ -2696,8 +2700,7 @@ int optCommand(std::span<const std::string_view> args, Sink out, Sink err)
                     }
                     loops.push_back(std::move(loop));
                 }
-                appendOptRemarks(report, std::move(staged->remarks), opts->passFilter, opts->missedOnly, unit.command.directory, root,
-                                 profile ? &sampled : nullptr);
+                appendOptRemarks(report, std::move(staged->remarks), opts->passFilter, opts->missedOnly, profile ? &sampled : nullptr);
                 continue;
             }
             auto compileArgs = optCompileArguments(unit.command, objPath, yamlPath);
@@ -2714,8 +2717,9 @@ int optCommand(std::span<const std::string_view> args, Sink out, Sink err)
                 auto yamlBytes = readFile(yamlPath);
                 if (!yamlBytes)
                     return fail(yamlBytes.error());
-                appendOptRemarks(report, parseOptYaml(*yamlBytes), opts->passFilter, opts->missedOnly,
-                                 unit.command.directory, root);
+                std::vector<OptRemark> remarks = parseOptYaml(*yamlBytes);
+                locateRemarks(remarks, unit.command.directory, root);
+                appendOptRemarks(report, std::move(remarks), opts->passFilter, opts->missedOnly);
                 std::filesystem::remove(yaml, ec);
             }
             if (ec)
@@ -3281,7 +3285,7 @@ int runOptTests()
         const std::vector<OptRemark> remarks{ remark("missed", "f"), remark("missed", "g"), remark("passed", "g"), remark("missed", "gone") };
         const std::set<std::string, std::less<>> sampled{ "f" };
         OptReport profiled;
-        appendOptRemarks(profiled, remarks, std::nullopt, true, {}, {}, &sampled);
+        appendOptRemarks(profiled, remarks, std::nullopt, true, &sampled);
         OPT_CHECK(profiled.remarks.size() == 1 && profiled.remarks[0].function == "f" && profiled.leftOut == 2u);
         OPT_CHECK(profiled.summary.missed == 3 && profiled.summary.passed == 1);
         OptReport everything;
