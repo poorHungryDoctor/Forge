@@ -473,18 +473,19 @@ struct RawStackSample {
 struct CounterKind {
     std::string_view name;
     std::string_view windowsSource;
+    std::string_view windowsFallback; // counted instead where windowsSource is not listed; empty for none
     std::string_view linuxEvent;
     std::uint64_t linuxConfig;
     std::string_view windowsBias;
 };
 constexpr std::array<CounterKind, 4> counterKinds{ {
-    { "llc-misses", "LLCMisses", "cache-misses", 3, "" },
-    { "branch-mispredictions", "BranchMispredictions", "branch-misses", 5, "" },
-    { "cycles", "UnhaltedCoreCycles", "cycles", 0,
+    { "llc-misses", "LLCMisses", "", "cache-misses", 3, "" },
+    { "branch-mispredictions", "BranchMispredictions", "", "branch-misses", 5, "" },
+    { "cycles", "UnhaltedCoreCycles", "TotalCycles", "cycles", 0,
       "cycles include the kernel's handling of each sample and are not exact: on an i5-1035G4 a dot product read up to about "
       "15% low or high and a chain of dependent adds 0 to 13% high, varying run to run, higher when the machine was busy; not "
       "corrected" },
-    { "instructions", "InstructionRetired", "instructions", 1,
+    { "instructions", "InstructionRetired", "", "instructions", 1,
       "instructions include the kernel's handling of each sample: on an i5-1035G4 they read 0.1 to 1.2% high (a dot product "
       "and a chain of dependent adds); not corrected" },
 } };
@@ -1421,6 +1422,20 @@ std::expected<ULONG, std::string> profileSourceId(std::span<const unsigned char>
     return std::unexpected("this machine has no " + std::string(name) + " profile source; it has " +
                            (names.empty() ? std::string("none") : names));
 }
+
+// The profile source `kind` counts on this machine, with its listed name: windowsSource, else
+// windowsFallback when there is one. A machine with neither is refused naming windowsSource and the
+// sources it has. `cycles` falls back to TotalCycles on an AMD `Ryzen AI MAX+ PRO 395`, which has
+// no UnhaltedCoreCycles (README "Hardware counters").
+std::expected<std::pair<ULONG, std::string_view>, std::string> profileSourceFor(std::span<const unsigned char> sources,
+                                                                                const CounterKind& kind)
+{
+    const auto primary = profileSourceId(sources, kind.windowsSource);
+    if (primary) return std::pair{ *primary, kind.windowsSource };
+    if (!kind.windowsFallback.empty())
+        if (const auto fallback = profileSourceId(sources, kind.windowsFallback)) return std::pair{ *fallback, kind.windowsFallback };
+    return std::unexpected(primary.error());
+}
 #elif defined(__linux__)
 // The target's exit code when `status`, which waitpid returned for `waited`, is the exit of the
 // target process `childPid`: its exit status, or 128 + the signal that killed it. nullopt for a
@@ -1811,20 +1826,40 @@ int cpuSelfTest(Sink err)
                walk({ "a.exe!main", "ntdll.dll!RtlUserThreadStart", "a.exe!stray" }) == 2 &&
                walk({ "a.exe!leaf", "a.exe!main" }) == 2 && walk({}) == 0;
     });
-    test("a profile source is found by its listed name; a missing one is refused naming those listed", [&] {
-        constexpr std::size_t descriptionAt = offsetof(PROFILE_SOURCE_INFO, Description);
+    constexpr std::size_t descriptionAt = offsetof(PROFILE_SOURCE_INFO, Description);
+    // The records TraceQueryInformation(TraceProfileSourceListInfo) writes for these (id, name)
+    // pairs.
+    auto sourceList = [&](std::initializer_list<std::pair<ULONG, std::wstring_view>> sources) {
         std::vector<unsigned char> list;
-        auto add = [&](ULONG source, std::wstring_view name, bool last) {
+        std::size_t remaining = sources.size();
+        for (const auto& [source, name] : sources) {
             const std::size_t at = list.size(), bytes = (descriptionAt + (name.size() + 1) * sizeof(wchar_t) + 7) / 8 * 8;
             list.resize(at + bytes);
             PROFILE_SOURCE_INFO info{};
-            info.NextEntryOffset = last ? 0 : static_cast<ULONG>(bytes);
+            info.NextEntryOffset = --remaining == 0 ? 0 : static_cast<ULONG>(bytes);
             info.Source = source;
             std::memcpy(list.data() + at, &info, descriptionAt);
             std::memcpy(list.data() + at + descriptionAt, name.data(), name.size() * sizeof(wchar_t));
-        };
-        add(0, L"Timer", false);
-        add(11, L"BranchMispredictions", true);
+        }
+        return list;
+    };
+    // Source ids and names as the AMD `Ryzen AI MAX+ PRO 395` lists them (TotalCycles is 19), and
+    // UnhaltedCoreCycles as an i5-1035G4 lists it (25).
+    test("`cycles` counts UnhaltedCoreCycles where listed, else TotalCycles, else the machine is refused", [&] {
+        const auto cycles = std::ranges::find(counterKinds, "cycles", &CounterKind::name);
+        const auto llc = std::ranges::find(counterKinds, "llc-misses", &CounterKind::name);
+        const auto amd = sourceList({ { 0, L"Timer" }, { 10, L"CacheMisses" }, { 19, L"TotalCycles" } });
+        const auto both = sourceList({ { 0, L"Timer" }, { 19, L"TotalCycles" }, { 25, L"UnhaltedCoreCycles" } });
+        const auto neither = sourceList({ { 0, L"Timer" }, { 10, L"CacheMisses" } });
+        const auto fromAmd = profileSourceFor(amd, *cycles), fromBoth = profileSourceFor(both, *cycles);
+        const auto fromNeither = profileSourceFor(neither, *cycles), llcOnAmd = profileSourceFor(amd, *llc);
+        return fromAmd && fromAmd->first == 19u && fromAmd->second == "TotalCycles" && fromBoth && fromBoth->first == 25u &&
+               fromBoth->second == "UnhaltedCoreCycles" && !fromNeither &&
+               fromNeither.error().ends_with("this machine has no UnhaltedCoreCycles profile source; it has Timer, CacheMisses") &&
+               !llcOnAmd && llcOnAmd.error().starts_with("this machine has no LLCMisses profile source");
+    });
+    test("a profile source is found by its listed name; a missing one is refused naming those listed", [&] {
+        const auto list = sourceList({ { 0, L"Timer" }, { 11, L"BranchMispredictions" } });
         auto refused = [](const std::expected<ULONG, std::string>& found, std::string_view reason) {
             return !found && found.error().ends_with(reason);
         };
@@ -3289,11 +3324,12 @@ int sampleCountersWindows(const SampleChildOptions& options, Sink out, Sink err)
     const CounterKind& kind = counterKinds[*options.counter];
     const WindowsLaunch launch = windowsLaunch(options);
     const ProfileCalls calls = profileCalls();
-    const auto source = profileSourceId(profileSources(), kind.windowsSource);
-    if (!source) throw std::runtime_error(source.error());
+    const auto found = profileSourceFor(profileSources(), kind);
+    if (!found) throw std::runtime_error(found.error());
+    const auto [source, sourceName] = *found;
     ULONG interval = 0;
-    if (const LONG status = calls.interval(*source, &interval); status < 0 || interval == 0)
-        throw std::runtime_error("cannot read the " + std::string(kind.windowsSource) + " source's interval: NTSTATUS " + ntStatusText(status));
+    if (const LONG status = calls.interval(source, &interval); status < 0 || interval == 0)
+        throw std::runtime_error("cannot read the " + std::string(sourceName) + " source's interval: NTSTATUS " + ntStatusText(status));
     std::vector<GROUP_AFFINITY> processors = activeProcessors();
     SYSTEM_INFO system{};
     GetSystemInfo(&system);
@@ -3304,7 +3340,7 @@ int sampleCountersWindows(const SampleChildOptions& options, Sink out, Sink err)
     CounterRun run;
     run.target = utf16ToUtf8(launch.target);
     run.kind = *options.counter;
-    run.source = std::string(kind.windowsSource);
+    run.source = std::string(sourceName);
     run.interval = interval;
     run.bucketBytes = 1u << moduleBucketShift;
     run.bias = std::string(kind.windowsBias);
@@ -3326,13 +3362,13 @@ int sampleCountersWindows(const SampleChildOptions& options, Sink out, Sink err)
         child.emplace(startSampledChild(launch));
         run.pid = child->pid;
         refuseWow64(child->process.value);
-        everything.emplace(calls, child->process.value, *source, lowest, highest + 1 - lowest, 31, processors);
+        everything.emplace(calls, child->process.value, source, lowest, highest + 1 - lowest, 31, processors);
         const auto [imageBase, imageSize] = imageRange(child->process.value);
         std::map<DWORD64, WinModule> modules;
         modules.emplace(imageBase, WinModule{ imageBase, static_cast<DWORD>(imageSize), launch.target, fileNameOf(run.target) });
         std::set<DWORD64> profiled{ imageBase };
         profiles.emplace_back().path = run.target;
-        profiles.back().profile.emplace(calls, child->process.value, *source, imageBase, imageSize, moduleBucketShift, processors);
+        profiles.back().profile.emplace(calls, child->process.value, source, imageBase, imageSize, moduleBucketShift, processors);
         if (ResumeThread(child->thread.value) == static_cast<DWORD>(-1)) throw winError("resume CPU sample-child");
         resumed = true;
         const auto startedAt = std::chrono::steady_clock::now();
@@ -3355,7 +3391,7 @@ int sampleCountersWindows(const SampleChildOptions& options, Sink out, Sink err)
                 ModuleProfile& entry = profiles.emplace_back();
                 entry.path = utf16ToUtf8(module.path);
                 try {
-                    entry.profile.emplace(calls, child->process.value, *source, base, module.size, moduleBucketShift, processors);
+                    entry.profile.emplace(calls, child->process.value, source, base, module.size, moduleBucketShift, processors);
                 } catch (const std::exception& error) {
                     entry.error = std::string("not profiled: ") + error.what();
                 }

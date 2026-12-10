@@ -1195,7 +1195,7 @@ without elevation, and gives the samples to functions and source lines:
 |---|---|---|---|
 | `llc-misses` | last-level cache misses | `LLCMisses` | `cache-misses` |
 | `branch-mispredictions` | mispredicted branches | `BranchMispredictions` | `branch-misses` |
-| `cycles` | core clock cycles | `UnhaltedCoreCycles` | `cycles` |
+| `cycles` | core clock cycles | `UnhaltedCoreCycles`, else `TotalCycles` | `cycles` |
 | `instructions` | instructions retired | `InstructionRetired` | `instructions` |
 
 A sample is taken every 65,536 events (the interval), at the user-mode instruction the
@@ -1318,6 +1318,34 @@ on; other agents' builds kept the machine at 50 to 100% CPU):
   chains overlap). The accuracy table times the same kernels in cycles another way; these
   cycles are 0.96 to 1.27 times its `busy` column, the 5th percentile with the other
   hyperthread busy, as it mostly was here.
+
+**An AMD Ryzen AI MAX+ PRO 395** (16 cores, 32 threads, Windows 11 Pro 26300, memory
+integrity on, unelevated; verified there). It lists these profile sources: Timer,
+TotalIssues, BranchInstructions, DcacheMisses, IcacheMisses, BranchMispredictions,
+IcacheIssues, DcacheAccesses, TotalCycles, CacheMisses, InstructionRetired, ICFetch,
+ICMiss, FRRetiredx86Instructions, FRRetiredBranches, FRRetiredBranchesMispredicted and
+DCAccess: no `UnhaltedCoreCycles` and no `LLCMisses`.
+
+- **`cycles` counts `TotalCycles` there.** `cycles` takes `UnhaltedCoreCycles` where the
+  machine lists it and `TotalCycles` where it does not; the report's `source` and `--text`
+  counter line name the one used. Against the clock the core ran at, on a pointer chase
+  over 256 MiB (20M steps) then 335.5M random branches, sampled events over the
+  interrupt-free run time were 0.987 to 1.004 of 5.106 GHz in three runs on an idle
+  machine, and 1.000 to 1.016 of 1.917 GHz in three runs while the GPU trained a model
+  (that clock is Windows' `% Processor Performance` of the busy core, 64% of its 3,000 MHz
+  base), so the source counts user-mode core cycles at the clock of the moment.
+  `forge hardware measure` gave 5.04 GHz in the second state: its clock is the fastest of
+  interleaved bursts, not the clock sustained under load. Each sample cost the target about
+  17,000 cycles (3.3 us at 5.1 GHz, 8.7 to 8.9 us at 1.92 GHz), so at one per 65,536 cycles
+  the events fell about 21% short of the sampled run time times the clock. The bias note
+  above is Intel's and has not been measured on this machine.
+- **`llc-misses` is refused there, by name** (`this machine has no LLCMisses profile
+  source`). It is not mapped to `CacheMisses` or `DcacheMisses`, the two sources it lists
+  for data-cache misses: both create and start with `STATUS_SUCCESS` but gave zero
+  samples in three runs over a workload that makes about 20M last-level misses, so a
+  mapping would give a silent 0.
+- `branch-mispredictions` gave 167.8M events on the loop above, 100% in its function: half
+  of its 335.5M random branches is 167.77M. `instructions` gave 2.68G events on it.
 
 ### WPR/xperf system ETW capture (`--capture`, Windows)
 
