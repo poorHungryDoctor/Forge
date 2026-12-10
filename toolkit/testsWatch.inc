@@ -540,6 +540,8 @@ void testWatchGpuEndToEnd()
     CHECK(laterUtilization);
     CHECK(peakDedicated + peakShared >= 256.0);
     auto summary = parseJsonDetailed(lines.back());
+    CHECK(summary && summary->get("gpuUtilizationMeanPct") && summary->get("gpuUtilizationMeanPct")->doubleOr(-1.0) >= 0.0);
+    CHECK(summary && summary->get("gpuCappedSamples") && summary->get("gpuCappedSamples")->intOr(-1) >= 0);
     CHECK(summary && summary->get("peak"));
     if (summary && summary->get("peak")) {
         const JsonValue* dedicated = summary->get("peak")->get("gpuDedicatedMb");
@@ -634,6 +636,82 @@ void testWatchJsonSurvivesKill()
     removeAll(dir);
 }
 
+// A run's mean utilization is exact by construction: the counters move an engine's running time
+// between intervals but conserve the total. One engine reads 115 then 85 over two one-second
+// intervals (worked by hand: 1.15 s + 0.85 s busy in 2 s = 100%, where capping each reading would give
+// (100 + 85) / 2 = 92.5); another reads 30 twice (30%); a third is two processes of 60 and 70 (130, capped).
+void testWatchGpuMeanUtilizationIsExact()
+{
+    const std::string a = "luid_0x00000000_0x000158b9_phys_0";
+    auto interval = [&](double first, double second, double third, double fourth) {
+        return std::vector<GpuCounterRow>{ { "pid_1_" + a + "_eng_0_engtype_3D", first },
+                                           { "pid_1_" + a + "_eng_1_engtype_Copy", second },
+                                           { "pid_1_" + a + "_eng_2_engtype_3D", third },
+                                           { "pid_2_" + a + "_eng_2_engtype_3D", fourth } };
+    };
+    GpuBusy busy;
+    CHECK(!gpuMeanBusyPct(busy)); // nothing measured yet
+    auto add = [&](const std::vector<GpuCounterRow>& rows) {
+        auto sums = gpuEngineSums(rows, 0, 0x158b9);
+        CHECK(sums.has_value());
+        busy.seconds += 1.0;
+        return sums ? gpuAddInterval(busy, 0, 0x158b9, *sums, 1.0) : false;
+    };
+    CHECK(add(interval(115.0, 30.0, 60.0, 70.0)));  // 115 and 130 read above 100
+    CHECK(!add(interval(85.0, 30.0, 0.0, 0.0)));    // nothing above 100
+    auto mean = gpuMeanBusyPct(busy);
+    CHECK(mean && std::abs(*mean - 100.0) < 1e-9);
+    // The engine of the two processes was busy 1.30 s of 2 s: not the busiest, so not the mean.
+    CHECK(busy.engineSeconds.size() == 3);
+}
+
+// The next deadline is the next multiple of the period after the elapsed time: worked by hand.
+void testWatchNextDeadline()
+{
+    CHECK(watchNextDeadlineMs(0, 100) == 100);
+    CHECK(watchNextDeadlineMs(30, 100) == 100);
+    CHECK(watchNextDeadlineMs(100, 100) == 200); // on the deadline: the next one, never back to back
+    CHECK(watchNextDeadlineMs(230, 100) == 300); // a late sample skips the deadline it missed
+    CHECK(watchNextDeadlineMs(1234, 50) == 1250);
+}
+
+// --interval-ms is a period: each sample is due at the first multiple of the interval after the
+// sample before it, however long that sample took. As a pause after each sample, the spacing was 60
+// to 70 ms for 50 ms on a Windows laptop: every sample came later than the last by its own run
+// time. A sample's lateness is its time less the multiple it was due at. Drift adds to the lateness
+// of every later sample (modulo the period), so the median lateness passes half a period once the
+// drift over the run passes about one period. A stall makes one sample late and the deadlines it
+// skips do not count, so the median tolerates a stall where a bound on the last sample would not.
+void testWatchSamplesArePeriodic()
+{
+#ifdef _WIN32
+    Result r = runForge({ "watch", "--json", "--interval-ms", "100", "--", "ping", "-n", "3", "127.0.0.1" });
+#else
+    Result r = runForge({ "watch", "--json", "--interval-ms", "100", "--", "/bin/sh", "-c", "sleep 2" });
+#endif
+    const long long periodMs = 100;
+    std::vector<long long> atMs; // in whole milliseconds, so the multiples below are exact
+    for (std::string_view line : splitLines(trim(r.out))) {
+        auto parsed = parseJsonDetailed(line);
+        if (!parsed || !parsed->get("type") || parsed->get("type")->strOr() != "sample")
+            continue;
+        CHECK(parsed->get("atSec") != nullptr);
+        atMs.push_back(parsed->get("atSec") ? std::llround(parsed->get("atSec")->doubleOr(0.0) * 1000.0) : 0);
+    }
+    CHECK(atMs.size() >= 10);
+    if (atMs.size() < 10)
+        return;
+    // Never faster than the period: a stall or a skipped deadline only makes samples later. (atSec
+    // is printed to 10 ms.)
+    CHECK(atMs.back() >= static_cast<long long>(atMs.size() - 1) * periodMs - 10);
+    std::vector<long long> latenessMs;
+    for (std::size_t k = 1; k < atMs.size(); ++k)
+        latenessMs.push_back(atMs[k] - (atMs[k - 1] / periodMs + 1) * periodMs);
+    const auto middle = latenessMs.begin() + static_cast<std::ptrdiff_t>(latenessMs.size() / 2);
+    std::ranges::nth_element(latenessMs, middle);
+    CHECK(*middle < periodMs / 2);
+}
+
 } // namespace
 
 void runWatchTestSuite()
@@ -650,6 +728,9 @@ void runWatchTestSuite()
     testWatchStallTimeoutIsMilliseconds();
     testWatchUpdatePeak();
     testWatchSummaryReportsPeaks();
+    testWatchGpuMeanUtilizationIsExact();
+    testWatchNextDeadline();
+    testWatchSamplesArePeriodic();
     testWatchGpuEngineCapsAtOneHundred();
     testWatchChildRelativeProgramPath();
     testWatchSamplesCarryTime();

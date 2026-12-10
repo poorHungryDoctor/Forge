@@ -23,6 +23,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -3713,6 +3714,36 @@ struct GpuCounterRow {
 // with no rows is idle: 0. A row whose instance name does not parse is an error.
 std::expected<double, std::string> gpuBusiestEngine(std::span<const GpuCounterRow> engines, std::uint32_t luidHigh,
                                                     std::uint32_t luidLow);
+
+// Each engine of the adapter with the LUID (high, low) as (phys, eng) -> percent summed over the
+// processes using it, uncapped. A row whose instance name does not parse is an error.
+using GpuEngineSums = std::map<std::pair<std::uint32_t, std::uint32_t>, double>;
+std::expected<GpuEngineSums, std::string> gpuEngineSums(std::span<const GpuCounterRow> engines, std::uint32_t luidHigh,
+                                                        std::uint32_t luidLow);
+
+// Busy time of every engine over a run, summed from uncapped per-interval readings. The counters
+// move an engine's running time between intervals (a packet is accounted when it completes) but
+// conserve the total, so busy time over elapsed time is exact where a per-interval percentage is
+// not.
+struct GpuBusy {
+    // (luid high, luid low, phys, eng) -> seconds the engine was busy.
+    std::map<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t>, double> engineSeconds;
+    double seconds = 0.0; // elapsed time of the intervals added; the caller adds each interval's length once
+    std::uint64_t cappedSamples = 0; // intervals in which some engine read above 100%
+};
+
+// Adds one interval's readings of one adapter to busy. sums: its engines' percentages for the
+// interval. intervalSeconds: the interval's length. Returns whether an engine read above 100%.
+bool gpuAddInterval(GpuBusy& busy, std::uint32_t luidHigh, std::uint32_t luidLow, const GpuEngineSums& sums,
+                    double intervalSeconds);
+
+// The busiest engine's busy time over the elapsed time, in percent; empty before any interval.
+std::optional<double> gpuMeanBusyPct(const GpuBusy& busy);
+
+// When the next sample of a watch with period intervalMs is due, in ms since it started: the next
+// multiple of the period after elapsedMs, so a late sample does not move later ones and a missed
+// deadline is skipped, never made up with samples back to back.
+std::uint64_t watchNextDeadlineMs(std::uint64_t elapsedMs, std::uint64_t intervalMs);
 
 // Bytes of the adapter with the LUID (high, low), summed over its physical adapters; empty when no
 // row names it (it is then unmeasured, not 0).

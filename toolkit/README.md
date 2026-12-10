@@ -855,12 +855,24 @@ video memory; `sharedUsedMb` and `sharedTotalMb` are the same for shared system 
 engine's sum is capped at 100: the counter is the running time of work packets that finished in the
 interval over the interval, so a short interval can receive a long packet whole. Measured (reasoned
 mechanism, measured excess) on a Radeon 8060S: one engine at 115.1% in PDH alone, samples of 184.6
-at `--interval-ms 50` and 40 to 111 at 1000. The cap is the physical bound, as Task Manager applies it. Microsoft
+at `--interval-ms 50` and 40 to 111 at 1000. The cap is the physical bound, as Task Manager applies it.
+Below about a second the per-sample value is on/off noise by the same mechanism: on the AMD laptop at
+`--interval-ms 50`, 53 of 191 samples read exactly 100.0, about 130 read 0 to 5 and a few 28 to 31 or 84
+to 93; at 1000 ms, 4 of 21 read 100 and the rest 34 to 99. The counters conserve the total busy time, so
+the summary's `gpuUtilizationMeanPct` is a run's real figure: each engine's uncapped per-interval sum
+times the interval's length (forge's own clock at the two collections), accumulated, the busiest
+engine's busy time over the elapsed time. `gpuCappedSamples` counts the samples in which an engine was
+capped, so a capped 100 can be told from a measured one. Microsoft
 describes Task Manager's figure the same way: "Instead we opted to pick the percentage utilization of
 the busiest engine as a representative of the overall GPU usage." (DirectX developer blog, "GPUs in the
 Task Manager"). It is a rate between two counter collections, so the first sample lacks it (`--once`
 never has it); one counter query stays open for the whole watch. An adapter no process uses has no
 engine instance and reads 0, a measurement.
+
+`--interval-ms` is a period: sample k is due at k times the interval after the start, a late sample does
+not move later ones, and a missed deadline is skipped, never made up with samples back to back (as a
+pause between samples the spacing was 60 to 70 ms for 50 ms on the AMD laptop, and 1010 to 1020 ms for
+1000).
 
 Every sample has `atSec`, seconds since the watch started (the field the summary's peaks use), and
 `--json` records are flushed one by one, so a watch killed from outside leaves every written line whole.

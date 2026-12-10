@@ -62,7 +62,7 @@ std::string watchUsage()
            "  --tree                      aggregate CPU/memory across child processes\n"
            "                              (with --pid or --)\n"
            "  --once                      single-shot snapshot/parse and exit\n"
-           "  --interval-ms <ms>          polling interval (default: 2000, min: 50)\n"
+           "  --interval-ms <ms>          sampling period (default: 2000, min: 50)\n"
            "  --gpu                       nvidia-smi, plus Windows counters for other GPUs\n"
            "  --slurm <jobid>             probe Slurm job state via squeue if available\n"
            "  --metric <name>=<pattern>   extract custom numeric metric (repeatable)\n"
@@ -652,6 +652,10 @@ struct GpuSnapshot {
     std::optional<double> processDedicatedMb;
     std::optional<double> processSharedMb;
     std::string processMemoryReason; // why processDedicatedMb is absent although a process is watched
+    // Over the run so far, from the counters: the busiest engine's mean (see GpuBusy) and the
+    // samples in which an engine was capped; absent without counters or before a second collection.
+    std::optional<double> utilizationMeanPct;
+    std::uint64_t cappedSamples = 0;
 };
 
 // Appends the GPUs nvidia-smi lists to snap; returns why there are none, or empty.
@@ -796,6 +800,8 @@ struct GpuProbeState {
     bool opened = false;
     std::string openError; // why the counters did not open; empty when they did
     GpuCounters counters;
+    GpuBusy busy; // uncapped engine readings over the run
+    std::chrono::steady_clock::time_point lastCollect;
 };
 
 // Fills snap from the counters: the non-NVIDIA hardware adapters and the memory of the watched
@@ -832,6 +838,10 @@ std::string probeWddm(GpuProbeState& state, std::span<const std::uint64_t> pids,
     if (std::string error = state.counters.collect(); !error.empty())
         return fail(error);
 
+    // The interval each rate covers is between two collections: forge's own clock at each.
+    const auto collectedAt = std::chrono::steady_clock::now();
+    const double intervalSeconds = std::chrono::duration<double>(collectedAt - state.lastCollect).count();
+    state.lastCollect = collectedAt;
     auto rowsOf = [&](GpuCounters::Counter which) { return state.counters.rows(which); };
     auto engines = state.counters.hasRates() ? rowsOf(GpuCounters::engineUtilization)
                                              : std::expected<std::vector<GpuCounterRow>, std::string>(std::vector<GpuCounterRow>{});
@@ -853,6 +863,7 @@ std::string probeWddm(GpuProbeState& state, std::span<const std::uint64_t> pids,
             snap.processSharedMb = *shared / bytesPerMb;
         }
     }
+    bool anyCapped = false;
     for (const DxgiAdapter* adapter : adapters) {
         std::uint32_t high = 0, low = 0;
         std::from_chars(adapter->luid.data(), adapter->luid.data() + 8, high, 16);
@@ -873,9 +884,18 @@ std::string probeWddm(GpuProbeState& state, std::span<const std::uint64_t> pids,
             stat.memoryUsedMb = **dedicated / bytesPerMb;
         if (*shared)
             stat.sharedUsedMb = **shared / bytesPerMb;
-        if (state.counters.hasRates())
+        if (state.counters.hasRates()) {
             stat.utilizationPct = *busiest;
+            // The sums were checked by gpuBusiestEngine, so this parse cannot fail.
+            anyCapped = gpuAddInterval(state.busy, high, low, *gpuEngineSums(*engines, high, low), intervalSeconds) || anyCapped;
+        }
         snap.gpus.push_back(std::move(stat));
+    }
+    if (state.counters.hasRates() && !adapters.empty()) {
+        state.busy.seconds += intervalSeconds;
+        state.busy.cappedSamples += anyCapped ? 1 : 0;
+        snap.utilizationMeanPct = gpuMeanBusyPct(state.busy);
+        snap.cappedSamples = state.busy.cappedSamples;
     }
     return noAdapter;
 }
@@ -1456,7 +1476,7 @@ std::string serializeAlertJson(const WatchAlert& a)
 
 // Writes the GPU keys of a sample or summary: gpuAvailable, then the GPUs (or why there are none)
 // and the watched processes' GPU memory. An unmeasured value is left out, never written as 0.
-void writeGpuJson(JsonWriter& w, const GpuSnapshot& gpu)
+void writeGpuJson(JsonWriter& w, const GpuSnapshot& gpu, bool summary)
 {
     if (!gpu.probed)
         return;
@@ -1485,6 +1505,10 @@ void writeGpuJson(JsonWriter& w, const GpuSnapshot& gpu)
         }
         w.endArray();
     }
+    if (summary && gpu.utilizationMeanPct) {
+        w.key("gpuUtilizationMeanPct").number(*gpu.utilizationMeanPct, 1);
+        w.key("gpuCappedSamples").integer(gpu.cappedSamples);
+    }
     if (gpu.processDedicatedMb)
         w.key("gpuDedicatedMb").number(*gpu.processDedicatedMb, 3);
     if (gpu.processSharedMb)
@@ -1509,7 +1533,7 @@ std::string serializeSampleJson(const ProcessTelemetry& proc, const GpuSnapshot&
         w.key("privateMb").number(proc.privateMb, 3);
     }
     w.key("logBytes").integer(logBytes);
-    writeGpuJson(w, gpu);
+    writeGpuJson(w, gpu, false);
     if (slurm.probed) {
         w.key("slurmAvailable").boolean(slurm.available);
         if (slurm.available) {
@@ -1663,7 +1687,7 @@ std::string serializeSummaryJson(const WatchState& state, const ProcessTelemetry
         w.key("stepsPerSec").number(*stepsPerSec, 4);
     if (etaSeconds)
         w.key("etaSeconds").number(*etaSeconds, 2);
-    writeGpuJson(w, gpu);
+    writeGpuJson(w, gpu, true);
     if (slurm.probed) {
         w.key("slurmAvailable").boolean(slurm.available);
         if (slurm.available) {
@@ -1756,10 +1780,10 @@ std::expected<GpuInstance, std::string> parseGpuInstance(std::string_view name)
     return instance;
 }
 
-std::expected<double, std::string> gpuBusiestEngine(std::span<const GpuCounterRow> engines, std::uint32_t luidHigh,
-                                                    std::uint32_t luidLow)
+std::expected<GpuEngineSums, std::string> gpuEngineSums(std::span<const GpuCounterRow> engines, std::uint32_t luidHigh,
+                                                        std::uint32_t luidLow)
 {
-    std::map<std::pair<std::uint32_t, std::uint32_t>, double> perEngine; // (phys, eng) -> sum over processes
+    GpuEngineSums perEngine;
     for (const GpuCounterRow& row : engines) {
         auto instance = parseGpuInstance(row.instance);
         if (!instance)
@@ -1769,15 +1793,50 @@ std::expected<double, std::string> gpuBusiestEngine(std::span<const GpuCounterRo
         if (instance->luidHigh == luidHigh && instance->luidLow == luidLow)
             perEngine[{ instance->phys, *instance->engine }] += row.value;
     }
+    return perEngine;
+}
+
+std::expected<double, std::string> gpuBusiestEngine(std::span<const GpuCounterRow> engines, std::uint32_t luidHigh,
+                                                    std::uint32_t luidLow)
+{
+    auto perEngine = gpuEngineSums(engines, luidHigh, luidLow);
+    if (!perEngine)
+        return std::unexpected(perEngine.error());
     // The counters can exceed 100 for one engine: it is the running time of work packets that
     // finished in the interval divided by the interval, so a short interval can receive a long
     // packet whole. Measured on an AMD laptop: one engine at 115.1% in PDH alone, samples of 184.6
     // at 50 ms and 40 to 111 at 1000 ms. An engine cannot run more than all of the time: cap its
-    // sum at 100.
+    // sum at 100. GpuBusy keeps the uncapped readings for the run's exact mean.
     double busiest = 0.0;
-    for (const auto& [engine, percent] : perEngine)
+    for (const auto& [engine, percent] : *perEngine)
         busiest = std::max(busiest, std::min(percent, 100.0));
     return busiest;
+}
+
+bool gpuAddInterval(GpuBusy& busy, std::uint32_t luidHigh, std::uint32_t luidLow, const GpuEngineSums& sums,
+                    double intervalSeconds)
+{
+    bool capped = false;
+    for (const auto& [engine, percent] : sums) {
+        busy.engineSeconds[{ luidHigh, luidLow, engine.first, engine.second }] += percent / 100.0 * intervalSeconds;
+        capped = capped || percent > 100.0;
+    }
+    return capped;
+}
+
+std::optional<double> gpuMeanBusyPct(const GpuBusy& busy)
+{
+    if (busy.seconds <= 0.0)
+        return std::nullopt;
+    double busiest = 0.0;
+    for (const auto& [engine, seconds] : busy.engineSeconds)
+        busiest = std::max(busiest, seconds);
+    return 100.0 * busiest / busy.seconds;
+}
+
+std::uint64_t watchNextDeadlineMs(std::uint64_t elapsedMs, std::uint64_t intervalMs)
+{
+    return (elapsedMs / intervalMs + 1) * intervalMs;
 }
 
 std::expected<std::optional<double>, std::string> gpuAdapterBytes(std::span<const GpuCounterRow> rows,
@@ -2244,7 +2303,12 @@ int watchCommand(std::span<const std::string_view> args, Sink out, Sink err)
             // Standalone log tailing runs until interrupted unless --once is set.
         }
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(opts.intervalMs));
+        // A period, not a pause: the next sample is due at the next multiple of the interval since
+        // the start, so work in a sample does not stretch the spacing and a late one skips a
+        // deadline.
+        const auto sinceStart = std::chrono::steady_clock::now() - state.startWall;
+        const auto elapsedMs = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(sinceStart).count());
+        std::this_thread::sleep_until(state.startWall + std::chrono::milliseconds(watchNextDeadlineMs(elapsedMs, opts.intervalMs)));
     }
 
     if (child)
