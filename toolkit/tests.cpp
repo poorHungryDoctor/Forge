@@ -795,21 +795,27 @@ void hardwareMeasure()
         CHECK(measureCurveSizes(1ull << 30).back() == (128ull << 20));
     }
 
-    // Level picking on a synthetic curve: sizes by hand, caches 32 KiB, 256 KiB, 4 MiB.
+    // Level picking on a synthetic curve: sizes by hand, caches 32 KiB, 256 KiB, 2 MiB, 4 MiB. The
+    // chase's buffer spans at most half the level: below 1 MiB it spans its footprint; from 1 MiB
+    // the page-local walk takes one line of each 128-byte pair, so with 64-byte lines it spans
+    // twice its footprint and with 128-byte lines its footprint (README, `caches[]`).
     {
         const std::vector<std::uint64_t> sizes = { 4096, 8192, 16384, 32768, 65536, 131072,
                                                    262144, 524288, 1048576, 2097152, 4194304, 16777216 };
-        auto pick = [&](std::uint64_t cache, std::uint64_t smaller) { return measurePickLevel(sizes, cache, smaller); };
+        auto pick = [&](std::uint64_t cache, std::uint64_t smaller, unsigned line = 64) { return measurePickLevel(sizes, line, cache, smaller); };
         CHECK(pick(32768, 0) == 2u);              // 16 KiB: the largest at most half of 32 KiB
         CHECK(pick(262144, 32768) == 5u);         // 128 KiB
-        CHECK(pick(4194304, 262144) == 9u);       // 2 MiB
+        CHECK(pick(4194304, 262144) == 8u);       // 1 MiB spans 2 MiB, half; 2 MiB would span all 4
+        CHECK(pick(2097152, 262144) == 7u);       // 512 KiB; 1 MiB would span all 2 MiB
+        CHECK(pick(4194304, 262144, 128) == 9u);  // 2 MiB: 128-byte lines, every line touched
         CHECK(!pick(4096, 0).has_value());        // nothing at most 2 KiB
         CHECK(!pick(65536, 32768).has_value());   // 32 KiB is not above the smaller level
     }
 
     // The plan from an injected cache table, so its rules hold on any machine. Chase sizes by hand:
-    // the curve point (4096 x 2^(k/2), rounded down to a multiple of 256) that is the largest at
-    // most half of the level and above the level before it.
+    // the largest curve point (4096 x 2^(k/2), rounded down to a multiple of 256) above the level
+    // before it whose buffer spans at most half of the level: its footprint below 1 MiB, twice that
+    // from 1 MiB (64-byte lines).
     {
         auto cache = [](unsigned level, std::string kind, std::uint64_t bytes) {
             MachineCache made;
@@ -825,23 +831,33 @@ void hardwareMeasure()
                 bytes.push_back(plan.sizes[index]);
             return bytes;
         };
-        // An i5-1035G4 as Windows reports it: k = 5 gives 23170.5, k = 19 gives 2965820.8.
+        // An i5-1035G4 as Windows reports it: k = 5 gives 23170.5 and k = 12 262144 (below 1 MiB,
+        // so each spans its footprint); for the 6 MiB L3, k = 17 gives 1482910.4, spanning 2.8 MiB
+        // (k = 18, 2 MiB, would span 4 MiB).
         const std::vector<MachineCache> laptop = { cache(1, "data", 49152), cache(1, "instruction", 32768), cache(2, "unified", 524288),
                                                    cache(3, "unified", 6291456) };
         auto plan = measurePlan(laptop, false);
-        CHECK(plan && plan->levels == std::vector<std::size_t>({ 0, 2, 3 }) && chaseBytes(*plan) == std::vector<std::uint64_t>({ 23040, 262144, 2965760 }));
+        CHECK(plan && plan->levels == std::vector<std::size_t>({ 0, 2, 3 }) && chaseBytes(*plan) == std::vector<std::uint64_t>({ 23040, 262144, 1482752 }));
+        // A 32 MiB L3, as Windows reports a Ryzen AI MAX+ PRO 395's (one CCD), under Zen 5's 48 KiB
+        // L1 data cache and 1 MiB L2: k = 5; k = 14, 524288, spanning half the L2; k = 22, 8 MiB,
+        // spanning 16 MiB (k = 23 would span 22.6 MiB).
+        const std::vector<MachineCache> ryzen = { cache(1, "data", 49152), cache(1, "instruction", 32768), cache(2, "unified", 1048576),
+                                                  cache(3, "unified", 33554432) };
+        auto zen = measurePlan(ryzen, false);
+        CHECK(zen && chaseBytes(*zen) == std::vector<std::uint64_t>({ 23040, 524288, 8388608 }));
         CHECK(plan && plan->memoryBytes == 16 * 6291456 && plan->memoryUnmeasured.empty());
         auto quickPlan = measurePlan(laptop, true);
         CHECK(quickPlan && quickPlan->memoryBytes == 4 * 6291456);
         // Memory needs a buffer at least twice the last level and at most 256 MiB, so 128 MiB is
         // the largest last level with memory measured. Over it, as on some of GitHub's Linux
         // runners (480 MiB for cpu0), memory is not measured, with the reason, and the levels above
-        // keep their sizes (k = 4, 14); the last level's chase is the curve's top, 128 MiB.
+        // keep their sizes (k = 4, 14). The last level's chase is k = 29 (94906265.6 bytes,
+        // spanning 181 MiB); the curve's top, 128 MiB, would span 256 MiB, over half of 480.
         auto table = [&](std::uint64_t last) {
             return std::vector<MachineCache>{ cache(1, "data", 32768), cache(2, "unified", 1048576), cache(3, "unified", last) };
         };
         auto runner = measurePlan(table(503316480), false);
-        CHECK(runner && chaseBytes(*runner) == std::vector<std::uint64_t>({ 16384, 524288, 134217728 }));
+        CHECK(runner && chaseBytes(*runner) == std::vector<std::uint64_t>({ 16384, 524288, 94906112 }));
         CHECK(runner && runner->memoryBytes == 0 && runner->memoryUnmeasured == "last level cache of 503316480 bytes is too large to measure memory in 256 MiB");
         auto largest = measurePlan(table(134217728), true);
         CHECK(largest && largest->memoryBytes == 268435456 && largest->memoryUnmeasured.empty());

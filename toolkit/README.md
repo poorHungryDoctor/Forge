@@ -125,13 +125,15 @@ under a second) is for tests.
   (`xor` of a register with itself), this mix, and adds with loads each ran 4.95 (the loop's own
   instructions not counted), so the mix measures the issue width, not a port. Three full runs there
   gave 4.99, 4.96 and 5.03.
-- `caches[]` and `load`: load-to-use latency is a pointer chase at a size at most half the level and
-  above the next smaller one. `load.latencyCycles` repeats the first data cache's latency for readers
+- `caches[]` and `load`: load-to-use latency is a pointer chase whose buffer spans at most half the
+  level, at the largest curve size that does and is above the next smaller level (why: after the
+  table below). `load.latencyCycles` repeats the first data cache's latency for readers
   of the file; `forge opt --machine` takes it from `caches`. Below 1 MiB the
   chase is one random cycle through every 64-byte line (Sattolo's algorithm; a test walks the
   cycle). From 1 MiB up it is a page-local walk: pages in random order, each page finished before the
   next, one random line from each 128-byte pair in random order (the adjacent-line prefetcher fetches
-  the other line of a pair, so none of its fetches is used; the buffer spans twice its footprint). The
+  the other line of a pair, so none of its fetches is used; the buffer spans twice its footprint, so
+  the footprint is at most a quarter of the level: 1482752 bytes for a 6 MiB L3). The
   page-local figures therefore leave out address translation, the full random ones include it (A/B
   below). Read bandwidth is sequential 256-bit (128-bit without AVX2) loads with 8 accumulators.
   `writeBytesPerCycle`, for the first data cache only, is sequential stores of one value at the same
@@ -148,7 +150,7 @@ under a second) is for tests.
   the last level most loads would hit it, so a last level over 128 MiB (some of GitHub's Linux runners
   report 480 MiB for cpu0) leaves `memory` out: `unmeasured.memory` gives the reason, stderr gives the
   same, every other value is measured and the exit code is 0. Each level's chase size follows the
-  rule above (a 480 MiB last level is chased at the curve's top, 128 MiB). It includes 4 KiB page
+  rule above (a 480 MiB last level is chased at 90.5 MiB, spanning 181 MiB). It includes 4 KiB page
   walks, and about 6% of the loads can still hit the last level. It is not page-local: the same walk
   gave 63 to 68 ns against 154 to 169 ns for full random, a gap too large to tell address translation
   from a prefetcher or DRAM row hits, so the figure that cannot be a prefetcher hit is kept. Bandwidth
@@ -180,12 +182,39 @@ size of the L1 data TLB) is not visible; at 256 KiB page-local is higher in all 
 2 MiB page-local is 1.5 to 2 times lower. That the gap is address translation is reasoned (nothing
 else differs but the page order), not isolated; the 1 MiB switch is a value from this machine.
 
+Why a chase spans at most half its level. Physical pages land in a physically indexed cache's sets
+at random, so a buffer filling a fraction f of a W-way cache puts a roughly Poisson number of lines,
+mean fW, in each set (reasoned). A set given more than W lines evicts the walk's own lines every
+pass, and under LRU every line in it misses. At f = 1 that is 42.4% of the sets of a 12-way cache
+(53.8% of the lines) and 43.4% of a 16-way one (53.3%); at f = 1/2 it is 0.88% and 0.37% (2.0% and
+0.82% of the lines), from the Poisson tails (computed). The span, not the footprint, bounds what the
+walk can hold: its own lines and the other line of each pair that an adjacent-line prefetcher
+fetches. On the i5-1035G4 one pass over one line of each pair in a 64 KiB footprint left the other
+lines at 31 to 35 cycles against 124 to 127 cold, so there the walk fills its whole span. Cycles per
+load on warm passes of the page-local walk at the L3 size the rule before this one chose (a footprint
+of about half the level, spanning about all of it: 94% of the i5-1035G4's L3, 100% of the Ryzen's)
+and at half that footprint, each run the minimum of 5 interleaved rounds (the i5-1035G4 rows
+verified, ran it; the Ryzen row measured on that machine):
+
+| machine, load | runs | span about the level | span about half |
+|---|---|---|---|
+| i5-1035G4 (6 MiB L3), below 50% busy | 18 | 127 (median) | 61 (median) |
+| i5-1035G4, 90% busy or more | 91 | 132 (median) | 129 (median) |
+| Ryzen AI MAX+ PRO 395 (32 MiB L3 a CCD), a GPU training job running | 5 | 241 to 257 | 39 to 83 |
+
+With the other cores busy the i5-1035G4's walk is evicted at either span. On the Ryzen the other
+line of a pair was not fetched (two L2-sized probes read slower after the pass than cold), so its
+footprint, not its span, filled half the L3 and the Poisson argument does not explain the 241 to
+257 (open); half the span still read 3 to 6 times lower there.
+
 Run on the same machine while other builds used 4 of the 8 logical processors (CPU 56 to 85% busy,
 so not idle): 10.5 to 11.6 s for the whole run; verified. Latency in cycles against published Ice
 Lake figures: `fadd`/`fmul`/`fma` 4.0 to 4.4 (4), `fdiv` 13.8 to 14.9 (13 to 15), `iadd` 1.0 (1),
 `imul.scalar` 3.0 (3), `imul.v128/v256` 5.0 (`pmuludq` 5), L1 5.2 (5, AnandTech's Ice Lake preview),
-L2 16.5 to 19 (13, same source; spread over 100% at that size), L3 127 cycles page-local, 180 to 204
-full random (30 to 36, same source; the other builds share the 6 MiB L3; not tested). `fma.v256` reads
+L2 16.5 to 19 (13, same source; spread over 100% at that size), L3 127 cycles page-local over a
+buffer spanning 94% of the L3 (the size chosen before the half-span rule above), 180 to 204 full
+random (30 to 36, same source; at 90% busy or more other cores evict the walk at either span, as the
+table above shows). `fma.v256` reads
 4.3 to 5.0 where 4 is published. Hypothesis tested: a lower clock under 256-bit FMA. Probe: run the
 `fma.v256` latency kernel (or the scalar one, or nothing) for 3 ms, then time the add chain at once,
 20 times each, interleaved. The add step after `fma.v256`, after scalar FMA and after nothing was the

@@ -287,10 +287,12 @@ std::vector<std::uint32_t> measurePageWalk(std::size_t lines, std::size_t lineBy
 // The buffer sizes of the latency curve: 4 KiB up, two per doubling, multiples of 256 bytes, ending
 // at exactly 4 * lastLevelBytes, or at 128 MiB when that is smaller.
 std::vector<std::uint64_t> measureCurveSizes(std::uint64_t lastLevelBytes);
-// The index in the ascending sizes of the one to measure a cache with: the largest size at most
-// half of cacheBytes (well inside it) and above smallerBytes (the next smaller level, so it misses
-// there), or nullopt when none.
-std::optional<std::size_t> measurePickLevel(std::span<const std::uint64_t> sizes, std::uint64_t cacheBytes,
+// The index in the ascending sizes of the one to measure a cache with: the largest size whose chase
+// buffer spans at most half of cacheBytes and that is above smallerBytes (the next smaller level,
+// so it misses there), or nullopt when none. A chase below 1 MiB spans its footprint; from 1 MiB
+// the page-local walk takes one line of each 128-byte pair, so with 64-byte lines it spans twice
+// its footprint and with longer lines its footprint. lineBytes: the cache line.
+std::optional<std::size_t> measurePickLevel(std::span<const std::uint64_t> sizes, unsigned lineBytes, std::uint64_t cacheBytes,
                                             std::uint64_t smallerBytes);
 // What `forge hardware measure` measures the data caches and memory with, from the cache table
 // alone.

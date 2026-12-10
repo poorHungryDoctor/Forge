@@ -3141,6 +3141,15 @@ constexpr std::uint64_t measureMaxBufferBytes = 256ull << 20;
 // hit. One machine: re-measure on another.
 constexpr std::uint64_t measurePageLocalBytes = 1ull << 20;
 
+namespace {
+// The bytes a chase over footprint bytes spans: the full random cycle touches every line, the
+// page-local walk one line of each 128-byte pair.
+std::uint64_t measureChaseSpan(std::uint64_t footprint, unsigned lineBytes)
+{
+    return footprint >= measurePageLocalBytes ? footprint * std::max<unsigned>(1, 128 / lineBytes) : footprint;
+}
+} // namespace
+
 std::vector<std::uint64_t> measureCurveSizes(std::uint64_t lastLevelBytes)
 {
     const std::uint64_t top = std::min(4 * lastLevelBytes, measureMaxBufferBytes / 2);
@@ -3155,11 +3164,23 @@ std::vector<std::uint64_t> measureCurveSizes(std::uint64_t lastLevelBytes)
     return sizes;
 }
 
-std::optional<std::size_t> measurePickLevel(std::span<const std::uint64_t> sizes, std::uint64_t cacheBytes,
+// A chase's buffer spans at most half its level. Physical pages land in a physically indexed
+// cache's sets at random, so a buffer filling a fraction f of a W-way cache puts a roughly Poisson
+// number of lines, mean f W, in each set. A set given more than W lines evicts the walk's own lines
+// every pass, and with least-recently-used replacement every line in it misses. With f = 1/2 that
+// is 0.88% of the sets of a 12-way cache (2.0% of the lines) and 0.37% of a 16-way one (0.82%);
+// with f = 1, 42.4% and 43.4% (53.8% and 53.3% of the lines): Poisson tails, computed. The span,
+// not the footprint, bounds what the walk can hold: its own lines and the other line of each pair
+// an adjacent-line prefetcher fetches. Measured (README, `forge hardware measure`): warm passes
+// read 61 cycles at half the span against 127 on the i5-1035G4 below 50% busy, 39 to 83 against
+// 241 to 257 on a Ryzen AI MAX+ PRO 395 (where no adjacent-line fetch was seen, so the argument
+// above does not explain its gap); at 90% busy or more the i5-1035G4 read 129 and 132, other cores
+// evicting the walk at either span.
+std::optional<std::size_t> measurePickLevel(std::span<const std::uint64_t> sizes, unsigned lineBytes, std::uint64_t cacheBytes,
                                             std::uint64_t smallerBytes)
 {
     for (std::size_t i = sizes.size(); i-- > 0;) {
-        if (2 * sizes[i] > cacheBytes) continue;
+        if (2 * measureChaseSpan(sizes[i], lineBytes) > cacheBytes) continue;
         if (sizes[i] > smallerBytes) return i;
         return std::nullopt;
     }
@@ -3180,7 +3201,7 @@ std::expected<MeasurePlan, std::string> measurePlan(std::span<const MachineCache
     std::uint64_t smaller = 0;
     for (std::size_t level : plan.levels) {
         const MachineCache& cache = caches[level];
-        auto pick = measurePickLevel(plan.sizes, cache.bytes, smaller);
+        auto pick = measurePickLevel(plan.sizes, plan.lineBytes, cache.bytes, smaller);
         if (!pick) return std::unexpected("no buffer size well inside the L" + std::to_string(cache.level) + " cache of " + std::to_string(cache.bytes) + " bytes");
         plan.picked.push_back(*pick);
         smaller = cache.bytes;
@@ -3825,7 +3846,7 @@ std::expected<void, std::string> measureCaches(const Timing& timing, bool wide, 
     probes.push_back(clockProbe(timing.opSeconds * 3));
     for (std::size_t i = 0; i < sizes.size(); ++i) {
         const bool pageLocal = sizes[i] >= measurePageLocalBytes;
-        const std::uint64_t span = pageLocal ? sizes[i] * std::max<unsigned>(1, 128 / plan.lineBytes) : sizes[i];
+        const std::uint64_t span = measureChaseSpan(sizes[i], plan.lineBytes);
         buffers.push_back(allocateAligned(span));
         std::uintptr_t start = buildChase(buffers.back().get(), span, plan.lineBytes, 1000 + i, pageLocal);
         probes.push_back(chaseProbe(start, sizes[i] / plan.lineBytes, timing.chaseSeconds));
