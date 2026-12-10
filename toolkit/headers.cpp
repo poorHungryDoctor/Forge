@@ -2266,6 +2266,52 @@ HeadersAnalysis aggregateHeaderReports(const std::vector<UnitHeaderReport>& unit
 // machine.
 constexpr double pchLoadMsPerSourceMb = 10.3;
 
+// One #include directive between files numbered as in choosePch: from includes to; written is how
+// the directive spells the file, as a pointer that outlives the call.
+struct Include {
+    std::size_t from, to;
+    const std::string* written;
+};
+
+// What the PCH includes, sorted, each as a project file's #include writes it, else by its path in
+// quotes: one file of each strongly connected component of the chosen files (a cycle, or a lone
+// file) that no arc from another component enters, its lowest-numbered member. Every other chosen
+// file is reached from one of these, so it comes in through it. Nodes 0 and 1 are the flow's source
+// and sink and are never listed; an unchosen file has no arc here. chosen: per node; includes:
+// every directive; paths: each node's path.
+std::vector<std::string> pchListing(const std::vector<bool>& chosen, const std::vector<Include>& includes,
+                                    const std::vector<std::string>& paths)
+{
+    std::vector<std::vector<std::size_t>> inside(chosen.size()); // chosen file -> the chosen files it includes
+    std::vector<const std::string*> spelling(chosen.size(), nullptr);
+    for (const Include& include : includes) {
+        if (!chosen[include.to])
+            continue;
+        if (chosen[include.from])
+            inside[include.from].push_back(include.to);
+        else if (spelling[include.to] == nullptr && !include.written->empty())
+            spelling[include.to] = include.written;
+    }
+    const auto components = stronglyConnectedComponents(inside);
+    std::vector<std::size_t> component(chosen.size());
+    for (std::size_t c = 0; c < components.size(); ++c)
+        for (std::size_t v : components[c])
+            component[v] = c;
+    std::vector<char> entered(components.size(), 0);
+    for (std::size_t v = 0; v < inside.size(); ++v)
+        for (std::size_t to : inside[v])
+            if (component[to] != component[v])
+                entered[component[to]] = 1;
+    std::vector<std::string> listed;
+    for (std::size_t c = 0; c < components.size(); ++c) {
+        const std::size_t root = components[c].front();
+        if (entered[c] == 0 && root >= 2 && chosen[root])
+            listed.push_back(spelling[root] != nullptr ? *spelling[root] : "\"" + paths[root] + "\"");
+    }
+    std::sort(listed.begin(), listed.end());
+    return listed;
+}
+
 // The headers to precompile: Picard's maximum-weight closure, the set closed under #include whose
 // parse time saved (each header's time per unit from costs, in every unit entering it) less the
 // time every unit takes to load its source (pchLoadMsPerSourceMb) is largest. Each file is a node;
@@ -2282,10 +2328,6 @@ std::expected<PchChoice, std::string> choosePch(const std::vector<UnitHeaderRepo
     std::vector<const UnitModel::File*> files{ nullptr, nullptr };
     std::vector<double> saved{ 0, 0 };
     std::vector<char> unit{ 0, 0 };
-    struct Include {
-        std::size_t from, to;
-        const std::string* written;
-    };
     std::vector<Include> includes;
     for (const UnitHeaderReport& report : reports) {
         const UnitModel& model = report.model;
@@ -2332,42 +2374,10 @@ std::expected<PchChoice, std::string> choosePch(const std::vector<UnitHeaderRepo
         out.parseMs += saved[v];
         out.loadMs += loadMsPerByte * static_cast<double>(files[v]->bytes);
     }
-    // What the PCH includes: each chosen file no chosen file includes, and one file of each cycle
-    // of chosen files none of those reaches, as a project file's #include writes it, else by its
-    // path. The rest come in through these.
-    std::vector<std::vector<std::size_t>> inside(files.size()); // chosen file -> the chosen files it includes
-    std::vector<char> included(files.size(), 0);
-    std::vector<const std::string*> spelling(files.size(), nullptr);
-    for (const Include& include : includes) {
-        if (!chosen[include.to])
-            continue;
-        if (chosen[include.from]) {
-            inside[include.from].push_back(include.to);
-            included[include.to] = 1;
-        } else if (spelling[include.to] == nullptr && !include.written->empty()) {
-            spelling[include.to] = include.written;
-        }
-    }
-    std::vector<char> covered(files.size(), 0);
-    const auto list = [&](std::size_t root) {
-        out.headers.push_back(spelling[root] != nullptr ? *spelling[root] : "\"" + files[root]->path + "\"");
-        std::vector<std::size_t> pending{ root };
-        covered[root] = 1;
-        while (!pending.empty()) {
-            const std::size_t v = pending.back();
-            pending.pop_back();
-            for (std::size_t to : inside[v])
-                if (covered[to]++ == 0)
-                    pending.push_back(to);
-        }
-    };
+    std::vector<std::string> paths(files.size());
     for (std::size_t v = 2; v < files.size(); ++v)
-        if (chosen[v] && included[v] == 0)
-            list(v);
-    for (std::size_t v = 2; v < files.size(); ++v)
-        if (chosen[v] && covered[v] == 0)
-            list(v);
-    std::sort(out.headers.begin(), out.headers.end());
+        paths[v] = files[v]->path;
+    out.headers = pchListing(chosen, includes, paths);
     return out;
 }
 
@@ -3977,6 +3987,21 @@ int runHeadersTests()
         }
         HeadersSinkBuffer bareOut, bareErr;
         CHECK_HEADERS(headersCommand(std::array<std::string_view, 2>{ "--all", "--pch" }, bareOut.sink(), bareErr.sink()) == 2);
+    }
+
+    // 10a. The PCH lists one file of each include cycle that nothing outside it includes, and no
+    //      file it reaches. Nodes 0 and 1 are the flow's source and sink; the paths are by hand.
+    //      c.h (node 2) is included by b.h, which is in the cycle a.h (3) <-> b.h (4) with a lower
+    //      number than both, so it comes in through the cycle and only a.h is listed. r.h (5)
+    //      includes d.h (6) and is itself written `<r.h>` by the unchosen node 7: only r.h is
+    //      listed, as written.
+    {
+        const std::vector<std::string> paths{ "", "", "c.h", "a.h", "b.h", "r.h", "d.h", "u.cpp" };
+        const std::string written = "<r.h>";
+        const std::string none;
+        const std::vector<Include> includes{ { 3, 4, &none }, { 4, 3, &none }, { 4, 2, &none }, { 5, 6, &none }, { 7, 5, &written } };
+        CHECK_HEADERS((pchListing({ false, false, true, true, true, false, false, false }, includes, paths) == std::vector<std::string>{ "\"a.h\"" }));
+        CHECK_HEADERS((pchListing({ false, false, false, false, false, true, true, false }, includes, paths) == std::vector<std::string>{ "<r.h>" }));
     }
 
     // 11a. A unit's own file never goes into the PCH, though another unit includes it and it saves
