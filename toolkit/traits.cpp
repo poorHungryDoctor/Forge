@@ -74,10 +74,12 @@ std::string traitsHelp()
            std::string(clangFormatVersion) +
            " in the toolchain cache (bash\n"
            "toolkit/fetchLlvm.sh).\n"
-           "Read-only. Each unit is parsed twice (once as written, once with a probe\n"
-           "trailer appended).\n"
+           "Edits no source file. Each unit is parsed twice (once as written, once with\n"
+           "a probe trailer appended).\n"
            "Example: forge traits --all --text\n"
-           "Exit 0 when analysis completes, 2 for invalid input or a parse/probe failure.\n";
+           "Exit 0 when analysis completes, 2 for invalid input or a parse/probe failure.\n"
+           "\n" +
+           resultCacheHelp("traits", "--include-all") + "The key covers the files both parses read.\n";
 }
 
 std::expected<TraitsOptions, std::string> parseTraitsArgs(std::span<const std::string_view> args)
@@ -896,8 +898,10 @@ bool samePath(std::string a, std::string b)
 #endif
 }
 
-// Both passes over one unit (design "Per translation unit: two parses").
-UnitTraits analyzeUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit& unit, std::string_view root, bool includeAll)
+// Both passes over one unit (design "Per translation unit: two parses"). reads: gains the files
+// both parses read, the unit's own file with the contents pass 2 read of it.
+UnitTraits analyzeUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit& unit, std::string_view root, bool includeAll,
+                       UnitReads& reads)
 {
     UnitTraits out;
     auto arguments = libClangApiArguments(lib, unit.command);
@@ -918,6 +922,7 @@ UnitTraits analyzeUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit
             out.error = ok.error();
             return out;
         }
+        addParsedFiles(lib, parsed.tu, reads.parsed);
         // C has no special members. The probe trailer is C++, and clang 23.1.1 parsing it as C did
         // not finish in 60 s (clang -fsyntax-only -ferror-limit=0 on the fixture c.c plus a
         // trailer).
@@ -944,6 +949,7 @@ UnitTraits analyzeUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit
             return out;
         }
         std::string text = std::move(*contents);
+        const std::size_t sourceSize = text.size();
         if (!text.empty() && text.back() != '\n')
             text += '\n';
         const auto firstLine = static_cast<unsigned>(std::count(text.begin(), text.end(), '\n')) + 1;
@@ -960,6 +966,7 @@ UnitTraits analyzeUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit
             out.error = errors.error();
             return out;
         }
+        addParsedFiles(lib, parsed.tu, reads.parsed, std::string_view(text).substr(0, sourceSize));
         std::vector<std::array<bool, probeLinesPerType>> failed(probed.size());
         std::string unexpected;
         for (const LibClangError& error : *errors) {
@@ -1031,6 +1038,200 @@ UnitTraits analyzeUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit
     out.pass2Seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - passed).count();
     return out;
 }
+
+// --- The result cache ---
+
+// A unit's result for the result cache: all of it but its error, which is never stored, and its
+// pass times, which a unit taken from the cache does not have.
+void writeUnitTraits(JsonWriter& json, const UnitTraits& unit)
+{
+    const auto strings = [&](const std::set<std::string>& values) {
+        json.beginArray();
+        for (const std::string& value : values)
+            json.string(value);
+        json.endArray();
+    };
+    const auto sites = [&](std::string_view name, const std::vector<Site>& list) {
+        json.key(name).beginArray();
+        for (const Site& site : list) {
+            json.beginObject().key("usr").string(site.usr).key("key").string(site.key).key("where");
+            writeCursorLocation(json, site.where);
+            json.key("assignment").boolean(site.assignment).endObject();
+        }
+        json.endArray();
+    };
+    json.beginObject().key("isC").boolean(unit.isC).key("records").beginArray();
+    for (const RecordInfo& record : unit.records) {
+        json.beginObject()
+            .key("usr")
+            .string(record.usr)
+            .key("name")
+            .string(record.name)
+            .key("kind")
+            .string(record.kind)
+            .key("key")
+            .string(record.key)
+            .key("where");
+        writeCursorLocation(json, record.where);
+        json.key("members").beginArray();
+        for (const Member& member : record.members) {
+            json.beginObject()
+                .key("isBase")
+                .boolean(member.isBase)
+                .key("name")
+                .string(member.name)
+                .key("type")
+                .string(member.type)
+                .key("key")
+                .string(member.key)
+                .key("usr")
+                .string(member.usr)
+                .key("where");
+            writeCursorLocation(json, member.where);
+            json.endObject();
+        }
+        json.endArray().key("specials").beginArray();
+        for (const SpecialMember& special : record.specials) {
+            json.beginObject()
+                .key("kind")
+                .string(specialKindName(special.kind))
+                .key("name")
+                .string(special.name)
+                .key("defaulted")
+                .boolean(special.defaulted)
+                .key("deleted")
+                .boolean(special.deleted)
+                .key("where");
+            writeCursorLocation(json, special.where);
+            json.endObject();
+        }
+        json.endArray().key("defaultConstructor").string(record.defaultConstructor).key("indeterminate").beginArray();
+        for (const IndeterminateField& field : record.indeterminate) {
+            json.beginObject().key("field").string(field.field).key("path").string(field.path).key("where");
+            writeCursorLocation(json, field.where);
+            json.endObject();
+        }
+        json.endArray().endObject();
+    }
+    json.endArray().key("probes").beginArray();
+    for (const auto& [key, probe] : unit.probes) {
+        json.beginObject().key("key").string(key).key("nameable").boolean(probe.nameable).key("traits").beginArray();
+        for (bool trait : probe.traits)
+            json.boolean(trait);
+        json.endArray()
+            .key("construct")
+            .string(selectionName(probe.construct))
+            .key("assign")
+            .string(selectionName(probe.assign))
+            .endObject();
+    }
+    json.endArray().key("constructorBodies").beginArray();
+    for (const auto& [usr, body] : unit.constructorBodies) {
+        json.beginObject().key("usr").string(usr).key("delegating").boolean(body.delegating).key("initialized");
+        strings(body.initialized);
+        json.key("assigned");
+        strings(body.assigned);
+        json.endObject();
+    }
+    json.endArray();
+    sites("defaultInits", unit.defaultInits);
+    sites("moveCalls", unit.moveCalls);
+    json.key("skipped").beginArray();
+    for (const auto& [reason, ids] : unit.skipped) {
+        json.beginObject().key("reason").string(reason).key("ids");
+        strings(ids);
+        json.endObject();
+    }
+    json.endArray().endObject();
+}
+
+// What writeUnitTraits wrote, or nothing when stored lacks or mistypes a field or names a special
+// member kind, selection or trait count this forge does not have.
+std::optional<UnitTraits> readUnitTraits(const JsonValue& stored)
+{
+    StoredReader read;
+    const auto stringSet = [&](const JsonValue& object, std::string_view key) {
+        std::vector<std::string> values = read.strings(object, key);
+        return std::set<std::string>(values.begin(), values.end());
+    };
+    const auto selection = [&](const JsonValue& object, std::string_view key) {
+        const std::string name = read.string(object, key);
+        for (Selection s : { Selection::none, Selection::move, Selection::copy, Selection::other })
+            if (selectionName(s) == name)
+                return s;
+        read.ok = false;
+        return Selection::none;
+    };
+    const auto sites = [&](std::string_view key) {
+        std::vector<Site> list;
+        for (const JsonValue& s : read.array(stored, key))
+            list.push_back({ read.string(s, "usr"), read.string(s, "key"), readCursorLocation(read, s, "where"), read.boolean(s, "assignment") });
+        return list;
+    };
+    UnitTraits unit;
+    unit.isC = read.boolean(stored, "isC");
+    for (const JsonValue& r : read.array(stored, "records")) {
+        RecordInfo record;
+        record.usr = read.string(r, "usr");
+        record.name = read.string(r, "name");
+        record.kind = read.string(r, "kind");
+        record.key = read.string(r, "key");
+        record.where = readCursorLocation(read, r, "where");
+        for (const JsonValue& m : read.array(r, "members"))
+            record.members.push_back({ read.boolean(m, "isBase"), read.string(m, "name"), read.string(m, "type"), read.string(m, "key"),
+                                       read.string(m, "usr"), readCursorLocation(read, m, "where") });
+        for (const JsonValue& s : read.array(r, "specials")) {
+            SpecialMember special{ SpecialMember::destructor, {}, false, false, {} };
+            const std::string kind = read.string(s, "kind");
+            bool known = false;
+            for (SpecialMember::Kind k : { SpecialMember::defaultConstructor, SpecialMember::copyConstructor, SpecialMember::moveConstructor,
+                                           SpecialMember::copyAssignment, SpecialMember::moveAssignment, SpecialMember::destructor })
+                if (specialKindName(k) == kind) {
+                    special.kind = k;
+                    known = true;
+                }
+            read.ok = read.ok && known;
+            special.name = read.string(s, "name");
+            special.defaulted = read.boolean(s, "defaulted");
+            special.deleted = read.boolean(s, "deleted");
+            special.where = readCursorLocation(read, s, "where");
+            record.specials.push_back(std::move(special));
+        }
+        record.defaultConstructor = read.string(r, "defaultConstructor");
+        for (const JsonValue& f : read.array(r, "indeterminate"))
+            record.indeterminate.push_back({ read.string(f, "field"), read.string(f, "path"), readCursorLocation(read, f, "where") });
+        unit.records.push_back(std::move(record));
+    }
+    for (const JsonValue& p : read.array(stored, "probes")) {
+        TypeProbe probe;
+        probe.nameable = read.boolean(p, "nameable");
+        std::span<const JsonValue> traits = read.array(p, "traits");
+        read.ok = read.ok && traits.size() == probe.traits.size();
+        for (std::size_t t = 0; t < traits.size() && t < probe.traits.size(); ++t) {
+            read.ok = read.ok && traits[t].isBool();
+            probe.traits[t] = traits[t].boolVal;
+        }
+        probe.construct = selection(p, "construct");
+        probe.assign = selection(p, "assign");
+        unit.probes.emplace(read.string(p, "key"), probe);
+    }
+    for (const JsonValue& b : read.array(stored, "constructorBodies"))
+        unit.constructorBodies.emplace(read.string(b, "usr"), ConstructorBody{ read.boolean(b, "delegating"), stringSet(b, "initialized"),
+                                                                               stringSet(b, "assigned") });
+    unit.defaultInits = sites("defaultInits");
+    unit.moveCalls = sites("moveCalls");
+    for (const JsonValue& s : read.array(stored, "skipped"))
+        unit.skipped.emplace(read.string(s, "reason"), stringSet(s, "ids"));
+    if (!read.ok)
+        return std::nullopt;
+    return unit;
+}
+
+// The options of forge traits that take the next argument as their value, and those that only
+// select units or shape the report: every other option is in the key of its results.
+constexpr std::string_view traitsValuedOptions[] = { "--base", "--class", "-j", "--jobs", "--compile-commands" };
+constexpr std::string_view traitsUnkeyedOptions[] = { "--changed", "--all", "--base", "--class", "--all-records",
+                                                      "-j", "--jobs", "--text", "--compile-commands" };
 
 // --- Findings ---
 
@@ -1362,24 +1563,34 @@ int traitsCommand(std::span<const std::string_view> args, Sink out, Sink err)
 
     const std::size_t total = setup->units.size();
     const auto started = std::chrono::steady_clock::now();
-    std::vector<UnitTraits> units(total);
-    runLibClangUnits(
-        *setup,
-        [&](const LibClangApi& lib, CXIndex index, std::size_t i) {
-            units[i] = analyzeUnit(lib, index, *setup->units[i], setup->position.root, opts.includeAll);
-        },
-        [&](std::size_t doneCount, std::size_t i) {
-            char timing[96];
-            std::snprintf(timing, sizeof timing, " (pass 1 %.2f s, pass 2 %.2f s)", units[i].pass1Seconds,
-                          units[i].pass2Seconds);
-            say(err, "forge traits: [" + std::to_string(doneCount) + "/" + std::to_string(total) + "] " +
-                         setup->units[i]->file +
-                         (units[i].isC ? " (C, skipped)" : units[i].error.empty() ? timing
-                                                                                  : " (failed)") +
-                         "\n");
-        });
+    CachedUnitResults<UnitTraits> run;
+    if (total > 0) {
+        auto cache = openResultCache(*setup, "traits", args, traitsValuedOptions, traitsUnkeyedOptions, opts.targets.paths);
+        if (!cache)
+            return traitsFailure(err, cache.error());
+        run = runCachedLibClangUnits<UnitTraits>(
+            *setup, **cache, "forge traits", err,
+            [&](const LibClangApi& lib, CXIndex index, std::size_t i, UnitReads& reads) -> std::expected<UnitTraits, std::string> {
+                UnitTraits unit = analyzeUnit(lib, index, *setup->units[i], setup->position.root, opts.includeAll, reads);
+                if (!unit.error.empty())
+                    return std::unexpected(std::move(unit.error));
+                return unit;
+            },
+            writeUnitTraits, [](const JsonValue& stored, std::size_t) { return readUnitTraits(stored); },
+            [&](std::size_t doneCount, std::size_t i, bool cached, const std::expected<UnitTraits, std::string>& unit) {
+                char timing[96] = "";
+                if (unit && !cached)
+                    std::snprintf(timing, sizeof timing, " (pass 1 %.2f s, pass 2 %.2f s)", unit->pass1Seconds, unit->pass2Seconds);
+                say(err, "forge traits: [" + std::to_string(doneCount) + "/" + std::to_string(total) + "] " + setup->units[i]->file +
+                             (!unit ? " (failed)" : unit->isC ? " (C, skipped)"
+                                                              : timing) +
+                             (cached ? " (from the cache)" : "") +
+                             "\n");
+            });
+    }
 
     TraitsReport report;
+    std::size_t cached = 0;
     for (std::string_view reason : { "cUnits", "template", "local", "unnamed", "unnameable", "unnameableMemberTypes", "unnameableSites" })
         report.skipped[std::string(reason)] = 0;
     double pass1 = 0, pass2 = 0;
@@ -1393,14 +1604,15 @@ int traitsCommand(std::span<const std::string_view> args, Sink out, Sink err)
     };
     std::map<std::tuple<std::string, unsigned, unsigned, bool>, MoveCall> moveCalls;
     for (std::size_t u = 0; u < total; ++u) {
-        const UnitTraits& unit = units[u];
-        if (!unit.error.empty())
-            return traitsFailure(err, setup->units[u]->file + ": " + unit.error);
+        if (!run.results[u])
+            return traitsFailure(err, setup->units[u]->file + ": " + run.results[u].error());
+        const UnitTraits& unit = *run.results[u];
         if (unit.isC) {
             ++report.skipped["cUnits"];
             continue;
         }
         ++report.units;
+        cached += run.fromCache[u];
         pass1 += unit.pass1Seconds;
         pass2 += unit.pass2Seconds;
         for (const auto& [reason, ids] : unit.skipped)
@@ -1430,8 +1642,8 @@ int traitsCommand(std::span<const std::string_view> args, Sink out, Sink err)
 
     std::vector<RecordEvaluator> evaluators;
     evaluators.reserve(total);
-    for (const UnitTraits& unit : units)
-        evaluators.emplace_back(unit);
+    for (const auto& unit : run.results)
+        evaluators.emplace_back(*unit);
 
     std::set<std::string> unmatched(opts.classes.begin(), opts.classes.end());
     std::set<std::string> unnameableMembers;
@@ -1531,8 +1743,8 @@ int traitsCommand(std::span<const std::string_view> args, Sink out, Sink err)
     char timing[160];
     std::snprintf(timing, sizeof timing, "; pass 1 %.2f s, pass 2 %.2f s summed over units, %.2f s wall\n", pass1, pass2,
                   std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
-    say(err, "forge traits: " + std::to_string(report.units) + " unit" + (report.units == 1 ? "" : "s") + ", " +
-                 std::to_string(report.records) + " record" + (report.records == 1 ? "" : "s") + ", " +
+    say(err, "forge traits: " + std::to_string(report.units) + " unit" + (report.units == 1 ? "" : "s") + " (" + std::to_string(cached) +
+                 " from the cache), " + std::to_string(report.records) + " record" + (report.records == 1 ? "" : "s") + ", " +
                  std::to_string(report.findings.size()) + " finding" + (report.findings.size() == 1 ? "" : "s") + timing);
     return 0;
 }

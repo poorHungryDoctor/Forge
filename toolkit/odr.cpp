@@ -60,7 +60,9 @@ std::string odrHelp()
            " in the toolchain cache (bash\n"
            "toolkit/fetchLlvm.sh).\n"
            "Exit 0 when no mismatch is found, 1 for ODR/ABI drift, and 2 for an\n"
-           "incomplete check.\n";
+           "incomplete check.\n"
+           "\n" +
+           resultCacheHelp("odr", "--include-all");
 }
 
 std::expected<OdrOptions, std::string> parseOdrArgs(std::span<const std::string_view> args)
@@ -608,15 +610,10 @@ private:
     }
 };
 
-struct OdrUnitResult {
-    std::vector<OdrObservation> observations;
-    std::vector<std::string> flags;
-    std::string error;
-};
-
+// One unit's record snapshots, by USR, or its parse error. reads: gains the files the parse read.
 std::expected<std::map<std::string, OdrRecordSnapshot>, std::string>
 analyzeOdrUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit& unit, std::string_view root,
-               bool includeAll)
+               bool includeAll, UnitReads& reads)
 {
     auto arguments = libClangApiArguments(lib, unit.command);
     if (!arguments)
@@ -628,8 +625,101 @@ analyzeOdrUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit& unit, 
     parsed.tu = static_cast<CXTranslationUnit>(rawTu);
     if (!ok)
         return std::unexpected(ok.error());
+    addParsedFiles(lib, parsed.tu, reads.parsed);
     return OdrTuWalker(lib, parsed.tu, std::string(root), includeAll).run();
 }
+
+// A unit's snapshots as the comparison reads them, for the result cache. The signature is not kept:
+// analyzeOdrObservations makes it again from the other fields.
+void writeOdrSnapshots(JsonWriter& json, const std::vector<OdrRecordSnapshot>& snapshots)
+{
+    json.beginArray();
+    for (const OdrRecordSnapshot& record : snapshots) {
+        json.beginObject()
+            .key("usr")
+            .string(record.usr)
+            .key("name")
+            .string(record.name)
+            .key("kind")
+            .string(record.kind)
+            .key("file")
+            .string(record.file)
+            .key("line")
+            .integer(record.line)
+            .key("column")
+            .integer(record.column)
+            .key("sizeBytes")
+            .integer(record.sizeBytes)
+            .key("alignBytes")
+            .integer(record.alignBytes)
+            .key("bases")
+            .beginArray();
+        for (const OdrBase& base : record.bases)
+            json.beginObject().key("type").string(base.type).key("isVirtual").boolean(base.isVirtual).endObject();
+        json.endArray().key("fields").beginArray();
+        for (const OdrField& field : record.fields)
+            json.beginObject()
+                .key("name")
+                .string(field.name)
+                .key("type")
+                .string(field.type)
+                .key("offsetBits")
+                .integer(field.offsetBits)
+                .key("sizeBytes")
+                .integer(field.sizeBytes)
+                .key("alignBytes")
+                .integer(field.alignBytes)
+                .key("isBitField")
+                .boolean(field.isBitField)
+                .key("bitWidth")
+                .integer(field.bitWidth)
+                .endObject();
+        json.endArray().endObject();
+    }
+    json.endArray();
+}
+
+// What writeOdrSnapshots wrote, or nothing when stored lacks or mistypes a field.
+std::optional<std::vector<OdrRecordSnapshot>> readOdrSnapshots(const JsonValue& stored)
+{
+    StoredReader read;
+    std::vector<OdrRecordSnapshot> snapshots;
+    if (!stored.isArray())
+        return std::nullopt;
+    for (const JsonValue& r : stored.arrVal) {
+        OdrRecordSnapshot record;
+        record.usr = read.string(r, "usr");
+        record.name = read.string(r, "name");
+        record.kind = read.string(r, "kind");
+        record.file = read.string(r, "file");
+        record.line = read.integer<unsigned>(r, "line");
+        record.column = read.integer<unsigned>(r, "column");
+        record.sizeBytes = read.integer<std::uint64_t>(r, "sizeBytes");
+        record.alignBytes = read.integer<std::uint64_t>(r, "alignBytes");
+        for (const JsonValue& b : read.array(r, "bases"))
+            record.bases.push_back({ read.string(b, "type"), read.boolean(b, "isVirtual") });
+        for (const JsonValue& f : read.array(r, "fields")) {
+            OdrField field;
+            field.name = read.string(f, "name");
+            field.type = read.string(f, "type");
+            field.offsetBits = read.integer<std::uint64_t>(f, "offsetBits");
+            field.sizeBytes = read.integer<std::uint64_t>(f, "sizeBytes");
+            field.alignBytes = read.integer<std::uint64_t>(f, "alignBytes");
+            field.isBitField = read.boolean(f, "isBitField");
+            field.bitWidth = read.integer<int>(f, "bitWidth");
+            record.fields.push_back(std::move(field));
+        }
+        snapshots.push_back(std::move(record));
+    }
+    if (!read.ok)
+        return std::nullopt;
+    return snapshots;
+}
+
+// The options of forge odr that take the next argument as their value, and those that only select
+// units or shape the report: every other option is in the key of its results.
+constexpr std::string_view odrValuedOptions[] = { "--base", "-j", "--jobs", "--compile-commands" };
+constexpr std::string_view odrUnkeyedOptions[] = { "--all", "--changed", "--base", "-j", "--jobs", "--text", "--compile-commands" };
 
 void writeFieldsJson(JsonWriter& json, const std::vector<OdrField>& fields)
 {
@@ -798,39 +888,40 @@ int odrCommand(std::span<const std::string_view> args, Sink out, Sink err)
     }
 
     const std::vector<const DatabaseUnit*>& unitPointers = setup->units;
-    std::vector<OdrUnitResult> results(unitPointers.size());
-    runLibClangUnits(
-        *setup,
-        [&](const LibClangApi& lib, CXIndex index, std::size_t i) {
-            const DatabaseUnit& unit = *unitPointers[i];
-            OdrUnitResult& output = results[i];
-            output.flags = relevantFlags(unit.command);
-            auto parsed = analyzeOdrUnit(lib, index, unit, setup->position.root, opts.includeAll);
-            if (!parsed) {
-                output.error = parsed.error();
-                return;
-            }
-            output.observations.reserve(parsed->size());
-            for (const auto& [usr, snapshot] : *parsed) {
-                (void)usr;
-                output.observations.push_back(OdrObservation{ unit.file, output.flags, snapshot });
-            }
+    auto cache = openResultCache(*setup, "odr", args, odrValuedOptions, odrUnkeyedOptions, opts.targets.paths);
+    if (!cache)
+        return odrFailure(err, cache.error());
+    auto run = runCachedLibClangUnits<std::vector<OdrRecordSnapshot>>(
+        *setup, **cache, "forge odr", err,
+        [&](const LibClangApi& lib, CXIndex index, std::size_t i, UnitReads& reads)
+            -> std::expected<std::vector<OdrRecordSnapshot>, std::string> {
+            auto parsed = analyzeOdrUnit(lib, index, *unitPointers[i], setup->position.root, opts.includeAll, reads);
+            if (!parsed)
+                return std::unexpected(parsed.error());
+            std::vector<OdrRecordSnapshot> snapshots;
+            snapshots.reserve(parsed->size());
+            for (auto& [usr, snapshot] : *parsed)
+                snapshots.push_back(std::move(snapshot));
+            return snapshots;
         },
-        [&](std::size_t doneCount, std::size_t i) {
+        writeOdrSnapshots, [](const JsonValue& stored, std::size_t) { return readOdrSnapshots(stored); },
+        [&](std::size_t doneCount, std::size_t i, bool cached, const auto&) {
             say(err, "forge odr: [" + std::to_string(doneCount) + "/" + std::to_string(unitPointers.size()) + "] " +
-                         unitPointers[i]->file + "\n");
+                         unitPointers[i]->file + (cached ? " (from the cache)" : "") + "\n");
         });
     std::vector<OdrObservation> observations;
-    for (std::size_t i = 0; i < results.size(); ++i) {
-        if (!results[i].error.empty())
-            return odrFailure(err, results[i].error);
-        for (OdrObservation& observation : results[i].observations)
-            observations.push_back(std::move(observation));
+    for (std::size_t i = 0; i < run.results.size(); ++i) {
+        if (!run.results[i])
+            return odrFailure(err, run.results[i].error());
+        const std::vector<std::string> flags = relevantFlags(unitPointers[i]->command);
+        for (OdrRecordSnapshot& snapshot : *run.results[i])
+            observations.push_back(OdrObservation{ unitPointers[i]->file, flags, std::move(snapshot) });
     }
 
     OdrAnalysis analysis = analyzeOdrObservations(observations, unitPointers.size());
     opts.text ? writeOdrText(out, analysis) : writeOdrJson(out, analysis);
-    say(err, "forge odr: checked " + std::to_string(analysis.sharedRecords) + " shared record" +
+    say(err, "forge odr: " + std::to_string(unitPointers.size()) + " units (" + std::to_string(run.cached) +
+                 " from the cache), checked " + std::to_string(analysis.sharedRecords) + " shared record" +
                  (analysis.sharedRecords == 1 ? "" : "s") + "; " + std::to_string(analysis.mismatches.size()) +
                  " mismatch" + (analysis.mismatches.size() == 1 ? "" : "es") + "\n");
     return analysis.mismatches.empty() ? 0 : 1;
@@ -1115,6 +1206,14 @@ void testOdrEndToEnd()
     ODR_CHECK(output.find("\"sizeof\"") != std::string::npos);
     ODR_CHECK(output.find("\"alignof\"") != std::string::npos);
     ODR_CHECK(output.find("\"field-offset\"") != std::string::npos);
+    {
+        std::error_code ec;
+        OdrCwdGuard cwd{ std::filesystem::current_path(ec) };
+        std::filesystem::current_path(directory, ec);
+        checkResultCache(odrCommand, { "--all", "-j", "1" }, { "--include-all" }, directory / "build" / "odr", directory / "shared.h",
+                         { "a.cpp", "b.cpp" }, 2,
+                         [](bool ok, const char* what) { odrCheck(ok, what, __LINE__); });
+    }
 
     ODR_CHECK(writeOdrTestFile(directory / "a.cpp",
                                "namespace { struct Local { int x; }; }\n"

@@ -215,6 +215,7 @@ struct LibClangCommandSetup {
     std::vector<const DatabaseUnit*> units;
     std::size_t jobs = 0;
     std::unique_ptr<LibClangApi> lib;
+    std::string libraryPath; // where lib was loaded from; empty when no unit was selected
 };
 
 // Resolves and selects compile database units, calculates the worker count, and loads libclang.
@@ -261,6 +262,7 @@ inline std::expected<LibClangCommandSetup, std::string> prepareLibClangCommand(
         if (!library)
             return std::unexpected(library.error());
         setup.lib = std::move(*library);
+        setup.libraryPath = libraryPath;
     }
 
     if (progressTiming == LibClangProgressTiming::afterLoad)
@@ -275,6 +277,27 @@ struct CursorLocation {
     unsigned line = 0;
     unsigned column = 0;
 };
+
+// where as a JSON object of file, line and column, as a stored result holds it (ResultCache).
+inline void writeCursorLocation(JsonWriter& json, const CursorLocation& where)
+{
+    json.beginObject().key("file").string(where.file).key("line").integer(where.line).key("column").integer(where.column).endObject();
+}
+
+// The location writeCursorLocation wrote as field key of object; read records a missing field.
+inline CursorLocation readCursorLocation(StoredReader& read, const JsonValue& object, std::string_view key)
+{
+    const JsonValue* where = object.get(key);
+    if (where == nullptr || !where->isObject()) {
+        read.ok = false;
+        return {};
+    }
+    CursorLocation location;
+    location.file = read.string(*where, "file");
+    location.line = read.integer<unsigned>(*where, "line");
+    location.column = read.integer<unsigned>(*where, "column");
+    return location;
+}
 
 // The expansion location of loc (the macro call, not the #define).
 inline CursorLocation expansionLocation(const LibClangApi& lib, CXSourceLocation loc, std::string_view root)
@@ -500,6 +523,88 @@ void runLibClangUnits(const LibClangCommandSetup& setup, PerUnit&& perUnit, OnDo
     }
     for (std::thread& t : threads)
         t.join();
+}
+
+// The result cache of command's run over setup (forge.h, ResultCache). Its context keys forge's
+// identity, command, the root, libclang's path and version, the options of args a result depends on
+// (keyedArguments with valued, unkeyed and paths, as the command parsed them) and extra. A named
+// error when forge's own executable cannot be read or args cannot be keyed.
+inline std::expected<std::unique_ptr<ResultCache>, std::string> openResultCache(
+    const LibClangCommandSetup& setup, std::string_view command, std::span<const std::string_view> args,
+    std::span<const std::string_view> valued, std::span<const std::string_view> unkeyed,
+    std::span<const std::string> paths, std::span<const std::string> extra = {})
+{
+    auto identity = forgeIdentity();
+    if (!identity)
+        return std::unexpected(identity.error());
+    auto options = keyedArguments(args, valued, unkeyed, paths);
+    if (!options)
+        return std::unexpected(options.error());
+    options->insert(options->end(), extra.begin(), extra.end());
+    std::string libclang = setup.libraryPath;
+    if (setup.lib != nullptr)
+        libclang += "\n" + takeCxString(*setup.lib, setup.lib->clang_getClangVersion());
+    return std::make_unique<ResultCache>(setup.position.root, command,
+                                         resultCacheContext(*identity, command, setup.position.root, libclang, *options));
+}
+
+// What one unit's analysis read: the files its parses read (addParsedFiles) and those it read
+// itself, as it named them.
+struct UnitReads {
+    ParsedFiles parsed;
+    std::vector<std::string> extra;
+};
+
+// Each unit's result or error, in unit order, and whether it came from the cache.
+template <class Result>
+struct CachedUnitResults {
+    std::vector<std::expected<Result, std::string>> results;
+    std::vector<char> fromCache;
+    std::size_t cached = 0;
+};
+
+// runLibClangUnits with cache: a unit whose stored key still holds takes its result from cache
+// instead of being parsed, and each result a parse made is stored. analyze(lib, index, i, reads)
+// returns unit i's result or its error, adding to reads what it read. write(json, result) writes a
+// result as the cross-unit step consumes it; restore(stored, i) reads one back, or gives nothing
+// for one that lacks a field. A unit with an error is not stored, nor one whose parses read a file
+// with different contents. A slot that cannot be written is named on err, after command; the run
+// goes on. onDone(doneCount, i, cached, result) runs serialized.
+template <class Result, class Analyze, class Write, class Restore, class OnDone>
+CachedUnitResults<Result> runCachedLibClangUnits(const LibClangCommandSetup& setup, ResultCache& cache, std::string_view command,
+                                                 Sink err, Analyze&& analyze, Write&& write, Restore&& restore, OnDone&& onDone)
+{
+    CachedUnitResults<Result> out;
+    out.results.resize(setup.units.size());
+    out.fromCache.assign(setup.units.size(), 0);
+    std::vector<std::string> unwritten(setup.units.size());
+    runLibClangUnits(
+        setup,
+        [&](const LibClangApi& lib, CXIndex index, std::size_t i) {
+            const CompileCommand& unit = setup.units[i]->command;
+            if (std::optional<JsonValue> stored = cache.load(unit)) {
+                if (std::optional<Result> result = restore(*stored, i)) {
+                    out.results[i] = std::move(*result);
+                    out.fromCache[i] = 1;
+                    return;
+                }
+            }
+            UnitReads reads;
+            out.results[i] = analyze(lib, index, i, reads);
+            if (!out.results[i] || !reads.parsed.consistent)
+                return;
+            const Result& result = *out.results[i];
+            auto stored = cache.store(unit, reads.parsed.keyed(), reads.extra, [&](JsonWriter& json) { write(json, result); });
+            if (!stored)
+                unwritten[i] = stored.error();
+        },
+        [&](std::size_t doneCount, std::size_t i) {
+            if (!unwritten[i].empty())
+                say(err, std::string(command) + ": " + unwritten[i] + "\n");
+            onDone(doneCount, i, out.fromCache[i] != 0, out.results[i]);
+        });
+    out.cached = static_cast<std::size_t>(std::count(out.fromCache.begin(), out.fromCache.end(), 1));
+    return out;
 }
 
 // A unit libclang could not parse: its file as selected, and the parse error text.

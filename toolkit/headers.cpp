@@ -59,7 +59,7 @@ std::string headersHelp()
            "which brings that in too. Also reports #includes needed only by other project\n"
            "files, headers that do not compile alone with what gives them the missing name,\n"
            "what each #include alone brings in, which ones forward declarations can replace,\n"
-           "heavy-header blast radius and the heaviest units. Read-only.\n"
+           "heavy-header blast radius and the heaviest units. Edits no source file.\n"
            "\n"
            "  --all            Analyze all units in compile_commands.json (default).\n"
            "  --changed        Analyze units changed from HEAD plus untracked units.\n"
@@ -98,7 +98,11 @@ std::string headersHelp()
            "A unit that fails to parse is named on stderr and in JSON `failed`; the rest\n"
            "still run.\n"
            "Exit 0 on complete analysis, 2 on bad arguments or when any unit failed to\n"
-           "parse.\n";
+           "parse.\n"
+           "\n" +
+           resultCacheHelp("headers", "--heavy") +
+           "The key also covers the working directory, through which a file libclang\n"
+           "names by a relative path is read.\n";
 }
 
 std::expected<HeadersOptions, std::string> parseHeadersArgs(std::span<const std::string_view> args)
@@ -1813,8 +1817,10 @@ std::vector<double> directiveSavings(const UnitModel& model, const std::vector<d
     return { subtree.begin() + static_cast<std::ptrdiff_t>(files), subtree.end() };
 }
 
+// reads: gains the files the parse read, and each file the model names by a relative path, which
+// the model's sizes and the #include lines are read through relative to forge's working directory.
 void analyzeHeaderUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit& unit, std::string_view root,
-                       const std::unordered_set<std::string>& heavyWatchlist, UnitHeaderReport& report)
+                       const std::unordered_set<std::string>& heavyWatchlist, UnitHeaderReport& report, UnitReads& reads)
 {
     report = UnitHeaderReport{};
     report.unitFile = unit.file;
@@ -1852,8 +1858,12 @@ void analyzeHeaderUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit
         return;
     }
 
+    addParsedFiles(lib, tu, reads.parsed);
     report.model = buildUnitModel(lib, tu, root);
     const UnitModel& model = report.model;
+    for (const UnitModel::File& file : model.files)
+        if (!isAbsolutePath(file.path))
+            reads.extra.push_back(file.path);
 
     // The exact file graph: an edge for every #include, entered or skipped.
     std::vector<std::vector<std::size_t>> edges(model.files.size());
@@ -1957,6 +1967,229 @@ void analyzeHeaderUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit
         gap.include = extractIncludeSpelling(linesOf(directive), directive.line, model.files[directive.to].path);
     }
 }
+
+// A unit's report as aggregateHeaderReports, cutHeader and choosePch read it, for the result
+// cache: of the model, its files, directives, the file of each entry, problem and graphComplete;
+// not the uses, which serve only judgeIncludes, nor the unit's file, which is the unit's own.
+void writeUnitHeaders(JsonWriter& json, const UnitHeaderReport& report)
+{
+    const UnitModel& model = report.model;
+    const auto lines = [&](const std::map<std::size_t, unsigned>& byFile) {
+        json.beginArray();
+        for (const auto& [file, line] : byFile)
+            json.beginObject().key("file").integer(file).key("line").integer(line).endObject();
+        json.endArray();
+    };
+    json.beginObject().key("files").beginArray();
+    for (const UnitModel::File& file : model.files) {
+        json.beginObject()
+            .key("key")
+            .string(file.key)
+            .key("path")
+            .string(file.path)
+            .key("rel")
+            .string(file.rel)
+            .key("bytes")
+            .integer(file.bytes)
+            .key("entries")
+            .beginArray();
+        for (std::size_t entry : file.entries)
+            json.integer(entry);
+        json.endArray().endObject();
+    }
+    json.endArray().key("directives").beginArray();
+    for (const UnitModel::Directive& directive : model.directives)
+        json.beginObject().key("from").integer(directive.from).key("to").integer(directive.to).key("line").integer(directive.line).endObject();
+    json.endArray().key("entries").beginArray();
+    for (const UnitModel::Entry& entry : model.entries)
+        json.integer(entry.file);
+    json.endArray()
+        .key("problem")
+        .string(model.problem)
+        .key("graphComplete")
+        .boolean(model.graphComplete)
+        .key("directIncludeCount")
+        .integer(report.directIncludeCount)
+        .key("transitiveFileCount")
+        .integer(report.transitiveFileCount)
+        .key("transitiveBytes")
+        .integer(report.transitiveBytes)
+        .key("heavyHeaders")
+        .beginArray();
+    for (const auto& [name, heavy] : report.heavyHeaders) {
+        json.beginObject()
+            .key("name")
+            .string(name)
+            .key("resolvedPath")
+            .string(heavy.resolvedPath)
+            .key("transitiveFiles")
+            .integer(heavy.transitiveFiles)
+            .key("transitiveBytes")
+            .integer(heavy.transitiveBytes)
+            .key("viaProjectHeaders")
+            .beginArray();
+        for (const auto& [rel, line] : heavy.viaProjectHeaders)
+            json.beginObject().key("rel").string(rel).key("line").integer(line).endObject();
+        json.endArray().key("isSystem").boolean(heavy.isSystem).key("referenced").boolean(heavy.referenced).endObject();
+    }
+    json.endArray().key("written").beginArray();
+    for (const std::string& written : report.written)
+        json.string(written);
+    json.endArray().key("kept").beginArray();
+    for (char kept : report.kept)
+        json.boolean(kept != 0);
+    json.endArray().key("verdicts").beginArray();
+    for (const UnitHeaderReport::Verdict& verdict : report.verdicts) {
+        json.beginObject()
+            .key("directive")
+            .integer(verdict.directive)
+            .key("neededHere")
+            .boolean(verdict.neededHere)
+            .key("neededBy");
+        lines(verdict.neededBy);
+        json.key("conditions");
+        lines(verdict.conditions);
+        json.key("forward").beginArray();
+        for (const std::string& line : verdict.forward)
+            json.string(line);
+        json.endArray().key("forwardLeftOut").boolean(verdict.forwardLeftOut).key("usedHere").boolean(verdict.usedHere).key("alsoThrough");
+        if (verdict.alsoThrough == noIndex)
+            json.null();
+        else
+            json.integer(verdict.alsoThrough);
+        json.endObject();
+    }
+    json.endArray().key("lateUses").integer(report.lateUses).key("gaps").beginArray();
+    for (const UnitHeaderReport::Gap& gap : report.gaps)
+        json.beginObject()
+            .key("header")
+            .integer(gap.header)
+            .key("provider")
+            .integer(gap.provider)
+            .key("line")
+            .integer(gap.at.line)
+            .key("column")
+            .integer(gap.at.column)
+            .key("name")
+            .string(gap.name)
+            .key("include")
+            .string(gap.include)
+            .endObject();
+    json.endArray().key("unjudgedAlone").beginArray();
+    for (const UnitHeaderReport::Unjudged& unjudged : report.unjudgedAlone) {
+        json.beginObject().key("header").integer(unjudged.header).key("conditions");
+        lines(unjudged.conditions);
+        json.endObject();
+    }
+    json.endArray().endObject();
+}
+
+// What writeUnitHeaders wrote, with unitFile as the unit's file; nothing when stored lacks or
+// mistypes a field or holds an index out of the range of what it indexes.
+std::optional<UnitHeaderReport> readUnitHeaders(const JsonValue& stored, const std::string& unitFile)
+{
+    StoredReader read;
+    UnitHeaderReport report;
+    report.unitFile = unitFile;
+    UnitModel& model = report.model;
+    std::span<const JsonValue> files = read.array(stored, "files");
+    std::span<const JsonValue> entries = read.array(stored, "entries");
+    std::span<const JsonValue> directives = read.array(stored, "directives");
+    // An index into list, which has size entries; out of range sets read.ok to false.
+    const auto index = [&](const JsonValue& object, std::string_view key, std::size_t size) {
+        const auto value = read.integer<std::size_t>(object, key);
+        read.ok = read.ok && value < size;
+        return value;
+    };
+    const auto lines = [&](const JsonValue& object, std::string_view key) {
+        std::map<std::size_t, unsigned> byFile;
+        for (const JsonValue& at : read.array(object, key))
+            byFile.emplace(index(at, "file", files.size()), read.integer<unsigned>(at, "line"));
+        return byFile;
+    };
+    for (const JsonValue& f : files) {
+        UnitModel::File file;
+        file.key = read.string(f, "key");
+        file.path = read.string(f, "path");
+        file.rel = read.string(f, "rel");
+        file.bytes = read.integer<std::uint64_t>(f, "bytes");
+        for (const JsonValue& entry : read.array(f, "entries")) {
+            read.ok = read.ok && entry.isNumber() && entry.intVal && *entry.intVal >= 0 &&
+                      static_cast<std::uint64_t>(*entry.intVal) < entries.size();
+            file.entries.push_back(entry.intVal ? static_cast<std::size_t>(*entry.intVal) : 0);
+        }
+        model.files.push_back(std::move(file));
+    }
+    for (const JsonValue& d : directives)
+        model.directives.push_back({ index(d, "from", files.size()), index(d, "to", files.size()), read.integer<unsigned>(d, "line") });
+    for (const JsonValue& entry : entries) {
+        read.ok = read.ok && entry.isNumber() && entry.intVal && *entry.intVal >= 0 &&
+                  static_cast<std::uint64_t>(*entry.intVal) < files.size();
+        UnitModel::Entry e;
+        e.file = entry.intVal ? static_cast<std::size_t>(*entry.intVal) : 0;
+        model.entries.push_back(e);
+    }
+    model.problem = read.string(stored, "problem");
+    model.graphComplete = read.boolean(stored, "graphComplete");
+    report.directIncludeCount = read.integer<std::size_t>(stored, "directIncludeCount");
+    report.transitiveFileCount = read.integer<std::size_t>(stored, "transitiveFileCount");
+    report.transitiveBytes = read.integer<std::uint64_t>(stored, "transitiveBytes");
+    for (const JsonValue& h : read.array(stored, "heavyHeaders")) {
+        UnitHeaderReport::HeavyPresence heavy;
+        heavy.name = read.string(h, "name");
+        heavy.resolvedPath = read.string(h, "resolvedPath");
+        heavy.transitiveFiles = read.integer<std::size_t>(h, "transitiveFiles");
+        heavy.transitiveBytes = read.integer<std::uint64_t>(h, "transitiveBytes");
+        for (const JsonValue& via : read.array(h, "viaProjectHeaders"))
+            heavy.viaProjectHeaders.emplace_back(read.string(via, "rel"), read.integer<unsigned>(via, "line"));
+        heavy.isSystem = read.boolean(h, "isSystem");
+        heavy.referenced = read.boolean(h, "referenced");
+        std::string name = heavy.name;
+        report.heavyHeaders.emplace(std::move(name), std::move(heavy));
+    }
+    report.written = read.strings(stored, "written");
+    for (const JsonValue& kept : read.array(stored, "kept")) {
+        read.ok = read.ok && kept.isBool();
+        report.kept.push_back(kept.boolVal ? 1 : 0);
+    }
+    read.ok = read.ok && report.written.size() == model.directives.size() && report.kept.size() == model.directives.size();
+    for (const JsonValue& v : read.array(stored, "verdicts")) {
+        UnitHeaderReport::Verdict verdict;
+        verdict.directive = index(v, "directive", directives.size());
+        verdict.neededHere = read.boolean(v, "neededHere");
+        verdict.neededBy = lines(v, "neededBy");
+        verdict.conditions = lines(v, "conditions");
+        verdict.forward = read.strings(v, "forward");
+        verdict.forwardLeftOut = read.boolean(v, "forwardLeftOut");
+        verdict.usedHere = read.boolean(v, "usedHere");
+        const JsonValue* also = v.get("alsoThrough");
+        if (also == nullptr || !also->isNull())
+            verdict.alsoThrough = index(v, "alsoThrough", directives.size());
+        report.verdicts.push_back(std::move(verdict));
+    }
+    report.lateUses = read.integer<std::size_t>(stored, "lateUses");
+    for (const JsonValue& g : read.array(stored, "gaps")) {
+        UnitHeaderReport::Gap gap;
+        gap.header = index(g, "header", files.size());
+        gap.provider = index(g, "provider", entries.size());
+        gap.at.line = read.integer<unsigned>(g, "line");
+        gap.at.column = read.integer<unsigned>(g, "column");
+        gap.name = read.string(g, "name");
+        gap.include = read.string(g, "include");
+        report.gaps.push_back(std::move(gap));
+    }
+    for (const JsonValue& u : read.array(stored, "unjudgedAlone"))
+        report.unjudgedAlone.push_back({ index(u, "header", files.size()), lines(u, "conditions") });
+    if (!read.ok)
+        return std::nullopt;
+    return report;
+}
+
+// The options of forge headers that take the next argument as their value, and those that only
+// select units or shape the report: every other option, --heavy, is in the key of its results.
+constexpr std::string_view headersValuedOptions[] = { "--base", "--top", "-j", "--jobs", "--heavy", "--costs", "--cut", "--compile-commands" };
+constexpr std::string_view headersUnkeyedOptions[] = { "--all", "--changed", "--base", "--text", "--top",
+                                                       "-j", "--jobs", "--costs", "--cut", "--pch", "--compile-commands" };
 
 // A project #include over every unit that met it.
 struct IncludeSummary {
@@ -3126,34 +3359,46 @@ int headersCommand(std::span<const std::string_view> args, Sink out, Sink err)
 
     const auto watchlist = buildHeavyWatchlist(opts.extraHeavy);
     const std::size_t total = setup->units.size();
-    std::vector<UnitHeaderReport> reports(total);
-    runLibClangUnits(
-        *setup,
-        [&](const LibClangApi& lib, CXIndex index, std::size_t i) {
-            analyzeHeaderUnit(lib, index, *setup->units[i], setup->position.root, watchlist, reports[i]);
+    // The working directory is keyed because the model reads a file libclang names by a relative
+    // path through it (analyzeHeaderUnit).
+    std::error_code cwdError;
+    const std::string cwd = "cwd=" + pathToUtf8(std::filesystem::current_path(cwdError));
+    if (cwdError)
+        return headersFailure(err, "cannot read the working directory: " + cwdError.message());
+    auto cache = openResultCache(*setup, "headers", args, headersValuedOptions, headersUnkeyedOptions, opts.targets.paths,
+                                 std::span<const std::string>(&cwd, 1));
+    if (!cache)
+        return headersFailure(err, cache.error());
+    auto run = runCachedLibClangUnits<UnitHeaderReport>(
+        *setup, **cache, "forge headers", err,
+        [&](const LibClangApi& lib, CXIndex index, std::size_t i, UnitReads& reads) -> std::expected<UnitHeaderReport, std::string> {
+            UnitHeaderReport report;
+            analyzeHeaderUnit(lib, index, *setup->units[i], setup->position.root, watchlist, report, reads);
+            if (!report.error.empty())
+                return std::unexpected(std::move(report.error));
             // The uses serve only while the unit is analysed; the aggregate keeps the include
             // structure, a small part of the memory.
-            UnitModel& model = reports[i].model;
-            model.entities = {};
-            model.places = {};
-            model.uses = {};
+            report.model.entities = {};
+            report.model.places = {};
+            report.model.uses = {};
+            return report;
         },
-        [&](std::size_t doneCount, std::size_t i) {
-            say(err, "forge headers: [" + std::to_string(doneCount) + "/" + std::to_string(total) + "] " +
-                         setup->units[i]->file +
-                         (!reports[i].error.empty()           ? " (failed)"
-                          : !reports[i].model.problem.empty() ? " (not replayed)"
-                                                              : "") +
-                         "\n");
+        writeUnitHeaders, [&](const JsonValue& stored, std::size_t i) { return readUnitHeaders(stored, setup->units[i]->file); },
+        [&](std::size_t doneCount, std::size_t i, bool cached, const std::expected<UnitHeaderReport, std::string>& report) {
+            say(err, "forge headers: [" + std::to_string(doneCount) + "/" + std::to_string(total) + "] " + setup->units[i]->file +
+                         (!report                          ? " (failed)"
+                          : !report->model.problem.empty() ? " (not replayed)"
+                                                           : "") +
+                         (cached ? " (from the cache)" : "") + "\n");
         });
 
     std::vector<FailedUnit> failed;
     std::vector<UnitHeaderReport> parsedReports;
-    for (UnitHeaderReport& rep : reports) {
-        if (rep.error.empty())
-            parsedReports.push_back(std::move(rep));
+    for (std::size_t i = 0; i < total; ++i) {
+        if (run.results[i])
+            parsedReports.push_back(std::move(*run.results[i]));
         else
-            failed.push_back({ rep.unitFile, std::move(rep.error) });
+            failed.push_back({ setup->units[i]->file, std::move(run.results[i].error()) });
     }
 
     HeadersAnalysis analysis = aggregateHeaderReports(parsedReports, costs ? &*costs : nullptr);
@@ -3170,7 +3415,9 @@ int headersCommand(std::span<const std::string_view> args, Sink out, Sink err)
         analysis.pch = std::move(*pch);
     }
     opts.text ? writeHeadersText(out, analysis, opts.top, failed.size()) : writeHeadersJson(out, analysis, failed);
-    reportFailedUnits("forge headers", failed, reports.size(), err);
+    reportFailedUnits("forge headers", failed, total, err);
+    say(err, "forge headers: " + std::to_string(parsedReports.size()) + " unit" + (parsedReports.size() == 1 ? "" : "s") + " (" +
+                 std::to_string(run.cached) + " from the cache)\n");
     return failed.empty() ? 0 : 2;
 }
 
@@ -3213,8 +3460,10 @@ std::vector<UnitHeaderReport> analyzeFixtureUnits()
     reports.resize(setup->units.size());
     const auto watchlist = buildHeavyWatchlist({});
     CXIndex index = setup->lib->clang_createIndex(0, 0);
-    for (std::size_t i = 0; i < setup->units.size(); ++i)
-        analyzeHeaderUnit(*setup->lib, index, *setup->units[i], setup->position.root, watchlist, reports[i]);
+    for (std::size_t i = 0; i < setup->units.size(); ++i) {
+        UnitReads reads;
+        analyzeHeaderUnit(*setup->lib, index, *setup->units[i], setup->position.root, watchlist, reports[i], reads);
+    }
     setup->lib->clang_disposeIndex(index);
     return reports;
 }
@@ -3946,6 +4195,10 @@ int runHeadersTests()
         CHECK_HEADERS(headersCommand(std::array<std::string_view, 3>{ "--all", "--costs", "other.json" }, otherOut.sink(),
                                      otherErr.sink()) == 2);
         CHECK_HEADERS(otherErr.text.find("is not forge buildtime --out JSON") != std::string::npos);
+
+        checkResultCache(headersCommand, { "--all", "--costs", "costs.json" }, { "--heavy", "nothing.h" }, fixture.dir / "build" / "headers",
+                         fixture.dir / "c3.h",
+                         { "chain.cpp" }, 2, [&](bool ok, const char* what) { check(ok, what, __LINE__); });
     }
 
     // 10. A cut of known size. Both units reach t.h only through x.h:2 and y.h:2, so those two go.
@@ -3980,6 +4233,8 @@ int runHeadersTests()
         const JsonValue* u2 = kept ? jsonRow(*kept->get("cut"), "directives", "u2.cpp", 1) : nullptr;
         CHECK_HEADERS(u2 != nullptr && u2->get("drops")->arrVal.size() == 1 &&
                       u2->get("drops")->arrVal[0].strOr("") == "y.h");
+        checkResultCache(headersCommand, { args.begin(), args.end() }, {}, fixture.dir / "build" / "headers", fixture.dir / "x.h", { "u1.cpp" }, 2,
+                         [&](bool ok, const char* what) { check(ok, what, __LINE__); });
 
         std::ofstream("u2.cpp", std::ios::binary | std::ios::trunc) << "#include \"t.h\" // forge-headers: keep\n";
         HeadersSinkBuffer stuckOut, stuckErr;
@@ -4085,6 +4340,41 @@ int runHeadersTests()
         const auto doc = parseJson(out.text);
         const JsonValue* pch = doc ? doc->get("pch") : nullptr;
         CHECK_HEADERS(pch != nullptr && pch->get("files")->intOr(-1) == 0 && pch->get("headers")->arrVal.empty());
+    }
+
+    // 12. The working directory is in the result cache's key: a header a relative -I finds is named
+    //     by a relative path, which headers reads through it. Run from a/, where a/inc/x.h has
+    //     inc/x.h's contents, the unit is parsed again and its report names a/inc/x.h. So is the
+    //     file read through it: a/inc/x.h edited, the unit is parsed again though inc/x.h, the
+    //     file libclang parsed, is unchanged.
+    if (!libClangPath(toolchainCacheRoot()).empty()) {
+        namespace fs = std::filesystem;
+        LibClangFixture fixture({ { "u.cpp", "#include \"x.h\"\nint u = x;\n" } });
+        std::error_code ec;
+        const std::string header = "#pragma once\n#include <cstddef>\nint x;\n";
+        for (const fs::path& inc : { fixture.dir / "inc", fixture.dir / "a" / "inc" }) {
+            fs::create_directories(inc, ec);
+            std::ofstream(inc / "x.h", std::ios::binary) << header;
+        }
+        std::ofstream(fixture.dir / "compile_commands.json", std::ios::binary | std::ios::trunc)
+            << "[{\"directory\": " << jsonEscapeHeaders(slashes(pathToUtf8(fixture.dir)))
+            << ", \"file\": \"u.cpp\", \"arguments\": [\"clang++\", \"-std=c++23\", \"-Iinc\", \"-c\", \"u.cpp\"]}]\n";
+        const std::vector<std::string> init{ "init", "-q" };
+        CHECK_HEADERS(runProcess("git", init, "", pathToUtf8(fixture.dir)).has_value());
+        const std::array<std::string_view, 1> args{ "--all" };
+        HeadersSinkBuffer rootOut, rootErr, subOut, subErr, freshOut, freshErr;
+        CHECK_HEADERS(headersCommand(args, rootOut.sink(), rootErr.sink()) == 0);
+        fs::current_path(fixture.dir / "a", ec);
+        CHECK_HEADERS(headersCommand(args, subOut.sink(), subErr.sink()) == 0);
+        fs::remove_all(fixture.dir / "build" / "headers", ec);
+        CHECK_HEADERS(headersCommand(args, freshOut.sink(), freshErr.sink()) == 0);
+        std::ofstream(fixture.dir / "a" / "inc" / "x.h", std::ios::binary | std::ios::app) << "int y;\n";
+        HeadersSinkBuffer editedOut, editedErr;
+        CHECK_HEADERS(headersCommand(args, editedOut.sink(), editedErr.sink()) == 0);
+        fs::current_path(fixture.dir, ec);
+        CHECK_HEADERS(editedErr.text.find("1 unit (0 from the cache)") != std::string::npos);
+        CHECK_HEADERS(subErr.text.find("1 unit (0 from the cache)") != std::string::npos && subOut.text == freshOut.text);
+        CHECK_HEADERS(rootOut.text.find("a/inc/x.h") == std::string::npos && freshOut.text.find("a/inc/x.h") != std::string::npos);
     }
 
 #undef CHECK_HEADERS

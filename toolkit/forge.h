@@ -2514,6 +2514,70 @@ private:
     ValidationCache validation_;
 };
 
+// Reads the fields of a stored result (ResultCache). A field that is missing, of another type, or a
+// number out of its type's range sets ok to false and reads as empty, so that one check after a
+// whole result is read decides whether it is trusted.
+struct StoredReader {
+    bool ok = true;
+
+    // The string field key of object.
+    std::string string(const JsonValue& object, std::string_view key)
+    {
+        const JsonValue* value = object.get(key);
+        if (value == nullptr || !value->isString()) {
+            ok = false;
+            return {};
+        }
+        return value->strVal;
+    }
+
+    // The integer field key of object, as an Integer.
+    template <std::integral Integer>
+    Integer integer(const JsonValue& object, std::string_view key)
+    {
+        const JsonValue* value = object.get(key);
+        if (value == nullptr || !value->isNumber() || !value->intVal || !std::in_range<Integer>(*value->intVal)) {
+            ok = false;
+            return 0;
+        }
+        return static_cast<Integer>(*value->intVal);
+    }
+
+    // The boolean field key of object.
+    bool boolean(const JsonValue& object, std::string_view key)
+    {
+        const JsonValue* value = object.get(key);
+        if (value == nullptr || !value->isBool()) {
+            ok = false;
+            return false;
+        }
+        return value->boolVal;
+    }
+
+    // The elements of the array field key of object.
+    std::span<const JsonValue> array(const JsonValue& object, std::string_view key)
+    {
+        const JsonValue* value = object.get(key);
+        if (value == nullptr || !value->isArray()) {
+            ok = false;
+            return {};
+        }
+        return value->arrVal;
+    }
+
+    // The strings of the array field key of object.
+    std::vector<std::string> strings(const JsonValue& object, std::string_view key)
+    {
+        std::vector<std::string> out;
+        for (const JsonValue& element : array(object, key)) {
+            if (!element.isString())
+                ok = false;
+            out.push_back(element.strVal);
+        }
+        return out;
+    }
+};
+
 // Entries of a compile database (similar design, "Input"). Supports both the "arguments" array form
 // and quote-aware splitting of the "command" string form. Missing required fields or empty commands
 // return a named error. A relative "directory" is resolved against databaseDirectory, so every
@@ -3570,6 +3634,16 @@ int runFileTests();
 // (tests.cpp). Defined in the test build only; declared unguarded because a header naming the test
 // macro makes build.sh compile every source that includes it twice.
 std::string fixturesDirectory();
+
+// Checks a command's result cache (ResultCache) on the fixture in the working directory
+// (tests.cpp; defined in the test build only, declared unguarded like fixturesDirectory). command:
+// the command's function; args: its arguments; keyed: an option the key covers, with its value if
+// it takes one, or none; slots: its slot folder; header: a file units include; includers: the units
+// that include header, as progress names them; units: how many units the summary counts;
+// check(ok, what): records one check.
+void checkResultCache(int (*command)(std::span<const std::string_view>, Sink, Sink), std::vector<std::string_view> args,
+                      std::vector<std::string_view> keyed, const std::filesystem::path& slots, const std::filesystem::path& header,
+                      const std::set<std::string>& includers, std::size_t units, const std::function<void(bool, const char*)>& check);
 
 // --- forge lines: line ranges, head, tail and counts ---
 

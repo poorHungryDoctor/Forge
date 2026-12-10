@@ -125,8 +125,10 @@ std::string trapsHelp()
            "toolkit/fetchLlvm.sh).\n"
            "A unit that fails to parse is named on stderr and in JSON `failed`; the rest\n"
            "still run.\n"
-           "Read-only. Exit 0 when clean, 1 when findings exist, 2 for invalid input or\n"
-           "any failed unit.\n";
+           "Edits no source file. Exit 0 when clean, 1 when findings exist, 2 for\n"
+           "invalid input or any failed unit.\n"
+           "\n" +
+           resultCacheHelp("traps", "--check, --include-all");
 }
 
 std::expected<TrapsOptions, std::string> parseTrapsArgs(std::span<const std::string_view> args)
@@ -1772,8 +1774,9 @@ private:
     }
 };
 
+// reads: gains the files the parse read.
 UnitTraps analyzeUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit& unit, std::string_view root,
-                      const TrapsOptions& opts)
+                      const TrapsOptions& opts, UnitReads& reads)
 {
     UnitTraps result;
     auto args = libClangApiArguments(lib, unit.command);
@@ -1790,6 +1793,7 @@ UnitTraps analyzeUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit&
         result.error = ok.error();
         return result;
     }
+    addParsedFiles(lib, parsed.tu, reads.parsed);
     if (unitIsC(lib, parsed.tu)) {
         result.isC = true;
         return result;
@@ -1799,6 +1803,37 @@ UnitTraps analyzeUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit&
     result.findings = analyzer.run();
     return result;
 }
+
+// A unit's result as the report reads it, for the result cache.
+void writeUnitTraps(JsonWriter& json, const UnitTraps& unit)
+{
+    json.beginObject().key("isC").boolean(unit.isC).key("findings").beginArray();
+    for (const TrapFinding& f : unit.findings) {
+        json.beginObject().key("kind").string(f.kind).key("where");
+        writeCursorLocation(json, f.where);
+        json.key("context").string(f.context).key("detail").string(f.detail).endObject();
+    }
+    json.endArray().endObject();
+}
+
+// What writeUnitTraps wrote, or nothing when stored lacks or mistypes a field.
+std::optional<UnitTraps> readUnitTraps(const JsonValue& stored)
+{
+    StoredReader read;
+    UnitTraps unit;
+    unit.isC = read.boolean(stored, "isC");
+    for (const JsonValue& f : read.array(stored, "findings"))
+        unit.findings.push_back({ read.string(f, "kind"), readCursorLocation(read, f, "where"), read.string(f, "context"), read.string(f, "detail") });
+    if (!read.ok)
+        return std::nullopt;
+    return unit;
+}
+
+// The options of forge traps that take the next argument as their value, and those that only select
+// units or shape the report: every other option, --check and --include-all, is in the key of its
+// results.
+constexpr std::string_view trapsValuedOptions[] = { "--base", "--check", "-j", "--jobs", "--compile-commands" };
+constexpr std::string_view trapsUnkeyedOptions[] = { "--changed", "--all", "--base", "--text", "-j", "--jobs", "--compile-commands" };
 
 int trapsFailure(Sink err, std::string_view message)
 {
@@ -1892,36 +1927,48 @@ int trapsCommand(std::span<const std::string_view> args, Sink out, Sink err)
 
     const std::size_t total = setup->units.size();
     const auto started = std::chrono::steady_clock::now();
-    std::vector<UnitTraps> results(total);
-    runLibClangUnits(
-        *setup,
-        [&](const LibClangApi& lib, CXIndex index, std::size_t i) {
-            results[i] = analyzeUnit(lib, index, *setup->units[i], setup->position.root, opts);
-        },
-        [&](std::size_t doneCount, std::size_t i) {
-            say(err, "forge traps: [" + std::to_string(doneCount) + "/" + std::to_string(total) + "] " +
-                         setup->units[i]->file +
-                         (results[i].isC ? " (C, skipped)" : results[i].error.empty() ? ""
-                                                                                      : " (failed)") +
-                         "\n");
-        });
+    CachedUnitResults<UnitTraps> run;
+    if (total > 0) {
+        auto cache = openResultCache(*setup, "traps", args, trapsValuedOptions, trapsUnkeyedOptions, opts.targets.paths);
+        if (!cache)
+            return trapsFailure(err, cache.error());
+        run = runCachedLibClangUnits<UnitTraps>(
+            *setup, **cache, "forge traps", err,
+            [&](const LibClangApi& lib, CXIndex index, std::size_t i, UnitReads& reads) -> std::expected<UnitTraps, std::string> {
+                UnitTraps unit = analyzeUnit(lib, index, *setup->units[i], setup->position.root, opts, reads);
+                if (!unit.error.empty())
+                    return std::unexpected(std::move(unit.error));
+                return unit;
+            },
+            writeUnitTraps, [](const JsonValue& stored, std::size_t) { return readUnitTraps(stored); },
+            [&](std::size_t doneCount, std::size_t i, bool cached, const std::expected<UnitTraps, std::string>& result) {
+                say(err, "forge traps: [" + std::to_string(doneCount) + "/" + std::to_string(total) + "] " +
+                             setup->units[i]->file +
+                             (!result ? " (failed)" : result->isC ? " (C, skipped)"
+                                                                  : "") +
+                             (cached ? " (from the cache)" : "") +
+                             "\n");
+            });
+    }
 
     std::size_t analyzed = 0;
+    std::size_t cached = 0;
     std::size_t cUnits = 0;
     std::vector<TrapFinding> all;
     std::vector<FailedUnit> failed;
     for (std::size_t i = 0; i < total; ++i) {
-        if (!results[i].error.empty()) {
-            failed.push_back({ setup->units[i]->file, results[i].error });
+        auto& result = run.results[i];
+        if (!result) {
+            failed.push_back({ setup->units[i]->file, result.error() });
             continue;
         }
-        if (results[i].isC) {
+        if (result->isC) {
             ++cUnits;
             continue;
         }
         ++analyzed;
-        all.insert(all.end(), std::make_move_iterator(results[i].findings.begin()),
-                   std::make_move_iterator(results[i].findings.end()));
+        cached += run.fromCache[i];
+        all.insert(all.end(), std::make_move_iterator(result->findings.begin()), std::make_move_iterator(result->findings.end()));
     }
 
     auto keyOf = [](const TrapFinding& f) {
@@ -1937,8 +1984,8 @@ int trapsCommand(std::span<const std::string_view> args, Sink out, Sink err)
     char timing[96];
     std::snprintf(timing, sizeof timing, " (%.2f s wall)\n",
                   std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
-    say(err, "forge traps: " + std::to_string(analyzed) + " unit" + (analyzed == 1 ? "" : "s") + ", " +
-                 std::to_string(all.size()) + " finding" + (all.size() == 1 ? "" : "s") + timing);
+    say(err, "forge traps: " + std::to_string(analyzed) + " unit" + (analyzed == 1 ? "" : "s") + " (" + std::to_string(cached) +
+                 " from the cache), " + std::to_string(all.size()) + " finding" + (all.size() == 1 ? "" : "s") + timing);
     return !failed.empty() ? 2 : all.empty() ? 0
                                              : 1;
 }
@@ -2006,8 +2053,10 @@ void writeTrapsFile(const std::string& path, std::string_view text)
 void writeTrapsDatabase(const std::string& dir, const std::vector<std::pair<std::string, std::string>>& units)
 {
     std::vector<std::string> flags = { "clang++", "-std=c++23", "-fexceptions", "-fopenmp", "-Wno-c++11-narrowing", "-c" };
+    std::vector<std::string> cFlags = { "clang", "-c" }; // for a file ending in .c
 #ifdef _WIN32
     flags = { "clang-cl.exe", "/clang:-std=c++23", "/EHsc", "/clang:-fopenmp", "/clang:-Wno-c++11-narrowing", "/c" };
+    cFlags = { "clang-cl.exe", "/c" };
 #endif
     std::string dirSlash = slashes(dir);
     if (dirSlash.size() > 1 && dirSlash.back() == '/')
@@ -2022,7 +2071,7 @@ void writeTrapsDatabase(const std::string& dir, const std::vector<std::pair<std:
             .string(file)
             .key("arguments")
             .beginArray();
-        for (const std::string& flag : flags)
+        for (const std::string& flag : file.ends_with(".c") ? cFlags : flags)
             db.string(flag);
         db.string(file).endArray().endObject();
     }
@@ -2268,6 +2317,18 @@ void trapsEndToEndAllFourChecksAndCleanGate()
                    text.out.find("dangling-view") != std::string::npos &&
                    text.out.find("boundary-narrowing") != std::string::npos &&
                    text.out.find("forge traps:") != std::string::npos);
+
+        // The result cache, with a project header only sub/clean.cpp includes. Its declaration is
+        // in a namespace: a unit whose first declaration is a plain function is taken for C
+        // (unitIsC). The C unit is skipped, and not counted among the units or those from the
+        // cache.
+        writeTrapsFile(dir + "sub/clean.h", "#pragma once\nnamespace clean {\nint helper();\n}\n");
+        writeTrapsFile(dir + "sub/clean.cpp", "#include \"clean.h\"\n" + cleanCpp);
+        writeTrapsFile(dir + "c.c", "int cfunc(void) { return 1; }\n");
+        writeTrapsDatabase(dir, { { "", "traps.cpp" }, { "sub", "clean.cpp" }, { "", "c.c" } });
+        checkResultCache(trapsCommand, { "--all", "-j", "1" }, { "--check", "noexcept-throw" }, pathFromUtf8(dir + "build/traps"),
+                         pathFromUtf8(dir + "sub/clean.h"),
+                         { "sub/clean.cpp" }, 2, [](bool ok, const char* what) { trapsCheck(ok, what, __FILE__, __LINE__); });
     });
 
     std::error_code ec;
@@ -2474,6 +2535,28 @@ void trapsFailedUnitKeepsGoing()
         TRAP_CHECK(allFail.err.find("every unit failed to parse") != std::string::npos);
         auto failDoc = parseJson(allFail.out);
         TRAP_CHECK(failDoc && failDoc->get("failed") && failDoc->get("failed")->arrVal.size() == 1);
+
+        // The result cache (runCachedLibClangUnits): bad.cpp, which does not parse, is never
+        // stored, and a slot that does not hold what a store writes is a miss and is written again.
+        const std::filesystem::path slots = pathFromUtf8(dir + "build/traps");
+        const auto slotFiles = [&] {
+            std::error_code listError;
+            std::vector<std::filesystem::path> files;
+            for (const auto& entry : std::filesystem::directory_iterator(slots, listError))
+                files.push_back(entry.path());
+            return files;
+        };
+        std::error_code removeError;
+        std::filesystem::remove_all(slots, removeError);
+        TrapsResult cold = runTraps({ "--all", "--jobs", "1" });
+        TRAP_CHECK(cold.code == 2 && slotFiles().size() == 2);
+        for (const std::filesystem::path& slot : slotFiles())
+            writeTrapsFile(pathToUtf8(slot), "{\"key\":");
+        TrapsResult corrupt = runTraps({ "--all", "--jobs", "1" });
+        TRAP_CHECK(corrupt.code == 2 && corrupt.out == cold.out && corrupt.err.find("2 units (0 from the cache)") != std::string::npos);
+        TrapsResult rewritten = runTraps({ "--all", "--jobs", "1" });
+        TRAP_CHECK(rewritten.code == 2 && rewritten.out == cold.out && rewritten.err.find("2 units (2 from the cache)") != std::string::npos &&
+                   rewritten.err.find("bad.cpp (failed)\n") != std::string::npos);
     });
 
     std::error_code ec;

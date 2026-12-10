@@ -13565,6 +13565,8 @@ void aRunContextFollowsEveryInputItIsMadeOf()
     CHECK(base != context("forge", "layout", "C:/elsewhere", "libclang 23.1.1", none));
     CHECK(base != context("forge", "layout", "C:/repo", "libclang 23.1.2", none));
     CHECK(base != context("forge", "layout", "C:/repo", "libclang 23.1.1", { "--include-all" }));
+    const std::vector<std::string> thrown = { "--check", "noexcept-throw" }, sliced = { "--check", "object-slicing" };
+    CHECK(context("forge", "traps", "C:/repo", "libclang 23.1.1", thrown) != context("forge", "traps", "C:/repo", "libclang 23.1.1", sliced));
     for (std::string_view variable : resultCacheEnvironment) {
         ScopedVariable changed(std::string(variable), "C:/forge-test-include");
         if (context("forge", "layout", "C:/repo", "libclang 23.1.1", none) == base)
@@ -22585,6 +22587,69 @@ int runLlvmCommandTests(std::string_view command)
     return failures == before ? 0 : 1;
 }
 
+// With slots removed, a run stores every unit and the next takes each from the cache, with the same
+// stdout and exit code and a summary saying all units came from it. A run that adds keyed (a keyed
+// option, with its value if it takes one; none when empty) first stores every unit under it, and
+// the run without it takes none from those slots. After a line is appended to header, exactly the
+// includers are parsed again, and the output is that of a run with no cache; header is then
+// restored.
+void checkResultCache(int (*command)(std::span<const std::string_view>, Sink, Sink), std::vector<std::string_view> args,
+                      std::vector<std::string_view> keyed, const std::filesystem::path& slots, const std::filesystem::path& header,
+                      const std::set<std::string>& includers, std::size_t units, const std::function<void(bool, const char*)>& check)
+{
+    const auto once = [&] {
+        Result result;
+        result.code = command(args, Sink{ &result.out, writeString }, Sink{ &result.err, writeString });
+        return result;
+    };
+    // Whether each unit's progress line ("[i/n] file ...") says it came from the cache, by file.
+    const auto fromCache = [](const std::string& err) {
+        std::map<std::string, bool> byFile;
+        for (std::string_view line : splitLines(err)) {
+            const std::size_t open = line.find(": [");
+            const std::size_t close = open == std::string_view::npos ? open : line.find("] ", open);
+            if (close == std::string_view::npos)
+                continue;
+            const std::string_view rest = line.substr(close + 2);
+            byFile[std::string(rest.substr(0, rest.find(" (")))] = rest.ends_with(" (from the cache)");
+        }
+        return byFile;
+    };
+    const auto summary = [&](std::size_t cached) {
+        return std::to_string(units) + " unit" + (units == 1 ? "" : "s") + " (" + std::to_string(cached) + " from the cache)";
+    };
+    std::error_code ec;
+    std::filesystem::remove_all(slots, ec);
+    if (!keyed.empty()) {
+        std::vector<std::string_view> withKeyed = args;
+        withKeyed.insert(withKeyed.end(), keyed.begin(), keyed.end());
+        std::string ignored;
+        command(withKeyed, Sink{ &ignored, writeString }, Sink{ &ignored, writeString });
+    }
+    const Result cold = once();
+    const Result warm = once();
+    check(cold.err.find(summary(0)) != std::string::npos,
+          "a run with no slots, or slots stored under another keyed option, takes no unit from the cache");
+    check(warm.code == cold.code && warm.out == cold.out, "a run from the cache prints what one with none does");
+    check(warm.err.find(summary(units)) != std::string::npos, "the next run takes every unit from the cache");
+    const std::map<std::string, bool> warmUnits = fromCache(warm.err);
+    check(warmUnits.size() >= units && std::all_of(warmUnits.begin(), warmUnits.end(), [](const auto& unit) { return unit.second; }),
+          "the progress line of each unit says it came from the cache");
+
+    const std::string original = readFile(pathToUtf8(header)).value_or(std::string());
+    std::ofstream(header, std::ios::binary | std::ios::app) << "\n// edited\n";
+    const Result edited = once();
+    const std::map<std::string, bool> editedUnits = fromCache(edited.err);
+    bool exact = editedUnits.size() == warmUnits.size();
+    for (const auto& [file, cached] : editedUnits)
+        exact = exact && cached == !includers.contains(file);
+    check(exact, "after a header edit, exactly the units that include it are parsed again");
+    std::filesystem::remove_all(slots, ec);
+    const Result fresh = once();
+    check(fresh.code == edited.code && fresh.out == edited.out, "a run with some units from the cache prints what one with none does");
+    std::ofstream(header, std::ios::binary | std::ios::trunc) << original;
+}
+
 int runLayoutCommandTests()
 {
     const int before = failures;
@@ -22821,6 +22886,9 @@ int runLayoutCommandTests()
         CHECK(jobs.code == 0 && jobs.out == res.out);
         auto noJobs = runForge({ "layout", "--all", "--jobs", "0" });
         CHECK(noJobs.code == 2 && noJobs.err.starts_with("forge layout: --jobs requires a positive integer"));
+
+        checkResultCache(layoutCommand, { "--all", "--all-structs", "--cross-access" }, { "--include-all" }, pathFromUtf8(dir + "build/layout"),
+                         pathFromUtf8(header), { "src/main.cpp" }, 1, [](bool ok, const char* what) { check(ok, what, __FILE__, __LINE__); });
 
         // Parse error exits 2.
         writeFixture(mainCpp, "#include \"no_such_header.h\"\n");
@@ -23176,6 +23244,9 @@ int runTraitsCommandTests()
 
         Result missing = runForge({ "traits", "--all", "--class", "Nope" });
         CHECK(missing.code == 2 && missing.err.find("Nope") != std::string::npos);
+
+        checkResultCache(traitsCommand, { "--all", "--all-records" }, { "--include-all" }, pathFromUtf8(dir + "build/traits"), pathFromUtf8(dir + "shared.h"),
+                         { "a.cpp", "b.cpp" }, 2, [](bool ok, const char* what) { check(ok, what, __FILE__, __LINE__); });
 
         writeFixture(dir + "a.cpp", "#include \"no_such_header.h\"\n");
         Result broken = runForge({ "traits", "a.cpp" });

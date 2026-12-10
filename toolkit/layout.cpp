@@ -79,17 +79,19 @@ std::string layoutHelp()
            std::string(clangFormatVersion) +
            " in the toolchain cache (bash\n"
            "toolkit/fetchLlvm.sh).\n"
-           "Read-only: reports byte offsets, padding, cache lines, and hazards (packed,\n"
+           "Reports byte offsets, padding, cache lines, and hazards (packed,\n"
            "extern \"C\", explicit alignas, static_assert/offsetof, positional aggregate\n"
            "init, structured bindings, and constructor member-initializer order\n"
-           "dependencies).\n"
+           "dependencies). Edits no source file.\n"
            "Header hazard coverage is marked partial when not all database units are\n"
            "analyzed.\n"
            "Example: forge layout --all --min-save 8 --text\n"
            "A unit that fails to parse is named on stderr and in JSON `failed`; the rest\n"
            "still run.\n"
            "Exit 0 when analysis completes, 2 for invalid input or when any unit failed to\n"
-           "parse.\n";
+           "parse.\n"
+           "\n" +
+           resultCacheHelp("layout", "--include-all");
 }
 
 bool isPowerOfTwo(std::uint64_t v)
@@ -770,6 +772,150 @@ struct UnitLayoutData {
     std::map<std::string, std::vector<LayoutHazard>> hazardsByUsr;
 };
 
+// A unit's records and hazards as the merge and the report read them, for the result cache: of a
+// record, the fields buildAtoms, finalizeRecordAnalysis and the report read; the rest are computed
+// after the merge.
+void writeUnitLayout(JsonWriter& json, const UnitLayoutData& data)
+{
+    const auto hazards = [&](const std::vector<LayoutHazard>& list) {
+        json.beginArray();
+        for (const LayoutHazard& h : list)
+            json.beginObject()
+                .key("kind")
+                .string(h.kind)
+                .key("file")
+                .string(h.file)
+                .key("line")
+                .integer(h.line)
+                .key("column")
+                .integer(h.column)
+                .key("detail")
+                .string(h.detail)
+                .key("ctorTargetField")
+                .string(h.ctorTargetField)
+                .key("ctorDepField")
+                .string(h.ctorDepField)
+                .endObject();
+        json.endArray();
+    };
+    json.beginObject().key("records").beginArray();
+    for (const auto& [usr, r] : data.records) {
+        json.beginObject()
+            .key("usr")
+            .string(usr)
+            .key("name")
+            .string(r.name)
+            .key("kind")
+            .string(r.kind)
+            .key("file")
+            .string(r.file)
+            .key("line")
+            .integer(r.line)
+            .key("column")
+            .integer(r.column)
+            .key("sizeBytes")
+            .integer(r.sizeBytes)
+            .key("alignBytes")
+            .integer(r.alignBytes)
+            .key("prefixBytes")
+            .integer(r.prefixBytes)
+            .key("isPacked")
+            .boolean(r.isPacked)
+            .key("definedInHeader")
+            .boolean(r.definedInHeader)
+            .key("fields")
+            .beginArray();
+        for (const LayoutField& f : r.fields)
+            json.beginObject()
+                .key("name")
+                .string(f.name)
+                .key("type")
+                .string(f.type)
+                .key("access")
+                .string(f.access)
+                .key("offsetBits")
+                .integer(f.offsetBits)
+                .key("sizeBytes")
+                .integer(f.sizeBytes)
+                .key("alignBytes")
+                .integer(f.alignBytes)
+                .key("bitWidth")
+                .integer(f.bitWidth)
+                .key("isBitField")
+                .boolean(f.isBitField)
+                .key("zeroSizedOverlap")
+                .boolean(f.zeroSizedOverlap)
+                .endObject();
+        json.endArray().key("hazards");
+        hazards(r.hazards);
+        json.endObject();
+    }
+    json.endArray().key("hazardsByUsr").beginArray();
+    for (const auto& [usr, list] : data.hazardsByUsr) {
+        json.beginObject().key("usr").string(usr).key("hazards");
+        hazards(list);
+        json.endObject();
+    }
+    json.endArray().endObject();
+}
+
+// What writeUnitLayout wrote, or nothing when stored lacks or mistypes a field.
+std::optional<UnitLayoutData> readUnitLayout(const JsonValue& stored)
+{
+    StoredReader read;
+    const auto hazards = [&](const JsonValue& object) {
+        std::vector<LayoutHazard> list;
+        for (const JsonValue& h : read.array(object, "hazards")) {
+            LayoutHazard hazard;
+            hazard.kind = read.string(h, "kind");
+            hazard.file = read.string(h, "file");
+            hazard.line = read.integer<unsigned>(h, "line");
+            hazard.column = read.integer<unsigned>(h, "column");
+            hazard.detail = read.string(h, "detail");
+            hazard.ctorTargetField = read.string(h, "ctorTargetField");
+            hazard.ctorDepField = read.string(h, "ctorDepField");
+            list.push_back(std::move(hazard));
+        }
+        return list;
+    };
+    UnitLayoutData data;
+    for (const JsonValue& r : read.array(stored, "records")) {
+        LayoutRecord record;
+        record.usr = read.string(r, "usr");
+        record.name = read.string(r, "name");
+        record.kind = read.string(r, "kind");
+        record.file = read.string(r, "file");
+        record.line = read.integer<unsigned>(r, "line");
+        record.column = read.integer<unsigned>(r, "column");
+        record.sizeBytes = read.integer<std::uint64_t>(r, "sizeBytes");
+        record.alignBytes = read.integer<std::uint64_t>(r, "alignBytes");
+        record.prefixBytes = read.integer<std::uint64_t>(r, "prefixBytes");
+        record.isPacked = read.boolean(r, "isPacked");
+        record.definedInHeader = read.boolean(r, "definedInHeader");
+        for (const JsonValue& f : read.array(r, "fields")) {
+            LayoutField field;
+            field.name = read.string(f, "name");
+            field.type = read.string(f, "type");
+            field.access = read.string(f, "access");
+            field.offsetBits = read.integer<std::uint64_t>(f, "offsetBits");
+            field.sizeBytes = read.integer<std::uint64_t>(f, "sizeBytes");
+            field.alignBytes = read.integer<std::uint64_t>(f, "alignBytes");
+            field.bitWidth = read.integer<int>(f, "bitWidth");
+            field.isBitField = read.boolean(f, "isBitField");
+            field.zeroSizedOverlap = read.boolean(f, "zeroSizedOverlap");
+            record.fields.push_back(std::move(field));
+        }
+        record.hazards = hazards(r);
+        std::string usr = record.usr;
+        data.records.emplace(std::move(usr), std::move(record));
+    }
+    for (const JsonValue& entry : read.array(stored, "hazardsByUsr"))
+        data.hazardsByUsr.emplace(read.string(entry, "usr"), hazards(entry));
+    if (!read.ok)
+        return std::nullopt;
+    return data;
+}
+
 class UnitLayoutAnalyzer
 {
 public:
@@ -1339,9 +1485,10 @@ private:
     }
 };
 
-// One unit's records and hazards, or its parse error. index: the calling worker's.
+// One unit's records and hazards, or its parse error. index: the calling worker's. reads: gains the
+// files the parse read.
 std::expected<UnitLayoutData, std::string> analyzeTranslationUnit(const LibClangApi& lib, CXIndex index, const CompileCommand& command,
-                                                                  std::string_view root, bool includeAll)
+                                                                  std::string_view root, bool includeAll, UnitReads& reads)
 {
     auto args = libClangApiArguments(lib, command);
     if (!args)
@@ -1352,9 +1499,15 @@ std::expected<UnitLayoutData, std::string> analyzeTranslationUnit(const LibClang
     parsed.tu = static_cast<CXTranslationUnit>(rawTu);
     if (!ok)
         return std::unexpected(ok.error());
-
+    addParsedFiles(lib, parsed.tu, reads.parsed);
     return UnitLayoutAnalyzer(lib, parsed.tu, root, includeAll).run();
 }
+
+// The options of forge layout that take the next argument as their value, and those that only
+// select units or shape the report: every other option is in the key of its results.
+constexpr std::string_view layoutValuedOptions[] = { "--base", "--min-save", "--cache-line", "-j", "--jobs", "--compile-commands" };
+constexpr std::string_view layoutUnkeyedOptions[] = { "--changed", "--base", "--all", "--min-save", "--all-structs", "--cross-access",
+                                                      "--cache-line", "-j", "--jobs", "--text", "--compile-commands" };
 
 // --- Reporting (JSON and --text) ---
 
@@ -1400,7 +1553,8 @@ void writeFieldTableText(std::string& out, std::span<const PlacedItem> items, st
         out += "         [" + std::to_string(tailPad) + "B tail padding]\n";
 }
 
-void emitLayoutReport(const LayoutOptions& opts, std::size_t unitCount, std::size_t analyzedCount,
+// cached: of unitCount, the units whose results came from the cache.
+void emitLayoutReport(const LayoutOptions& opts, std::size_t unitCount, std::size_t cached, std::size_t analyzedCount,
                       std::size_t shrinkableCount, std::span<const LayoutRecord> reported,
                       bool partialCoverage, std::span<const FailedUnit> failed, Sink out, Sink err)
 {
@@ -1532,7 +1686,8 @@ void emitLayoutReport(const LayoutOptions& opts, std::size_t unitCount, std::siz
     }
 
     say(err, "forge layout: analyzed " + std::to_string(analyzedCount) + " struct" + (analyzedCount == 1 ? "" : "s") +
-                 " in " + std::to_string(unitCount) + " unit" + (unitCount == 1 ? "" : "s") + ", " +
+                 " in " + std::to_string(unitCount) + " unit" + (unitCount == 1 ? "" : "s") + " (" + std::to_string(cached) +
+                 " from the cache), " +
                  std::to_string(shrinkableCount) + " shrinkable (" + std::to_string(totalSaved) + "B saved, " +
                  std::to_string(totalLinesSaved) + " cache line" + (totalLinesSaved == 1 ? "" : "s") + " saved)\n");
 }
@@ -1576,30 +1731,34 @@ int layoutCommand(std::span<const std::string_view> args, Sink out, Sink err)
         return fail(setup.error());
     const std::string& root = setup->position.root;
     if (setup->units.empty()) {
-        emitLayoutReport(opts, 0, 0, 0, {}, false, {}, out, err);
+        emitLayoutReport(opts, 0, 0, 0, 0, {}, false, {}, out, err);
         return 0;
     }
+    auto cache = openResultCache(*setup, "layout", args, layoutValuedOptions, layoutUnkeyedOptions, opts.targets.paths);
+    if (!cache)
+        return fail(cache.error());
 
     std::map<std::string, LayoutRecord> mergedRecords;
     std::map<std::string, std::vector<LayoutHazard>> mergedHazards;
     const std::size_t totalUnits = setup->units.size();
     std::vector<FailedUnit> failed;
 
-    std::vector<std::expected<UnitLayoutData, std::string>> results(totalUnits);
-    runLibClangUnits(
-        *setup,
-        [&](const LibClangApi& lib, CXIndex index, std::size_t i) {
-            results[i] = analyzeTranslationUnit(lib, index, setup->units[i]->command, root, opts.includeAll);
+    auto run = runCachedLibClangUnits<UnitLayoutData>(
+        *setup, **cache, "forge layout", err,
+        [&](const LibClangApi& lib, CXIndex index, std::size_t i, UnitReads& reads) {
+            return analyzeTranslationUnit(lib, index, setup->units[i]->command, root, opts.includeAll, reads);
         },
-        [&](std::size_t doneCount, std::size_t i) {
-            say(err, "forge layout: [" + std::to_string(doneCount) + "/" + std::to_string(totalUnits) + "] " + setup->units[i]->file + "\n");
+        writeUnitLayout, [](const JsonValue& stored, std::size_t) { return readUnitLayout(stored); },
+        [&](std::size_t doneCount, std::size_t i, bool cached, const auto&) {
+            say(err, "forge layout: [" + std::to_string(doneCount) + "/" + std::to_string(totalUnits) + "] " + setup->units[i]->file +
+                         (cached ? " (from the cache)" : "") + "\n");
         });
 
     // Merged in unit order whatever order the workers finished in: the first unit to define a
     // record gives its fields, and hazards keep the order the units were selected in.
     for (std::size_t i = 0; i < totalUnits; ++i) {
         const DatabaseUnit& unit = *setup->units[i];
-        auto& unitData = results[i];
+        auto& unitData = run.results[i];
         if (!unitData) {
             failed.push_back({ unit.file, unitData.error() });
             continue;
@@ -1651,7 +1810,7 @@ int layoutCommand(std::span<const std::string_view> args, Sink out, Sink err)
         return std::tie(a.file, a.line, a.column, a.name) < std::tie(b.file, b.line, b.column, b.name);
     });
 
-    emitLayoutReport(opts, totalUnits - failed.size(), all.size(), shrinkableCount, reported,
+    emitLayoutReport(opts, totalUnits - failed.size(), run.cached, all.size(), shrinkableCount, reported,
                      layoutCoverageIsPartial(setup->database, totalUnits, opts.targets.all), failed, out, err);
     reportFailedUnits("forge layout", failed, totalUnits, err);
     return failed.empty() ? 0 : 2;
@@ -1733,7 +1892,7 @@ void testPartialHazardCoverage()
     std::string output, progress;
     auto append = [](void* to, std::string_view text) { static_cast<std::string*>(to)->append(text); };
     Sink out{ &output, append }, err{ &progress, append };
-    emitLayoutReport({}, 1, records.size(), 0, records, true, {}, out, err);
+    emitLayoutReport({}, 1, 0, records.size(), 0, records, true, {}, out, err);
     auto doc = parseJson(output);
     const auto* structs = doc ? doc->get("structs") : nullptr;
     CHECK(structs && structs->arrVal.size() == 2);
@@ -1746,13 +1905,13 @@ void testPartialHazardCoverage()
     output.clear();
     LayoutOptions opts;
     opts.text = true;
-    emitLayoutReport(opts, 1, records.size(), 0, records, true, {}, out, err);
+    emitLayoutReport(opts, 1, 0, records.size(), 0, records, true, {}, out, err);
     auto note = output.find("partial hazard coverage");
     CHECK(note != std::string::npos && note < output.find("main.cpp"));
     CHECK(output.rfind("partial hazard coverage") == note);
 
     output.clear();
-    emitLayoutReport(opts, 2, records.size(), 0, records, false, {}, out, err);
+    emitLayoutReport(opts, 2, 0, records.size(), 0, records, false, {}, out, err);
     CHECK(output.find("partial hazard coverage") == std::string::npos);
 }
 

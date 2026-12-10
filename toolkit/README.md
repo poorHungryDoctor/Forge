@@ -2831,11 +2831,12 @@ Stdout is compact JSON (`units`, `analyzed`, `shrinkable`, `totalBytesSaved`, `t
 and ranked `structs`) or human-readable layout tables with `--text`. By default only structs saving
 at least `--min-save` bytes (default 1) are listed; pass `--all-structs` to inspect every analyzed
 struct. `-j <N>` parses N units at once (default: the hardware threads); records and hazards are
-merged in unit order, so the report does not depend on N. Read-only. Progress and summary go to
-stderr. A unit that fails to parse does not stop the run: the others are analysed, each failure is
-named with its error on stderr and listed in a JSON `failed` array of `{file, error}`. Exit 0 when
-every unit parsed, 2 for invalid input or when any unit failed to parse (even if structs are
-reported).
+merged in unit order, so the report does not depend on N. Edits no source file; each unit's result
+is kept in `build/layout/` ([Result cache](#result-cache-for-keys-layout-odr-traits-headers-and-traps)).
+Progress and summary go to stderr. A unit that fails to parse does not stop the run: the others are
+analysed, each failure is named with its error on stderr and listed in a JSON `failed` array of
+`{file, error}`. Exit 0 when every unit parsed, 2 for invalid input or when any unit failed to parse
+(even if structs are reported).
 
 ### Target selection for tidy, opt, layout, buildtime, odr, traits, headers, and traps
 
@@ -2856,6 +2857,94 @@ cross-TU comparison requires multiple units. `--base <rev>` selects files change
 base to `HEAD`, then analyzes your current files and compiler flags, not a historical snapshot.
 Changed headers without their own database entry do not automatically select dependent translation
 units; pass an affected source file or use `--all`.
+
+### Result cache for keys, layout, odr, traits, headers, and traps
+
+Each of these commands keeps each unit's result in `build/<command>/` under the root, in a file named
+by the unit's database entry, and reuses it while the unit's key is unchanged, so a run parses only
+the units whose inputs changed. Deleting the folder clears the cache. The key covers:
+- this forge executable: a hash of its bytes, so a result made by another build of forge is never
+  reused (reading and hashing the 16 MB `forge.exe` takes 28 ms, 2026-12-10, the development
+  machine);
+- the command's name, the repository root, and libclang's path and the version it reports;
+- the options a result depends on, as given: `--include-all` for `layout`, `odr` and `traits`;
+  `--check` and `--include-all` for `traps`; `--heavy` for `headers`; none for `keys`. The options
+  that only select units or shape the report are not keyed: `--all`, `--changed`, `--base`, paths,
+  `-j`, `--text` and `--compile-commands`; `layout --min-save`, `--all-structs`, `--cross-access`
+  and `--cache-line`; `traits --class` and `--all-records`; `headers --top`, `--costs`, `--cut` and
+  `--pch`;
+- the unit's database entry: its directory, file and arguments, which forge turns into what libclang
+  is given;
+- the path and contents of every file the parse read (both parses, for `traits`), as libclang read
+  them;
+- the sorted file names in every include directory the command names (`-I`, `-isystem`, `-iquote`,
+  `-idirafter`, `/I`, `/imsvc`, `/external:I`, `-external:I`) and, beside each file the parse read,
+  the names equal (case aside) to a component of a path it read, so a new header that shadows an
+  included one changes the key while a build output written beside a source does not;
+- the environment variables clang's include search reads: `INCLUDE`, `EXTERNAL_INCLUDE`, `CPATH`,
+  `C_INCLUDE_PATH`, `CPLUS_INCLUDE_PATH`, `VCToolsInstallDir`, `VCINSTALLDIR`, `WindowsSdkDir`,
+  `UniversalCRTSdkDir`, `WindowsSDKVersion` and `UCRTVersion`, and each variable a `/external:env:`
+  argument names;
+- for `keys`, every schema file the unit's annotations reached; for `headers`, the working directory
+  and each file libclang names by a relative path, which `headers` reads through the working
+  directory (the same unit run from another directory can report other sizes and paths).
+
+Not keyed: a toolset clang finds by itself when none of those variables names one, on `PATH` or
+through the Visual Studio setup API or the registry, and on Linux the GCC installation whose headers
+clang selects. After installing a second toolset side by side, delete the folder; otherwise a stale
+result can be served. Also not keyed: where a symbolic link points (the contents of the file it
+pointed to are), and a file that appears beside an including file under a name no file read has as a
+component, which matters only to a `__has_include` that did not find it.
+
+A slot that does not parse, or whose fields are wrong, is a miss: the unit is parsed again and its
+slot written again. A unit that does not parse is not stored, nor one whose two parses (`traits`)
+read a file with different contents. A slot that cannot be written is named on stderr with its path;
+it fails a `keys` run and leaves the other commands' exit codes as they were. The progress line of a
+unit taken from the cache ends `(from the cache)`, and the summary on stderr counts such units.
+
+Measured (i5-1035G4, 4 cores, 7.6 GB, Windows 11, libclang 23.1.1, 2026-12-10, `--all -j 2`). A
+round runs main's forge, which has no cache, then this one with the folder deleted (cold), again
+(warm), after a line is appended to one source file, and after a line is appended to a header most
+units include. Each time is the minimum of 3 rounds. Other agents' processes ran beside the rounds;
+on Forge the last two rounds held the machine's build lock, after a cold `layout` run beside other
+builds ran out of memory. A run's slowest round took up to 3 times as long as its fastest.
+
+| input | command | main | cold | warm | one source edited | header edited | slot folder |
+|---|---|---|---|---|---|---|---|
+| a second C++ codebase (28 units) | layout | 34.2 s | 22.7 s | 0.41 s | 2.7 s | 17.7 s | 2.1 MB |
+| | odr | 14.5 s | 14.7 s | 0.37 s | 1.4 s | 12.9 s | 1.8 MB |
+| | traps | 14.7 s | 14.8 s | 0.32 s | 2.1 s | 11.8 s | 0.5 MB |
+| | traits | 26.2 s | 25.6 s | 0.40 s | 2.7 s | 21.3 s | 4.4 MB |
+| | headers | 15.7 s | 18.7 s | 0.37 s | 1.8 s | 13.4 s | 2.4 MB |
+| Forge (45 units) | layout | 288.4 s | 205.4 s | 0.53 s | 2.4 s | 273.9 s | 8.9 MB |
+| | odr | 116.2 s | 117.0 s | 0.57 s | 4.1 s | 115.4 s | 6.2 MB |
+| | traps | 92.7 s | 83.1 s | 0.36 s | 2.3 s | 95.6 s | 1.2 MB |
+| | traits | 255.8 s | 241.8 s | 0.90 s | 6.7 s | 265.4 s | 13.2 MB |
+| | headers | 146.0 s | 138.3 s | 0.59 s | 2.9 s | 89.3 s | 5.1 MB |
+
+Main's `layout` has no `-j` and parses one unit at a time. One source edited parses that unit again
+and takes the rest from the cache. The header edited is included by 22 of the second codebase's 28
+units and by all 45 of Forge's (`forge.h`), so on Forge it parses every unit again, as a cold run
+does, and the two differ by the noise. Main, cold and warm gave the same stdout and exit code in
+every round, and in the first the run after the source edit gave the same as main's on the edited
+tree.
+
+A cold run costs a little more than main's. In 4 alternated pairs on the second codebase (`forge
+bench`, holding the build lock; each cold run timed with deleting the folder first, which takes
+0.2 s), the median of the paired changes was +6.4% for `layout` (both one unit at a time), +6.1% for
+`odr`, +1.7% for `traps`, -6.2% for `traits` and +5.4% for `headers`; only the 95% interval of
+`headers`, 5.0 to 13.5%, excludes no change. In profiles of cold runs of `layout`, `odr`, `traps`
+and `headers` (that of `traits` exceeded the 10,000 functions `forge cpu` reports), the cache's own
+work takes 3.7 to 5.4% of the CPU samples: hashing the buffers libclang parsed about 43% of it,
+writing each slot (`ReplaceFileW` and `FlushFileBuffers`) about 40%, and `create_directories` 8%.
+
+Where a warm run's CPU time goes (`forge cpu --sample-child`, 3 warm runs per command and input, as
+shares of the samples): checking the keys, which reads and hashes each file the units read, once
+per run, 26 to 54%; computing the keys from those hashes and the directory listings 9 to 21%;
+parsing the slots 1 to 34%, most for `traits`, whose slots are largest; hashing forge's executable
+3 to 19%; loading libclang 0.8 to 3.5%; the cross-unit step and the output 4 to 18%. Loading
+libclang only when a unit misses would save at most that 3.5%, and the version it reports, which
+the key covers, would then have to come from elsewhere, so it is loaded up front.
 
 ## forge bloat
 
@@ -2924,8 +3013,10 @@ and function-local types. Detects cross-TU ODR and ABI layout drift:
 - `flagDiffs`: differing `-D`/`/D`, `-fpack-struct`, and `/Zp` flags between the TUs that observed each layout variant
 
 Stdout is compact JSON (`summary` and `mismatches` grouped into deterministic `variants`) or a
-human-readable report with `--text`. Read-only. Exit 0 when all shared records agree, 1 when
-ODR/ABI drift is detected, and 2 for invalid arguments or an incomplete check.
+human-readable report with `--text`. Edits no source file; each unit's records are kept in
+`build/odr/` ([Result cache](#result-cache-for-keys-layout-odr-traits-headers-and-traps)). Exit 0
+when all shared records agree, 1 when ODR/ABI drift is detected, and 2 for invalid arguments or an
+incomplete check.
 
 ## forge traits
 
@@ -2973,10 +3064,11 @@ Class templates and their partial specializations, function-local classes, unnam
 classes that cannot be named from the end of the unit (private nested types) are skipped and
 counted in `skipped`, as are C units, field and base types that cannot be named, and
 `std::move` sites whose type cannot be named. Stdout is compact JSON (`units`, `records`, `skipped`,
-`findings`, `classes`, `summary`) or a report with `--text`; progress with each unit's pass 1 and
-pass 2 time goes to stderr. Read-only. Exit 0 when analysis completes, with or without findings,
-and 2 for invalid arguments, a unit that does not parse, or a probe that fails where the compiler's
-own traits say the operation is well-formed.
+`findings`, `classes`, `summary`) or a report with `--text`; progress with each parsed unit's pass
+1 and pass 2 time goes to stderr. Edits no source file; each unit's result is kept in
+`build/traits/` ([Result cache](#result-cache-for-keys-layout-odr-traits-headers-and-traps)). Exit
+0 when analysis completes, with or without findings, and 2 for invalid arguments, a unit that does
+not parse, or a probe that fails where the compiler's own traits say the operation is well-formed.
 
 ## forge headers
 
@@ -3156,10 +3248,11 @@ Stdout is compact JSON (`removableUnusedCount`, `removableAlsoThroughCount`,
 `unjudged`, `forwardDeclarations`, `notSelfContained`, `unjudgedAlone`, `directiveCosts`,
 `heavyHeaders`, `heaviestUnits`, `notReplayed`, `cut` with `--cut`, `pch` with `--pch`) or a
 human-readable table with `--text`. Progress, a line per unit as it is analysed, goes to stderr.
-Read-only (never edits source files). A unit that fails to parse does not stop the run: the others
-are analysed (`unitsAnalyzed` counts only those), each failure is named with its error on stderr and
-listed in a JSON `failed` array of `{file, error}`. Exit 0 when every unit parsed, 2 on invalid
-arguments or when any unit failed to parse.
+Edits no source file; each unit's result is kept in `build/headers/`
+([Result cache](#result-cache-for-keys-layout-odr-traits-headers-and-traps)). A unit that fails to
+parse does not stop the run: the others are analysed (`unitsAnalyzed` counts only those), each
+failure is named with its error on stderr and listed in a JSON `failed` array of `{file, error}`.
+Exit 0 when every unit parsed, 2 on invalid arguments or when any unit failed to parse.
 
 ## forge traps
 
@@ -3215,10 +3308,12 @@ sort comparator lambda is read to see whether it compares pointers. Template def
 skipped, as for every check.
 
 Stdout is compact JSON (`units`, `skipped`, `findings`, `summary`) or a human-readable list with
-`--text`. Read-only. A unit that fails to parse does not stop the run: the others are analysed
-(`units` counts only those), each failure is named with its error on stderr and listed in a JSON
-`failed` array of `{file, error}`. Exit 0 when clean, 1 when findings exist, and 2 for invalid
-arguments or when any unit failed to parse, even if findings exist.
+`--text`. Edits no source file; each unit's result is kept in `build/traps/`
+([Result cache](#result-cache-for-keys-layout-odr-traits-headers-and-traps)). A unit that fails to
+parse does not stop the run: the others are analysed (`units` counts only those), each failure is
+named with its error on stderr and listed in a JSON `failed` array of `{file, error}`. Exit 0 when
+clean, 1 when findings exist, and 2 for invalid arguments or when any unit failed to parse, even if
+findings exist.
 
 ## forge run
 
@@ -3788,35 +3883,11 @@ true for every header read after it. The rules:
   it in the database. forge headers, layout, odr, traits and traps give libclang the same arguments,
   without `-DFORGE_KEYS`.
 - Every run checks every unit, every entry of a source the database lists more than once among them;
-  a unit's result is kept in `build/keys/` under the root, in a file named by its directory, source
-  and arguments, and reused only while its key is unchanged:
-  - this forge executable: a hash of its bytes, so a result made by another build of forge is never
-    reused (reading and hashing the 16 MB `forge.exe` takes 28 ms, 2026-12-10, the development
-    machine);
-  - the command's name, the repository root, and libclang's path and the version it reports;
-  - the unit's database entry: its directory, file and arguments, which forge turns into what libclang
-    is given;
-  - the path and contents of every file the parse read, as libclang read them, and of every schema
-    file its annotations reached (a missing one included, so one that appears changes the key);
-  - the sorted file names in every include directory the command names (`-I`, `-isystem`, `-iquote`,
-    `-idirafter`, `/I`, `/imsvc`, `/external:I`, `-external:I`) and, beside each file the parse read,
-    the names equal (case aside) to a component of a path it read, so a new header that shadows an
-    included one changes the key while a build output written beside a source does not;
-  - the environment variables clang's include search reads: `INCLUDE`, `EXTERNAL_INCLUDE`, `CPATH`,
-    `C_INCLUDE_PATH`, `CPLUS_INCLUDE_PATH`, `VCToolsInstallDir`, `VCINSTALLDIR`, `WindowsSdkDir`,
-    `UniversalCRTSdkDir`, `WindowsSDKVersion` and `UCRTVersion`, and each variable a `/external:env:`
-    argument names.
-
-  Not keyed: a toolset clang finds by itself when none of those variables names one, on `PATH` or
-  through the Visual Studio setup API or the registry, and on Linux the GCC installation whose
-  headers clang selects. After installing a second toolset side by side, delete `build/keys/`, which
-  clears the cache; otherwise a stale result can be served. Also not keyed: where a symbolic link
-  points (the contents of the file it pointed to are), and a file that appears beside an including
-  file under a name no file read has as a component, which matters only to a `__has_include` that
-  did not find it. A slot that does not parse, or whose fields are wrong, is recomputed and written
-  again. A unit that does not parse is not stored; a slot that cannot be written is an error. On
-  this repository's 14 units: 39 s with no cache, 0.65 s with every unit cached (2026-10-27, the
-  development machine).
+  each unit's result is kept in `build/keys/` and reused while its key holds (see
+  [Result cache](#result-cache-for-keys-layout-odr-traits-headers-and-traps)), the key also covering
+  every schema file the unit's annotations reached (a missing one included, so one that appears
+  changes the key). A slot that cannot be written is an error. On this repository's 14 units: 39 s
+  with no cache, 0.65 s with every unit cached (2026-10-27, the development machine).
 - Exit 0 when no key is outside its set and there are no errors; 1 otherwise, which includes an
   argument, a path the database lacks, a missing libclang and a run in which no parameter carries
   `forge.keys` (the codebase's macro is not reaching forge). Unchecked places do not fail the run.
