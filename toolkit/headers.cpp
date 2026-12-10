@@ -3718,34 +3718,69 @@ int runHeadersTests()
         }
     }
 
-    // 8d. Kinds of removable #include. kind.cpp uses A, which a.h declares and b2.h brings in too, so
-    //     kind.cpp:1 can go but its code uses what it brings: also through kind.cpp:2. Nothing uses
-    //     u.h, so kind.cpp:3 is unused, and so is kind.cpp:5, which only code before it could use.
-    //     own.cpp declares A itself before naming it, so its a.h is unused too.
+    // 8d. Kinds of removable #include. kind.cpp's code uses B, then A, which p.h brings in through
+    //     b.h and a.h, and hb.h and ha.h bring in too: kind.cpp:1 can go, its code using what it
+    //     brings, also through kind.cpp:2, the first of those by line, though B's use comes first.
+    //     ha.h's own #include of a.h, which p.h entered first, is skipped, yet A is brought in
+    //     through it: kind.cpp:2 is also through kind.cpp:1, and so is kind.cpp:3. Nothing uses
+    //     u.h, so kind.cpp:4 is unused, and so is kind.cpp:6, which only code before it could use.
+    //     own.cpp declares A itself before naming it, so its a.h is unused too, as are the
+    //     #includes of p.h, ha.h and hb.h, which have no code.
     if (!libClangPath(toolchainCacheRoot()).empty()) {
         LibClangFixture fixture(
-            { { "kind.cpp", "#include \"a.h\"\n#include \"b2.h\"\n#include \"u.h\"\nint k() { A a{ 3 }; return a.v + b2Value(); }\n"
-                            "#include \"a.h\"\n" },
+            { { "kind.cpp", "#include \"p.h\"\n#include \"ha.h\"\n#include \"hb.h\"\n#include \"u.h\"\n"
+                            "int k() { B b{ 1 }; A a{ 2 }; return a.v + b.w; }\n#include \"a.h\"\n" },
               { "own.cpp", "#include \"a.h\"\nstruct A;\nint o(A* p);\n" } },
             { { "a.h", "#pragma once\nstruct A { int v; };\n" },
-              { "b2.h", "#pragma once\n#include \"a.h\"\ninline int b2Value() { A a{ 2 }; return a.v; }\n" },
+              { "b.h", "#pragma once\nstruct B { int w; };\n" },
+              { "p.h", "#pragma once\n#include \"a.h\"\n#include \"b.h\"\n" },
+              { "ha.h", "#pragma once\n#include \"a.h\"\n" },
+              { "hb.h", "#pragma once\n#include \"b.h\"\n" },
               { "u.h", "#pragma once\nint unusedHelper(int);\n" } });
         HeadersSinkBuffer out, err;
         CHECK_HEADERS(headersCommand(std::array<std::string_view, 1>{ "--all" }, out.sink(), err.sink()) == 0);
         const auto doc = parseJson(out.text);
         CHECK_HEADERS(doc.has_value());
         if (doc) {
-            const JsonValue* also = jsonRow(*doc, "removable", "kind.cpp", 1);
-            const JsonValue* through = also != nullptr ? also->get("alsoThrough") : nullptr;
-            CHECK_HEADERS(also != nullptr && also->get("kind")->strOr("") == "alsoThrough" && through != nullptr &&
-                          through->get("file")->strOr("") == "kind.cpp" && through->get("line")->intOr(0) == 2 &&
-                          through->get("include")->strOr("") == "\"b2.h\"");
-            for (const auto& [file, line] : { std::pair{ "kind.cpp", 3 }, std::pair{ "kind.cpp", 5 }, std::pair{ "own.cpp", 1 } }) {
+            for (const auto& [line, other, include] : { std::tuple{ 1, 2, "\"ha.h\"" }, std::tuple{ 2, 1, "\"p.h\"" } }) {
+                const JsonValue* also = jsonRow(*doc, "removable", "kind.cpp", line);
+                const JsonValue* through = also != nullptr ? also->get("alsoThrough") : nullptr;
+                CHECK_HEADERS(also != nullptr && also->get("kind")->strOr("") == "alsoThrough" && through != nullptr &&
+                              through->get("file")->strOr("") == "kind.cpp" && through->get("line")->intOr(0) == other &&
+                              through->get("include")->strOr("") == include);
+            }
+            for (const auto& [file, line] : { std::pair{ "kind.cpp", 4 }, std::pair{ "kind.cpp", 6 }, std::pair{ "own.cpp", 1 } }) {
                 const JsonValue* row = jsonRow(*doc, "removable", file, line);
                 CHECK_HEADERS(row != nullptr && row->get("kind")->strOr("") == "unused" && row->get("alsoThrough") == nullptr);
             }
-            CHECK_HEADERS(doc->get("removableCount")->intOr(-1) == 4 && doc->get("removableUnusedCount")->intOr(-1) == 3 &&
-                          doc->get("removableAlsoThroughCount")->intOr(-1) == 1);
+            CHECK_HEADERS(doc->get("removableCount")->intOr(-1) == 10 && doc->get("removableUnusedCount")->intOr(-1) == 7 &&
+                          doc->get("removableAlsoThroughCount")->intOr(-1) == 3);
+        }
+    }
+
+    // 8g. Which #include alsoThrough names. hh.h, judged alone, names its own hh.h:3 for hh.h:2, though
+    //     its unit hu.cpp brought a.h in first, at hu.cpp:1. m.h has no guard and is entered twice,
+    //     so it is not judged alone and its replay starts at the unit: A comes through m.h:2 in its
+    //     first entry and through mu.cpp:1 in its second, and of the two its own #include is named,
+    //     though the unit's comes first by line.
+    if (!libClangPath(toolchainCacheRoot()).empty()) {
+        LibClangFixture fixture({ { "hu.cpp", "#include \"a.h\"\n#include \"hh.h\"\n" },
+                                  { "mu.cpp", "#include \"m.h\"\n#include \"m.h\"\n" } },
+                                { { "a.h", "#pragma once\nstruct A { int v; };\n" },
+                                  { "q.h", "#pragma once\n#include \"a.h\"\n" },
+                                  { "hh.h", "#pragma once\n#include \"a.h\"\n#include \"q.h\"\nA hhA();\n" },
+                                  { "m.h", "#include \"a.h\"\n#include \"q.h\"\nextern A* mp;\n" } });
+        HeadersSinkBuffer out, err;
+        CHECK_HEADERS(headersCommand(std::array<std::string_view, 1>{ "--all" }, out.sink(), err.sink()) == 0);
+        const auto doc = parseJson(out.text);
+        CHECK_HEADERS(doc.has_value());
+        if (doc) {
+            for (const auto& [file, line, other] : { std::tuple{ "hh.h", 2, 3 }, std::tuple{ "m.h", 1, 2 } }) {
+                const JsonValue* row = jsonRow(*doc, "removable", file, line);
+                const JsonValue* through = row != nullptr ? row->get("alsoThrough") : nullptr;
+                CHECK_HEADERS(through != nullptr && through->get("file")->strOr("") == file &&
+                              through->get("line")->intOr(0) == other);
+            }
         }
     }
 
