@@ -86,49 +86,6 @@ std::expected<void, std::string> hashFile(Hasher& hasher, std::string_view path)
 
 namespace {
 
-FileStatMeta statFileMeta(std::string_view path)
-{
-    FileStatMeta meta;
-#ifdef _WIN32
-    std::filesystem::path fsPath = pathFromUtf8(path);
-    WIN32_FILE_ATTRIBUTE_DATA attr{};
-    if (!GetFileAttributesExW(fsPath.c_str(), GetFileExInfoStandard, &attr) ||
-        (attr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
-        return meta;
-    meta.exists = true;
-    meta.size = (static_cast<std::uint64_t>(attr.nFileSizeHigh) << 32) | attr.nFileSizeLow;
-    meta.mtimeTicks = static_cast<std::int64_t>(
-        (static_cast<std::uint64_t>(attr.ftLastWriteTime.dwHighDateTime) << 32) | attr.ftLastWriteTime.dwLowDateTime);
-    return meta;
-#else
-    std::error_code ec;
-    std::filesystem::path fsPath = pathFromUtf8(path);
-    if (!std::filesystem::is_regular_file(fsPath, ec) || ec)
-        return meta;
-    auto sz = std::filesystem::file_size(fsPath, ec);
-    if (ec)
-        return meta;
-    auto mt = std::filesystem::last_write_time(fsPath, ec);
-    if (ec)
-        return meta;
-    meta.exists = true;
-    meta.size = sz;
-    meta.mtimeTicks = static_cast<std::int64_t>(mt.time_since_epoch().count());
-    return meta;
-#endif
-}
-
-std::int64_t currentFileTimeTicks()
-{
-#ifdef _WIN32
-    FILETIME ft{};
-    GetSystemTimeAsFileTime(&ft);
-    return static_cast<std::int64_t>((static_cast<std::uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime);
-#else
-    return static_cast<std::int64_t>(std::filesystem::file_time_type::clock::now().time_since_epoch().count());
-#endif
-}
-
 std::int64_t racyGuardWindowTicks()
 {
 #ifdef _WIN32
@@ -528,47 +485,6 @@ namespace {
 
 // --- Cache ---
 
-// The files listed as prerequisites in a make-style dependency file: "target: \" then one path per
-// line, a space inside a path escaped as "\ ", a backslash before a newline continuing the line.
-// The target (every token up to the first one ending in ':') is not returned.
-std::vector<std::string> dependencyPaths(std::string_view text)
-{
-    std::vector<std::string> tokens;
-    std::string current;
-    bool inToken = false;
-    auto flush = [&]() {
-        if (inToken)
-            tokens.push_back(std::move(current));
-        current.clear();
-        inToken = false;
-    };
-    for (std::size_t i = 0; i < text.size(); ++i) {
-        char c = text[i];
-        if (c == '\\' && i + 1 < text.size() && text[i + 1] == ' ') {
-            current += ' ';
-            inToken = true;
-            ++i;
-        } else if (c == '\\' && i + 1 < text.size() && (text[i + 1] == '\n' || text[i + 1] == '\r')) {
-            flush();
-            if (text[i + 1] == '\r' && i + 2 < text.size() && text[i + 2] == '\n')
-                ++i;
-            ++i;
-        } else if (c == ' ' || c == '\t' || c == '\n' || c == '\r')
-            flush();
-        else {
-            current += c;
-            inToken = true;
-        }
-    }
-    flush();
-    std::size_t target = 0;
-    while (target < tokens.size() && !tokens[target].ends_with(':'))
-        ++target;
-    if (target == tokens.size())
-        return {};
-    return std::vector<std::string>(tokens.begin() + static_cast<std::ptrdiff_t>(target) + 1, tokens.end());
-}
-
 // Version of the canonicalizer + binary token cache format. Bumping this invalidates stale
 // build/similar/ entries automatically, so tokens from an older canonicalizer are never mixed in.
 // 3: a quoted name is a type only when it is a struct, class or union (`isTypeName`).
@@ -771,6 +687,19 @@ std::string normalizedPath(std::string path)
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 #endif
     return path;
+}
+
+bool isPathUnderRoot(std::string_view path, std::string_view root)
+{
+    std::string normPath = normalizedPath(std::string(path));
+    std::string normRoot = normalizedPath(std::string(root));
+    while (normRoot.size() > 1 && normRoot.back() == '/')
+        normRoot.pop_back();
+#ifdef _WIN32
+    normPath = lowered(normPath);
+    normRoot = lowered(normRoot);
+#endif
+    return normPath == normRoot || (normPath.size() > normRoot.size() && normPath.starts_with(normRoot) && normPath[normRoot.size()] == '/');
 }
 
 std::expected<std::string_view, std::string> metadataRecord(const std::vector<std::string_view>& records, long id)
@@ -3783,19 +3712,6 @@ void saveCloneIndex(std::string_view path, const std::string& key, std::span<con
 struct CorpusManifestResult {
     std::vector<PassResult> passes; // tokenFingerprint + tokenCount filled; functions empty
 };
-
-bool isPathUnderRoot(std::string_view path, std::string_view root)
-{
-    std::string normPath = normalizedPath(std::string(path));
-    std::string normRoot = normalizedPath(std::string(root));
-    while (normRoot.size() > 1 && normRoot.back() == '/')
-        normRoot.pop_back();
-#ifdef _WIN32
-    normPath = lowered(normPath);
-    normRoot = lowered(normRoot);
-#endif
-    return normPath == normRoot || (normPath.size() > normRoot.size() && normPath.starts_with(normRoot) && normPath[normRoot.size()] == '/');
-}
 
 std::optional<CorpusManifestResult> validateCorpusManifest(std::string_view path, std::string_view root,
                                                            std::span<const DatabaseUnit> units)

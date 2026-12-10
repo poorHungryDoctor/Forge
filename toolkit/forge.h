@@ -2302,6 +2302,9 @@ bool isAbsolutePath(std::string_view path);
 // case.
 std::string normalizedPath(std::string path);
 
+// Whether path is root or below it, compared in normalizedPath's form. path, root: UTF-8.
+bool isPathUnderRoot(std::string_view path, std::string_view root);
+
 // The hash behind forge similar's and forge keys' cache keys: FNV-1a over 64 bits. A cache key is
 // not a security boundary and nobody forges inputs against it: a collision (two different input
 // states with one key, chance about 2^-64 for each pair of states one unit passes through) only
@@ -2356,13 +2359,24 @@ inline std::uint64_t contentHash(std::string_view bytes)
     return hasher.value;
 }
 
-// A file's existence, size and last write time (FILETIME ticks on Windows, file_time_type ticks
-// elsewhere), as forge similar's corpus manifest compares them.
+// A regular file's size and last write time (FILETIME ticks on Windows, file_time_type ticks
+// elsewhere); exists is false for a missing file or a directory.
 struct FileStatMeta {
     bool exists = false;
     std::uint64_t size = 0;
     std::int64_t mtimeTicks = 0;
 };
+
+// The size and last write time of the file at path (UTF-8), in currentFileTimeTicks' units.
+FileStatMeta statFileMeta(std::string_view path);
+
+// Now, in statFileMeta's time units.
+std::int64_t currentFileTimeTicks();
+
+// The files listed as prerequisites in a make-style dependency file: "target: \" then one path per
+// line, a space inside a path escaped as "\ ", a backslash before a newline continuing the line.
+// The target (every token up to the first one ending in ':') is not returned.
+std::vector<std::string> dependencyPaths(std::string_view text);
 
 // A directory's entry names, sorted; ok is false when it could not be listed.
 struct CachedDirListing {
