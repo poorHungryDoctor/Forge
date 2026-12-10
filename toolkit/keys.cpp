@@ -707,28 +707,20 @@ bool promotesWarnings(std::string_view argument)
 
 } // namespace
 
-std::vector<std::string> libClangArguments(const CompileCommand& command)
+std::expected<std::vector<std::string>, std::string> libClangArguments(const CompileCommand& command)
 {
+    // A parse writes nothing and libclang adds its own -fsyntax-only, so the options that name a
+    // compile's output, its dependency file or its mode go, as for forge opt's compiles.
+    auto stripped = stripCompileOutputArgs(command);
+    if (!stripped)
+        return std::unexpected(stripped.error());
     std::vector<std::string> result;
-    const bool clStyle = isClStyle(command);
+    const bool clStyle = stripped->clStyle;
     if (clStyle)
         result.push_back("--driver-mode=cl");
-    for (std::size_t i = 1; i < command.arguments.size(); ++i) {
-        std::string arg = slashedOpenMp(command.arguments[i], clStyle);
-        // Drop depfile and object-output flags so read-only libclang parses never try to write
-        // `.d`/`.o` files relative to a different build directory when run from repo root.
-        if (arg == "-MF" || arg == "-MT" || arg == "-MQ" || arg == "-o") {
-            ++i;
-            continue;
-        }
-        if (arg == "-M" || arg == "-MM" || arg == "-MD" || arg == "-MMD" || arg == "-MP" || arg == "-MG" ||
-            arg == "-MV" || arg.starts_with("-MF") || arg.starts_with("-MT") || arg.starts_with("-MQ") ||
-            arg.starts_with("-o") || arg.starts_with("/Fo") || arg.starts_with("/Fd") ||
-            arg.starts_with("/Fp") || arg == "/FS")
-            continue;
+    for (std::string& arg : stripped->arguments)
         if (!namesUnit(command, arg) && !promotesWarnings(arg))
             result.push_back(std::move(arg));
-    }
     result.push_back("-DFORGE_KEYS");
     // clang-cl's driver ignores a bare -working-directory (measured 2026-10-22: a relative /I then
     // resolved against forge's directory); /clang: passes it through.
@@ -758,13 +750,15 @@ void ParsedUnitDeleter::operator()(ParsedUnit* parsed) const
 
 std::expected<ParsedUnitHandle, std::string> parseUnit(const LibClang& library, const CompileCommand& command)
 {
-    std::vector<std::string> arguments = libClangArguments(command);
-    arguments.push_back("-resource-dir=" + library.resourceDirectory);
     // libclang runs in forge's working directory, so the source path is made absolute here.
     std::string source = isAbsolutePath(command.file) ? command.file : joinPath(command.directory, command.file);
+    auto arguments = libClangArguments(command);
+    if (!arguments)
+        return std::unexpected(source + ": " + arguments.error());
+    arguments->push_back("-resource-dir=" + library.resourceDirectory);
     ParsedUnitHandle parsed(new ParsedUnit{ &library, library.clang_createIndex(0, 0), nullptr });
     void* rawTu = nullptr;
-    auto ok = parseLibClangTu(*library.module, parsed->index, source, arguments, rawTu);
+    auto ok = parseLibClangTu(*library.module, parsed->index, source, *arguments, rawTu);
     parsed->unit = static_cast<CXTranslationUnit>(rawTu);
     if (!ok)
         return std::unexpected(ok.error());
@@ -2117,14 +2111,16 @@ std::vector<std::string> unitInclusions(const ParsedUnit& unit)
 // annotations reached (a missing one hashed as missing), and the entries of each include directory
 // and of the directory of each file the parse read. The counts keep the end of one list from
 // running into the start of the next.
-std::string unitKey(std::string_view version, const CompileCommand& command, const std::vector<std::string>& inclusions,
-                    const std::set<std::string>& schemaFiles)
+std::expected<std::string, std::string> unitKey(std::string_view version, const CompileCommand& command,
+                                                const std::vector<std::string>& inclusions, const std::set<std::string>& schemaFiles)
 {
+    auto arguments = libClangArguments(command);
+    if (!arguments)
+        return std::unexpected(arguments.error());
     Hasher hasher;
     hasher.add(version);
-    std::vector<std::string> arguments = libClangArguments(command);
-    hasher.add(static_cast<std::uint64_t>(arguments.size()));
-    for (const std::string& argument : arguments)
+    hasher.add(static_cast<std::uint64_t>(arguments->size()));
+    for (const std::string& argument : *arguments)
         hasher.add(argument);
     hasher.add(static_cast<std::uint64_t>(inclusions.size()));
     for (const std::string& path : inclusions)
@@ -2297,7 +2293,10 @@ std::expected<void, std::string> storeResult(const LibClang& library, const Comp
                                              const std::string& path)
 {
     KeysSlot slot{ "", unitInclusions(unit), result };
-    slot.key = unitKey(libClangVersion(library), command, slot.inclusions, slot.result.schemaFiles);
+    auto key = unitKey(libClangVersion(library), command, slot.inclusions, slot.result.schemaFiles);
+    if (!key)
+        return std::unexpected(key.error());
+    slot.key = std::move(*key);
     std::error_code error;
     std::filesystem::create_directories(pathFromUtf8(path).parent_path(), error);
     if (error)

@@ -2812,8 +2812,8 @@ struct KeyVerdict {
 // Checks key against set (keys design, "The contract", "Key paths").
 KeyVerdict checkKey(const KeySet& set, std::string_view key);
 
-// Output/dependency/mode flags stripped from a compile_commands.json entry for
-// unitCompileArguments. tailIndex is the index in command.arguments where "--" starts.
+// Output/dependency/mode flags stripped from a compile_commands.json entry for unitCompileArguments
+// and libClangArguments. tailIndex is the index in command.arguments where "--" starts.
 struct StrippedCompileArgs {
     std::vector<std::string> arguments;
     std::size_t tailIndex = 0;
@@ -2962,13 +2962,13 @@ std::expected<LibClangHandle, std::string> loadLibClang(std::string_view path, s
 // What clang_getClangVersion reports.
 std::string libClangVersion(const LibClang& library);
 
-// libclang's arguments for command (keys design, "Command"): its arguments without the compiler,
-// the one naming the unit's source file, output and dependency-file flags and those that make
-// warnings errors, the rest through slashedOpenMp, with --driver-mode=cl first when the compiler is
-// cl-style, then -DFORGE_KEYS and `-working-directory <directory>`
+// libclang's arguments for command (keys design, "Command"): what stripCompileOutputArgs keeps,
+// less the argument naming the unit's source file and those that make warnings errors; first
+// --driver-mode=cl for a cl-style compiler, last -DFORGE_KEYS and `-working-directory <directory>`
 // (`/clang:-working-directory=<directory>` in cl mode, which ignores the bare form) so that
-// relative paths resolve against the database's directory, not forge's.
-std::vector<std::string> libClangArguments(const CompileCommand& command);
+// relative paths resolve against the database's directory, not forge's. A command
+// stripCompileOutputArgs rejects is its named error.
+std::expected<std::vector<std::string>, std::string> libClangArguments(const CompileCommand& command);
 
 // One parsed translation unit, released on destruction; it must not outlive its library.
 struct ParsedUnit;
@@ -3038,14 +3038,15 @@ KeysUnitResult checkUnit(const ParsedUnit& unit, KeysSchemaCache& cache);
 // them), sorted and without repeats: the files whose contents the unit's cache key covers.
 std::vector<std::string> unitInclusions(const ParsedUnit& unit);
 
-// The cache key of a unit (keys design, "The cache"): a hash of the libclang version, libClangArguments
-// of command, the path and contents of each file in inclusions (the files the parse read) and in
-// schemaFiles (the schema files the annotations reached; one that cannot be read is hashed as
-// missing), and the file names in each include directory of command, a relative one taken relative to
-// the command's directory, and in the directory of each file in inclusions. version: what
-// libClangVersion reports.
-std::string unitKey(std::string_view version, const CompileCommand& command, const std::vector<std::string>& inclusions,
-                    const std::set<std::string>& schemaFiles);
+// The cache key of a unit (keys design, "The cache"): a hash of the libclang version,
+// libClangArguments of command, the path and contents of each file in inclusions (the files the
+// parse read) and in schemaFiles (the schema files the annotations reached; one that cannot be read
+// is hashed as missing), and the file names in each include directory of command, a relative one
+// taken relative to the command's directory, and in the directory of each file in inclusions.
+// version: what libClangVersion reports. A command libClangArguments rejects has no key: its named
+// error.
+std::expected<std::string, std::string> unitKey(std::string_view version, const CompileCommand& command,
+                                                const std::vector<std::string>& inclusions, const std::set<std::string>& schemaFiles);
 
 // A finding as forge keys prints it (keys design, "Command"):`<path>:<line>:<column>: error: <message>`
 // for a key outside its set and for an error, `<path>:<line>:<column>: unchecked: <message>` for a place

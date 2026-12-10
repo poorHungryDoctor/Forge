@@ -3119,6 +3119,10 @@ true for every header read after it. The rules:
   unit is one error whatever the number of diagnostics printed for it. Arguments that make warnings
   errors (`/WX`, `-Werror`) are dropped before libclang parses: it adds flags clang-cl warns about, and
   `/WX` turned each of those into an error (every unit of this repository's own database, 2026-10-27).
+  So are a unit's output, dependency-file and mode options, as forge opt drops them (clang-cl's bare
+  `-MD` and `-MT` stay: they name the runtime library); an `@response` file is an error, so expand
+  it in the database. forge headers, layout, odr, traits and traps give libclang the same arguments,
+  without `-DFORGE_KEYS`.
 - Every run checks every unit, every entry of a source the database lists more than once among them;
   a unit's result is kept in `build/keys/` under the root, in a file named by its directory, source
   and arguments, and reused only

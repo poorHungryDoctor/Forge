@@ -912,7 +912,11 @@ bool samePath(std::string a, std::string b)
 UnitTraits analyzeUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit& unit, std::string_view root, bool includeAll)
 {
     UnitTraits out;
-    std::vector<std::string> arguments = libClangApiArguments(lib, unit.command);
+    auto arguments = libClangApiArguments(lib, unit.command);
+    if (!arguments) {
+        out.error = arguments.error();
+        return out;
+    }
     const std::string source = unitSourcePath(unit.command);
     std::map<std::string, TypeRequest> requests;
 
@@ -920,7 +924,7 @@ UnitTraits analyzeUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit
     {
         ParsedLibClangTu parsed(&lib);
         void* raw = nullptr;
-        auto ok = parseLibClangTu(*lib.module, index, source, arguments, raw);
+        auto ok = parseLibClangTu(*lib.module, index, source, *arguments, raw);
         parsed.tu = static_cast<CXTranslationUnit>(raw);
         if (!ok) {
             out.error = ok.error();
@@ -959,10 +963,10 @@ UnitTraits analyzeUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit
 
         // Every probe line may fail with its matching trait 0; without a limit clang stops
         // reporting after 20 errors.
-        arguments.push_back(isClStyle(unit.command) ? "/clang:-ferror-limit=0" : "-ferror-limit=0");
+        arguments->push_back(isClStyle(unit.command) ? "/clang:-ferror-limit=0" : "-ferror-limit=0");
         ParsedLibClangTu parsed(&lib);
         void* raw = nullptr;
-        auto errors = parseLibClangTuErrors(*lib.module, index, source, arguments, raw, 0, &text);
+        auto errors = parseLibClangTuErrors(*lib.module, index, source, *arguments, raw, 0, &text);
         parsed.tu = static_cast<CXTranslationUnit>(raw);
         if (!errors) {
             out.error = errors.error();

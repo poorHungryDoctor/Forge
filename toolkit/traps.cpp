@@ -1776,11 +1776,15 @@ UnitTraps analyzeUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit&
                       const TrapsOptions& opts)
 {
     UnitTraps result;
-    std::vector<std::string> args = libClangApiArguments(lib, unit.command);
+    auto args = libClangApiArguments(lib, unit.command);
+    if (!args) {
+        result.error = args.error();
+        return result;
+    }
     const std::string source = unitSourcePath(unit.command);
     ParsedLibClangTu parsed(&lib);
     void* rawTu = nullptr;
-    auto ok = parseLibClangTu(*lib.module, index, source, args, rawTu);
+    auto ok = parseLibClangTu(*lib.module, index, source, *args, rawTu);
     parsed.tu = static_cast<CXTranslationUnit>(rawTu);
     if (!ok) {
         result.error = ok.error();

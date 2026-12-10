@@ -12253,10 +12253,9 @@ void libclangLoadsFromTheCacheAndNamesWhatIsWrong()
 void libclangArgumentsDropTheCompilerAndTheSourceAndAddForgesOwn()
 {
     CompileCommand gcc{ "/d", "a.c", { "clang", "-Iinc", "-c", "a.c", "-DX" } };
-    CHECK((libClangArguments(gcc) == Strings{ "-Iinc", "-c", "-DX", "-DFORGE_KEYS", "-working-directory", "/d" }));
+    CHECK((libClangArguments(gcc) == Strings{ "-Iinc", "-DX", "-DFORGE_KEYS", "-working-directory", "/d" }));
     CompileCommand cl{ "/d", "a.cpp", { "C:\\llvm\\bin\\Clang-CL.EXE", "/c", "/Iinc", "a.cpp" } };
-    CHECK((libClangArguments(cl) ==
-           Strings{ "--driver-mode=cl", "/c", "/Iinc", "-DFORGE_KEYS", "/clang:-working-directory=/d" }));
+    CHECK((libClangArguments(cl) == Strings{ "--driver-mode=cl", "/Iinc", "-DFORGE_KEYS", "/clang:-working-directory=/d" }));
     // The source path is recognised however the database spells it, and another file is kept.
     CompileCommand absolute{ "/d", "a.c", { "clang", "/d/a.c", "b.c" } };
     CHECK((libClangArguments(absolute) == Strings{ "b.c", "-DFORGE_KEYS", "-working-directory", "/d" }));
@@ -12265,17 +12264,26 @@ void libclangArgumentsDropTheCompilerAndTheSourceAndAddForgesOwn()
     // A build that makes warnings errors must not do so here: the flags libclang adds itself draw
     // warnings in cl mode (forge's own database has /WX).
     CompileCommand strict{ "/d", "a.c", { "clang", "-Werror", "-Werror=unused", "-Wall", "-c", "a.c" } };
-    CHECK((libClangArguments(strict) == Strings{ "-Wall", "-c", "-DFORGE_KEYS", "-working-directory", "/d" }));
+    CHECK((libClangArguments(strict) == Strings{ "-Wall", "-DFORGE_KEYS", "-working-directory", "/d" }));
     CompileCommand strictCl{ "/d", "a.cpp", { "clang-cl.exe", "/WX", "/W4", "/clang:-Werror", "/c", "a.cpp" } };
-    CHECK((libClangArguments(strictCl) == Strings{ "--driver-mode=cl", "/W4", "/c", "-DFORGE_KEYS", "/clang:-working-directory=/d" }));
+    CHECK((libClangArguments(strictCl) == Strings{ "--driver-mode=cl", "/W4", "-DFORGE_KEYS", "/clang:-working-directory=/d" }));
     CompileCommand depOut{ "/d", "a.c", { "clang", "-Iinc", "-MD", "-MF", "obj/a.o.d", "-c", "a.c", "-o", "obj/a.o" } };
-    CHECK((libClangArguments(depOut) == Strings{ "-Iinc", "-c", "-DFORGE_KEYS", "-working-directory", "/d" }));
+    CHECK((libClangArguments(depOut) == Strings{ "-Iinc", "-DFORGE_KEYS", "-working-directory", "/d" }));
+    // clang-cl reads a bare -MT or -MD as the runtime library, with no value after it, so both
+    // reach libclang and so does the define after -MT; a dependency-file option is spelled with
+    // /clang:.
+    CompileCommand runtime{ "/d", "a.c", { "clang-cl", "-MT", "-DFOO", "-MD", "/clang:-MD", "/clang:-MF", "/clang:a.d", "a.c" } };
+    CHECK((libClangArguments(runtime) == Strings{ "--driver-mode=cl", "-MT", "-DFOO", "-MD", "-DFORGE_KEYS", "/clang:-working-directory=/d" }));
+    // After -- libclang reads every argument as an input file, so the -- goes with the source and
+    // forge's own arguments stay options.
+    CompileCommand dashes{ "/d", "a.c", { "clang-cl", "/DX", "--", "a.c" } };
+    CHECK((libClangArguments(dashes) == Strings{ "--driver-mode=cl", "/DX", "-DFORGE_KEYS", "/clang:-working-directory=/d" }));
     // clang-cl's -openmp is OpenMP, not -o with the file `penmp`; to clang it is that file.
     CompileCommand openMpCl{ "/d", "a.c", { "clang-cl", "-openmp", "-openmp:experimental", "-openmp-", "/c", "a.c" } };
     CHECK((libClangArguments(openMpCl) ==
-           Strings{ "--driver-mode=cl", "/openmp", "/openmp:experimental", "/openmp-", "/c", "-DFORGE_KEYS", "/clang:-working-directory=/d" }));
+           Strings{ "--driver-mode=cl", "/openmp", "/openmp:experimental", "/openmp-", "-DFORGE_KEYS", "/clang:-working-directory=/d" }));
     CompileCommand openMpGcc{ "/d", "a.c", { "clang", "-openmp", "-c", "a.c" } };
-    CHECK((libClangArguments(openMpGcc) == Strings{ "-c", "-DFORGE_KEYS", "-working-directory", "/d" }));
+    CHECK((libClangArguments(openMpGcc) == Strings{ "-DFORGE_KEYS", "-working-directory", "/d" }));
 #ifdef _WIN32
     // Windows paths ignore case, so a database spelling the file in another case still names the
     // unit.
@@ -12308,6 +12316,11 @@ void aCleanUnitParsesAndFailuresAreNamedWithTheirLocation()
 
     auto missing = parseUnit(*library, keysUnit("absent.c", { "-c" }));
     CHECK(!missing && missing.error() == fixturesDirectory() + "keys/absent.c: libclang could not parse the unit (error code 1)");
+
+    // A command libclang cannot be given is named, as for the commands that compile it.
+    auto unreadable = parseUnit(*library, keysUnit("clean.c", { "@clean.rsp" }));
+    CHECK(!unreadable &&
+          unreadable.error() == fixturesDirectory() + "keys/clean.c: response files are not supported; expand them in compile_commands.json");
 }
 
 void relativePathsResolveAgainstTheDatabaseDirectoryAndClStyleIsRecognised()
@@ -13234,8 +13247,10 @@ void aUnitKeyFollowsEveryInputItIsMadeOf()
     CompileCommand command{ dir, "a.c", { "clang", "-Iinc", "-c", "a.c" } };
     std::vector<std::string> inclusions = { dir + "header.h" };
     std::set<std::string> schemas = { dir + "schema.json" };
-    std::string base = unitKey("clang version 23.1.1", command, inclusions, schemas);
-    CHECK(base == unitKey("clang version 23.1.1", command, inclusions, schemas));
+    auto base = unitKey("clang version 23.1.1", command, inclusions, schemas);
+    CHECK(base && base == unitKey("clang version 23.1.1", command, inclusions, schemas));
+    // A command libclang cannot be given has no key, so no stored result matches it.
+    CHECK(!unitKey("clang version 23.1.1", CompileCommand{ dir, "a.c", { "clang", "@a.rsp", "a.c" } }, inclusions, schemas));
     CHECK(base != unitKey("clang version 23.1.2", command, inclusions, schemas));
     CompileCommand otherArguments = command;
     otherArguments.arguments.push_back("-DX");
@@ -13252,10 +13267,10 @@ void aUnitKeyFollowsEveryInputItIsMadeOf()
     CHECK(base != unitKey("clang version 23.1.1", command, inclusions, schemas));
     writeFixture(dir + "schema.json", "{}");
     std::set<std::string> missing = { dir + "later.json" };
-    std::string absent = unitKey("clang version 23.1.1", command, inclusions, missing);
+    auto absent = unitKey("clang version 23.1.1", command, inclusions, missing);
     writeFixture(dir + "later.json", "{}");
     CHECK(absent != unitKey("clang version 23.1.1", command, inclusions, missing));
-    std::string listed = unitKey("clang version 23.1.1", command, inclusions, schemas);
+    auto listed = unitKey("clang version 23.1.1", command, inclusions, schemas);
     writeFixture(dir + "inc/shadow.h", "\n");
     CHECK(listed != unitKey("clang version 23.1.1", command, inclusions, schemas));
     // Beside a file read, only a name that could shadow an include counts: one equal, case aside,
@@ -13263,7 +13278,7 @@ void aUnitKeyFollowsEveryInputItIsMadeOf()
     std::filesystem::create_directories(dir + "sub");
     writeFixture(dir + "sub/use.h", "\n");
     std::vector<std::string> nested = { dir + "header.h", dir + "sub/use.h" };
-    std::string beside = unitKey("v", command, nested, {});
+    auto beside = unitKey("v", command, nested, {});
     writeFixture(dir + "sub/use.o", "\n");
     CHECK(beside == unitKey("v", command, nested, {}));
     writeFixture(dir + "sub/HEADER.h", "\n");

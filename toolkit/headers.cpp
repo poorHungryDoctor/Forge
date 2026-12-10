@@ -446,7 +446,11 @@ void analyzeHeaderUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit
     report = UnitHeaderReport{};
     report.unitFile = unit.file;
 
-    std::vector<std::string> arguments = libClangApiArguments(lib, unit.command);
+    auto arguments = libClangApiArguments(lib, unit.command);
+    if (!arguments) {
+        report.error = arguments.error();
+        return;
+    }
     const std::string source =
         isAbsolutePath(unit.command.file) ? unit.command.file : joinPath(unit.command.directory, unit.command.file);
 
@@ -462,7 +466,7 @@ void analyzeHeaderUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit
     } guard{ &lib, &tu };
 
     void* rawTu = nullptr;
-    auto ok = parseLibClangTu(*lib.module, index, source, arguments, rawTu, CXTranslationUnit_DetailedPreprocessingRecord);
+    auto ok = parseLibClangTu(*lib.module, index, source, *arguments, rawTu, CXTranslationUnit_DetailedPreprocessingRecord);
     tu = static_cast<CXTranslationUnit>(rawTu);
     if (!ok) {
         report.error = ok.error();

@@ -620,11 +620,13 @@ std::expected<std::map<std::string, OdrRecordSnapshot>, std::string>
 analyzeOdrUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit& unit, std::string_view root,
                bool includeAll)
 {
-    std::vector<std::string> arguments = libClangApiArguments(lib, unit.command);
+    auto arguments = libClangApiArguments(lib, unit.command);
+    if (!arguments)
+        return std::unexpected(arguments.error());
     std::string source = unitSourcePath(unit.command);
     ParsedLibClangTu parsed(&lib);
     void* rawTu = nullptr;
-    auto ok = parseLibClangTu(*lib.module, index, source, arguments, rawTu);
+    auto ok = parseLibClangTu(*lib.module, index, source, *arguments, rawTu);
     parsed.tu = static_cast<CXTranslationUnit>(rawTu);
     if (!ok)
         return std::unexpected(ok.error());

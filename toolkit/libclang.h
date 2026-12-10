@@ -175,13 +175,21 @@ inline std::expected<std::unique_ptr<LibClangApi>, std::string> loadLibClangApi(
     return lib;
 }
 
-// libClangArguments of command without forge keys' -DFORGE_KEYS, with the library's resource
-// directory.
-inline std::vector<std::string> libClangApiArguments(const LibClangApi& lib, const CompileCommand& command)
+// Source path of command, resolved against command.directory when relative.
+inline std::string unitSourcePath(const CompileCommand& command)
 {
-    std::vector<std::string> args = libClangArguments(command);
-    args.erase(std::remove(args.begin(), args.end(), std::string("-DFORGE_KEYS")), args.end());
-    args.push_back("-resource-dir=" + lib.resourceDirectory);
+    return isAbsolutePath(command.file) ? command.file : joinPath(command.directory, command.file);
+}
+
+// libClangArguments of command without forge keys' -DFORGE_KEYS, with the library's resource
+// directory; a command libClangArguments rejects is its error, after the unit's source path.
+inline std::expected<std::vector<std::string>, std::string> libClangApiArguments(const LibClangApi& lib, const CompileCommand& command)
+{
+    auto args = libClangArguments(command);
+    if (!args)
+        return std::unexpected(unitSourcePath(command) + ": " + args.error());
+    args->erase(std::remove(args->begin(), args->end(), std::string("-DFORGE_KEYS")), args->end());
+    args->push_back("-resource-dir=" + lib.resourceDirectory);
     return args;
 }
 
@@ -369,12 +377,6 @@ struct ParsedLibClangTu {
             lib->clang_disposeTranslationUnit(tu);
     }
 };
-
-// Source path of command, resolved against command.directory when relative.
-inline std::string unitSourcePath(const CompileCommand& command)
-{
-    return isAbsolutePath(command.file) ? command.file : joinPath(command.directory, command.file);
-}
 
 // Runs perUnit(lib, index, unitIndex) across setup.jobs workers and serializes onDone(doneCount,
 // unitIndex) under a mutex for progress reporting.

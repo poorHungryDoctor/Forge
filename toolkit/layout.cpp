@@ -1336,7 +1336,9 @@ private:
 std::expected<UnitLayoutData, std::string> analyzeTranslationUnit(const LibClangApi& lib, const CompileCommand& command,
                                                                   std::string_view root, bool includeAll)
 {
-    std::vector<std::string> args = libClangApiArguments(lib, command);
+    auto args = libClangApiArguments(lib, command);
+    if (!args)
+        return std::unexpected(args.error());
     std::string source = isAbsolutePath(command.file) ? command.file : joinPath(command.directory, command.file);
     CXIndex index = lib.clang_createIndex(0, 0);
     CXTranslationUnit tu = nullptr;
@@ -1354,7 +1356,7 @@ std::expected<UnitLayoutData, std::string> analyzeTranslationUnit(const LibClang
     } guard{ &lib, &index, &tu };
 
     void* rawTu = nullptr;
-    auto ok = parseLibClangTu(*lib.module, index, source, args, rawTu);
+    auto ok = parseLibClangTu(*lib.module, index, source, *args, rawTu);
     tu = static_cast<CXTranslationUnit>(rawTu);
     if (!ok)
         return std::unexpected(ok.error());
