@@ -2890,9 +2890,11 @@ What it cannot see (reasoned from libclang's interface unless marked):
 - A name found through a `using` declaration: libclang reports the declaration it names. A name a
   namespace qualifies but declared outside it (`std::isfinite`, which MSVC's `<cmath>` brings into
   `std` from the C library with `using ::isfinite;`) also needs a `using` declaration of that name
-  in that namespace before it. Not seen: a typedef named that way (`std::size_t`, `std::uint32_t`),
-  for which libclang shows no reference at all (probe, libclang 23.1.1); a name used unqualified
-  that a `using` declaration or `using namespace` brings in.
+  in that namespace before it. For a typedef named that way (`std::size_t`, `std::uint32_t`)
+  libclang shows no reference at all (probe, libclang 23.1.1), so the identifier after the
+  qualifier is read from the source and needs that namespace's `using` declaration of a typedef by
+  that name. Not seen: such a qualifier a macro spells (`_STD size_t` in MSVC's headers); a name
+  used unqualified that a `using` declaration or `using namespace` brings in.
 - A function or variable declared again takes on the earlier declaration's default arguments,
   linkage and attributes, so a redeclaration needs an earlier declaration where the parse met one.
   Where two headers declare the same function, the `#include` of the first is kept, as needed by the

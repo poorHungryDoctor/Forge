@@ -841,13 +841,7 @@ private:
     // expansion.
     bool inCondition(CXFile handle, unsigned offset)
     {
-        auto [it, added] = text_.try_emplace(handle);
-        if (added) {
-            std::size_t size = 0;
-            const char* data = lib_.clang_getFileContents(tu_, handle, &size);
-            it->second = data != nullptr ? std::string_view(data, size) : std::string_view();
-        }
-        const std::string_view text = it->second;
+        const std::string_view text = fileText(handle);
         std::size_t start = std::min<std::size_t>(offset, text.size());
         for (;;) {
             while (start > 0 && text[start - 1] != '\n')
@@ -859,21 +853,36 @@ private:
                 break;
             start = end - 1;
         }
-        const auto blanks = [&](std::size_t i) {
-            while (i < text.size() && (text[i] == ' ' || text[i] == '\t'))
-                ++i;
-            return i;
-        };
-        std::size_t i = blanks(start);
+        std::size_t i = blanks(text, start);
         if (i >= text.size() || text[i] != '#')
             return false;
-        const std::size_t word = blanks(i + 1);
+        const std::size_t word = blanks(text, i + 1);
         i = word;
         while (i < text.size() && std::isalpha(static_cast<unsigned char>(text[i])) != 0)
             ++i;
         const std::string_view directive = text.substr(word, i - word);
         return directive == "if" || directive == "ifdef" || directive == "ifndef" || directive == "elif" ||
                directive == "elifdef" || directive == "elifndef";
+    }
+
+    // The text of file handle as parsed; empty when libclang has none.
+    std::string_view fileText(CXFile handle)
+    {
+        auto [it, added] = text_.try_emplace(handle);
+        if (added) {
+            std::size_t size = 0;
+            const char* data = lib_.clang_getFileContents(tu_, handle, &size);
+            it->second = data != nullptr ? std::string_view(data, size) : std::string_view();
+        }
+        return it->second;
+    }
+
+    // The first byte of text from i on that is no space or tab, or its size.
+    static std::size_t blanks(std::string_view text, std::size_t i)
+    {
+        while (i < text.size() && (text[i] == ' ' || text[i] == '\t'))
+            ++i;
+        return i;
     }
 
     // A key for a byte offset in a file.
@@ -1108,6 +1117,33 @@ private:
             addUse(it->second, where, true);
     }
 
+    // A typedef a using declaration brings into a namespace, named through it (`std::uint32_t`,
+    // which MSVC's `<cstdint>` brings into `std` with `using ::uint32_t;`), shows no reference in
+    // libclang (probe, libclang 23.1.1), so the identifier after the qualifier is read from the
+    // source: when the namespace has such a using declaration of that name, the use needs it, as in
+    // qualifiedUse. A qualifier a macro spells reads no `::` after it and is passed over. space:
+    // the namespace the qualifier names; qualifier: the qualifier's cursor.
+    void typedefUse(CXCursor space, CXCursor qualifier, const Located& where)
+    {
+        if (typedefUsings_.empty())
+            return;
+        CXFile handle = nullptr;
+        unsigned offset = 0;
+        lib_.clang_getExpansionLocation(lib_.clang_getRangeEnd(lib_.clang_getCursorExtent(qualifier)), &handle, nullptr,
+                                        nullptr, &offset);
+        const std::string_view text = fileText(handle);
+        std::size_t i = blanks(text, offset);
+        if (offset > text.size() || !text.substr(i).starts_with("::"))
+            return;
+        const std::size_t start = blanks(text, i + 2);
+        i = start;
+        while (i < text.size() && (text[i] == '_' || std::isalnum(static_cast<unsigned char>(text[i])) != 0))
+            ++i;
+        const auto it = usingIndex_.find(usingKey(lookupScope(space), std::string(text.substr(start, i - start))));
+        if (it != usingIndex_.end() && typedefUsings_.contains(it->second))
+            addUse(it->second, where, true);
+    }
+
     void declaration(CXCursor cursor, CXCursor parent, CXCursorKind kind, const Located& where)
     {
         if (kind == CXCursor_ParmDecl) {
@@ -1151,6 +1187,12 @@ private:
                 cursors_.push_back(lib_.clang_getNullCursor());
             }
             addPlace(it->second, where, true);
+            const CXCursor targets = lib_.clang_getCursorReferenced(cursor);
+            for (unsigned i = 0; i < lib_.clang_getNumOverloadedDecls(targets); ++i) {
+                const CXCursorKind target = lib_.clang_getCursorKind(lib_.clang_getOverloadedDecl(targets, i));
+                if (target == CXCursor_TypedefDecl || target == CXCursor_TypeAliasDecl)
+                    typedefUsings_.insert(it->second);
+            }
             return;
         }
         const bool member = isClassScopeKind(semanticKind) || semanticKind == CXCursor_EnumDecl;
@@ -1176,8 +1218,9 @@ private:
         case CXCursor_NamespaceRef: {
             // Only `using namespace` and a namespace alias need the namespace itself; a name a
             // qualifier leads to is declared inside it, or brought in by a using declaration there
-            // (qualifiedUse), so needing the name covers the namespace. An expression holds its
-            // qualifier; in a declaration the qualifier comes just before the type name.
+            // (qualifiedUse, typedefUse), so needing the name covers the namespace. An expression
+            // holds its qualifier; in a declaration the qualifier comes just before the type name.
+            typedefUse(lib_.clang_getCursorReferenced(cursor), cursor, where);
             const CXCursorKind parentKind = lib_.clang_getCursorKind(parent);
             if (parentKind == CXCursor_UsingDirective || parentKind == CXCursor_NamespaceAlias) {
                 useOf(lib_.clang_getCursorReferenced(cursor), where, false);
@@ -1264,11 +1307,12 @@ private:
     UnitModel model_;
     std::vector<Inclusion> inclusions_;
     std::unordered_map<CXFile, std::size_t> byHandle_;
-    std::unordered_map<CXFile, std::string_view> text_; // file -> its text as parsed (inCondition)
+    std::unordered_map<CXFile, std::string_view> text_; // file -> its text as parsed (fileText)
     std::unordered_map<std::string, std::size_t> byKey_;
     std::unordered_map<CXCursor, std::size_t, CursorHash, CursorEqual> entityIndex_;
     std::vector<CXCursor> cursors_; // each entity's canonical cursor; null for a macro or using declarations
     std::unordered_map<std::string, std::size_t> usingIndex_; // usingKey -> the entity its using declarations place
+    std::unordered_set<std::size_t> typedefUsings_;            // those entities whose using declarations name a typedef
     bool qualified_ = false;  // the cursor just visited is a namespace qualifier in a declaration:
     CXCursor qualifierSpace_{}; // the namespace it names
     CXCursor qualifierParent_{}; // its parent, which the type name it qualifies shares
@@ -3394,23 +3438,25 @@ int runHeadersTests()
     }
 
     // 7b. A name a namespace qualifies, declared outside it, is found through a using declaration
-    //     there, which the use needs. w.h brings ::gf, ::GS, ::gt and ::gc, declared in an
-    //     `extern "C"` block, into ns, and ::gi into ns's inline namespace v1, so deleting it
-    //     breaks ns::gf (call.cpp), ns::GS (type.cpp), ns::gt in a template (tpl.cpp), ns::gc
-    //     (clink.cpp) and ns::gi (inl.cpp). own.cpp's ns::gf(1.0) takes ns's own gf(double) in
-    //     k.h, its gf(2) the global one and ns::C::gf(3) a member, so w.h can go there. Each
-    //     checked with clang-cl, deleting the line.
+    //     there, which the use needs. w.h brings ::gf, ::GS, ::gt, ::gu, a typedef, and ::gc,
+    //     declared in an `extern "C"` block, into ns, and ::gi into ns's inline namespace v1, so
+    //     deleting it breaks ns::gf (call.cpp), ns::GS (type.cpp), ns::gt in a template (tpl.cpp),
+    //     ns::gu (td.cpp), ns::gc (clink.cpp) and ns::gi (inl.cpp). own.cpp's ns::gf(1.0) takes
+    //     ns's own gf(double) in k.h, its gf(2) the global one and ns::C::gf(3) a member, so w.h
+    //     can go there. Each checked with clang-cl, deleting the line.
     if (!libClangPath(toolchainCacheRoot()).empty()) {
         const std::string both = "#include \"g.h\"\n#include \"w.h\"\n";
         LibClangFixture fixture(
             { { "call.cpp", both + "int a = ns::gf(1);\n" },
               { "type.cpp", both + "int f(ns::GS* p);\n" },
               { "tpl.cpp", both + "template <class T> bool t(T x) { return ns::gt(x); }\n" },
+              { "td.cpp", both + "ns::gu u = 1;\n" },
               { "inl.cpp", both + "int b = ns::gi(1);\n" },
               { "clink.cpp", both + "int d = ns::gc(1);\n" },
               { "own.cpp", "#include \"g.h\"\n#include \"k.h\"\n#include \"w.h\"\nint c = ns::gf(1.0) + gf(2) + ns::C::gf(3);\n" } },
-            { { "g.h", "#pragma once\nint gf(int);\nint gi(int);\nstruct GS { int v; };\ntemplate <class T> bool gt(T) { return true; }\nextern \"C\" {\nint gc(int);\n}\n" },
-              { "w.h", "#pragma once\nnamespace ns {\nusing ::gf;\nusing ::GS;\nusing ::gt;\nusing ::gc;\ninline namespace v1 {\nusing ::gi;\n}\n}\n" },
+            { { "g.h", "#pragma once\nint gf(int);\nint gi(int);\nstruct GS { int v; };\ntemplate <class T> bool gt(T) { return true; }\n"
+                       "typedef unsigned gu;\nextern \"C\" {\nint gc(int);\n}\n" },
+              { "w.h", "#pragma once\nnamespace ns {\nusing ::gf;\nusing ::GS;\nusing ::gt;\nusing ::gu;\nusing ::gc;\ninline namespace v1 {\nusing ::gi;\n}\n}\n" },
               { "k.h", "#pragma once\nnamespace ns {\nint gf(double);\nstruct C { static int gf(int); };\n}\n" } });
         HeadersSinkBuffer out, err;
         CHECK_HEADERS(headersCommand(std::array<std::string_view, 1>{ "--all" }, out.sink(), err.sink()) == 0);
@@ -3420,6 +3466,7 @@ int runHeadersTests()
             CHECK_HEADERS(jsonRow(*doc, "removable", "call.cpp", 2) == nullptr);
             CHECK_HEADERS(jsonRow(*doc, "removable", "type.cpp", 2) == nullptr);
             CHECK_HEADERS(jsonRow(*doc, "removable", "tpl.cpp", 2) == nullptr);
+            CHECK_HEADERS(jsonRow(*doc, "removable", "td.cpp", 2) == nullptr);
             CHECK_HEADERS(jsonRow(*doc, "removable", "inl.cpp", 2) == nullptr);
             CHECK_HEADERS(jsonRow(*doc, "removable", "clink.cpp", 2) == nullptr);
             CHECK_HEADERS(jsonRow(*doc, "removable", "own.cpp", 3) != nullptr);
