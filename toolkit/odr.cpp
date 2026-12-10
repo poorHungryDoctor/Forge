@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <fstream>
@@ -14,7 +13,6 @@
 #include <set>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -633,44 +631,6 @@ analyzeOdrUnit(const LibClangApi& lib, CXIndex index, const DatabaseUnit& unit, 
     return OdrTuWalker(lib, parsed.tu, std::string(root), includeAll).run();
 }
 
-std::vector<OdrUnitResult> parseOdrUnits(const LibClangApi& lib, std::span<const DatabaseUnit* const> units,
-                                         std::string_view root, bool includeAll, std::size_t jobs)
-{
-    std::vector<OdrUnitResult> results(units.size());
-    std::atomic<std::size_t> next{ 0 };
-    const std::size_t workers = std::max<std::size_t>(
-        1, std::min(jobs == 0 ? std::thread::hardware_concurrency() : jobs, units.size()));
-    std::vector<std::thread> threads;
-    threads.reserve(workers);
-    for (std::size_t worker = 0; worker < workers; ++worker) {
-        threads.emplace_back([&] {
-            CXIndex index = lib.clang_createIndex(0, 0);
-            for (;;) {
-                const std::size_t current = next.fetch_add(1, std::memory_order_relaxed);
-                if (current >= units.size())
-                    break;
-                const DatabaseUnit& unit = *units[current];
-                OdrUnitResult& output = results[current];
-                output.flags = relevantFlags(unit.command);
-                auto parsed = analyzeOdrUnit(lib, index, unit, root, includeAll);
-                if (!parsed) {
-                    output.error = parsed.error();
-                    continue;
-                }
-                output.observations.reserve(parsed->size());
-                for (const auto& [usr, snapshot] : *parsed) {
-                    (void)usr;
-                    output.observations.push_back(OdrObservation{ unit.file, output.flags, snapshot });
-                }
-            }
-            lib.clang_disposeIndex(index);
-        });
-    }
-    for (std::thread& thread : threads)
-        thread.join();
-    return results;
-}
-
 void writeFieldsJson(JsonWriter& json, const std::vector<OdrField>& fields)
 {
     json.beginArray();
@@ -838,11 +798,28 @@ int odrCommand(std::span<const std::string_view> args, Sink out, Sink err)
     }
 
     const std::vector<const DatabaseUnit*>& unitPointers = setup->units;
-    for (std::size_t i = 0; i < unitPointers.size(); ++i)
-        say(err, "forge odr: [" + std::to_string(i + 1) + "/" + std::to_string(unitPointers.size()) + "] " +
-                     unitPointers[i]->file + "\n");
-    std::vector<OdrUnitResult> results =
-        parseOdrUnits(*setup->lib, unitPointers, setup->position.root, opts.includeAll, setup->jobs);
+    std::vector<OdrUnitResult> results(unitPointers.size());
+    runLibClangUnits(
+        *setup,
+        [&](const LibClangApi& lib, CXIndex index, std::size_t i) {
+            const DatabaseUnit& unit = *unitPointers[i];
+            OdrUnitResult& output = results[i];
+            output.flags = relevantFlags(unit.command);
+            auto parsed = analyzeOdrUnit(lib, index, unit, setup->position.root, opts.includeAll);
+            if (!parsed) {
+                output.error = parsed.error();
+                return;
+            }
+            output.observations.reserve(parsed->size());
+            for (const auto& [usr, snapshot] : *parsed) {
+                (void)usr;
+                output.observations.push_back(OdrObservation{ unit.file, output.flags, snapshot });
+            }
+        },
+        [&](std::size_t doneCount, std::size_t i) {
+            say(err, "forge odr: [" + std::to_string(doneCount) + "/" + std::to_string(unitPointers.size()) + "] " +
+                         unitPointers[i]->file + "\n");
+        });
     std::vector<OdrObservation> observations;
     for (std::size_t i = 0; i < results.size(); ++i) {
         if (!results[i].error.empty())

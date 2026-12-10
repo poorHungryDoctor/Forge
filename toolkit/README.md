@@ -2781,7 +2781,7 @@ vector iterations (360), 489 for 62 elements, 1.58 cycles per element, which it 
 ## forge layout
 
 ```bash
-forge layout [--changed|--base <rev>|--all|<path>...] [--min-save <bytes>] [--include-all] [--all-structs] [--cross-access] [--cache-line <bytes>] [--text]
+forge layout [--changed|--base <rev>|--all|<path>...] [--min-save <bytes>] [--include-all] [--all-structs] [--cross-access] [--cache-line <bytes>] [-j|--jobs <N>] [--text]
 forge layout --all --min-save 8 --text
 forge layout src/main.cpp --cross-access
 ```
@@ -2811,10 +2811,12 @@ a hazard; run `--all` before relying on an absence of warnings for shared header
 Stdout is compact JSON (`units`, `analyzed`, `shrinkable`, `totalBytesSaved`, `totalCacheLinesSaved`,
 and ranked `structs`) or human-readable layout tables with `--text`. By default only structs saving
 at least `--min-save` bytes (default 1) are listed; pass `--all-structs` to inspect every analyzed
-struct. Read-only. Progress and summary go to stderr. A unit that fails to parse does not stop the
-run: the others are analysed, each failure is named with its error on stderr and listed in a JSON
-`failed` array of `{file, error}`. Exit 0 when every unit parsed, 2 for invalid input or when any
-unit failed to parse (even if structs are reported).
+struct. `-j <N>` parses N units at once (default: the hardware threads); records and hazards are
+merged in unit order, so the report does not depend on N. Read-only. Progress and summary go to
+stderr. A unit that fails to parse does not stop the run: the others are analysed, each failure is
+named with its error on stderr and listed in a JSON `failed` array of `{file, error}`. Exit 0 when
+every unit parsed, 2 for invalid input or when any unit failed to parse (even if structs are
+reported).
 
 ### Target selection for tidy, opt, layout, buildtime, odr, traits, headers, and traps
 

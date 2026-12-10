@@ -22659,6 +22659,12 @@ int runLayoutCommandTests()
         CHECK(textRes.out.find("hazard [positional-init]") != std::string::npos);
         CHECK(textRes.out.find("suggested:") != std::string::npos);
 
+        // -j sets how many units are parsed at once; the report does not depend on it.
+        auto jobs = runForge({ "layout", "--all", "-j", "2" });
+        CHECK(jobs.code == 0 && jobs.out == res.out);
+        auto noJobs = runForge({ "layout", "--all", "--jobs", "0" });
+        CHECK(noJobs.code == 2 && noJobs.err.starts_with("forge layout: --jobs requires a positive integer"));
+
         // Parse error exits 2.
         writeFixture(mainCpp, "#include \"no_such_header.h\"\n");
         auto broken = runForge({ "layout", "main.cpp" });

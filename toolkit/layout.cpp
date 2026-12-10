@@ -39,13 +39,14 @@ struct LayoutOptions {
     bool allStructs = false;
     bool crossAccess = false;
     bool text = false;
+    std::size_t jobs = 0;
 };
 
 std::string layoutHelp()
 {
     return "usage: forge layout [--changed | --base <rev> | --all | <path>...]\n"
            "                    [--min-save <bytes>] [--include-all] [--all-structs]\n"
-           "                    [--cross-access] [--cache-line <bytes>] [--text]\n"
+           "                    [--cross-access] [--cache-line <bytes>] [-j <n>] [--text]\n"
            "\n"
            "Analyze C/C++ struct and class layouts with libclang " +
            std::string(clangFormatVersion) +
@@ -68,6 +69,7 @@ std::string layoutHelp()
            "                        16-512).\n"
            "  --compile-commands <p>\n"
            "                        Explicit compile_commands.json path or build directory.\n"
+           "  -j, --jobs <n>        Parse n units at once (default: hardware threads).\n"
            "  --text                Show human-readable layout tables instead of\n"
            "                        compact JSON.\n"
            "  -h, --help            Show this help.\n"
@@ -160,6 +162,10 @@ std::expected<LayoutOptions, std::string> parseLayoutArgs(std::span<const std::s
             if (!isPowerOfTwo(*val) || *val < 16 || *val > 512)
                 return std::unexpected("--cache-line must be a power of two between 16 and 512");
             opts.cacheLineBytes = *val;
+        } else if (auto jobs = parseJobsOption(args, i)) {
+            if (!*jobs)
+                return std::unexpected(jobs->error());
+            opts.jobs = **jobs;
         } else if (auto cc = parseCompileCommandsFlag(args, i, opts.targets.compileCommands); !cc) {
             return std::unexpected(cc.error());
         } else if (*cc) {
@@ -1333,35 +1339,21 @@ private:
     }
 };
 
-std::expected<UnitLayoutData, std::string> analyzeTranslationUnit(const LibClangApi& lib, const CompileCommand& command,
+// One unit's records and hazards, or its parse error. index: the calling worker's.
+std::expected<UnitLayoutData, std::string> analyzeTranslationUnit(const LibClangApi& lib, CXIndex index, const CompileCommand& command,
                                                                   std::string_view root, bool includeAll)
 {
     auto args = libClangApiArguments(lib, command);
     if (!args)
         return std::unexpected(args.error());
-    std::string source = isAbsolutePath(command.file) ? command.file : joinPath(command.directory, command.file);
-    CXIndex index = lib.clang_createIndex(0, 0);
-    CXTranslationUnit tu = nullptr;
-    struct Guard {
-        const LibClangApi* lib;
-        CXIndex* idx;
-        CXTranslationUnit* unit;
-        ~Guard()
-        {
-            if (*unit != nullptr)
-                lib->clang_disposeTranslationUnit(*unit);
-            if (*idx != nullptr)
-                lib->clang_disposeIndex(*idx);
-        }
-    } guard{ &lib, &index, &tu };
-
+    ParsedLibClangTu parsed(&lib);
     void* rawTu = nullptr;
-    auto ok = parseLibClangTu(*lib.module, index, source, *args, rawTu);
-    tu = static_cast<CXTranslationUnit>(rawTu);
+    auto ok = parseLibClangTu(*lib.module, index, unitSourcePath(command), *args, rawTu);
+    parsed.tu = static_cast<CXTranslationUnit>(rawTu);
     if (!ok)
         return std::unexpected(ok.error());
 
-    return UnitLayoutAnalyzer(lib, tu, root, includeAll).run();
+    return UnitLayoutAnalyzer(lib, parsed.tu, root, includeAll).run();
 }
 
 // --- Reporting (JSON and --text) ---
@@ -1578,7 +1570,7 @@ int layoutCommand(std::span<const std::string_view> args, Sink out, Sink err)
         return 0;
     }
 
-    auto setup = prepareLibClangCommand(opts.targets, 1, "forge layout", err,
+    auto setup = prepareLibClangCommand(opts.targets, opts.jobs, "forge layout", err,
                                         LibClangProgressTiming::none);
     if (!setup)
         return fail(setup.error());
@@ -1593,10 +1585,21 @@ int layoutCommand(std::span<const std::string_view> args, Sink out, Sink err)
     const std::size_t totalUnits = setup->units.size();
     std::vector<FailedUnit> failed;
 
+    std::vector<std::expected<UnitLayoutData, std::string>> results(totalUnits);
+    runLibClangUnits(
+        *setup,
+        [&](const LibClangApi& lib, CXIndex index, std::size_t i) {
+            results[i] = analyzeTranslationUnit(lib, index, setup->units[i]->command, root, opts.includeAll);
+        },
+        [&](std::size_t doneCount, std::size_t i) {
+            say(err, "forge layout: [" + std::to_string(doneCount) + "/" + std::to_string(totalUnits) + "] " + setup->units[i]->file + "\n");
+        });
+
+    // Merged in unit order whatever order the workers finished in: the first unit to define a
+    // record gives its fields, and hazards keep the order the units were selected in.
     for (std::size_t i = 0; i < totalUnits; ++i) {
         const DatabaseUnit& unit = *setup->units[i];
-        say(err, "forge layout: [" + std::to_string(i + 1) + "/" + std::to_string(totalUnits) + "] " + unit.file + "\n");
-        auto unitData = analyzeTranslationUnit(*setup->lib, unit.command, root, opts.includeAll);
+        auto& unitData = results[i];
         if (!unitData) {
             failed.push_back({ unit.file, unitData.error() });
             continue;
