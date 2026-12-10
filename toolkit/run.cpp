@@ -9,7 +9,6 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
-#include <random>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -407,15 +406,6 @@ std::expected<std::string, std::string> defaultScriptsDirectory()
         return std::unexpected("cannot find the script cache: neither $XDG_CACHE_HOME nor $HOME is set");
     return root + "/forge/scripts";
 #endif
-}
-
-// A name no other process or thread picks: 64 random bits.
-std::string uniqueSuffix()
-{
-    static thread_local std::mt19937_64 generator{ std::random_device{}() };
-    char buffer[17];
-    std::snprintf(buffer, sizeof buffer, "%016llx", static_cast<unsigned long long>(generator()));
-    return buffer;
 }
 
 // Why a compile failed: the exit code forge run gives for it (compileFailed or runFailed) and the

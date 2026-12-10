@@ -20,6 +20,7 @@
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -41,6 +42,7 @@
 #include <mutex>
 #include <optional>
 #include <queue>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -3510,56 +3512,128 @@ std::int64_t currentFileTimeTicks()
     GetSystemTimeAsFileTime(&ft);
     return static_cast<std::int64_t>((static_cast<std::uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime);
 #else
-    return static_cast<std::int64_t>(std::filesystem::file_time_type::clock::now().time_since_epoch().count());
+    timespec now{};
+    clock_gettime(CLOCK_REALTIME_COARSE, &now);
+    const std::chrono::sys_time<std::chrono::nanoseconds> system{ std::chrono::seconds(now.tv_sec) +
+                                                                  std::chrono::nanoseconds(now.tv_nsec) };
+    using FileClock = std::filesystem::file_time_type::clock;
+    return static_cast<std::int64_t>(
+        std::chrono::duration_cast<FileClock::duration>(FileClock::from_sys(system).time_since_epoch()).count());
 #endif
 }
 
-std::vector<std::string> dependencyPaths(std::string_view text)
+std::expected<std::vector<std::string>, std::string> parseDependencyFile(std::string_view text)
 {
-    std::vector<std::string> tokens;
+    std::vector<std::string> prerequisites;
+    std::unordered_set<std::string> named;
+    std::vector<std::string> tokens; // the current rule's
     std::string current;
     bool inToken = false;
-    auto flush = [&]() {
+    bool sawRule = false;
+    std::size_t line = 1;
+    std::size_t ruleLine = 1;
+    auto endToken = [&] {
         if (inToken)
             tokens.push_back(std::move(current));
         current.clear();
         inToken = false;
     };
+    auto endRule = [&]() -> std::expected<void, std::string> {
+        endToken();
+        if (tokens.empty())
+            return {};
+        std::size_t separator = 0;
+        while (separator < tokens.size() && !tokens[separator].ends_with(':'))
+            ++separator;
+        if (separator == tokens.size())
+            return std::unexpected("line " + std::to_string(ruleLine) + ": no ':' ends a token after the targets");
+        sawRule = true;
+        for (std::size_t i = separator + 1; i < tokens.size(); ++i) {
+            if (named.insert(tokens[i]).second)
+                prerequisites.push_back(std::move(tokens[i]));
+        }
+        tokens.clear();
+        return {};
+    };
     for (std::size_t i = 0; i < text.size(); ++i) {
-        char c = text[i];
-        if (c == '\\' && i + 1 < text.size() && text[i + 1] == ' ') {
-            current += ' ';
+        const char c = text[i];
+        if (c == '\\') {
+            std::size_t end = i;
+            while (end < text.size() && text[end] == '\\')
+                ++end;
+            const std::size_t count = end - i;
+            const char next = end < text.size() ? text[end] : '\0';
+            const bool newline = next == '\n' || (next == '\r' && end + 1 < text.size() && text[end + 1] == '\n');
+            if (next == ' ') {
+                current.append(count / 2, '\\');
+                inToken = inToken || count >= 2;
+                if (count % 2 == 1) {
+                    current += ' ';
+                    inToken = true;
+                    i = end;
+                } else {
+                    i = end - 1; // the space ends the name on the next pass
+                }
+            } else if (next == '#') {
+                current.append(count - 1, '\\');
+                current += '#';
+                inToken = true;
+                i = end;
+            } else if (newline) {
+                // A continuation: the name ends and the rule goes on.
+                current.append(count - 1, '\\');
+                inToken = inToken || count >= 2;
+                endToken();
+                i = next == '\r' ? end + 1 : end;
+                ++line;
+            } else {
+                current.append(count, '\\');
+                inToken = true;
+                i = end - 1;
+            }
+        } else if (c == '$' && i + 1 < text.size() && text[i + 1] == '$') {
+            current += '$';
             inToken = true;
             ++i;
-        } else if (c == '\\' && i + 1 < text.size() && (text[i + 1] == '\n' || text[i + 1] == '\r')) {
-            flush();
-            if (text[i + 1] == '\r' && i + 2 < text.size() && text[i + 2] == '\n')
-                ++i;
-            ++i;
-        } else if (c == ' ' || c == '\t' || c == '\n' || c == '\r')
-            flush();
-        else {
+        } else if (c == '\n') {
+            if (auto ended = endRule(); !ended)
+                return std::unexpected(ended.error());
+            ruleLine = ++line;
+        } else if (c == ' ' || c == '\t' || c == '\r') {
+            endToken();
+        } else {
             current += c;
             inToken = true;
         }
     }
-    flush();
-    std::size_t target = 0;
-    while (target < tokens.size() && !tokens[target].ends_with(':'))
-        ++target;
-    if (target == tokens.size())
-        return {};
-    return std::vector<std::string>(tokens.begin() + static_cast<std::ptrdiff_t>(target) + 1, tokens.end());
+    if (auto ended = endRule(); !ended)
+        return std::unexpected(ended.error());
+    if (!sawRule)
+        return std::unexpected("no rule: no target followed by ':'");
+    return prerequisites;
+}
+
+std::string uniqueSuffix()
+{
+    // Seeded with 128 random bits: one random_device value has 32, and two threads seeded alike
+    // (chance 2^-32 for each pair) would pick the same names.
+    static thread_local std::mt19937_64 generator = [] {
+        std::random_device device;
+        std::seed_seq seed{ device(), device(), device(), device() };
+        return std::mt19937_64(seed);
+    }();
+    char buffer[17];
+    std::snprintf(buffer, sizeof buffer, "%016llx", static_cast<unsigned long long>(generator()));
+    return buffer;
 }
 
 std::expected<void, std::string> replaceFileContents(std::string_view path, std::string_view bytes)
 {
-    // A name that cannot collide with another writer: the target name, this process's id and a
-    // per-process counter that never repeats, so no coordination with other forge runs is needed.
-    static std::atomic<unsigned> counter{0};
+    // A name that cannot collide with another writer's, so no coordination with other forge runs is
+    // needed; random rather than a process id, which a later process can reuse while a killed run's
+    // temporary file is still there.
 #ifdef _WIN32
-    std::string tempPath = std::string(path) + ".forge-" + std::to_string(GetCurrentProcessId()) + "-" +
-                           std::to_string(counter.fetch_add(1)) + ".tmp";
+    std::string tempPath = std::string(path) + ".forge-" + uniqueSuffix() + ".tmp";
     std::wstring wideTemp = utf8ToUtf16(tempPath);
 
     HANDLE handle = CreateFileW(wideTemp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -3591,8 +3665,7 @@ std::expected<void, std::string> replaceFileContents(std::string_view path, std:
     if (stat(pathOwned.c_str(), &original) != 0)
         return std::unexpected("cannot write " + pathOwned + ": " + std::strerror(errno));
 
-    std::string tempPath = pathOwned + ".forge-" + std::to_string(getpid()) + "-" +
-                           std::to_string(counter.fetch_add(1)) + ".tmp";
+    std::string tempPath = pathOwned + ".forge-" + uniqueSuffix() + ".tmp";
     int fd = open(tempPath.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0)
         return std::unexpected("cannot write " + pathOwned + ": " + std::strerror(errno));

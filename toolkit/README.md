@@ -388,7 +388,7 @@ forge plan cut      [--vertex|--edge] [--weight unit|duration|cost] [--from <id>
 forge plan schedule [-j|--jobs N] [--deadline T] [--pin <id>:<start>...] [--exact-limit N] [--max-nodes N] [--reach <id>...] [--group <name>] [--width N] [--text|--mermaid] [file|-]
 forge plan optimize (--deadline T | --budget B | --pareto [--deadline T] [--budget B] [--max-points N]) [--max-states N] [--max-nodes N] [--reach <id>...] [--emit-plan|--text] [file|-]
 forge plan whatif   [-j|--jobs N] [--pin <id>:<start>...] [--trace <file>] [--scale <id>:<pct>...] [--set <id>:<dur>...] [--drop-lock <name>...] [--drop-edge <u->v>...] [--workers-to <N|unbounded>] [--sweep-workers <list>] [--top N] [--reach <id>...] [--text] [file|-]
-forge plan run      [-j|--jobs N] [--keep-going] [--apply] [--trace <file>] [--json] [--state-dir <dir>] [--reach <id>...] [file|-]
+forge plan run      [-j|--jobs N] [--keep-going] [--apply] [--trace <file>] [--json] [--state-dir <dir>] [--cache <dir>] [--cache-max-bytes N] [--reach <id>...] [file|-]
 ```
 
 Schema & arithmetic: strict 64-bit integer durations, costs, workers, capacities, and paired
@@ -429,15 +429,26 @@ report-only filter on full-graph results.
   makespan saved while flagging `falseBottleneck: true` tasks whose optimization saves 0 wall time,
   ranks shared locks (`lockLeverage`), and sweeps worker counts (`workerSweep`; 32.2 ms on a 50-task
   locked DAG, i5-1035G4, Windows 11).
-- `run`: executes each task's `"run": [argv...]` (no shell) in the plan file's directory: at most
-  `-j N` tasks at once (default `workers`, else the logical CPU count), `locks`/`uses`/`capacities`
-  exactly as `schedule` models them, ready tasks started by least CPM latest start then id (so the
-  order printed without `--apply` is the exact `-j 1` order). A failure blocks its dependants and stops new
-  starts unless `--keep-going`. `"timeoutMs": N` kills the task's whole process tree (Job Object on
-  Windows, process group on Linux) and reports `timeout`. With `"inputs"` and `"outputs"` (paths or
-  globs, both or neither) a task is `skipped` when the FNV-1a hash of its argv, patterns and every
-  matched input file's path and bytes equals the hash stored after its last successful run and
-  every output pattern matches a file; an input pattern matching nothing fails the task. State and
+- `run`: executes each task's `"run": [argv...]` (no shell) in the plan file's directory (the
+  working directory for a plan on stdin): at most `-j N` tasks at once (default `workers`, else the
+  logical CPU count), `locks`/`uses`/`capacities` exactly as `schedule` models them, ready tasks
+  started by least CPM latest start then id (so the order printed without `--apply` is the exact
+  `-j 1` order). The CPM takes the declared durations or, when no task declares one, each task's
+  duration in its last successful run (a task with none counts as the longest), so the longest
+  compiles start first. A failure blocks its dependants and stops new starts unless `--keep-going`;
+  a failed or timed-out task's log follows its status line on stderr. `"timeoutMs": N` kills the
+  task's whole process tree (Job Object on Windows, process group on Linux) and reports `timeout`.
+  With `"inputs"` and `"outputs"` (paths or globs, both or neither) a task is `skipped` when the
+  FNV-1a hash of its argv, patterns, `depfile` and every matched input file's path and bytes equals
+  the hash stored after its last successful run, every output pattern matches a file, and every
+  file its depfile listed then still has the bytes recorded; an input pattern matching nothing
+  fails the task. Each distinct file is read and hashed at most once per run. An input or depfile
+  prerequisite modified after the task started, or after forge hashed it, may not be what the
+  command read: the task reports `ok` but is not recorded (it runs again next time) and not stored
+  in the cache. Modification times are compared on the coarse clock file systems stamp them with
+  (`currentFileTimeTicks` in `forge.h`), and a task starts only once that clock is past forge's
+  start and the end of every task that ended before it, so a write in the tick a task started in
+  counts as a write while it ran. State and
   per-task logs (stdout+stderr) live in `<plan>.run/` (`--state-dir`). `--trace` writes observed ms
   durations as JSONL that `whatif --trace` reads; `--json` prints status, exitCode, durationMs,
   log and reason per task. Exit 3 when any task failed, timed out, was blocked or was not run.
@@ -455,6 +466,28 @@ report-only filter on full-graph results.
   SIGTERM, SIGHUP and SIGINT handlers also SIGKILL every task group. `PDEATHSIG` fires when the
   forking thread exits, and forge keeps that thread alive until the task is reaped.
   Tasks without `run` are no-ops; every other subcommand ignores these fields.
+  - `"depfile": "path"` (needs inputs and outputs) is the Make-format dependency file the command
+    writes, such as clang's `-MD -MF path`. After a successful run forge reads it (escaped spaces
+    and `#`, `\` line continuations, `$$`, Windows drive letters, CRLF), records each prerequisite
+    with its content hash, relative to the plan's directory when under it, and deletes the file, as
+    ninja does. A missing or malformed depfile, or one naming a file that does not exist, fails the
+    task. As with make and ninja, a new header that would shadow a recorded one goes unnoticed.
+  - `--cache <dir>` shares task outputs between every plan that names the directory. A task with
+    inputs and outputs that is not skipped looks its content key up there; the key never holds the
+    plan's directory, so two checkouts with the same files share entries. An entry whose recorded
+    depfile prerequisites all have their current bytes is copied into place, each file checked
+    against its stored hash, and the task reports `restored`: a success, recorded in the state, so
+    the next run skips it without the store. After a successful run the outputs are stored in a
+    temporary directory renamed into place as `<dir>/<key>/<variant>/` (the outputs and
+    `entry.json`), so an interrupted run never leaves a partial entry, and an entry is never changed
+    afterwards, so no lost update can cause a wrong hit. Restored files keep their stored
+    modification time. While the store holds more than `--cache-max-bytes`, the entries least
+    recently stored or restored are deleted. The default, 2 GiB, is about seven of Forge's own
+    builds: one build's 94 entries take 307 MB, 304.5 MB of objects with `/Z7` debug information
+    and 2.5 MB of `entry.json` (Windows, clang-cl 23.1.1, measured 2026-12-10). Seven is a judgment
+    of how many source states a machine's worktrees reuse, not a measurement.
+    `"cache": false` keeps a task out, for outputs that record where they were made; so does an
+    output outside the plan's directory.
 
 Benchmark (Windows 11, 5 cold-spawn rounds, minima, 2026-11-28): 10,000-task sparse DAG `check`
 59.9 ms / `waves` 64.9 ms / `critical` 73.7 ms; 1,000-task dense DAG (10k edges + bitset reduction/

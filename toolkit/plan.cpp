@@ -2,6 +2,7 @@
 #include "forge.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <charconv>
 #include <chrono>
@@ -10,6 +11,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <map>
@@ -209,6 +211,8 @@ struct PlanTask {
     std::vector<std::string> inputs;
     std::vector<std::string> outputs;
     std::optional<std::int64_t> timeoutMs;
+    std::string depfile; // the Make-format dependency file the command writes; empty: none
+    bool cache = true;   // false: never stored in or restored from --cache
 
     bool isCrashable() const { return hasMinDuration; }
 
@@ -327,8 +331,9 @@ std::expected<void, std::string> parseLocksAndUses(const JsonValue& obj, std::st
 }
 
 // Parses the task fields only `plan run` reads: run (argv array, no shell), inputs and outputs
-// (path or glob arrays, declared together because content-hash skipping needs both), and timeoutMs
-// (1..4294967294, runProcess's range). Each of the last three needs run.
+// (path or glob arrays, declared together because content-hash skipping needs both), timeoutMs
+// (1..4294967294, runProcess's range), depfile (a path) and cache (a boolean). inputs, outputs and
+// timeoutMs need run; depfile and cache need inputs and outputs.
 std::expected<void, std::string> parseRunFields(const JsonValue& tv, const std::string& ctx, PlanTask& task)
 {
     if (const JsonValue* runVal = tv.get("run")) {
@@ -371,8 +376,21 @@ std::expected<void, std::string> parseRunFields(const JsonValue& tv, const std::
             return std::unexpected(ctx + ".timeoutMs must be <= 4294967294");
         task.timeoutMs = *t;
     }
+    if (const JsonValue* dVal = tv.get("depfile")) {
+        if (!dVal->isString() || dVal->strVal.empty())
+            return std::unexpected(ctx + ".depfile must be a non-empty path string");
+        task.depfile = dVal->strVal;
+    }
+    const JsonValue* cVal = tv.get("cache");
+    if (cVal) {
+        if (!cVal->isBool())
+            return std::unexpected(ctx + ".cache must be true or false");
+        task.cache = cVal->boolVal;
+    }
     if (task.run.empty() && (task.hasIo || task.timeoutMs))
         return std::unexpected(ctx + " declares inputs, outputs or timeoutMs without 'run'");
+    if (!task.hasIo && (!task.depfile.empty() || cVal))
+        return std::unexpected(ctx + " declares depfile or cache without 'inputs' and 'outputs'");
     return {};
 }
 
@@ -381,7 +399,8 @@ std::expected<PlanDocument, std::string> parsePlanDocument(const JsonValue& root
     static constexpr std::string_view kTopKeys[] = { "capacities", "workers", "tasks", "meta" };
     static constexpr std::string_view kTaskKeys[] = { "id", "after", "duration", "cost", "minDuration",
                                                       "crashCostPerUnit", "modes", "locks", "uses", "group",
-                                                      "meta", "run", "inputs", "outputs", "timeoutMs" };
+                                                      "meta", "run", "inputs", "outputs", "timeoutMs",
+                                                      "depfile", "cache" };
     static constexpr std::string_view kModeKeys[] = { "name", "duration", "cost", "locks", "uses" };
 
     auto topOk = validateObjectKeys(root, "plan", kTopKeys);
@@ -1027,6 +1046,13 @@ JsonValue buildPlanJson(const PlanDocument& doc,
         }
         if (t.timeoutMs)
             tj.setKey("timeoutMs", makeIntJson(*t.timeoutMs));
+        if (!t.depfile.empty())
+            tj.setKey("depfile", makeStringJson(t.depfile));
+        if (!t.cache) {
+            JsonValue no;
+            no.kind = JsonValue::Kind::boolean;
+            tj.setKey("cache", std::move(no));
+        }
         tasksArr.arrVal.push_back(std::move(tj));
     }
     root.setKey("tasks", std::move(tasksArr));
@@ -7857,7 +7883,8 @@ int cmdWhatif(std::span<const std::string_view> args, Sink out, Sink err, const 
 
 constexpr std::string_view kRunUsage =
     "usage: forge plan run [-j|--jobs N] [--keep-going] [--apply] [--trace <file>]\n"
-    "                      [--json] [--state-dir <dir>] [--reach <id>...] [file|-]\n"
+    "                      [--json] [--state-dir <dir>] [--cache <dir>]\n"
+    "                      [--cache-max-bytes N] [--reach <id>...] [file|-]\n"
     "\n"
     "Run each task's \"run\" argv (no shell) in the plan file's directory, in\n"
     "dependency order.\n"
@@ -7873,39 +7900,96 @@ constexpr std::string_view kRunUsage =
     "                     durationMs, log, reason per task\n"
     "  --state-dir <dir>  skip state and logs (default: <plan file>.run;\n"
     "                     required for stdin)\n"
+    "  --cache <dir>      copy outputs from, and store them in, a cache that every\n"
+    "                     plan naming <dir> shares (see the README)\n"
+    "  --cache-max-bytes N\n"
+    "                     after storing, delete the least recently used cache\n"
+    "                     entries beyond N bytes (default 2147483648, 2 GiB)\n"
     "  --reach <id>       run only <id> and its predecessors (repeatable)\n"
     "\n"
     "Task processes die with forge: killing forge kills the running tasks and\n"
     "their descendants (Windows Job Object; Linux process group and PDEATHSIG, see\n"
     "the README).\n"
     "\n"
-    "Task fields only run reads:\"run\": [argv...]; \"timeoutMs\": N kills the task's\n"
+    "Task fields only run reads: \"run\": [argv...]; \"timeoutMs\": N kills the task's\n"
     "    whole process tree after N ms; \"inputs\" and \"outputs\": [path or glob...],\n"
     "    both or neither, relative to the plan's directory (* ? [set] within a\n"
     "    segment, ** across segments, a directory means every file below it). Such a\n"
-    "    task is skipped when a hash of its argv, its input and output patterns, and\n"
-    "    each matched input file's path and bytes equals the hash stored after its\n"
-    "    last successful run, and every output pattern matches a file. A task\n"
-    "    without \"run\" is a no-op. Locks, uses and capacities bind as in schedule.\n"
-    "    Ready tasks start by least CPM latest start (declared durations), then task\n"
-    "    id. One status line per task goes to stderr; a task's stdout and stderr go\n"
-    "    to <state-dir>/logs/<id>-<hash>.log.\n"
-    "Statuses: ok, failed, timeout, skipped, noop, blocked (a predecessor failed),\n"
-    "          not-run (stopped).\n"
-    "exit codes: 0 every task ok, skipped or noop; 1 invalid graph or I/O error;\n"
-    "            2 invalid arguments or schema; 3 a task failed, timed out, was\n"
-    "            blocked or was not run.\n";
+    "    task is skipped when a hash of its argv, its input and output patterns, its\n"
+    "    depfile and each matched input file's path and bytes equals the hash stored\n"
+    "    after its last successful run, every output pattern matches a file, and\n"
+    "    every file its depfile named still has the bytes it had. \"depfile\": path\n"
+    "    is the Make-format dependency file the command writes (clang -MD -MF path);\n"
+    "    \"cache\": false keeps the task out of --cache. A task without \"run\" is a\n"
+    "    no-op. Locks, uses and capacities bind as in schedule. Ready tasks start by\n"
+    "    least CPM latest start (declared durations, else each task's duration in\n"
+    "    its last successful run), then task id. One status line per task goes to\n"
+    "    stderr, a failed task's log after it; a task's stdout and stderr go to\n"
+    "    <state-dir>/logs/<id>-<hash>.log.\n"
+    "Statuses: ok, failed, timeout, skipped, restored (outputs copied from the\n"
+    "          cache), noop, blocked (a predecessor failed), not-run (stopped).\n"
+    "exit codes: 0 every task ok, skipped, restored or noop; 1 invalid graph or I/O\n"
+    "            error; 2 invalid arguments or schema; 3 a task failed, timed out,\n"
+    "            was blocked or was not run.\n";
 
-// The stored result of a task's last successful run with inputs and outputs: its content key and
-// how long it took.
+// Files with the FNV-1a hash (Hasher) of their bytes, each named as the plan's directory sees it:
+// relative when under it, else absolute.
+using HashedFiles = std::vector<std::pair<std::string, std::uint64_t>>;
+
+// The stored result of a task's last successful run with inputs and outputs: its content key, how
+// long it took, and each file its depfile named with the bytes the run read.
 struct RunStateEntry {
     std::string key;
     std::int64_t durationMs = 0;
+    HashedFiles depfile;
 };
 using RunState = std::map<std::string, RunStateEntry>;
 
-// Reads <state-dir>/state.json ({"version":1,"tasks":{id:{"key","durationMs"}}}); a missing file is
-// an empty state, a malformed one a named error.
+// A hash as Hasher::hex writes it.
+std::string hashHex(std::uint64_t hash)
+{
+    Hasher h;
+    h.value = hash;
+    return h.hex();
+}
+
+// The hash a hashHex string holds; nullopt for any other value.
+std::optional<std::uint64_t> parseHashHex(const JsonValue& v)
+{
+    std::uint64_t hash = 0;
+    const std::string& text = v.strVal;
+    auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), hash, 16);
+    if (!v.isString() || text.size() != 16 || ec != std::errc() || end != text.data() + text.size())
+        return std::nullopt;
+    return hash;
+}
+
+// Reads {"path": "<hashHex>", ...} into files; false when v is anything else.
+bool readHashedFiles(const JsonValue& v, HashedFiles& files)
+{
+    if (!v.isObject())
+        return false;
+    for (std::size_t i = 0; i < v.objKeys.size(); ++i) {
+        auto hash = parseHashHex(v.objVals[i]);
+        if (!hash)
+            return false;
+        files.emplace_back(v.objKeys[i], *hash);
+    }
+    return true;
+}
+
+// Writes files as readHashedFiles reads them.
+void writeHashedFiles(JsonWriter& jw, const HashedFiles& files)
+{
+    jw.beginObject();
+    for (const auto& [path, hash] : files)
+        jw.key(path).string(hashHex(hash));
+    jw.endObject();
+}
+
+// Reads <state-dir>/state.json ({"version":1,"tasks":{id:{"key","durationMs","depfile"}}}, depfile
+// as readHashedFiles reads it and only for a task that has one); a missing file is an empty state,
+// a malformed one a named error.
 std::expected<RunState, std::string> loadRunState(const std::string& path)
 {
     RunState state;
@@ -7931,9 +8015,14 @@ std::expected<RunState, std::string> loadRunState(const std::string& path)
         const JsonValue& entry = tasks->objVals[i];
         const JsonValue* key = entry.isObject() ? entry.get("key") : nullptr;
         const JsonValue* duration = entry.isObject() ? entry.get("durationMs") : nullptr;
-        if (!key || !key->isString() || !duration || !duration->isNumber())
+        const JsonValue* depfile = entry.isObject() ? entry.get("depfile") : nullptr;
+        RunStateEntry loaded;
+        if (!key || !key->isString() || !duration || !duration->isNumber() ||
+            (depfile && !readHashedFiles(*depfile, loaded.depfile)))
             return bad("malformed entry for task '" + tasks->objKeys[i] + "'");
-        state[tasks->objKeys[i]] = { key->strVal, duration->intOr(0) };
+        loaded.key = key->strVal;
+        loaded.durationMs = duration->intOr(0);
+        state[tasks->objKeys[i]] = std::move(loaded);
     }
     return state;
 }
@@ -7942,8 +8031,14 @@ std::expected<void, std::string> saveRunState(const std::string& path, const Run
 {
     JsonWriter jw;
     jw.beginObject().key("version").integer(1).key("tasks").beginObject();
-    for (const auto& [id, entry] : state)
-        jw.key(id).beginObject().key("key").string(entry.key).key("durationMs").integer(entry.durationMs).endObject();
+    for (const auto& [id, entry] : state) {
+        jw.key(id).beginObject().key("key").string(entry.key).key("durationMs").integer(entry.durationMs);
+        if (!entry.depfile.empty()) {
+            jw.key("depfile");
+            writeHashedFiles(jw, entry.depfile);
+        }
+        jw.endObject();
+    }
     jw.endObject().endObject();
     return writeFileAtomically(path, jw.text() + "\n");
 }
@@ -8012,12 +8107,146 @@ std::expected<std::vector<std::string>, std::string> expandRunPattern(std::strin
     return found;
 }
 
+// What a run knows of one file: the FNV-1a hash (Hasher) of its bytes, and its size and last write
+// time just before they were read.
+struct RunFileRecord {
+    std::string error; // why the file could not be read; the other fields mean nothing then
+    FileStatMeta stat;
+    std::uint64_t hash = 0;
+    // The last write time is in an earlier clock tick than the read, so any later write changes it:
+    // while the file's size and write time equal stat's, it holds the bytes hashed.
+    bool settled = false;
+};
+
+// How long a read waits for a file's last write time to fall in an earlier clock tick than now, and
+// a task's start for the last write forge knows of: six ticks of Windows' default 15.6 ms clock
+// (Linux ticks at 1 to 10 ms). Only a write time ahead of the clock, as after the clock was set
+// back, makes the wait run out; the file then reads as unsettled.
+constexpr std::chrono::milliseconds kClockTickWait{ 100 };
+
+// Reads and hashes the file at path (absolute, UTF-8) once its last write time is in an earlier
+// clock tick than now. mapped: when not null, receives the bytes.
+RunFileRecord readRunFile(const std::string& path, MappedFile* mapped = nullptr)
+{
+    RunFileRecord r;
+    const auto deadline = std::chrono::steady_clock::now() + kClockTickWait;
+    while (true) {
+        const std::int64_t now = currentFileTimeTicks();
+        r.stat = statFileMeta(path);
+        if (!r.stat.exists) {
+            r.error = "does not exist";
+            return r;
+        }
+        r.settled = r.stat.mtimeTicks < now;
+        if (r.settled || std::chrono::steady_clock::now() >= deadline)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    auto bytes = mapFile(path);
+    if (!bytes) {
+        r.error = bytes.error();
+        return r;
+    }
+    Hasher h;
+    h.add(bytes->bytes());
+    r.hash = h.value;
+    if (mapped != nullptr)
+        *mapped = std::move(*bytes);
+    return r;
+}
+
+// Whether the file at path (absolute) still holds the bytes record hashed and was last written
+// before since (a currentFileTimeTicks reading): then a command started at since read those bytes.
+bool runFileHeld(const RunFileRecord& record, const std::string& path, std::int64_t since)
+{
+    if (!record.error.empty() || !record.settled)
+        return false;
+    const FileStatMeta now = statFileMeta(path);
+    return now.exists && now.size == record.stat.size && now.mtimeTicks == record.stat.mtimeTicks &&
+           now.mtimeTicks < since;
+}
+
+// The files one run reads, each read and hashed at most once however many tasks name it (a header
+// that sixty compiles include is read once), until a task of the run writes it. Thread safe: a
+// second caller for a file waits for the first one's read.
+class RunFiles
+{
+public:
+    // base: the plan's directory, which relative paths are resolved against.
+    explicit RunFiles(std::string base) : base_(std::move(base)) {}
+
+    // path (relative to the plan's directory, or absolute) resolved and lexically normalized.
+    std::string absolute(std::string_view path) const
+    {
+        return pathToUtf8(pathFromUtf8(resolveRunPath(base_, path)).lexically_normal());
+    }
+
+    // path as the plan's directory sees it: relative with '/' separators when under it, else
+    // absolute. The same file in two checkouts thus has one name when it belongs to the checkout.
+    std::string shown(std::string_view path) const
+    {
+        std::string full = absolute(path);
+        if (!isPathUnderRoot(full, base_))
+            return full;
+        std::string root = base_;
+        while (root.size() > 1 && (root.back() == '/' || root.back() == '\\'))
+            root.pop_back();
+        std::string relative = full.size() > root.size() ? full.substr(root.size() + 1) : ".";
+        std::replace(relative.begin(), relative.end(), static_cast<char>(std::filesystem::path::preferred_separator), '/');
+        return relative;
+    }
+
+    // The record of path (relative to the plan's directory, or absolute), read on first use.
+    RunFileRecord get(std::string_view path)
+    {
+        const std::string full = absolute(path);
+        std::shared_ptr<Slot> slot;
+        {
+            std::lock_guard lock(mutex_);
+            std::shared_ptr<Slot>& found = slots_[normalizedPath(full)];
+            if (!found)
+                found = std::make_shared<Slot>();
+            slot = found;
+        }
+        std::call_once(slot->once, [&] { slot->record = readRunFile(full); });
+        return slot->record;
+    }
+
+    // A task of this run wrote path: the next get reads it again, or returns record when given (the
+    // hash of bytes forge has just copied).
+    void wrote(std::string_view path, std::optional<RunFileRecord> record = std::nullopt)
+    {
+        auto slot = std::make_shared<Slot>();
+        if (record)
+            std::call_once(slot->once, [&] { slot->record = std::move(*record); });
+        std::lock_guard lock(mutex_);
+        slots_[normalizedPath(absolute(path))] = std::move(slot);
+    }
+
+private:
+    struct Slot {
+        std::once_flag once;
+        RunFileRecord record;
+    };
+    std::string base_;
+    std::mutex mutex_;
+    std::unordered_map<std::string, std::shared_ptr<Slot>> slots_;
+};
+
+// A task's content key, and the input files hashed into it, as expandRunPattern shows them.
+struct RunKey {
+    std::string key;
+    std::vector<std::string> inputs;
+};
+
 // A task's content key: Hasher (FNV-1a 64) over a format tag, the argv, the input and output
-// patterns, and for each input pattern its matched files' paths (as expandRunPattern shows them,
-// relative when the pattern is) and bytes. The working directory, environment and the program's own
-// binary are not hashed unless listed as inputs. An input pattern that matches no file is an error:
-// a mistyped input would otherwise never invalidate the skip.
-std::expected<std::string, std::string> runTaskKey(std::string_view base, const PlanTask& t)
+// patterns, the depfile path, and for each input pattern its matched files' paths (as
+// expandRunPattern shows them, relative when the pattern is) and the hashes of their bytes. The
+// working directory, environment and the program's own binary are not hashed unless listed as
+// inputs, so a plan whose argv and patterns are relative has one key in every checkout of the same
+// files. An input pattern that matches no file is an error: a mistyped input would otherwise never
+// invalidate the skip.
+std::expected<RunKey, std::string> runTaskKey(std::string_view base, const PlanTask& t, RunFiles& files)
 {
     Hasher h;
     auto addList = [&](const std::vector<std::string>& items) {
@@ -8025,25 +8254,43 @@ std::expected<std::string, std::string> runTaskKey(std::string_view base, const 
         for (const std::string& item : items)
             h.add(std::string_view(item));
     };
-    h.add(std::string_view("forge plan run key 1"));
+    h.add(std::string_view("forge plan run key 2"));
     addList(t.run);
     addList(t.inputs);
     addList(t.outputs);
+    h.add(std::string_view(t.depfile));
+    RunKey result;
     for (const std::string& pattern : t.inputs) {
-        auto files = expandRunPattern(base, pattern);
-        if (!files)
-            return std::unexpected(files.error());
-        if (files->empty())
+        auto matched = expandRunPattern(base, pattern);
+        if (!matched)
+            return std::unexpected(matched.error());
+        if (matched->empty())
             return std::unexpected("input '" + pattern + "' matches no file");
-        addList(*files);
-        for (const std::string& file : *files) {
-            auto mapped = mapFile(resolveRunPath(base, file));
-            if (!mapped)
-                return std::unexpected("cannot read input '" + file + "': " + mapped.error());
-            h.add(mapped->bytes());
+        addList(*matched);
+        for (std::string& file : *matched) {
+            RunFileRecord record = files.get(file);
+            if (!record.error.empty())
+                return std::unexpected("cannot read input '" + file + "': " + record.error);
+            h.add(record.hash);
+            result.inputs.push_back(std::move(file));
         }
     }
-    return h.hex();
+    result.key = h.hex();
+    return result;
+}
+
+// Why the first of recorded whose file no longer has its recorded bytes makes a task run; "" when
+// every one has them.
+std::string changedDepfileReason(const HashedFiles& recorded, RunFiles& files)
+{
+    for (const auto& [path, hash] : recorded) {
+        RunFileRecord now = files.get(path);
+        if (!now.error.empty())
+            return "depfile prerequisite '" + path + "': " + now.error;
+        if (now.hash != hash)
+            return "depfile prerequisite '" + path + "' changed";
+    }
+    return {};
 }
 
 // The first output pattern that matches no file; empty when every one matches.
@@ -8074,6 +8321,356 @@ std::string runLogName(std::string_view id)
     return name + "-" + h.hex() + ".log";
 }
 
+// Why a task with a stored entry must run again, or "" when its last successful run still holds:
+// the same key, every output pattern matching a file, and every depfile prerequisite with its
+// recorded bytes.
+std::expected<std::string, std::string> runStaleReason(std::string_view base, const PlanTask& t,
+                                                       const RunStateEntry& stored, const std::string& key, RunFiles& files)
+{
+    if (stored.key != key)
+        return std::string("argv or inputs changed since the last successful run");
+    auto missing = missingRunOutput(base, t);
+    if (!missing)
+        return std::unexpected(missing.error());
+    if (!missing->empty())
+        return "output '" + *missing + "' matches no file";
+    return changedDepfileReason(stored.depfile, files);
+}
+
+// Writes bytes to the file at path (UTF-8), replacing any there.
+std::expected<void, std::string> writeWholeFile(const std::string& path, std::string_view bytes)
+{
+    std::ofstream out(pathFromUtf8(path), std::ios::binary | std::ios::trunc);
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    out.close();
+    if (!out)
+        return std::unexpected("cannot write " + path);
+    return {};
+}
+
+// One entry of a --cache store, <cache>/<key>/<variant>/: each output in a file named by its index,
+// and entry.json, which lists them (path as the plan's directory sees it, hash, last write time)
+// with the run's duration and the depfile prerequisites the outputs were built from. variant is the
+// hash of those prerequisites, so a key holds one entry for each set of header contents it was
+// built with.
+struct CacheEntry {
+    struct Output {
+        std::string path;
+        std::uint64_t hash = 0;
+        std::int64_t mtimeTicks = 0;
+    };
+    std::string dir;
+    std::int64_t durationMs = 0;
+    std::vector<Output> outputs;
+    HashedFiles depfile;
+};
+
+// The entry in dir, or nullopt when its entry.json is missing or malformed.
+std::optional<CacheEntry> readCacheEntry(const std::string& dir)
+{
+    auto text = readFile(joinPath(dir, "entry.json"));
+    if (!text)
+        return std::nullopt;
+    auto root = parseJsonDetailed(*text);
+    if (!root || !root->isObject())
+        return std::nullopt;
+    const JsonValue* version = root->get("version");
+    const JsonValue* duration = root->get("durationMs");
+    const JsonValue* outputs = root->get("outputs");
+    const JsonValue* depfile = root->get("depfile");
+    CacheEntry entry;
+    entry.dir = dir;
+    if (!version || version->intOr(0) != 1 || !duration || !duration->isNumber() || !outputs || !outputs->isArray() ||
+        !depfile || !readHashedFiles(*depfile, entry.depfile))
+        return std::nullopt;
+    entry.durationMs = duration->intOr(0);
+    for (const JsonValue& output : outputs->arrVal) {
+        const JsonValue* path = output.isObject() ? output.get("path") : nullptr;
+        const JsonValue* hash = output.isObject() ? output.get("hash") : nullptr;
+        const JsonValue* mtime = output.isObject() ? output.get("mtime") : nullptr;
+        auto parsed = hash ? parseHashHex(*hash) : std::nullopt;
+        if (!path || !path->isString() || !parsed || !mtime || !mtime->isNumber())
+            return std::nullopt;
+        entry.outputs.push_back({ path->strVal, *parsed, mtime->intOr(0) });
+    }
+    return entry;
+}
+
+// Moves the entry directory dir out of the store, then deletes it, so a reader finds all of it or
+// none; then the key's directory, once empty. Returns false when dir could not be moved (Windows: a
+// file in it is open).
+bool removeCacheEntry(const std::string& cacheDir, const std::string& dir)
+{
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path doomed = pathFromUtf8(joinPath(joinPath(cacheDir, "tmp"), uniqueSuffix()));
+    fs::create_directories(doomed.parent_path(), ec);
+    fs::rename(pathFromUtf8(dir), doomed, ec);
+    if (ec)
+        return false;
+    fs::remove_all(doomed, ec);
+    fs::remove(pathFromUtf8(dir).parent_path(), ec);
+    return true;
+}
+
+// The entry stored under key whose depfile prerequisites all have their recorded bytes here.
+std::optional<CacheEntry> findCacheEntry(const std::string& cacheDir, const std::string& key, RunFiles& files)
+{
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    for (fs::directory_iterator it(pathFromUtf8(joinPath(cacheDir, key)), ec), end; !ec && it != end; it.increment(ec)) {
+        auto entry = readCacheEntry(pathToUtf8(it->path()));
+        if (entry && changedDepfileReason(entry->depfile, files).empty())
+            return entry;
+    }
+    return std::nullopt;
+}
+
+// Copies entry's outputs into place, each through a temporary file beside it that is checked
+// against its stored hash and given its stored last write time before the rename, so an output is
+// either whole or untouched. An output that would land outside the plan's directory (base) is an
+// error.
+std::expected<void, std::string> restoreCacheEntry(const CacheEntry& entry, const std::string& base, RunFiles& files)
+{
+    namespace fs = std::filesystem;
+    for (std::size_t i = 0; i < entry.outputs.size(); ++i) {
+        const CacheEntry::Output& output = entry.outputs[i];
+        const std::string target = files.absolute(output.path);
+        if (isAbsolutePath(output.path) || !isPathUnderRoot(target, base))
+            return std::unexpected("stored output '" + output.path + "' is outside the plan's directory");
+        auto bytes = mapFile(joinPath(entry.dir, std::to_string(i)));
+        if (!bytes)
+            return std::unexpected(bytes.error());
+        Hasher h;
+        h.add(bytes->bytes());
+        if (h.value != output.hash)
+            return std::unexpected("stored output '" + output.path + "' lost its recorded bytes");
+        std::error_code ec;
+        fs::create_directories(pathFromUtf8(target).parent_path(), ec);
+        const std::string temp = target + ".forge-" + uniqueSuffix() + ".tmp";
+        auto written = writeWholeFile(temp, bytes->bytes());
+        if (written)
+            fs::last_write_time(pathFromUtf8(temp), fs::file_time_type(fs::file_time_type::duration(output.mtimeTicks)), ec);
+        if (written && !ec)
+            fs::rename(pathFromUtf8(temp), pathFromUtf8(target), ec);
+        if (!written || ec) {
+            std::error_code ignored;
+            fs::remove(pathFromUtf8(temp), ignored);
+            return std::unexpected("cannot restore '" + output.path + "': " + (written ? ec.message() : written.error()));
+        }
+        RunFileRecord record;
+        record.stat = statFileMeta(target);
+        record.hash = output.hash;
+        record.settled = record.stat.exists && record.stat.mtimeTicks < currentFileTimeTicks();
+        files.wrote(output.path, std::move(record));
+    }
+    return {};
+}
+
+// Stores t's outputs under key with the run's duration and the depfile prerequisites it read,
+// unless an entry for those prerequisites is there already (then only marks it used): written under
+// <cache>/tmp/ and renamed into place, so no reader sees part of an entry, and never changed after.
+// Returns whether it added an entry; an output outside the plan's directory (base) is an error.
+std::expected<bool, std::string> storeCacheEntry(const std::string& cacheDir, const std::string& key,
+                                                 const std::string& base, const PlanTask& t, std::int64_t durationMs,
+                                                 const HashedFiles& depfile, RunFiles& files)
+{
+    namespace fs = std::filesystem;
+    std::vector<std::string> outputs;
+    for (const std::string& pattern : t.outputs) {
+        auto matched = expandRunPattern(base, pattern);
+        if (!matched)
+            return std::unexpected(matched.error());
+        for (const std::string& file : *matched) {
+            if (isAbsolutePath(file) || !isPathUnderRoot(files.absolute(file), base))
+                return std::unexpected("output '" + file + "' is outside the plan's directory");
+            outputs.push_back(files.shown(file));
+        }
+    }
+    Hasher variant;
+    for (const auto& [path, hash] : depfile) {
+        variant.add(std::string_view(path));
+        variant.add(hash);
+    }
+    const std::string keyDir = joinPath(cacheDir, key);
+    const std::string entryDir = joinPath(keyDir, variant.hex());
+    std::error_code ec;
+    if (fs::exists(pathFromUtf8(joinPath(entryDir, "entry.json")), ec)) {
+        fs::last_write_time(pathFromUtf8(joinPath(entryDir, "entry.json")), fs::file_time_type::clock::now(), ec);
+        return false;
+    }
+    const std::string temp = joinPath(joinPath(cacheDir, "tmp"), uniqueSuffix());
+    const std::string tempEntry = joinPath(temp, variant.hex());
+    // The temporary directory must be new: a store sharing it would mix its files into this entry.
+    fs::create_directories(pathFromUtf8(joinPath(cacheDir, "tmp")), ec);
+    if (ec || !fs::create_directory(pathFromUtf8(temp), ec))
+        return std::unexpected("cannot create " + temp + ": " + (ec ? ec.message() : "it already exists"));
+    auto fail = [&](std::string why) -> std::expected<bool, std::string> {
+        std::error_code ignored;
+        fs::remove_all(pathFromUtf8(temp), ignored);
+        return std::unexpected(std::move(why));
+    };
+    if (!fs::create_directory(pathFromUtf8(tempEntry), ec))
+        return fail("cannot create " + tempEntry + ": " + ec.message());
+    JsonWriter jw;
+    jw.beginObject().key("version").integer(1).key("durationMs").integer(durationMs).key("outputs").beginArray();
+    for (std::size_t i = 0; i < outputs.size(); ++i) {
+        MappedFile bytes;
+        RunFileRecord record = readRunFile(files.absolute(outputs[i]), &bytes);
+        if (!record.error.empty())
+            return fail("cannot read output '" + outputs[i] + "': " + record.error);
+        if (auto written = writeWholeFile(joinPath(tempEntry, std::to_string(i)), bytes.bytes()); !written)
+            return fail(written.error());
+        jw.beginObject().key("path").string(outputs[i]).key("hash").string(hashHex(record.hash));
+        jw.key("mtime").integer(record.stat.mtimeTicks).endObject();
+        files.wrote(outputs[i], std::move(record));
+    }
+    jw.endArray().key("depfile");
+    writeHashedFiles(jw, depfile);
+    jw.endObject();
+    if (auto written = writeWholeFile(joinPath(tempEntry, "entry.json"), jw.text() + "\n"); !written)
+        return fail(written.error());
+    // The key's directory appears whole with its first entry; a later entry is moved in beside it.
+    // A rename that fails stores nothing: another run stored the entry first, or evicted the key
+    // meanwhile.
+    fs::rename(pathFromUtf8(temp), pathFromUtf8(keyDir), ec);
+    if (ec) {
+        ec.clear();
+        fs::rename(pathFromUtf8(tempEntry), pathFromUtf8(entryDir), ec);
+    }
+    std::error_code ignored;
+    fs::remove_all(pathFromUtf8(temp), ignored);
+    return !ec;
+}
+
+// While the store holds more than maxBytes, deletes the entries least recently stored or restored
+// (entry.json's last write time). Also deletes what runs killed over a day ago left in
+// <cache>/tmp/: a store takes seconds, so no live one is that old.
+void evictCache(const std::string& cacheDir, std::int64_t maxBytes)
+{
+    namespace fs = std::filesystem;
+    struct Found {
+        fs::file_time_type used;
+        std::uintmax_t bytes = 0;
+        std::string dir;
+    };
+    std::vector<Found> entries;
+    std::uintmax_t total = 0;
+    std::error_code ec;
+    for (fs::directory_iterator key(pathFromUtf8(cacheDir), ec), end; !ec && key != end; key.increment(ec)) {
+        std::error_code listEc;
+        if (key->path().filename() == "tmp") {
+            for (fs::directory_iterator left(key->path(), listEc), none; !listEc && left != none; left.increment(listEc)) {
+                std::error_code oldEc;
+                auto written = fs::last_write_time(left->path(), oldEc);
+                if (!oldEc && fs::file_time_type::clock::now() - written > std::chrono::hours(24))
+                    fs::remove_all(left->path(), oldEc);
+            }
+            continue;
+        }
+        for (fs::directory_iterator variant(key->path(), listEc), none; !listEc && variant != none; variant.increment(listEc)) {
+            std::error_code fileEc;
+            Found found{ fs::last_write_time(variant->path() / "entry.json", fileEc), 0, pathToUtf8(variant->path()) };
+            if (fileEc)
+                continue; // being stored or removed
+            for (fs::directory_iterator file(variant->path(), fileEc), last; !fileEc && file != last; file.increment(fileEc)) {
+                std::error_code sizeEc;
+                const std::uintmax_t size = file->file_size(sizeEc);
+                found.bytes += sizeEc ? 0 : size;
+            }
+            total += found.bytes;
+            entries.push_back(std::move(found));
+        }
+    }
+    std::sort(entries.begin(), entries.end(), [](const Found& a, const Found& b) { return a.used < b.used; });
+    for (const Found& entry : entries) {
+        if (total <= static_cast<std::uintmax_t>(maxBytes))
+            break;
+        if (removeCacheEntry(cacheDir, entry.dir))
+            total -= entry.bytes;
+    }
+}
+
+// What every task of one run shares.
+struct RunShared {
+    std::string base; // the plan's directory, every task's working directory
+    RunFiles files;
+    std::optional<std::string> cacheDir;
+    std::atomic<bool> stored = false; // a store added an entry, so the cache may be over its cap
+    // The clock after the latest write forge knows of: the run's start, then each run task's exit.
+    // A task starts in a later clock tick, so a file last written at or after its start was written
+    // while it ran (currentFileTimeTicks: no write has an earlier time than a reading before it).
+    std::atomic<std::int64_t> lastWrite = 0;
+
+    RunShared(std::string dir, std::optional<std::string> cache)
+        : base(dir), files(std::move(dir)), cacheDir(std::move(cache)), lastWrite(currentFileTimeTicks())
+    {
+    }
+
+    // Waits until the clock is in a later tick than lastWrite (kClockTickWait at most) and returns
+    // it.
+    std::int64_t startTick() const
+    {
+        const auto deadline = std::chrono::steady_clock::now() + kClockTickWait;
+        std::int64_t now = currentFileTimeTicks();
+        while (now <= lastWrite.load() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            now = currentFileTimeTicks();
+        }
+        return now;
+    }
+
+    void wroteUntil(std::int64_t tick)
+    {
+        std::int64_t seen = lastWrite.load();
+        while (seen < tick && !lastWrite.compare_exchange_weak(seen, tick)) {
+        }
+    }
+};
+
+// The files t's depfile names, each with the hash of its bytes, as the plan's directory sees them,
+// sorted; then the depfile is deleted, as ninja does. A missing or malformed depfile, or a named
+// file that does not exist, is an error.
+std::expected<HashedFiles, std::string> readRunDepfile(const PlanTask& t, RunFiles& files)
+{
+    const std::string path = files.absolute(t.depfile);
+    auto text = readFile(path);
+    if (!text)
+        return std::unexpected("depfile '" + t.depfile + "' was not written: " + text.error());
+    auto names = parseDependencyFile(*text);
+    if (!names)
+        return std::unexpected("depfile '" + t.depfile + "': " + names.error());
+    std::error_code ec;
+    std::filesystem::remove(pathFromUtf8(path), ec);
+    HashedFiles recorded;
+    for (const std::string& name : *names) {
+        std::string shown = files.shown(name);
+        RunFileRecord record = files.get(shown);
+        if (!record.error.empty())
+            return std::unexpected("depfile '" + t.depfile + "' names '" + name + "': " + record.error);
+        recorded.emplace_back(std::move(shown), record.hash);
+    }
+    std::sort(recorded.begin(), recorded.end());
+    recorded.erase(std::unique(recorded.begin(), recorded.end()), recorded.end());
+    return recorded;
+}
+
+// The first of inputs and depfile's files that no longer holds the bytes this run hashed, or was
+// written at or after since; "" when every one holds.
+std::string firstUnheldFile(const std::vector<std::string>& inputs, const HashedFiles& depfile, RunFiles& files,
+                            std::int64_t since)
+{
+    for (const std::string& name : inputs) {
+        if (!runFileHeld(files.get(name), files.absolute(name), since))
+            return name;
+    }
+    for (const auto& [name, hash] : depfile) {
+        if (!runFileHeld(files.get(name), files.absolute(name), since))
+            return name;
+    }
+    return {};
+}
+
 struct RunOutcome {
     std::string status; // empty until decided
     std::optional<int> exitCode;
@@ -8081,34 +8678,42 @@ struct RunOutcome {
     std::string reason;
     std::string key; // content key computed this run; empty without inputs/outputs
     bool hasLog = false;
+    // ok or restored, and every file read still holds the bytes hashed: the state records key,
+    // durationMs and depfile.
+    bool record = false;
+    HashedFiles depfile;
 };
 
-// One task on its worker thread: skip it when its content key matches stored and its outputs exist,
-// else run its argv with stdout and stderr going to logPath. Durations are wall time from spawn to
-// exit, rounded up to whole ms. base: the plan's directory, also the child's working directory; a
-// relative program path holding a separator is resolved against it (CreateProcessW and posix_spawnp
-// would otherwise disagree on what it is relative to).
-RunOutcome executeRunTask(const PlanTask& t, const std::string& base, const std::optional<RunStateEntry>& stored,
+// One task on its worker thread: skip it when its last successful run still holds, else restore its
+// outputs when the cache has an entry for them, else run its argv with stdout and stderr going to
+// logPath. A successful run is recorded, and stored, only when every file it read still holds the
+// bytes hashed and was not written while it ran. Durations are wall time from spawn to exit,
+// rounded up to whole ms. A relative program path holding a separator is resolved against the
+// plan's directory (CreateProcessW and posix_spawnp would otherwise disagree on what it is relative
+// to).
+RunOutcome executeRunTask(const PlanTask& t, RunShared& run, const std::optional<RunStateEntry>& stored,
                           const std::string& logPath)
 {
     RunOutcome o;
     std::error_code ec;
+    std::vector<std::string> inputs;
     if (t.hasIo) {
-        auto key = runTaskKey(base, t);
+        auto key = runTaskKey(run.base, t, run.files);
         if (!key) {
             o.status = "failed";
             o.reason = key.error();
             return o;
         }
-        o.key = *key;
-        if (stored && stored->key == o.key) {
-            auto missing = missingRunOutput(base, t);
-            if (!missing) {
+        o.key = key->key;
+        inputs = std::move(key->inputs);
+        if (stored) {
+            auto stale = runStaleReason(run.base, t, *stored, o.key, run.files);
+            if (!stale) {
                 o.status = "failed";
-                o.reason = missing.error();
+                o.reason = stale.error();
                 return o;
             }
-            if (missing->empty()) {
+            if (stale->empty()) {
                 o.status = "skipped";
                 o.reason = "argv, inputs and outputs unchanged";
                 o.durationMs = stored->durationMs;
@@ -8116,21 +8721,50 @@ RunOutcome executeRunTask(const PlanTask& t, const std::string& base, const std:
                 return o;
             }
         }
+        if (run.cacheDir && t.cache) {
+            if (auto entry = findCacheEntry(*run.cacheDir, o.key, run.files)) {
+                if (restoreCacheEntry(*entry, run.base, run.files)) {
+                    std::filesystem::last_write_time(pathFromUtf8(joinPath(entry->dir, "entry.json")),
+                                                     std::filesystem::file_time_type::clock::now(), ec);
+                    o.status = "restored";
+                    o.reason = "outputs copied from the cache";
+                    o.durationMs = entry->durationMs;
+                    o.depfile = std::move(entry->depfile);
+                    o.record = firstUnheldFile(inputs, o.depfile, run.files, std::numeric_limits<std::int64_t>::max()).empty();
+                    return o;
+                }
+                // An output could not be restored (a stored one lost its recorded bytes, or its
+                // target could not be replaced): the entry goes, and the task runs and stores it
+                // again.
+                removeCacheEntry(*run.cacheDir, entry->dir);
+            }
+        }
     }
+    // A depfile left by an earlier run would name another run's files.
+    if (!t.depfile.empty())
+        std::filesystem::remove(pathFromUtf8(run.files.absolute(t.depfile)), ec);
 
     std::string program = t.run[0];
     if (program.find_first_of("/\\") != std::string::npos && !isAbsolutePath(program))
-        program = joinPath(base, program);
+        program = joinPath(run.base, program);
     ProcessControl control;
     control.outputPath = logPath;
     control.killWithParent = true;
     if (t.timeoutMs)
         control.timeoutMs = static_cast<std::uint64_t>(*t.timeoutMs);
+    const std::int64_t started = run.startTick();
     auto start = std::chrono::steady_clock::now();
-    auto result = runProcess(program, std::span<const std::string>(t.run).subspan(1), {}, base, {}, control);
+    auto result = runProcess(program, std::span<const std::string>(t.run).subspan(1), {}, run.base, {}, control);
+    run.wroteUntil(currentFileTimeTicks());
     auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
     o.durationMs = (us + 999) / 1000;
     o.hasLog = std::filesystem::exists(pathFromUtf8(logPath), ec);
+    for (const std::string& pattern : t.outputs) {
+        if (auto matched = expandRunPattern(run.base, pattern)) {
+            for (const std::string& file : *matched)
+                run.files.wrote(file);
+        }
+    }
     if (!result) {
         o.status = "failed";
         o.reason = result.error();
@@ -8148,11 +8782,32 @@ RunOutcome executeRunTask(const PlanTask& t, const std::string& base, const std:
         return o;
     }
     if (t.hasIo) {
-        auto missing = missingRunOutput(base, t);
+        auto missing = missingRunOutput(run.base, t);
         if (!missing || !missing->empty()) {
             o.status = "failed";
             o.reason = missing ? "declared output '" + *missing + "' matches no file after the run" : missing.error();
             return o;
+        }
+        if (!t.depfile.empty()) {
+            auto read = readRunDepfile(t, run.files);
+            if (!read) {
+                o.status = "failed";
+                o.reason = read.error();
+                return o;
+            }
+            o.depfile = std::move(*read);
+        }
+        if (std::string unheld = firstUnheldFile(inputs, o.depfile, run.files, started); !unheld.empty()) {
+            o.reason = "not recorded: '" + unheld + "' changed while the task ran or after forge hashed it";
+        } else {
+            o.record = true;
+            if (run.cacheDir && t.cache) {
+                auto added = storeCacheEntry(*run.cacheDir, o.key, run.base, t, *o.durationMs, o.depfile, run.files);
+                if (!added)
+                    o.reason = "not stored in the cache: " + added.error();
+                else if (*added)
+                    run.stored = true;
+            }
         }
     }
     o.status = "ok";
@@ -8161,15 +8816,15 @@ RunOutcome executeRunTask(const PlanTask& t, const std::string& base, const std:
 
 bool runSucceeded(const RunOutcome& o)
 {
-    return o.status == "ok" || o.status == "skipped" || o.status == "noop";
+    return o.status == "ok" || o.status == "skipped" || o.status == "restored" || o.status == "noop";
 }
 
 // Without --apply: the serial dispatch order (the exact start order at -j 1 when every task
-// succeeds), the waves, and each task's skip decision from the files as they are now: run, skip,
-// noop, error, or pending (it has a stored run but a predecessor will run first and may change its
+// succeeds), the waves, and each task's decision from the files as they are now: run, skip, restore
+// (from the cache), noop, error, or pending (a predecessor will run first and may change its
 // inputs).
-int runPlanDry(const PlanGraph& g, const std::vector<std::size_t>& order, const std::string& base,
-               const RunState& state, bool json, Sink out)
+int runPlanDry(const PlanGraph& g, const std::vector<std::size_t>& order, RunShared& run, const RunState& state,
+               bool json, Sink out)
 {
     const std::size_t n = g.n;
     std::vector<std::string> decision(n);
@@ -8193,27 +8848,32 @@ int runPlanDry(const PlanGraph& g, const std::vector<std::size_t>& order, const 
             }
         }
         auto stored = state.find(t.id);
-        if (stored == state.end()) {
+        const bool cached = run.cacheDir && t.cache;
+        if (stored == state.end() && !cached) {
             decision[v] = "run";
             reason[v] = "no previous successful run";
         } else if (upstream) {
             decision[v] = "pending";
             reason[v] = "decided after predecessor '" + g.taskPtr[*upstream]->id + "' runs";
-        } else if (auto key = runTaskKey(base, t); !key) {
+        } else if (auto key = runTaskKey(run.base, t, run.files); !key) {
             decision[v] = "error";
             reason[v] = key.error();
-        } else if (*key != stored->second.key) {
-            decision[v] = "run";
-            reason[v] = "argv or inputs changed since the last successful run";
-        } else if (auto missing = missingRunOutput(base, t); !missing) {
-            decision[v] = "error";
-            reason[v] = missing.error();
-        } else if (!missing->empty()) {
-            decision[v] = "run";
-            reason[v] = "output '" + *missing + "' matches no file";
         } else {
-            decision[v] = "skip";
-            reason[v] = "argv, inputs and outputs unchanged";
+            auto stale = stored == state.end() ? std::string("no previous successful run")
+                                               : runStaleReason(run.base, t, stored->second, key->key, run.files);
+            if (!stale) {
+                decision[v] = "error";
+                reason[v] = stale.error();
+            } else if (stale->empty()) {
+                decision[v] = "skip";
+                reason[v] = "argv, inputs and outputs unchanged";
+            } else if (cached && findCacheEntry(*run.cacheDir, key->key, run.files)) {
+                decision[v] = "restore";
+                reason[v] = "the cache holds outputs built from these files";
+            } else {
+                decision[v] = "run";
+                reason[v] = *stale;
+            }
         }
     }
     WaveLayout layout = computeWaves(g, std::vector<bool>(n, false));
@@ -8261,6 +8921,9 @@ int cmdRun(std::span<const std::string_view> args, Sink out, Sink err, const Jso
     bool json = false;
     std::optional<std::string> tracePath;
     std::optional<std::string> stateDirArg;
+    std::optional<std::string> cacheArg;
+    // 2 GiB: about seven of Forge's own builds (README "forge plan", --cache).
+    std::int64_t cacheMaxBytes = std::int64_t{ 2 } << 30;
     std::vector<std::string> reachIds;
     std::optional<std::string_view> fileArg;
     bool endOfFlags = false;
@@ -8305,8 +8968,13 @@ int cmdRun(std::span<const std::string_view> args, Sink out, Sink err, const Jso
                 apply = true;
             } else if (a == "--json") {
                 json = true;
-            } else if (matchFlagValue(args, i, "--trace", val, ferr) ||
-                       matchFlagValue(args, i, "--state-dir", val, ferr) || matchFlagValue(args, i, "--reach", val, ferr)) {
+            } else if (matchIntFlag(args, i, "--cache-max-bytes", 1, cacheMaxBytes, ferr)) {
+                if (!ferr.empty()) {
+                    say(err, "forge plan run: " + ferr + "\n");
+                    return 2;
+                }
+            } else if (matchFlagValue(args, i, "--trace", val, ferr) || matchFlagValue(args, i, "--state-dir", val, ferr) ||
+                       matchFlagValue(args, i, "--cache", val, ferr) || matchFlagValue(args, i, "--reach", val, ferr)) {
                 if (!ferr.empty()) {
                     say(err, "forge plan run: " + ferr + "\n");
                     return 2;
@@ -8319,6 +8987,8 @@ int cmdRun(std::span<const std::string_view> args, Sink out, Sink err, const Jso
                     tracePath = std::string(val);
                 else if (a.starts_with("--state-dir"))
                     stateDirArg = std::string(val);
+                else if (a.starts_with("--cache"))
+                    cacheArg = std::string(val);
                 else
                     reachIds.emplace_back(val);
             } else if (auto retired = retiredOption("plan run", a)) {
@@ -8353,12 +9023,15 @@ int cmdRun(std::span<const std::string_view> args, Sink out, Sink err, const Jso
 
     namespace fs = std::filesystem;
     std::error_code ec;
-    const std::string base = fromStdin ? pathToUtf8(fs::current_path(ec))
-                                       : pathToUtf8(fs::absolute(pathFromUtf8(*fileArg), ec).parent_path());
+    const fs::path planDir = fromStdin ? fs::current_path(ec) : fs::absolute(pathFromUtf8(*fileArg), ec).parent_path();
+    std::optional<std::string> cacheDir;
+    if (cacheArg && !ec)
+        cacheDir = pathToUtf8(fs::absolute(pathFromUtf8(*cacheArg), ec).lexically_normal());
     if (ec) {
-        say(err, "forge plan run: cannot resolve the plan's directory: " + ec.message() + "\n");
+        say(err, "forge plan run: cannot resolve the plan's or the cache's directory: " + ec.message() + "\n");
         return 1;
     }
+    RunShared run(pathToUtf8(planDir.lexically_normal()), cacheDir);
     const std::string stateDir = stateDirArg ? *stateDirArg : std::string(*fileArg) + ".run";
     const std::string statePath = joinPath(stateDir, "state.json");
     const std::string logDir = joinPath(stateDir, "logs");
@@ -8371,12 +9044,28 @@ int cmdRun(std::span<const std::string_view> args, Sink out, Sink err, const Jso
         cliJobs ? *cliJobs : doc.workers ? *doc.workers
                                          : static_cast<std::int64_t>(std::max(1u, std::thread::hardware_concurrency()));
 
-    // Dispatch priority among ready tasks: least CPM latest start from the declared durations (the
-    // task with the least slack before it delays the whole plan), then canonical index (task id).
-    std::vector<std::int64_t> declared(n);
-    for (std::size_t v = 0; v < n; ++v)
-        declared[v] = g.taskPtr[v]->baseDuration();
-    auto cpm = computeCpm(g, declared);
+    // Dispatch priority among ready tasks: least CPM latest start (the task with the least slack
+    // before it delays the whole plan), then canonical index (task id). The durations are the
+    // declared ones; when no task declares one, each task's duration in its last successful run, a
+    // task without one counting as the longest and a task without a command as 0, so the longest
+    // compiles start first.
+    std::vector<std::int64_t> durations(n);
+    bool declared = false;
+    std::int64_t longest = 1;
+    for (std::size_t v = 0; v < n; ++v) {
+        declared = declared || g.taskPtr[v]->hasDuration || g.taskPtr[v]->hasModes;
+        if (auto s = state->find(g.taskPtr[v]->id); s != state->end())
+            longest = std::max(longest, s->second.durationMs);
+    }
+    for (std::size_t v = 0; v < n; ++v) {
+        const PlanTask& t = *g.taskPtr[v];
+        auto s = state->find(t.id);
+        durations[v] = declared            ? t.baseDuration()
+                       : t.run.empty()     ? 0
+                       : s != state->end() ? std::max<std::int64_t>(1, s->second.durationMs)
+                                           : longest;
+    }
+    auto cpm = computeCpm(g, durations);
     if (!cpm) {
         say(err, "forge plan run: " + cpm.error() + "\n");
         return 1;
@@ -8405,7 +9094,7 @@ int cmdRun(std::span<const std::string_view> args, Sink out, Sink err, const Jso
                     ready.insert(w);
             }
         }
-        int code = runPlanDry(g, order, base, *state, json, out);
+        int code = runPlanDry(g, order, run, *state, json, out);
         say(err, "forge plan run: preview, nothing run; --apply runs the tasks\n");
         return code;
     }
@@ -8452,13 +9141,16 @@ int cmdRun(std::span<const std::string_view> args, Sink out, Sink err, const Jso
     auto report = [&](std::size_t v) {
         const RunOutcome& o = outcome[v];
         std::string details = o.reason;
-        if (o.durationMs && o.status != "skipped" && o.status != "noop")
+        if (o.durationMs && o.status != "skipped" && o.status != "restored" && o.status != "noop")
             details += (details.empty() ? "" : ", ") + std::to_string(*o.durationMs) + " ms";
         std::string line = "forge plan run: [" + std::to_string(completed) + "/" + std::to_string(n) + "] " + o.status +
-                           " " + g.taskPtr[v]->id + (details.empty() ? "" : " (" + details + ")");
-        if ((o.status == "failed" || o.status == "timeout") && o.hasLog)
-            line += "; log: " + logPath[v];
-        say(err, line + "\n");
+                           " " + g.taskPtr[v]->id + (details.empty() ? "" : " (" + details + ")") + "\n";
+        if ((o.status == "failed" || o.status == "timeout") && o.hasLog) {
+            line.insert(line.size() - 1, "; log: " + logPath[v]);
+            if (auto log = readFile(logPath[v]); log && !log->empty())
+                line += *log + (log->ends_with('\n') ? "" : "\n");
+        }
+        say(err, line);
     };
     auto complete = [&](std::size_t v, RunOutcome o) {
         if (threads[v].joinable())
@@ -8468,10 +9160,10 @@ int cmdRun(std::span<const std::string_view> args, Sink out, Sink err, const Jso
         const PlanTask& t = *g.taskPtr[v];
         const bool success = runSucceeded(o);
         bool stateChanged = false;
-        if (o.status == "ok" && t.hasIo) {
-            (*state)[t.id] = { o.key, *o.durationMs };
+        if (o.record) {
+            (*state)[t.id] = { o.key, *o.durationMs, o.depfile };
             stateChanged = true;
-        } else if (!success) {
+        } else if (!success || o.status == "ok" || o.status == "restored") {
             stateChanged = state->erase(t.id) > 0;
         }
         if (stateChanged) {
@@ -8531,7 +9223,7 @@ int cmdRun(std::span<const std::string_view> args, Sink out, Sink err, const Jso
                 if (auto s = state->find(g.taskPtr[v]->id); s != state->end())
                     stored = s->second;
                 threads[v] = std::thread([&, v, stored] {
-                    RunOutcome o = executeRunTask(*g.taskPtr[v], base, stored, logPath[v]);
+                    RunOutcome o = executeRunTask(*g.taskPtr[v], run, stored, logPath[v]);
                     {
                         std::lock_guard lock(mutex);
                         finished.emplace_back(v, std::move(o));
@@ -8554,6 +9246,8 @@ int cmdRun(std::span<const std::string_view> args, Sink out, Sink err, const Jso
             complete(v, std::move(o));
         }
     }
+    if (run.stored)
+        evictCache(*run.cacheDir, cacheMaxBytes);
     const std::int64_t wallMs =
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - wallStart).count();
 

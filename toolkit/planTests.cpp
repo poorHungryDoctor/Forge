@@ -2294,6 +2294,8 @@ void planRunTests()
         CHECK(planRunField(j, "b", "status") == "blocked" && planRunField(j, "c", "status") == "not-run");
         CHECK(!planStepTimes(dir, "b") && !planStepTimes(dir, "c"));
         CHECK(r.err.find("failed a (exit code 3") != std::string::npos && r.err.find("; log: ") != std::string::npos);
+        // The failed step's output follows its status line on stderr.
+        CHECK(r.err.find("; log: ") < r.err.find("step a\n") && r.err.find("step a\n") != std::string::npos);
 
         auto k = runPlanArgs({ "run", "--apply", "-j", "1", "--keep-going", "--json", planPath });
         auto kj = parseJson(k.out);
@@ -2453,6 +2455,282 @@ void planRunTests()
         CHECK(runPlan({ "run", "--help" }).code == 0);
     }
 }
+
+// --- plan run: depfiles, the shared output cache, stored durations ---
+
+// The prerequisites of Make-format dependency files; each expected list is read off its text by
+// hand with the escapes clang and GNU make use.
+void planDependencyFileParsing()
+{
+    auto deps = [](std::string_view text) {
+        auto parsed = parseDependencyFile(text);
+        if (!parsed)
+            return "error: " + parsed.error();
+        std::string joined;
+        for (const std::string& d : *parsed)
+            joined += d + "|";
+        return joined;
+    };
+    // clang-cl's form: CRLF, a continuation, escaped spaces, drive letters in the target and a
+    // prerequisite, $$ for $, \# for #, and a repeat named once.
+    CHECK(deps("C:\\out\\a.obj: a.cpp b\\ c.h \\\r\n  C:\\Program\\ Files\\x.h $$d.h e\\#f.h a.cpp\r\n") ==
+          "a.cpp|b c.h|C:\\Program Files\\x.h|$d.h|e#f.h|");
+    // 2N+1 backslashes before a space are N backslashes and a space: clang's escape for "\ ".
+    CHECK(deps("t: a\\\\\\ b\n") == "a\\ b|");
+    // A separator apart from its target; gcc -MP's phony rules add no prerequisites.
+    CHECK(deps("t : a \\\n b\na:\nb:\n") == "a|b|");
+    CHECK(deps("t:\n").empty());
+    CHECK(deps("a.cpp b.h\n").starts_with("error: "));
+    CHECK(deps("").starts_with("error: "));
+}
+
+// One plan-make task: input in.txt, output out/<id>.o, the dependencies plan-make reads and names
+// in its depfile, and that depfile ("" for none). fields: more JSON members, each followed by a
+// comma. filler: bytes plan-make adds to the output.
+std::string planMakeTask(const std::string& id, const std::vector<std::string>& deps, const std::string& depfile = "c.d",
+                         const std::string& fields = {}, int filler = 0)
+{
+    std::string run = "[" + planQuote(testExecutablePath()) + ",\"--child\",\"plan-make\",\"out/" + id + ".o\",\"" +
+                      std::to_string(filler) + "\"," + planQuote(depfile.empty() ? "-" : depfile);
+    for (const std::string& d : deps)
+        run += "," + planQuote(d);
+    std::string task = "{\"id\":" + planQuote(id) + "," + fields + "\"run\":" + run +
+                       "],\"inputs\":[\"in.txt\"],\"outputs\":[\"out/" + id + ".o\"]";
+    if (!depfile.empty())
+        task += ",\"depfile\":" + planQuote(depfile);
+    return task + "}";
+}
+
+// The lines plan-make has appended to dir's runs.log: how many times it ran there.
+std::size_t planMakeRuns(const std::string& dir)
+{
+    return splitLines(readFile(dir + "runs.log").value_or("")).size();
+}
+
+// The entry directories of a --cache store, <cache>/<key>/<variant>/ holding entry.json, each with
+// the total bytes of its other files.
+std::vector<std::uintmax_t> planCacheEntries(const std::string& cache)
+{
+    namespace fs = std::filesystem;
+    std::vector<std::uintmax_t> entries;
+    std::error_code ec;
+    for (const fs::directory_entry& key : fs::directory_iterator(pathFromUtf8(cache), ec)) {
+        if (!key.is_directory() || key.path().filename() == "tmp")
+            continue;
+        for (const fs::directory_entry& variant : fs::directory_iterator(key.path(), ec)) {
+            if (!fs::exists(variant.path() / "entry.json", ec))
+                continue;
+            std::uintmax_t bytes = 0;
+            for (const fs::directory_entry& file : fs::directory_iterator(variant.path(), ec))
+                if (file.path().filename() != "entry.json")
+                    bytes += file.file_size(ec);
+            entries.push_back(bytes);
+        }
+    }
+    return entries;
+}
+
+// depfile: a run records the files its depfile names, relative to the plan's directory, so a moved
+// plan still skips; a changed or a missing recorded file runs the task again; the depfile is
+// deleted; a depfile that is not written, or names a missing file, fails the task; a file edited
+// while the task ran leaves it unrecorded and out of the cache.
+void planRunDepfileTests()
+{
+    const std::string root = makeTempDir();
+    std::string dir = root + "a/";
+    std::filesystem::create_directories(pathFromUtf8(dir + "sub dir"));
+    writeFixture(dir + "in.txt", "in");
+    writeFixture(dir + "h1.h", "one");
+    writeFixture(dir + "sub dir/h 2.h", "two");
+    auto plan = [&](const std::string& task) { writeFixture(dir + "plan.json", planOf({ task })); };
+    // Task c's status after a run, "+ran" when plan-make ran.
+    auto runC = [&](const std::vector<std::string>& extra = {}) {
+        std::size_t before = planMakeRuns(dir);
+        std::vector<std::string> args{ "run", "--apply", "--json" };
+        args.insert(args.end(), extra.begin(), extra.end());
+        args.push_back(dir + "plan.json");
+        auto r = runPlanArgs(args);
+        return planRunField(parseJson(r.out), "c", "status") + (planMakeRuns(dir) > before ? "+ran" : "");
+    };
+    plan(planMakeTask("c", { "in.txt", "h1.h", "sub dir/h 2.h" }));
+    CHECK(runC() == "ok+ran");
+    CHECK(readFile(dir + "out/c.o").value_or("") == "inonetwo");
+    CHECK(!std::filesystem::exists(pathFromUtf8(dir + "c.d")));
+    CHECK(runC() == "skipped");
+    std::error_code ec;
+    std::filesystem::rename(pathFromUtf8(root + "a"), pathFromUtf8(root + "b"), ec);
+    CHECK(!ec);
+    dir = root + "b/";
+    CHECK(runC() == "skipped");
+    writeFixture(dir + "sub dir/h 2.h", "TWO");
+    CHECK(runC() == "ok+ran");
+    CHECK(runC() == "skipped");
+    std::filesystem::remove(pathFromUtf8(dir + "h1.h"));
+    CHECK(runC() == "failed+ran");
+    writeFixture(dir + "h1.h", "one");
+    plan(planMakeTask("c", { "in.txt" }, "", "\"depfile\":\"c.d\","));
+    CHECK(runC() == "failed+ran");
+
+    const std::string cache = makeTempDir();
+    plan(planMakeTask("c", { "in.txt", "+h1.h" }));
+    CHECK(runC({ "--cache", cache }) == "ok+ran");
+    CHECK(runC({ "--cache", cache }) == "ok+ran");
+    CHECK(planCacheEntries(cache).empty());
+    removeAll(cache);
+    removeAll(root);
+}
+
+// --cache: a second directory holding the same files restores the first one's output without
+// running the task (fail.flag would fail it), records it, and skips the next run without the store,
+// also after the first directory's header changed; "cache": false stays out; a changed prerequisite
+// misses; a stored output that lost its bytes is not restored and its entry is dropped.
+void planRunCacheTests()
+{
+    const std::string cache = makeTempDir();
+    auto makeDir = [](std::string_view header, bool fail) {
+        std::string dir = makeTempDir();
+        writeFixture(dir + "in.txt", "in");
+        writeFixture(dir + "h.h", header);
+        writeFixture(dir + "plan.json",
+                     planOf({ planMakeTask("c", { "in.txt", "h.h" }), planMakeTask("nc", { "in.txt" }, "", "\"cache\":false,") }));
+        if (fail)
+            writeFixture(dir + "fail.flag", "");
+        return dir;
+    };
+    auto run = [&](const std::string& dir, bool apply = true) {
+        std::vector<std::string> args{ "run", "--json", "--cache", cache, dir + "plan.json" };
+        if (apply)
+            args.insert(args.begin() + 1, "--apply");
+        return parseJson(runPlanArgs(args).out);
+    };
+    const std::string a = makeDir("head", false);
+    auto first = run(a);
+    CHECK(planRunField(first, "c", "status") == "ok" && planRunField(first, "nc", "status") == "ok");
+    CHECK(planCacheEntries(cache).size() == 1);
+    writeFixture(a + "h.h", "changed");
+
+    const std::string b = makeDir("head", true);
+    auto preview = run(b, false);
+    const JsonValue* decisions = preview ? preview->get("tasks") : nullptr;
+    CHECK(decisions && decisions->arrVal.size() == 2 && decisions->arrVal[0].get("decision")->strOr() == "restore");
+    auto second = run(b);
+    CHECK(planRunField(second, "c", "status") == "restored" && planRunField(second, "nc", "status") == "failed");
+    CHECK(readFile(b + "out/c.o").value_or("") == "inhead" && planMakeRuns(b) == 0);
+    std::filesystem::remove(pathFromUtf8(b + "fail.flag"));
+    auto third = parseJson(runPlanArgs({ "run", "--apply", "--json", b + "plan.json" }).out);
+    CHECK(planRunField(third, "c", "status") == "skipped");
+
+    const std::string c = makeDir("other", true);
+    CHECK(planRunField(run(c), "c", "status") == "failed");
+
+    std::error_code ec;
+    for (const auto& key : std::filesystem::recursive_directory_iterator(pathFromUtf8(cache), ec))
+        if (key.is_regular_file() && key.path().filename() != "entry.json")
+            std::ofstream(key.path(), std::ios::binary | std::ios::app) << "!";
+    const std::string d = makeDir("head", true);
+    CHECK(planRunField(run(d), "c", "status") == "failed");
+    CHECK(planCacheEntries(cache).empty());
+    for (const std::string& dir : { cache, a, b, c, d })
+        removeAll(dir);
+}
+
+// --cache-max-bytes: after a store, the entries least recently stored or restored are deleted while
+// the store is over the cap. x and y are stored, x is restored elsewhere, then z is stored with
+// room for two entries: y goes, x and z stay.
+void planRunCacheEvictionTests()
+{
+    const std::string cache = makeTempDir();
+    auto makeDir = [](bool fail) {
+        std::string dir = makeTempDir();
+        writeFixture(dir + "in.txt", "in");
+        std::vector<std::string> tasks;
+        for (const char* id : { "x", "y", "z" })
+            tasks.push_back(planMakeTask(id, { "in.txt" }, "", "", 10000));
+        writeFixture(dir + "plan.json", planOf(tasks));
+        if (fail)
+            writeFixture(dir + "fail.flag", "");
+        return dir;
+    };
+    auto run = [&](const std::string& dir, const std::string& id, const std::string& maxBytes) {
+        auto r = runPlanArgs({ "run", "--apply", "--json", "--cache", cache, "--cache-max-bytes", maxBytes, "--reach", id,
+                               dir + "plan.json" });
+        // Entry times must differ: file times on Windows advance in clock ticks of up to 15.6 ms.
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        return planRunField(parseJson(r.out), id, "status");
+    };
+    const std::string p = makeDir(false), q = makeDir(false), r = makeDir(true);
+    CHECK(run(p, "x", "1000000") == "ok");
+    CHECK(run(p, "y", "1000000") == "ok");
+    CHECK(run(q, "x", "1000000") == "restored");
+    // Each entry holds 10002 output bytes and its entry.json: three exceed 25000 bytes, two fit.
+    CHECK(run(p, "z", "25000") == "ok");
+    CHECK(planCacheEntries(cache).size() == 2);
+    CHECK(run(r, "x", "1000000") == "restored");
+    CHECK(run(r, "y", "1000000") == "failed");
+    CHECK(run(r, "z", "1000000") == "restored");
+    for (const std::string& dir : { cache, p, q, r })
+        removeAll(dir);
+}
+
+// A store interrupted by killing forge leaves no partial entry: whenever the kill lands, every
+// entry directory left in the store is complete. The 32 MiB output keeps the store busy long enough
+// for the kill to land inside it.
+void planRunCacheInterruptedStoreTests()
+{
+    const std::string cache = makeTempDir();
+    const std::string dir = makeTempDir();
+    const std::string pidFile = dir + "forge.pid";
+    constexpr int filler = 32 << 20;
+    writeFixture(dir + "in.txt", "in");
+    writeFixture(dir + "plan.json", planOf({ planMakeTask("big", { "in.txt" }, "", "", filler) }));
+    std::atomic<bool> exited = false;
+    std::thread forge([&] {
+        (void)runProcess(testExecutablePath(),
+                         std::vector<std::string>{ "--child", "plan-run", pidFile, "run", "--apply", "--cache", cache, dir + "plan.json" },
+                         "");
+        exited = true;
+    });
+    // The store has begun once a directory appears below <cache>/tmp, or anywhere else in the cache
+    // for a store that writes in place.
+    auto began = [&] {
+        for (const std::string& name : filesInDir(cache))
+            if (name != "tmp" || !filesInDir(cache + "tmp/").empty())
+                return true;
+        return false;
+    };
+    for (int i = 0; i < 600000 && !exited && !began(); ++i)
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    if (auto pid = readFile(pidFile); pid && !exited)
+        planKillHard(std::stoul(*pid));
+    forge.join();
+    for (std::uintmax_t bytes : planCacheEntries(cache))
+        CHECK(bytes == 2 + filler);
+    std::size_t visible = 0;
+    for (const std::string& name : filesInDir(cache))
+        visible += name != "tmp";
+    CHECK(visible == planCacheEntries(cache).size());
+    removeAll(cache);
+    removeAll(dir);
+}
+
+// With no declared durations, ready tasks start longest stored duration first (the state written by
+// hand, as a previous run leaves it); a task with none counts as the longest; ties go by id.
+void planRunStoredDurationTests()
+{
+    const std::string dir = makeTempDir();
+    writeFixture(dir + "in.txt", "in");
+    writeFixture(dir + "plan.json", planOf({ planMakeTask("a", { "in.txt" }, ""), planMakeTask("b", { "in.txt" }, ""),
+                                             planMakeTask("c", { "in.txt" }, ""), planMakeTask("d", { "in.txt" }, "") }));
+    std::filesystem::create_directories(pathFromUtf8(dir + "plan.json.run"));
+    writeFixture(dir + "plan.json.run/state.json", R"({"version":1,"tasks":{"a":{"key":"k","durationMs":5},)"
+                                                   R"("b":{"key":"k","durationMs":30},"c":{"key":"k","durationMs":20}}})");
+    auto dry = parseJson(runPlanArgs({ "run", "--json", dir + "plan.json" }).out);
+    std::string order;
+    for (std::size_t i = 0; dry && i < dry->get("order")->arrVal.size(); ++i)
+        order += std::string(dry->get("order")->arrVal[i].strOr()) + " ";
+    CHECK(order == "b d c a ");
+    removeAll(dir);
+}
 } // namespace
 
 int runPlanTests()
@@ -2470,6 +2748,12 @@ int runPlanTests()
     planParetoTests();
     planWhatifTests();
     planRunTests();
+    planDependencyFileParsing();
+    planRunDepfileTests();
+    planRunCacheTests();
+    planRunCacheEvictionTests();
+    planRunCacheInterruptedStoreTests();
+    planRunStoredDurationTests();
     std::fprintf(stderr, "plan: %d checks, %d failures\n", checks - before, failures - failedBefore);
     return failures == failedBefore ? 0 : 1;
 }

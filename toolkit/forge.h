@@ -1639,6 +1639,9 @@ std::expected<std::string, std::string> selectTool(std::string_view tool, std::s
 // The whole contents of the file at path, or a named error. path: UTF-8.
 std::expected<std::string, std::string> readFile(std::string_view path);
 
+// A name part no other process or thread picks: 64 random bits as 16 hex digits.
+std::string uniqueSuffix();
+
 // Replaces the file at path with bytes atomically: writes a temporary file in the same directory,
 // then replaces the target with it (ReplaceFileW on Windows, which keeps the original's attributes;
 // fchmod to the original's mode then rename on POSIX, which keeps the temporary file's mode
@@ -2305,11 +2308,11 @@ std::string normalizedPath(std::string path);
 // Whether path is root or below it, compared in normalizedPath's form. path, root: UTF-8.
 bool isPathUnderRoot(std::string_view path, std::string_view root);
 
-// The hash behind forge similar's and forge keys' cache keys: FNV-1a over 64 bits. A cache key is
-// not a security boundary and nobody forges inputs against it: a collision (two different input
-// states with one key, chance about 2^-64 for each pair of states one unit passes through) only
-// reuses a stale result for one unit until its next edit, so a cryptographic hash would cost code for
-// no gain.
+// The hash behind the cache keys of forge similar, forge keys and forge plan run: FNV-1a over 64
+// bits. A cache key is not a security boundary and nobody forges inputs against it: a collision
+// (two different input states with one key, chance about 2^-64 for each pair of states) only reuses
+// a stale result, one unit's or one task's outputs, until its next edit, so a cryptographic hash
+// would cost code for no gain.
 struct Hasher {
     std::uint64_t value = 14695981039346656037ull;
 
@@ -2370,13 +2373,23 @@ struct FileStatMeta {
 // The size and last write time of the file at path (UTF-8), in currentFileTimeTicks' units.
 FileStatMeta statFileMeta(std::string_view path);
 
-// Now, in statFileMeta's time units.
+// Now, in statFileMeta's time units, from the clock file systems stamp writes with: the system time
+// as of the last clock tick (GetSystemTimeAsFileTime, CLOCK_REALTIME_COARSE), so a file written
+// after this returns never has an earlier last write time. On NTFS this held for 4000 of 4000
+// writes, while 3067 of them were stamped before a precise reading taken just before the write (up
+// to 15.5 ms; i5-1035G4, Windows 11). Linux stamps with the coarse clock or a finer one (reasoned
+// from the kernel's current_time, not measured).
 std::int64_t currentFileTimeTicks();
 
-// The files listed as prerequisites in a make-style dependency file: "target: \" then one path per
-// line, a space inside a path escaped as "\ ", a backslash before a newline continuing the line.
-// The target (every token up to the first one ending in ':') is not returned.
-std::vector<std::string> dependencyPaths(std::string_view text);
+// The prerequisites of every rule in a Make-format dependency file, as clang's and gcc's -MD write
+// it, each named once, in order of first appearance. A rule is its targets, a token ending in ':',
+// then its prerequisites, up to a newline that no backslash continues; LF or CRLF. Within a name,
+// 2N+1 backslashes before a space are N backslashes and a space, 2N are N backslashes that end the
+// name; "\#" is '#', "$$" is '$', and any other backslash is itself, so a Windows path such as
+// C:\a\b.h reads as written. text: the file's contents. Returns a named error for text with no rule
+// or a rule with no ':' ending a token, such as "t:a" (a colon inside a token is part of a name, as
+// in a drive letter).
+std::expected<std::vector<std::string>, std::string> parseDependencyFile(std::string_view text);
 
 // A directory's entry names, sorted; ok is false when it could not be listed.
 struct CachedDirListing {

@@ -1628,8 +1628,9 @@ std::expected<UnitIr, std::string> compileUnitIr(std::string_view clang, const C
     auto cachedKey = readFile(keyPath);
     auto cachedIr = readFile(irPath);
     auto cachedDeps = readFile(depPath);
-    if (cachedKey && cachedIr && cachedDeps) {
-        auto key = cacheKey(unit, inlined, dependencyPaths(*cachedDeps), nullptr, nullptr, true);
+    auto cachedPaths = cachedDeps ? parseDependencyFile(*cachedDeps) : std::unexpected(cachedDeps.error());
+    if (cachedKey && cachedIr && cachedPaths) {
+        auto key = cacheKey(unit, inlined, *cachedPaths, nullptr, nullptr, true);
         if (key && *key == *cachedKey)
             return UnitIr{ std::move(*cachedIr), true };
     }
@@ -1651,7 +1652,10 @@ std::expected<UnitIr, std::string> compileUnitIr(std::string_view clang, const C
     auto deps = readFile(depPath);
     if (!deps)
         return std::unexpected(unit.file + ": clang wrote no dependency file: " + deps.error());
-    auto key = cacheKey(unit, inlined, dependencyPaths(*deps), nullptr, nullptr, true);
+    auto paths = parseDependencyFile(*deps);
+    if (!paths)
+        return std::unexpected(unit.file + ": " + depPath + ": " + paths.error());
+    auto key = cacheKey(unit, inlined, *paths, nullptr, nullptr, true);
     if (!key)
         return std::unexpected(unit.file + ": " + key.error());
     std::ofstream keyFile(pathFromUtf8(keyPath), std::ios::binary);
@@ -1694,9 +1698,10 @@ std::expected<UnitTokens, std::string> compileUnitTokensCached(std::string_view 
 
     auto cachedKey = readFile(keyPath);
     auto cachedDeps = readFile(depPath);
-    if (cachedKey && cachedDeps) {
+    auto cachedPaths = cachedDeps ? parseDependencyFile(*cachedDeps) : std::unexpected(cachedDeps.error());
+    if (cachedKey && cachedPaths) {
         std::vector<std::string> resolvedDeps;
-        auto key = cacheKey(unit, inlined, dependencyPaths(*cachedDeps), cache, outResolvedDeps ? &resolvedDeps : nullptr);
+        auto key = cacheKey(unit, inlined, *cachedPaths, cache, outResolvedDeps ? &resolvedDeps : nullptr);
         if (key && *key == *cachedKey) {
             if (auto cachedTokens = readTokenCache(tokPath)) {
                 if (outResolvedDeps != nullptr)
@@ -1749,10 +1754,13 @@ std::expected<UnitTokens, std::string> compileUnitTokensCached(std::string_view 
     auto deps = readFile(depPath);
     if (!deps)
         return std::unexpected(unit.file + ": clang wrote no dependency file: " + deps.error());
+    auto paths = parseDependencyFile(*deps);
+    if (!paths)
+        return std::unexpected(unit.file + ": " + depPath + ": " + paths.error());
     auto functions = readIrFunctions(*ir, unitPath);
     if (!functions)
         return std::unexpected(functions.error());
-    auto key = cacheKey(unit, inlined, dependencyPaths(*deps), cache, outResolvedDeps);
+    auto key = cacheKey(unit, inlined, *paths, cache, outResolvedDeps);
     if (!key)
         return std::unexpected(unit.file + ": " + key.error());
     if (!writeTokenCache(tokPath, *functions))

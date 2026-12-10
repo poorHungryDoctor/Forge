@@ -433,6 +433,41 @@ int runChildMode(const std::vector<std::string>& args)
         std::printf("step %s\n", args[3].c_str());
         return std::atoi(args[5].c_str());
     }
+    if (mode == "plan-make" && args.size() >= 5) {
+        // A `forge plan run` task that acts like a compile, run in the plan's directory, whose argv
+        // names no absolute path but this program's, so plans in two directories share its key. It
+        // fails (exit 1) when fail.flag exists there; else it appends a line to runs.log, writes
+        // args[2] (the output) as the bytes of each dependency args[5..] followed by args[3] filler
+        // bytes, and writes the Make-format depfile args[4] ("-" for none) naming the dependencies,
+        // spaces escaped as clang escapes them. A dependency given as "+name" is named "name" and
+        // has a byte appended after the depfile is written, as an edit made during a compile would.
+        std::error_code ec;
+        if (std::filesystem::exists("fail.flag", ec))
+            return 1;
+        std::ofstream("runs.log", std::ios::binary | std::ios::app) << "run\n";
+        std::string output;
+        std::string depfile = args[2] + ":";
+        std::vector<std::string> edited;
+        for (std::size_t i = 5; i < args.size(); ++i) {
+            std::string name = args[i];
+            if (name.starts_with('+')) {
+                name.erase(0, 1);
+                edited.push_back(name);
+            }
+            output += readFile(name).value_or("");
+            depfile += " \\\n ";
+            for (char c : name)
+                depfile += c == ' ' ? std::string("\\ ") : std::string(1, c);
+        }
+        output.append(std::stoul(args[3]), 'x');
+        std::filesystem::create_directories(pathFromUtf8(args[2]).parent_path(), ec);
+        std::ofstream(pathFromUtf8(args[2]), std::ios::binary) << output;
+        if (args[4] != "-")
+            std::ofstream(pathFromUtf8(args[4]), std::ios::binary) << depfile << "\n";
+        for (const std::string& name : edited)
+            std::ofstream(pathFromUtf8(name), std::ios::binary | std::ios::app) << "!";
+        return 0;
+    }
     if (mode == "plan-sleep" && args.size() == 3) {
         // Publishes its pid in args[2] (written aside, then renamed, so a reader never sees half of
         // it) and sleeps far past any test's timeout.
