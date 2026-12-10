@@ -1168,8 +1168,8 @@ std::expected<std::unordered_map<std::string, std::string>, std::string> defined
 // One unit compiled in three runs of its driver, so that counterfactual compiles can share the
 // first: the front end alone (`-Xclang -disable-llvm-passes`) writes frontEnd, the optimizer turns
 // it into optimized, and the back end compiles that to an object. On the kernels of the README the
-// optimized IR equals a whole compile's but for value names. remarks: the optimizer's and the back
-// end's optimization records.
+// optimized IR equals a whole compile's but for value names, and the back end's machine code equals
+// a whole compile's. remarks: the optimizer's and the back end's optimization records.
 struct StagedCompile {
     std::string frontEnd;
     std::string optimized;
@@ -1200,7 +1200,13 @@ std::expected<StagedCompile, std::string> compileStaged(const std::string& drive
         return std::unexpected(arguments.error());
     if (auto ran = runClang(driver, *arguments, command); !ran)
         return std::unexpected(ran.error());
-    if (auto ran = runClang(driver, irStageArguments(*flags, cl, false, remarkFlags(optimizerYaml), frontEnd, optimized), command); !ran)
+    // IR text keeps the order of each value's list of uses only when asked to, and the back end's
+    // choices depend on it: without it the back end gave other machine code than a whole compile
+    // for the README's two matrix products and stencil (303 lines of diff over 542 instructions);
+    // with it, for none of its kernels.
+    const auto [recordFlag, recordFile] = remarkFlags(optimizerYaml);
+    const std::array<std::string, 4> optimizerFlags{ recordFlag, recordFile, "-Xclang", "-emit-llvm-uselists" };
+    if (auto ran = runClang(driver, irStageArguments(*flags, cl, false, optimizerFlags, frontEnd, optimized), command); !ran)
         return std::unexpected("optimizer: " + ran.error());
     if (auto ran = runClang(driver, irStageArguments(*flags, cl, true, remarkFlags(backEndYaml), optimized, pathToUtf8(directory / "unit.obj")), command); !ran)
         return std::unexpected("back end: " + ran.error());

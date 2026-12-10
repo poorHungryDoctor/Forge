@@ -2474,8 +2474,12 @@ that IR, and the back end on the optimizer's output; the last two write the rema
 runs at the command's level, not `-O0`, which would leave out the type-based aliasing metadata the
 optimizer uses. On five C kernels (saxpy, a dot product, two loop orders of a matrix product, a
 5-point stencil, a pointer chase) the optimized IR is the same as one whole `-O2` compile's, local
-names aside (809 lines each), and the same with and without the value names. A flag that adds passes
-the IR does not record (`-fsanitize`, profile use, `-flto`) is an error.
+names aside (809 lines each), and the same with and without the value names. The optimizer writes
+each value's use-list order into its IR (`-Xclang -emit-llvm-uselists`), which IR text otherwise
+drops and the back end's choices depend on: without it the back end's assembly differed from a whole
+`-O2 -S` compile's for both matrix products and the stencil (303 lines of diff over 542
+instructions); with it, it is the same for every kernel, with clang and with clang-cl. A flag that
+adds passes the IR does not record (`-fsanitize`, profile use, `-flto`) is an error.
 
 A loop is a natural loop of the optimized IR: a back edge to a block that dominates its source, found
 through `immediateDominators`. Its versions (vector body, remainder, unrolled copies) share its source

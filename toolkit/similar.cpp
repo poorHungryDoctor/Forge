@@ -837,8 +837,9 @@ int openBrackets(std::string_view text)
 }
 
 // The blocks of a function body: a line that starts in the first column is a block label, an
-// indented line an instruction. Comments are dropped and a switch's case lines joined onto it.
-// body: the lines between the `define` line and the closing brace.
+// indented line an instruction. Comments are dropped, and so are `uselistorder` directives (the
+// order of a value's uses, which the optimizer writes for the back end), and a switch's case lines
+// are joined onto it. body: the lines between the `define` line and the closing brace.
 std::vector<Block> bodyBlocks(std::span<const std::string_view> body)
 {
     std::vector<Block> blocks;
@@ -850,6 +851,8 @@ std::vector<Block> bodyBlocks(std::span<const std::string_view> body)
             blocks.push_back(Block{ blockLabel(text), {}, {} });
             continue;
         }
+        if (trim(text).starts_with("uselistorder "))
+            continue;
         if (blocks.empty())
             blocks.push_back(Block{ std::string(), {}, {} });
         blocks.back().lines.push_back(i);

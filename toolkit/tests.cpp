@@ -21735,7 +21735,7 @@ namespace {
 // parameters make the unlabelled entry block %3; !18 is a call inlined from a header whose DIFile
 // names an absolute path, so its directory is ignored; !16 sits in a lexical block of !8. The
 // invoke's destinations and the landingpad's clause sit on lines of their own, as clang prints
-// them.
+// them, and use-list order directives (`-emit-llvm-uselists`) end the body.
 const char* const irStructure = R"IR(
 define dso_local float @dot(ptr noalias noundef %0, ptr noundef %1, i32 noundef %2) local_unnamed_addr #0 !dbg !8 {
   %4 = icmp sgt i32 %2, 0, !dbg !15
@@ -21772,6 +21772,10 @@ define dso_local float @dot(ptr noalias noundef %0, ptr noundef %1, i32 noundef 
 
 20:
   ret float 0.000000e+00
+
+; uselistorder directives
+  uselistorder i64 %8, { 1, 0 }
+  uselistorder label %7, { 1, 0 }
 }
 
 declare float @llvm.fmuladd.f32(float, float, float) #1
@@ -21869,6 +21873,8 @@ void optReadsIrStructure()
     const std::vector<std::string> normalAndUnwind{ "18", "19" };
     CHECK(exit.size() == 3 && exit[2].opcode == "invoke" && exit[2].callee == "@thrower" && exit[2].blocks == normalAndUnwind);
     CHECK(module->declarations["thrower"] == "nounwind memory(none)" && module->declarations["llvm.fmuladd.f32"] == "memory(none)");
+    // The use-list order directives after block 20's ret are not its instructions.
+    CHECK(dot.blocks[6].instructions.size() == 1 && dot.blocks[6].instructions[0].opcode == "ret");
 
     std::string text = irStructure;
     std::string unterminated = text.substr(0, text.rfind("}\n\ndeclare")) + text.substr(text.rfind("}\n\ndeclare") + 1);
@@ -22017,6 +22023,46 @@ void optAnalysesLoops()
     removeAll(dir);
 }
 
+// forge opt --loops hands the optimizer's IR to the back end as text, which keeps the order of each
+// value's uses only when the optimizer writes it out, and the back end's choices depend on that
+// order: without it the back end of this matrix product gave 78 machine instructions to a whole
+// compile's 77. So the staged back end's count for the function (asm-printer's InstructionCount
+// remark) must equal the whole compile's (forge opt without --loops).
+void optStagesMatchWholeCompile()
+{
+    const std::string dir = makeTempDir();
+    writeFixture(dir + "m.c", "void matmulIjk(int n, const float *a, const float *b, float *c)\n"
+                              "{\n"
+                              "    for (int i = 0; i < n; i++)\n"
+                              "        for (int j = 0; j < n; j++) {\n"
+                              "            float s = 0.0f;\n"
+                              "            for (int k = 0; k < n; k++)\n"
+                              "                s += a[i * n + k] * b[k * n + j];\n"
+                              "            c[i * n + j] = s;\n"
+                              "        }\n"
+                              "}\n");
+    JsonWriter db;
+    db.beginArray().beginObject().key("directory").string(slashes(dir)).key("file").string("m.c").key("arguments").beginArray();
+    db.string("clang").string("-c").string("-O2").string("m.c").endArray().endObject().endArray();
+    writeFixture(dir + "compile_commands.json", db.text());
+    withCurrentDirectory(dir, [&] {
+        auto counts = [](std::vector<std::string_view> args) {
+            Result run = runForge(std::move(args));
+            CHECK(run.code == 0);
+            std::vector<std::string> found;
+            auto doc = parseJson(run.out);
+            if (const JsonValue* remarks = doc ? doc->get("remarks") : nullptr)
+                for (const JsonValue& remark : remarks->arrVal)
+                    if (remark.get("name") && remark.get("name")->strOr() == "InstructionCount")
+                        found.push_back(std::string(remark.get("function")->strOr()) + ": " + std::string(remark.get("reason")->strOr()));
+            return found;
+        };
+        const std::vector<std::string> whole = counts({ "opt", "m.c", "--all-remarks", "--pass", "asm-printer" });
+        CHECK(whole.size() == 1 && whole == counts({ "opt", "m.c", "--loops", "--all-remarks", "--pass", "asm-printer" }));
+    });
+    removeAll(dir);
+}
+
 } // namespace
 
 int runLlvmCommandTests(std::string_view command)
@@ -22026,6 +22072,7 @@ int runLlvmCommandTests(std::string_view command)
     if (command == "opt") {
         optReadsIrStructure();
         optAnalysesLoops();
+        optStagesMatchWholeCompile();
     }
 #ifdef _WIN32
     if (command == "tidy")
