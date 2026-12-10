@@ -8,6 +8,8 @@
 #include <windows.h>
 
 #include <psapi.h> // K32GetProcessMemoryInfo: resolves from kernel32.dll, no extra library to link
+#include <d3d11.h> // the gpu-alloc child mode; d3d11.dll itself is loaded at run time
+#undef small // rpcndr.h, pulled in by d3d11.h, defines it as char
 
 #include <cstring> // memcpy: the guarded buffer below
 #include <fcntl.h>
@@ -1229,6 +1231,47 @@ int runChildMode(const std::vector<std::string>& args)
     std::string mode = args.size() > 1 ? args[1] : std::string();
 #ifdef _WIN32
     if (mode == "loader-spin") return 0; // the work is in forgeCpuTestTlsCallback
+    if (mode == "gpu-alloc" && args.size() == 3) {
+        // Allocates a 256 MiB buffer on the default hardware GPU (Direct3D 11, loaded at run time)
+        // and fills it from host memory so the video memory manager makes it resident (clearing a
+        // view left it only committed on an Intel iGPU: 1.6 MiB resident of 257.7 MiB committed),
+        // prints "allocated", then holds it for args[2] ms. Exits 3 with a message when there is no
+        // hardware device.
+        HMODULE d3d = LoadLibraryW(L"d3d11.dll");
+        using CreateDevice = HRESULT(WINAPI*)(IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL*,
+                                              UINT, UINT, ID3D11Device**, D3D_FEATURE_LEVEL*, ID3D11DeviceContext**);
+        auto create = d3d ? reinterpret_cast<CreateDevice>(GetProcAddress(d3d, "D3D11CreateDevice")) : nullptr;
+        ID3D11Device* device = nullptr;
+        ID3D11DeviceContext* context = nullptr;
+        if (!create || FAILED(create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION,
+                                     &device, nullptr, &context))) {
+            std::fputs("no hardware Direct3D 11 device\n", stderr);
+            return 3;
+        }
+        D3D11_BUFFER_DESC desc{};
+        desc.ByteWidth = 256u << 20;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        ID3D11Buffer* buffer = nullptr;
+        if (FAILED(device->CreateBuffer(&desc, nullptr, &buffer))) {
+            std::fputs("cannot create the 256 MiB buffer\n", stderr);
+            return 4;
+        }
+        std::vector<char> host(desc.ByteWidth, 1);
+        context->UpdateSubresource(buffer, 0, nullptr, host.data(), 0, 0);
+        D3D11_QUERY_DESC queryDesc{ D3D11_QUERY_EVENT, 0 };
+        ID3D11Query* done = nullptr;
+        device->CreateQuery(&queryDesc, &done);
+        context->End(done);
+        context->Flush();
+        BOOL finished = FALSE;
+        while (context->GetData(done, &finished, sizeof finished, 0) != S_OK)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::fputs("allocated\n", stdout);
+        std::fflush(stdout);
+        std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(args[2].c_str())));
+        return 0;
+    }
     if (mode == "pool-churn") {
         // Keeps the thread pool's worker factory creating threads (each callback blocks 2 ms), so a
         // process suspend races thread creation; the ps suspend test uses it.

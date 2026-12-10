@@ -821,7 +821,8 @@ The final summary keeps the peak of each sampled metric with `atSec`, the second
 watch started (JSON `peak` object, plus `samples`; non-JSON runs print one `forge watch: peak ...`
 line, to stderr when a child command owns stdout). Peaks: working set `rssMb`, commit `privateMb`,
 `processCount`, `cpuPct` (CPU time over the wall interval between samples, 100 = one core; needs two
-samples), and with `--gpu` `gpuUtilizationPct`, `gpuMemoryUsedMb`, `gpuTemperatureC` (max over GPUs).
+samples), and with `--gpu` `gpuUtilizationPct`, `gpuMemoryUsedMb`, `gpuTemperatureC` (max over GPUs) and,
+for the watched processes, `gpuDedicatedMb`, `gpuSharedMb`.
 Each entry has `source`. `os` is the exact peak the OS keeps for the watched process, so it also
 catches spikes between samples: Windows `PeakWorkingSetSize` (`rssMb`) and `PeakPagefileUsage`
 (`privateMb`), Linux `VmHWM` (`rssMb`; no `privateMb` peak, it is sampled). `sampled` is the maximum
@@ -829,6 +830,39 @@ over samples, so it can miss a spike shorter than `--interval-ms`; `--tree` sums
 For `os` peaks `atSec` is the first sample that saw the value, an upper bound on when it happened.
 A process that exits before the first sample gives `samples` 0 and a `note` instead of peaks;
 `rssMb`, `privateMb`, `cpuSeconds` in the summary remain the last sample (0 once exited).
+### `--gpu`
+
+Every sample carries `gpuAvailable`. When true, `gpus` lists each GPU with `index`, `name`, `source`,
+`memoryTotalMb` and, when the source can measure them, `utilizationPct`, `memoryUsedMb`,
+`sharedUsedMb`, `sharedTotalMb` and `temperatureC`. An unmeasured value is absent, never 0. When
+false, `gpuReason` says why (for example `nvidia-smi not found; no hardware WDDM adapter`).
+
+| `source` | GPUs | How |
+|---|---|---|
+| `nvidia-smi` | NVIDIA, any OS, including TCC-mode GPUs | `nvidia-smi --query-gpu=...`, unchanged apart from the added name column |
+| `pdh` | every other hardware adapter DXGI lists (software flag clear, vendor not 0x10DE), Windows only | performance counters `GPU Engine`, `GPU Adapter Memory`, `GPU Process Memory`, matched to DXGI by LUID |
+
+For a `pdh` adapter: `memoryUsedMb` is the counter's dedicated usage and `memoryTotalMb` DXGI's dedicated
+video memory; `sharedUsedMb` and `sharedTotalMb` are the same for shared system memory.
+`utilizationPct` sums each engine over the processes using it and takes the busiest engine. Microsoft
+describes Task Manager's figure the same way: "Instead we opted to pick the percentage utilization of
+the busiest engine as a representative of the overall GPU usage." (DirectX developer blog, "GPUs in the
+Task Manager"). It is a rate between two counter collections, so the first sample lacks it (`--once`
+never has it); one counter query stays open for the whole watch. An adapter no process uses has no
+engine instance and reads 0, a measurement.
+
+With a watched process (`--pid`, `--tree`, or a child command) every sample also has `gpuDedicatedMb`
+and `gpuSharedMb`: that process's (or tree's) `GPU Process Memory` summed over every adapter, with the
+peaks in the summary. If the counters fail, `gpuProcessMemoryReason` says why. A process with no counter instance
+holds none and reads 0.
+
+`pdh.dll` is loaded at run time, only for `--gpu`. No counter set has a temperature; the kernel-thunk route was probed: `D3DKMTQueryAdapterInfo` with `KMTQAITYPE_ADAPTERPERFDATA`
+(`gdi32.dll`) on an Intel Iris Plus returned success with `Temperature` 0 (and `Power`, `FanRPM`,
+`MemoryFrequency` 0; Microsoft's software renderer returned `0xC000000D`), so `pdh` adapters report no
+temperature (verified on that one machine; an AMD or NVIDIA driver may fill the field, untried).
+Linux reads NVIDIA through `nvidia-smi` only: AMD and Intel GPUs are not supported yet (amdgpu's sysfs
+files under `/sys/class/drm/card*/device/` are the route).
+
 
 ## forge bench
 

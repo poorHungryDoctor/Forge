@@ -8,6 +8,8 @@
 #define NOMINMAX
 #include <windows.h>
 
+#include <dxgi1_4.h>
+
 #include <cwctype>
 #include <delayimp.h>
 #include <fcntl.h>
@@ -1463,6 +1465,71 @@ void closeNativeHandle(void* handle) noexcept
 {
     CloseHandle(handle);
 }
+
+std::string luidText(std::uint32_t high, std::uint32_t low)
+{
+    char text[17];
+    std::snprintf(text, sizeof(text), "%08x%08x", static_cast<unsigned int>(high), static_cast<unsigned int>(low));
+    return text;
+}
+
+DxgiAdapters readDxgi()
+{
+    DxgiAdapters result;
+    HMODULE library = LoadLibraryW(L"dxgi.dll");
+    if (!library)
+        result.status = "dxgi.dll unavailable";
+    else {
+        using Factory = HRESULT(WINAPI*)(REFIID, void**);
+        auto create = reinterpret_cast<Factory>(GetProcAddress(library, "CreateDXGIFactory1"));
+        IDXGIFactory1* factory = nullptr;
+        if (!create || FAILED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))))
+            result.status = "DXGI factory unavailable";
+        else {
+            for (UINT index = 0;; ++index) {
+                IDXGIAdapter1* adapter = nullptr;
+                HRESULT hr = factory->EnumAdapters1(index, &adapter);
+                if (hr == DXGI_ERROR_NOT_FOUND) break;
+                if (FAILED(hr)) {
+                    result.status = "DXGI enumeration failed";
+                    break;
+                }
+                DXGI_ADAPTER_DESC1 desc{};
+                if (SUCCEEDED(adapter->GetDesc1(&desc))) {
+                    std::string luid = luidText(static_cast<std::uint32_t>(desc.AdapterLuid.HighPart), desc.AdapterLuid.LowPart);
+                    result.luids.emplace_back(luid, index);
+                    static_assert(DXGI_ADAPTER_FLAG_SOFTWARE == 2, "dxgiAdapterIsSoftware spells the flag out");
+                    DxgiAdapter row{ index, true, utf16ToUtf8(desc.Description),
+                                     dxgiAdapterIsSoftware(desc.Flags, desc.VendorId, desc.DeviceId), desc.VendorId,
+                                     desc.DeviceId, desc.DedicatedVideoMemory, desc.SharedSystemMemory,
+                                     std::nullopt, std::nullopt, std::nullopt, std::nullopt, luid };
+                    IDXGIAdapter3* adapter3 = nullptr;
+                    if (SUCCEEDED(adapter->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&adapter3))) && adapter3) {
+                        DXGI_QUERY_VIDEO_MEMORY_INFO local{}, nonLocal{};
+                        if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local))) {
+                            row.localMemoryBudgetBytes = local.Budget;
+                            row.localMemoryUsageBytes = local.CurrentUsage;
+                        }
+                        if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonLocal))) {
+                            row.nonLocalMemoryBudgetBytes = nonLocal.Budget;
+                            row.nonLocalMemoryUsageBytes = nonLocal.CurrentUsage;
+                        }
+                        adapter3->Release();
+                    }
+                    result.rows.push_back(std::move(row));
+                } else {
+                    result.status = "Some DXGI adapter descriptions unavailable";
+                    result.rows.push_back(DxgiAdapter{ index, false, {}, false, 0, 0, 0, 0, std::nullopt, std::nullopt, std::nullopt, std::nullopt, {} });
+                }
+                adapter->Release();
+            }
+            factory->Release();
+        }
+        FreeLibrary(library);
+    }
+    return result;
+}
+
 #endif
 
 namespace

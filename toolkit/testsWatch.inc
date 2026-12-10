@@ -370,6 +370,185 @@ void testWatchSummaryReportsPeaks()
     CHECK(goneText.out.find("before the first sample") != std::string::npos);
 }
 
+// Counter instance names: the first group is real names read on a laptop with an AMD Radeon and
+// Windows 11 (PowerShell Get-Counter, 2026-12-10); the malformed names each break one part.
+void testWatchGpuInstanceNames()
+{
+    auto engine = parseGpuInstance("pid_9876_luid_0x00000000_0x000158b9_phys_0_eng_3_engtype_3d");
+    CHECK(engine.has_value());
+    if (engine) {
+        CHECK(engine->pid && *engine->pid == 9876);
+        CHECK(engine->luidHigh == 0 && engine->luidLow == 0x158b9 && engine->phys == 0);
+        CHECK(engine->engine && *engine->engine == 3 && engine->engineType == "3d");
+    }
+    auto process = parseGpuInstance("pid_4_luid_0x00000000_0x000178fc_phys_2");
+    CHECK(process && process->pid == 4 && process->luidLow == 0x178fc && process->phys == 2 && !process->engine);
+    auto adapter = parseGpuInstance("luid_0x0000000a_0xffffffff_phys_0");
+    CHECK(adapter && !adapter->pid && adapter->luidHigh == 10 && adapter->luidLow == 0xffffffffu);
+    auto named = parseGpuInstance("pid_1_luid_0x00000000_0x000158b9_phys_0_eng_12_engtype_VideoDecode");
+    CHECK(named && named->engine == 12 && named->engineType == "VideoDecode");
+    // A real engine name with an empty type, as Windows 11 lists it.
+    auto untyped = parseGpuInstance("pid_10224_luid_0x00000000_0x0000FBD2_phys_0_eng_12_engtype_");
+    CHECK(untyped && untyped->engine == 12 && untyped->engineType.empty() && untyped->luidLow == 0xFBD2);
+
+    struct Bad { const char* name; const char* part; };
+    const Bad bad[] = {
+        { "pid_x_luid_0x00000000_0x000158b9_phys_0", "pid" },
+        { "pid_12_luid_0xZZ_0x000158b9_phys_0", "luid high part" },
+        { "luid_0x00000000_0x000158b9", "phys" },
+        { "luid_0x00000000_0x000158b9_phys_0_eng_1", "engtype" },
+        { "luid_0x00000000_0x000158b9_phys_0_engtype_3d", "eng" },
+        { "", "luid high part" },
+    };
+    for (const Bad& b : bad) {
+        auto parsed = parseGpuInstance(b.name);
+        CHECK(!parsed.has_value());
+        if (!parsed)
+            CHECK(parsed.error().find(std::string("bad ") + b.part) != std::string::npos);
+    }
+}
+
+// Expected values worked by hand from the rows below. Adapter A is luid 0x158b9, B is 0x178ae.
+void testWatchGpuAggregation()
+{
+    const std::string a = "luid_0x00000000_0x000158b9_phys_", b = "luid_0x00000000_0x000178ae_phys_0";
+    // Utilization: A engine 0 is 30 + 25 = 55 over two processes, engine 1 is 40, and engine 0 of the
+    // second physical adapter is 5 (a different engine); the busiest is 55, not the sum 130 nor the
+    // largest single row 40. B has one row of 90; a third adapter has none and is idle.
+    std::vector<GpuCounterRow> engines = {
+        { "pid_100_" + a + "0_eng_0_engtype_3D", 30.0 }, { "pid_200_" + a + "0_eng_0_engtype_3D", 25.0 },
+        { "pid_100_" + a + "0_eng_1_engtype_Copy", 40.0 }, { "pid_100_" + a + "1_eng_0_engtype_3D", 5.0 },
+        { "pid_300_" + b + "_eng_0_engtype_3D", 90.0 },
+    };
+    auto busiestA = gpuBusiestEngine(engines, 0, 0x158b9);
+    CHECK(busiestA && *busiestA == 55.0);
+    auto busiestB = gpuBusiestEngine(engines, 0, 0x178ae);
+    CHECK(busiestB && *busiestB == 90.0);
+    auto idle = gpuBusiestEngine(engines, 0, 0x178fc);
+    CHECK(idle && *idle == 0.0);
+    auto badEngines = gpuBusiestEngine(std::vector<GpuCounterRow>{ { "garbage", 1.0 } }, 0, 0x158b9);
+    CHECK(!badEngines && badEngines.error().find("garbage") != std::string::npos);
+
+    // Adapter memory: A is 1000 + 500 over its two physical adapters; B has no row: unmeasured.
+    std::vector<GpuCounterRow> adapters = { { a + "0", 1000.0 }, { a + "1", 500.0 }, { "luid_0x00000000_0x000178fc_phys_0", 7.0 } };
+    auto bytesA = gpuAdapterBytes(adapters, 0, 0x158b9);
+    CHECK(bytesA && *bytesA && **bytesA == 1500.0);
+    auto bytesB = gpuAdapterBytes(adapters, 0, 0x178ae);
+    CHECK(bytesB && !*bytesB);
+
+    // Process memory over every adapter: pid 100 holds 4000 on A and 1000 on B, 200 holds 200 on A,
+    // 300 holds 77. The tree {100, 200} is 5200; losing a member or an adapter changes it.
+    std::vector<GpuCounterRow> processes = {
+        { "pid_100_" + a + "0", 4000.0 }, { "pid_100_" + b, 1000.0 }, { "pid_200_" + a + "0", 200.0 }, { "pid_300_" + a + "0", 77.0 },
+    };
+    const std::uint64_t tree[] = { 100, 200 }, root[] = { 100 }, none[] = { 999 };
+    auto treeBytes = gpuProcessBytes(processes, tree);
+    CHECK(treeBytes && *treeBytes == 5200.0);
+    auto rootBytes = gpuProcessBytes(processes, root);
+    CHECK(rootBytes && *rootBytes == 5000.0);
+    auto noneBytes = gpuProcessBytes(processes, none);
+    CHECK(noneBytes && *noneBytes == 0.0);
+    CHECK(!gpuProcessBytes(std::vector<GpuCounterRow>{ { "luid_0x00000000_0x000158b9_phys_0", 1.0 } }, root));
+}
+
+// DXGI rows as a Radeon laptop lists them (AMD 0x1002, then Microsoft's software renderer 0x1414),
+// plus an Intel and an NVIDIA hardware adapter and one whose description failed.
+void testWatchGpuCounterAdaptersExcludeNvidiaAndSoftware()
+{
+    DxgiAdapters dxgi;
+    auto row = [&](std::uint32_t index, bool described, bool software, std::uint32_t vendor) {
+        dxgi.rows.push_back(DxgiAdapter{ index, described, "adapter", software, vendor, 0, 0, 0, std::nullopt,
+                                         std::nullopt, std::nullopt, std::nullopt, "" });
+    };
+    row(0, true, false, 0x1002);
+    row(1, true, false, 0x10DE);
+    row(2, true, true, 0x1414);
+    row(3, true, false, 0x8086);
+    row(4, false, false, 0);
+    auto adapters = gpuCounterAdapters(dxgi);
+    CHECK(adapters.size() == 2 && adapters[0]->index == 0 && adapters[1]->index == 3);
+    // The software flag alone misses the Basic Render Driver: a GitHub windows-2025 runner's DXGI
+    // listed it with flags 0 and 2, and forge watch took the first for a GPU. An Iris Plus
+    // (8086:8A5A) is hardware, and the rule needs both IDs: device 0x008C under another vendor, or
+    // another Microsoft device, is not the Basic Render Driver.
+    CHECK(dxgiAdapterIsSoftware(0, 0x1414, 0x008C) && dxgiAdapterIsSoftware(2, 0x1414, 0x008C));
+    CHECK(!dxgiAdapterIsSoftware(0, 0x8086, 0x8A5A) && dxgiAdapterIsSoftware(2, 0x8086, 0x8A5A));
+    CHECK(!dxgiAdapterIsSoftware(0, 0x1002, 0x008C) && !dxgiAdapterIsSoftware(0, 0x1414, 0x0001));
+}
+
+// nvidia-smi's CSV by hand: a name may contain a comma, and a line that does not parse is skipped.
+void testWatchNvidiaSmiParse()
+{
+    auto gpus = parseNvidiaSmi("0, 37, 1024, 8192, 61, NVIDIA GeForce RTX 3080\n"
+                               "x, 1, 2, 3, 4, bad index\n"
+                               "1, 0, 5, 24576, 40, NVIDIA RTX A5000, 24GB\n");
+    CHECK(gpus.size() == 2);
+    if (gpus.size() == 2) {
+        CHECK(gpus[0].index == 0 && gpus[0].utilizationPct == 37.0 && gpus[0].memoryUsedMb == 1024.0);
+        CHECK(gpus[0].memoryTotalMb == 8192.0 && gpus[0].temperatureC == 61.0 && gpus[0].name == "NVIDIA GeForce RTX 3080");
+        CHECK(gpus[1].index == 1 && gpus[1].name == "NVIDIA RTX A5000, 24GB");
+    }
+}
+
+#ifdef _WIN32
+// Real hardware: a child allocates 256 MiB on the default GPU and holds it; forge watch launches it
+// with --gpu. Where DXGI lists no hardware adapter (CI's runners have only the Basic Render Driver)
+// the named reason is checked instead.
+void testWatchGpuEndToEnd()
+{
+    DxgiAdapters dxgi = readDxgi();
+    bool hardware = std::any_of(dxgi.rows.begin(), dxgi.rows.end(),
+                                [](const DxgiAdapter& a) { return a.described && !a.software; });
+    if (!hardware) {
+        Result r = runForge({ "watch", "--pid", std::to_string(GetCurrentProcessId()), "--gpu", "--once", "--json" });
+        auto sample = parseJsonDetailed(splitLines(trim(r.out)).front());
+        CHECK(sample && sample->get("gpuAvailable") && !sample->get("gpuAvailable")->boolOr(true));
+        const JsonValue* reason = sample ? sample->get("gpuReason") : nullptr;
+        CHECK(reason && reason->strOr() == "nvidia-smi not found; no hardware WDDM adapter");
+        return;
+    }
+    Result r = runForge({ "watch", "--gpu", "--json", "--interval-ms", "200", "--", testExecutablePath(), "--child",
+                          "gpu-alloc", "3000" });
+    CHECK(r.code == 0);
+    auto lines = splitLines(trim(r.out));
+    bool firstSample = true, laterUtilization = false;
+    double peakDedicated = 0.0, peakShared = 0.0;
+    for (std::string_view line : lines) {
+        auto parsed = parseJsonDetailed(line);
+        if (!parsed || !parsed->get("type") || parsed->get("type")->strOr() != "sample")
+            continue;
+        const JsonValue* gpus = parsed->get("gpus");
+        CHECK(gpus && gpus->isArray());
+        if (gpus)
+            for (const JsonValue& gpu : gpus->arrVal) {
+                if (gpu.get("source")->strOr() != "pdh")
+                    continue;
+                CHECK(gpu.get("name") && !gpu.get("name")->strOr().empty());
+                CHECK(gpu.get("memoryTotalMb") && gpu.get("memoryTotalMb")->doubleOr() > 0.0);
+                // A rate needs two collections: absent on the first sample, never 0.
+                if (firstSample)
+                    CHECK(!gpu.get("utilizationPct"));
+                else if (gpu.get("utilizationPct"))
+                    laterUtilization = true;
+            }
+        firstSample = false;
+        if (parsed->get("gpuDedicatedMb"))
+            peakDedicated = std::max(peakDedicated, parsed->get("gpuDedicatedMb")->doubleOr());
+        if (parsed->get("gpuSharedMb"))
+            peakShared = std::max(peakShared, parsed->get("gpuSharedMb")->doubleOr());
+    }
+    CHECK(laterUtilization);
+    CHECK(peakDedicated + peakShared >= 256.0);
+    auto summary = parseJsonDetailed(lines.back());
+    CHECK(summary && summary->get("peak"));
+    if (summary && summary->get("peak")) {
+        const JsonValue* dedicated = summary->get("peak")->get("gpuDedicatedMb");
+        const JsonValue* shared = summary->get("peak")->get("gpuSharedMb");
+        CHECK(dedicated && shared && dedicated->get("value")->doubleOr() + shared->get("value")->doubleOr() >= 256.0);
+    }
+}
+#endif
+
 } // namespace
 
 void runWatchTestSuite()
@@ -386,4 +565,11 @@ void runWatchTestSuite()
     testWatchStallTimeoutIsMilliseconds();
     testWatchUpdatePeak();
     testWatchSummaryReportsPeaks();
+    testWatchGpuInstanceNames();
+    testWatchGpuAggregation();
+    testWatchGpuCounterAdaptersExcludeNvidiaAndSoftware();
+    testWatchNvidiaSmiParse();
+#ifdef _WIN32
+    testWatchGpuEndToEnd();
+#endif
 }

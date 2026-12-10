@@ -799,10 +799,7 @@ std::string hex16Value(std::uint16_t value)
 
 std::string luidText(const LUID& luid)
 {
-    char text[17];
-    std::snprintf(text, sizeof(text), "%08x%08x", static_cast<unsigned int>(luid.HighPart),
-                  static_cast<unsigned int>(luid.LowPart));
-    return text;
+    return ::luidText(static_cast<std::uint32_t>(luid.HighPart), luid.LowPart);
 }
 
 struct SmbiosReadResult {
@@ -1252,94 +1249,6 @@ void writeCpu(JsonWriter& json, const SmbiosReadResult& smbios, const CpuClocks&
     json.endObject();
 }
 
-// One adapter DXGI listed; described is false when GetDesc1 failed, leaving the rest unset.
-struct DxgiAdapter {
-    UINT index;
-    bool described;
-    std::string name;
-    bool software;
-    UINT vendorId;
-    UINT deviceId;
-    SIZE_T dedicatedVideoMemoryBytes;
-    SIZE_T sharedSystemMemoryBytes;
-    std::optional<UINT64> localMemoryBudgetBytes;
-    std::optional<UINT64> localMemoryUsageBytes;
-    std::optional<UINT64> nonLocalMemoryBudgetBytes;
-    std::optional<UINT64> nonLocalMemoryUsageBytes;
-    std::string luid;
-};
-
-struct DxgiAdapters
-{
-    std::vector<DxgiAdapter> rows;
-    std::vector<std::pair<std::string, UINT>> luids;
-    std::string status = "available";
-};
-
-DxgiAdapters readDxgi()
-{
-    DxgiAdapters result;
-    HMODULE library = LoadLibraryW(L"dxgi.dll");
-    if (!library)
-        result.status = "dxgi.dll unavailable";
-    else
-    {
-        using Factory = HRESULT(WINAPI*)(REFIID, void**);
-        auto create = reinterpret_cast<Factory>(GetProcAddress(library, "CreateDXGIFactory1"));
-        IDXGIFactory1* factory = nullptr;
-        if (!create || FAILED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))))
-            result.status = "DXGI factory unavailable";
-        else
-        {
-            for (UINT index = 0;; ++index)
-            {
-                IDXGIAdapter1* adapter = nullptr;
-                HRESULT hr = factory->EnumAdapters1(index, &adapter);
-                if (hr == DXGI_ERROR_NOT_FOUND) break;
-                if (FAILED(hr)) { result.status = "DXGI enumeration failed"; break; }
-                DXGI_ADAPTER_DESC1 desc{};
-                if (SUCCEEDED(adapter->GetDesc1(&desc)))
-                {
-                    std::string luid = luidText(desc.AdapterLuid);
-                    result.luids.emplace_back(luid, index);
-                    DxgiAdapter row{ index, true, utf16ToUtf8(desc.Description),
-                                     (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0, desc.VendorId,
-                                     desc.DeviceId, desc.DedicatedVideoMemory, desc.SharedSystemMemory,
-                                     std::nullopt, std::nullopt, std::nullopt, std::nullopt, luid };
-                    IDXGIAdapter3* adapter3 = nullptr;
-                    if (SUCCEEDED(adapter->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&adapter3))) && adapter3)
-                    {
-                        DXGI_QUERY_VIDEO_MEMORY_INFO local{}, nonLocal{};
-                        if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)))
-                        {
-                            row.localMemoryBudgetBytes = local.Budget;
-                            row.localMemoryUsageBytes = local.CurrentUsage;
-                        }
-                        if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonLocal)))
-                        {
-                            row.nonLocalMemoryBudgetBytes = nonLocal.Budget;
-                            row.nonLocalMemoryUsageBytes = nonLocal.CurrentUsage;
-                        }
-                        adapter3->Release();
-                    }
-                    result.rows.push_back(std::move(row));
-                }
-                else
-                {
-                    result.status = "Some DXGI adapter descriptions unavailable";
-                    result.rows.push_back(DxgiAdapter{ index, false, {}, false, 0, 0, 0, 0,
-                                                       std::nullopt, std::nullopt, std::nullopt, std::nullopt, {} });
-                }
-                adapter->Release();
-            }
-            factory->Release();
-        }
-        FreeLibrary(library);
-    }
-    return result;
-}
-
-// Writes {"status","adapters"}. json: the writer, with a value due.
 void writeDxgi(JsonWriter& json, const DxgiAdapters& dxgi)
 {
     auto writeOptU64 = [&](std::string_view key, const std::optional<UINT64>& value) {

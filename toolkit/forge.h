@@ -3478,3 +3478,104 @@ inline constexpr std::size_t dominatorUnreachable = std::numeric_limits<std::siz
 // root, result[v] is dominatorUnreachable when the root does not reach v. A root outside the graph
 // throws std::out_of_range.
 std::vector<std::size_t> immediateDominators(const std::vector<std::vector<std::size_t>>& succs, std::size_t root);
+
+// --- GPU adapters and counters (forge watch --gpu, forge hardware) ---
+
+// One adapter DXGI listed; described is false when GetDesc1 failed, leaving the rest unset.
+struct DxgiAdapter {
+    std::uint32_t index;
+    bool described;
+    std::string name;
+    bool software; // dxgiAdapterIsSoftware
+    std::uint32_t vendorId;
+    std::uint32_t deviceId;
+    std::uint64_t dedicatedVideoMemoryBytes;
+    std::uint64_t sharedSystemMemoryBytes;
+    std::optional<std::uint64_t> localMemoryBudgetBytes;
+    std::optional<std::uint64_t> localMemoryUsageBytes;
+    std::optional<std::uint64_t> nonLocalMemoryBudgetBytes;
+    std::optional<std::uint64_t> nonLocalMemoryUsageBytes;
+    std::string luid; // luidText of the adapter's LUID
+};
+
+struct DxgiAdapters {
+    std::vector<DxgiAdapter> rows;
+    std::vector<std::pair<std::string, std::uint32_t>> luids;
+    std::string status = "available";
+};
+
+// PCI vendor ID of NVIDIA, whose GPUs forge watch reads through nvidia-smi.
+inline constexpr std::uint32_t pciVendorNvidia = 0x10DE;
+
+// Whether a DXGI adapter is a software renderer: DXGI flags it (DXGI_ADAPTER_FLAG_SOFTWARE, 2), or
+// it has the IDs of Microsoft's Basic Render Driver (vendor 0x1414, device 0x008C). Where no GPU
+// driver is installed Windows lists that driver twice, once without the flag: a GitHub windows-2025
+// runner listed it with flags 0, the adapter a D3D11 hardware device was created on, and with flags
+// 2, the one its GPU performance counters name. flags: DXGI_ADAPTER_DESC1's Flags; vendorId,
+// deviceId: the adapter's PCI IDs.
+constexpr bool dxgiAdapterIsSoftware(std::uint32_t flags, std::uint32_t vendorId, std::uint32_t deviceId)
+{
+    return (flags & 2u) != 0 || (vendorId == 0x1414 && deviceId == 0x008C);
+}
+
+// The adapters forge watch reads through Windows' GPU performance counters: hardware (not
+// dxgiAdapterIsSoftware), described, and not NVIDIA. dxgi: the adapters DXGI listed.
+std::vector<const DxgiAdapter*> gpuCounterAdapters(const DxgiAdapters& dxgi);
+
+// One instance of a GPU performance counter set, parsed from its name: "GPU Engine" instances are
+// `pid_<PID>_luid_0x<hi>_0x<lo>_phys_<n>_eng_<n>_engtype_<type>`, "GPU Process Memory" ones end
+// after `phys_<n>`, "GPU Adapter Memory" ones also lack the `pid_<PID>_` prefix. Hex parts are
+// 32-bit.
+struct GpuInstance {
+    std::optional<std::uint64_t> pid;
+    std::uint32_t luidHigh = 0;
+    std::uint32_t luidLow = 0;
+    std::uint32_t phys = 0;
+    std::optional<std::uint32_t> engine;
+    std::string engineType;
+};
+
+// Parses a counter instance name; the error names the part that does not parse.
+std::expected<GpuInstance, std::string> parseGpuInstance(std::string_view name);
+
+// One counter instance and its value (percent for utilization, bytes for memory).
+struct GpuCounterRow {
+    std::string instance;
+    double value;
+};
+
+// Utilization of the adapter with the LUID (high, low): each engine's percentage summed over the
+// processes using it, then the busiest engine, the figure Task Manager shows for a GPU. An adapter
+// with no rows is idle: 0. A row whose instance name does not parse is an error.
+std::expected<double, std::string> gpuBusiestEngine(std::span<const GpuCounterRow> engines, std::uint32_t luidHigh,
+                                                    std::uint32_t luidLow);
+
+// Bytes of the adapter with the LUID (high, low), summed over its physical adapters; empty when no
+// row names it (it is then unmeasured, not 0).
+std::expected<std::optional<double>, std::string> gpuAdapterBytes(std::span<const GpuCounterRow> rows,
+                                                                  std::uint32_t luidHigh, std::uint32_t luidLow);
+
+// Bytes of the processes `pids`, summed over every adapter and physical adapter. 0 when none of
+// them has a row: a process holding no GPU memory has no instance.
+std::expected<double, std::string> gpuProcessBytes(std::span<const GpuCounterRow> rows,
+                                                   std::span<const std::uint64_t> pids);
+
+// One GPU as `nvidia-smi
+// --query-gpu=index,utilization.gpu,memory.used,memory.total,temperature.gpu,name
+// --format=csv,noheader,nounits` prints it: used and total in MiB. Lines that do not parse are
+// skipped.
+struct NvidiaSmiGpu {
+    int index;
+    double utilizationPct, memoryUsedMb, memoryTotalMb, temperatureC;
+    std::string name;
+};
+std::vector<NvidiaSmiGpu> parseNvidiaSmi(std::string_view text);
+
+#ifdef _WIN32
+// The 16 hex digits of a LUID, high part first: the form DxgiAdapter::luid takes.
+std::string luidText(std::uint32_t high, std::uint32_t low);
+
+// Lists the DXGI adapters (dxgi.dll loaded at run time). status says why the list is short or
+// empty.
+DxgiAdapters readDxgi();
+#endif

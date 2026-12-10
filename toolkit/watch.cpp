@@ -5,6 +5,8 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <pdh.h>
+#include <pdhmsg.h>
 #include <psapi.h>
 #include <tlhelp32.h>
 #else
@@ -61,7 +63,7 @@ std::string watchUsage()
            "                              (with --pid or --)\n"
            "  --once                      single-shot snapshot/parse and exit\n"
            "  --interval-ms <ms>          polling interval (default: 2000, min: 50)\n"
-           "  --gpu                       probe NVIDIA GPUs via nvidia-smi if available\n"
+           "  --gpu                       nvidia-smi, plus Windows counters for other GPUs\n"
            "  --slurm <jobid>             probe Slurm job state via squeue if available\n"
            "  --metric <name>=<pattern>   extract custom numeric metric (repeatable)\n"
            "  --total-steps <N>           total expected steps for progress rate and ETA\n"
@@ -371,6 +373,7 @@ struct ProcessTelemetry {
     // 0 when the OS gives none (a `--tree` sum, or `private` on Linux).
     double osPeakRssMb = 0.0;
     double osPeakPrivateMb = 0.0;
+    std::vector<std::uint64_t> pids; // the live processes counted, for the GPU memory counters (Windows only)
 };
 
 #ifdef _WIN32
@@ -573,6 +576,7 @@ ProcessTelemetry queryProcessTelemetry(std::uint64_t rootPid, bool tree)
     if (!rootAlive)
         return out;
     if (!tree) {
+        out.pids.push_back(rootPid);
         out.processCount = 1;
         out.cpuSeconds = rootCpu;
         out.rssMb = rootRss;
@@ -586,6 +590,7 @@ ProcessTelemetry queryProcessTelemetry(std::uint64_t rootPid, bool tree)
         bool a = false;
         double c = 0.0, r = 0.0, pr = 0.0, peakR = 0.0, peakPr = 0.0;
         if (querySingleProcessWin32(p, a, c, r, pr, peakR, peakPr) && a) {
+            out.pids.push_back(p);
             ++out.processCount;
             out.cpuSeconds += c;
             out.rssMb += r;
@@ -625,56 +630,273 @@ ProcessTelemetry queryProcessTelemetry(std::uint64_t rootPid, bool tree)
 // --- Optional GPU & Slurm Probes ---
 
 struct GpuStat {
-    int index = 0;
-    double utilizationPct = 0.0;
-    double memoryUsedMb = 0.0;
+    int index = 0; // nvidia-smi's index, or DXGI's adapter index
+    std::string name;
+    std::string source; // "nvidia-smi" or "pdh"
+    // Absent when the source cannot measure it: never 0 for unknown.
+    std::optional<double> utilizationPct;
+    std::optional<double> memoryUsedMb;
     double memoryTotalMb = 0.0;
-    double temperatureC = 0.0;
+    std::optional<double> sharedUsedMb;
+    std::optional<double> sharedTotalMb;
+    std::optional<double> temperatureC;
 };
 
 struct GpuSnapshot {
     bool probed = false;
     bool available = false;
+    std::string reason; // why no GPU was found; empty when one was
     std::vector<GpuStat> gpus;
+    // GPU memory of the watched processes over every adapter; absent without a watched process or
+    // counters.
+    std::optional<double> processDedicatedMb;
+    std::optional<double> processSharedMb;
+    std::string processMemoryReason; // why processDedicatedMb is absent although a process is watched
 };
 
-GpuSnapshot probeNvidiaSmi()
+// Appends the GPUs nvidia-smi lists to snap; returns why there are none, or empty.
+std::string probeNvidiaSmi(GpuSnapshot& snap)
 {
-    GpuSnapshot snap;
-    snap.probed = true;
     std::vector<std::string> args = {
-        "--query-gpu=index,utilization.gpu,memory.used,memory.total,temperature.gpu",
+        "--query-gpu=index,utilization.gpu,memory.used,memory.total,temperature.gpu,name",
         "--format=csv,noheader,nounits"
     };
     auto res = runProcess("nvidia-smi", args, "");
-    if (!res || res->exitCode != 0)
-        return snap;
-    for (std::string_view line : splitLines(res->out)) {
-        line = trim(line);
-        if (line.empty())
-            continue;
-        std::vector<std::string_view> parts;
-        std::size_t pos = 0;
-        while (pos <= line.size()) {
-            std::size_t comma = line.find(',', pos);
-            std::string_view part = comma == std::string_view::npos ? line.substr(pos) : line.substr(pos, comma - pos);
-            parts.push_back(trim(part));
-            if (comma == std::string_view::npos)
-                break;
-            pos = comma + 1;
-        }
-        if (parts.size() < 5)
-            continue;
-        auto idx = parseUint64Arg(parts[0]);
-        auto util = parseFiniteDoubleArg(parts[1]);
-        auto memUsed = parseFiniteDoubleArg(parts[2]);
-        auto memTotal = parseFiniteDoubleArg(parts[3]);
-        auto temp = parseFiniteDoubleArg(parts[4]);
-        if (!idx || !util || !memUsed || !memTotal || !temp)
-            continue;
-        snap.gpus.push_back(GpuStat{ static_cast<int>(*idx), *util, *memUsed, *memTotal, *temp });
+    if (!res)
+        return "nvidia-smi not found";
+    if (res->exitCode != 0)
+        return "nvidia-smi exited " + std::to_string(res->exitCode);
+    for (const NvidiaSmiGpu& g : parseNvidiaSmi(res->out))
+        snap.gpus.push_back(GpuStat{ g.index, g.name, "nvidia-smi", g.utilizationPct, g.memoryUsedMb,
+                                     g.memoryTotalMb, std::nullopt, std::nullopt, g.temperatureC });
+    return snap.gpus.empty() ? "nvidia-smi listed no GPU" : std::string();
+}
+
+#ifdef _WIN32
+constexpr double bytesPerMb = 1024.0 * 1024.0;
+
+// Windows' GPU performance counters through pdh.dll, loaded at run time so forge loads it only for
+// `--gpu`. One query stays open for the whole watch: utilization is a rate between two collections.
+class GpuCounters
+{
+public:
+    enum Counter { engineUtilization,
+                   adapterDedicated,
+                   adapterShared,
+                   processDedicated,
+                   processShared,
+                   counterCount };
+
+    GpuCounters() = default;
+    GpuCounters(const GpuCounters&) = delete;
+    GpuCounters& operator=(const GpuCounters&) = delete;
+    ~GpuCounters()
+    {
+        if (query_)
+            closeQuery_(query_);
+        if (library_)
+            FreeLibrary(library_);
     }
+
+    // Opens the query; returns the error, or empty.
+    std::string open()
+    {
+        library_ = LoadLibraryW(L"pdh.dll");
+        if (!library_)
+            return "pdh.dll unavailable";
+        auto load = [&](const char* name) { return GetProcAddress(library_, name); };
+        auto openQuery = reinterpret_cast<PDH_STATUS(WINAPI*)(LPCWSTR, DWORD_PTR, PDH_HQUERY*)>(load("PdhOpenQueryW"));
+        addCounter_ = reinterpret_cast<PDH_STATUS(WINAPI*)(PDH_HQUERY, LPCWSTR, DWORD_PTR, PDH_HCOUNTER*)>(
+            load("PdhAddEnglishCounterW"));
+        collect_ = reinterpret_cast<PDH_STATUS(WINAPI*)(PDH_HQUERY)>(load("PdhCollectQueryData"));
+        getArray_ = reinterpret_cast<PDH_STATUS(WINAPI*)(PDH_HCOUNTER, DWORD, LPDWORD, LPDWORD,
+                                                         PPDH_FMT_COUNTERVALUE_ITEM_W)>(
+            load("PdhGetFormattedCounterArrayW"));
+        closeQuery_ = reinterpret_cast<PDH_STATUS(WINAPI*)(PDH_HQUERY)>(load("PdhCloseQuery"));
+        if (!openQuery || !addCounter_ || !collect_ || !getArray_ || !closeQuery_)
+            return "pdh.dll lacks a function";
+        if (PDH_STATUS status = openQuery(nullptr, 0, &query_); status != ERROR_SUCCESS) {
+            query_ = nullptr;
+            return "PdhOpenQuery failed: " + statusText(status);
+        }
+        static constexpr const wchar_t* paths[counterCount] = {
+            L"\\GPU Engine(*)\\Utilization Percentage",
+            L"\\GPU Adapter Memory(*)\\Dedicated Usage",
+            L"\\GPU Adapter Memory(*)\\Shared Usage",
+            L"\\GPU Process Memory(*)\\Dedicated Usage",
+            L"\\GPU Process Memory(*)\\Shared Usage",
+        };
+        for (int i = 0; i < counterCount; ++i)
+            if (PDH_STATUS status = addCounter_(query_, paths[i], 0, &counters_[i]); status != ERROR_SUCCESS)
+                return "GPU performance counters unavailable: " + utf16ToUtf8(paths[i]) + " " + statusText(status);
+        return {};
+    }
+
+    // Takes one reading of every counter; returns the error, or empty.
+    std::string collect()
+    {
+        if (PDH_STATUS status = collect_(query_); status != ERROR_SUCCESS)
+            return "PdhCollectQueryData failed: " + statusText(status);
+        ++collections_;
+        return {};
+    }
+
+    // Rate counters (utilization) need two collections.
+    bool hasRates() const { return collections_ >= 2; }
+
+    // The instances of one counter as of the last collection; no instance (nothing uses the GPU) is
+    // an empty list.
+    std::expected<std::vector<GpuCounterRow>, std::string> rows(Counter which)
+    {
+        std::vector<char> buffer;
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            DWORD size = static_cast<DWORD>(buffer.size()), count = 0;
+            auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(buffer.data());
+            PDH_STATUS status = getArray_(counters_[which], PDH_FMT_DOUBLE | PDH_FMT_NOCAP100, &size, &count,
+                                          buffer.empty() ? nullptr : items);
+            if (status == static_cast<PDH_STATUS>(PDH_MORE_DATA)) {
+                buffer.resize(size);
+                continue;
+            }
+            if (status == static_cast<PDH_STATUS>(PDH_CSTATUS_NO_INSTANCE) || status == static_cast<PDH_STATUS>(PDH_NO_DATA))
+                return std::vector<GpuCounterRow>{};
+            if (status != ERROR_SUCCESS)
+                return std::unexpected("PdhGetFormattedCounterArray failed: " + statusText(status));
+            std::vector<GpuCounterRow> result;
+            for (DWORD i = 0; i < count; ++i)
+                if (items[i].FmtValue.CStatus == PDH_CSTATUS_VALID_DATA || items[i].FmtValue.CStatus == PDH_CSTATUS_NEW_DATA)
+                    result.push_back(GpuCounterRow{ utf16ToUtf8(items[i].szName), items[i].FmtValue.doubleValue });
+            return result;
+        }
+        return std::unexpected("PdhGetFormattedCounterArray: the instance list kept growing");
+    }
+
+private:
+    static std::string statusText(PDH_STATUS status)
+    {
+        char text[16];
+        std::snprintf(text, sizeof text, "0x%08lx", static_cast<unsigned long>(status));
+        return text;
+    }
+
+    HMODULE library_ = nullptr;
+    PDH_HQUERY query_ = nullptr;
+    PDH_HCOUNTER counters_[counterCount] = {};
+    PDH_STATUS(WINAPI* addCounter_)(PDH_HQUERY, LPCWSTR, DWORD_PTR, PDH_HCOUNTER*) = nullptr;
+    PDH_STATUS(WINAPI* collect_)(PDH_HQUERY) = nullptr;
+    PDH_STATUS(WINAPI* getArray_)(PDH_HCOUNTER, DWORD, LPDWORD, LPDWORD, PPDH_FMT_COUNTERVALUE_ITEM_W) = nullptr;
+    PDH_STATUS(WINAPI* closeQuery_)(PDH_HQUERY) = nullptr;
+    int collections_ = 0;
+};
+
+// What `--gpu` keeps between samples: the DXGI list, read once, and the open counter query.
+struct GpuProbeState {
+    bool started = false;
+    DxgiAdapters dxgi;
+    bool opened = false;
+    std::string openError; // why the counters did not open; empty when they did
+    GpuCounters counters;
+};
+
+// Fills snap from the counters: the non-NVIDIA hardware adapters and the memory of the watched
+// processes. Returns why there is no adapter, or empty. pids: the watched processes.
+std::string probeWddm(GpuProbeState& state, std::span<const std::uint64_t> pids, GpuSnapshot& snap)
+{
+    if (!state.started) {
+        state.started = true;
+        state.dxgi = readDxgi();
+    }
+    std::vector<const DxgiAdapter*> adapters = gpuCounterAdapters(state.dxgi);
+    std::string noAdapter;
+    if (adapters.empty()) {
+        bool hardware = std::any_of(state.dxgi.rows.begin(), state.dxgi.rows.end(),
+                                    [](const DxgiAdapter& a) { return a.described && !a.software; });
+        noAdapter = state.dxgi.status != "available" ? state.dxgi.status
+                    : hardware                       ? "no non-NVIDIA hardware WDDM adapter"
+                                                     : "no hardware WDDM adapter";
+        if (pids.empty())
+            return noAdapter;
+    }
+    // The first sample opens the query; a rate needs a second collection, so its utilization is
+    // absent.
+    auto fail = [&](const std::string& error) {
+        snap.processMemoryReason = error;
+        return adapters.empty() ? noAdapter : error;
+    };
+    if (!state.opened) {
+        state.opened = true;
+        state.openError = state.counters.open();
+    }
+    if (!state.openError.empty())
+        return fail(state.openError);
+    if (std::string error = state.counters.collect(); !error.empty())
+        return fail(error);
+
+    auto rowsOf = [&](GpuCounters::Counter which) { return state.counters.rows(which); };
+    auto engines = state.counters.hasRates() ? rowsOf(GpuCounters::engineUtilization)
+                                             : std::expected<std::vector<GpuCounterRow>, std::string>(std::vector<GpuCounterRow>{});
+    auto adapterDedicated = rowsOf(GpuCounters::adapterDedicated);
+    auto adapterShared = rowsOf(GpuCounters::adapterShared);
+    auto processDedicated = rowsOf(GpuCounters::processDedicated);
+    auto processShared = rowsOf(GpuCounters::processShared);
+    for (const auto* rows : { &engines, &adapterDedicated, &adapterShared, &processDedicated, &processShared })
+        if (!*rows)
+            return fail(rows->error());
+
+    if (!pids.empty()) {
+        auto dedicated = gpuProcessBytes(*processDedicated, pids);
+        auto shared = gpuProcessBytes(*processShared, pids);
+        if (!dedicated || !shared)
+            snap.processMemoryReason = dedicated ? shared.error() : dedicated.error();
+        else {
+            snap.processDedicatedMb = *dedicated / bytesPerMb;
+            snap.processSharedMb = *shared / bytesPerMb;
+        }
+    }
+    for (const DxgiAdapter* adapter : adapters) {
+        std::uint32_t high = 0, low = 0;
+        std::from_chars(adapter->luid.data(), adapter->luid.data() + 8, high, 16);
+        std::from_chars(adapter->luid.data() + 8, adapter->luid.data() + 16, low, 16);
+        GpuStat stat;
+        stat.index = static_cast<int>(adapter->index);
+        stat.name = adapter->name;
+        stat.source = "pdh";
+        stat.memoryTotalMb = static_cast<double>(adapter->dedicatedVideoMemoryBytes) / bytesPerMb;
+        stat.sharedTotalMb = static_cast<double>(adapter->sharedSystemMemoryBytes) / bytesPerMb;
+        auto dedicated = gpuAdapterBytes(*adapterDedicated, high, low);
+        auto shared = gpuAdapterBytes(*adapterShared, high, low);
+        auto busiest = gpuBusiestEngine(*engines, high, low);
+        if (!dedicated || !shared || !busiest)
+            return fail(!dedicated ? dedicated.error() : !shared ? shared.error()
+                                                                 : busiest.error());
+        if (*dedicated)
+            stat.memoryUsedMb = **dedicated / bytesPerMb;
+        if (*shared)
+            stat.sharedUsedMb = **shared / bytesPerMb;
+        if (state.counters.hasRates())
+            stat.utilizationPct = *busiest;
+        snap.gpus.push_back(std::move(stat));
+    }
+    return noAdapter;
+}
+#endif
+
+// One sample of every GPU source. pids: the watched processes (Windows only).
+GpuSnapshot probeGpus(
+#ifdef _WIN32
+    GpuProbeState& state, std::span<const std::uint64_t> pids
+#endif
+)
+{
+    GpuSnapshot snap;
+    snap.probed = true;
+    std::string reason = probeNvidiaSmi(snap);
+#ifdef _WIN32
+    reason += "; " + probeWddm(state, pids, snap);
+#endif
     snap.available = !snap.gpus.empty();
+    if (!snap.available)
+        snap.reason = reason;
     return snap;
 }
 
@@ -1226,6 +1448,45 @@ std::string serializeAlertJson(const WatchAlert& a)
     return w.text();
 }
 
+// Writes the GPU keys of a sample or summary: gpuAvailable, then the GPUs (or why there are none)
+// and the watched processes' GPU memory. An unmeasured value is left out, never written as 0.
+void writeGpuJson(JsonWriter& w, const GpuSnapshot& gpu)
+{
+    if (!gpu.probed)
+        return;
+    w.key("gpuAvailable").boolean(gpu.available);
+    if (!gpu.available)
+        w.key("gpuReason").string(gpu.reason);
+    if (gpu.available) {
+        w.key("gpus").beginArray();
+        for (const auto& g : gpu.gpus) {
+            w.beginObject();
+            w.key("index").integer(g.index);
+            w.key("name").string(g.name);
+            w.key("source").string(g.source);
+            if (g.utilizationPct)
+                w.key("utilizationPct").number(*g.utilizationPct, 1);
+            if (g.memoryUsedMb)
+                w.key("memoryUsedMb").number(*g.memoryUsedMb, 1);
+            w.key("memoryTotalMb").number(g.memoryTotalMb, 1);
+            if (g.sharedUsedMb)
+                w.key("sharedUsedMb").number(*g.sharedUsedMb, 1);
+            if (g.sharedTotalMb)
+                w.key("sharedTotalMb").number(*g.sharedTotalMb, 1);
+            if (g.temperatureC)
+                w.key("temperatureC").number(*g.temperatureC, 1);
+            w.endObject();
+        }
+        w.endArray();
+    }
+    if (gpu.processDedicatedMb)
+        w.key("gpuDedicatedMb").number(*gpu.processDedicatedMb, 3);
+    if (gpu.processSharedMb)
+        w.key("gpuSharedMb").number(*gpu.processSharedMb, 3);
+    if (!gpu.processMemoryReason.empty())
+        w.key("gpuProcessMemoryReason").string(gpu.processMemoryReason);
+}
+
 std::string serializeSampleJson(const ProcessTelemetry& proc, const GpuSnapshot& gpu, const SlurmSnapshot& slurm,
                                 std::uint64_t logBytes)
 {
@@ -1241,22 +1502,7 @@ std::string serializeSampleJson(const ProcessTelemetry& proc, const GpuSnapshot&
         w.key("privateMb").number(proc.privateMb, 3);
     }
     w.key("logBytes").integer(logBytes);
-    if (gpu.probed) {
-        w.key("gpuAvailable").boolean(gpu.available);
-        if (gpu.available) {
-            w.key("gpus").beginArray();
-            for (const auto& g : gpu.gpus) {
-                w.beginObject();
-                w.key("index").integer(g.index);
-                w.key("utilizationPct").number(g.utilizationPct, 1);
-                w.key("memoryUsedMb").number(g.memoryUsedMb, 1);
-                w.key("memoryTotalMb").number(g.memoryTotalMb, 1);
-                w.key("temperatureC").number(g.temperatureC, 1);
-                w.endObject();
-            }
-            w.endArray();
-        }
-    }
+    writeGpuJson(w, gpu);
     if (slurm.probed) {
         w.key("slurmAvailable").boolean(slurm.available);
         if (slurm.available) {
@@ -1288,7 +1534,8 @@ std::string serializeMetricJson(const ParsedMetric& m)
 using WatchPeak = std::optional<std::pair<double, double>>;
 
 struct WatchPeaks {
-    WatchPeak rssMb, privateMb, processCount, cpuPct, gpuUtilizationPct, gpuMemoryUsedMb, gpuTemperatureC;
+    WatchPeak rssMb, privateMb, processCount, cpuPct, gpuUtilizationPct, gpuMemoryUsedMb, gpuTemperatureC,
+        gpuDedicatedMb, gpuSharedMb;
     bool rssFromOs = false;
     bool privateFromOs = false;
 };
@@ -1354,6 +1601,8 @@ std::string formatWatchPeaks(const WatchState& state, bool processWatched)
     add("gpu-util", p.gpuUtilizationPct, "%", "");
     add("gpu-mem", p.gpuMemoryUsedMb, "MB", "");
     add("gpu-temp", p.gpuTemperatureC, "C", "");
+    add("gpu-dedicated", p.gpuDedicatedMb, "MB", "");
+    add("gpu-shared", p.gpuSharedMb, "MB", "");
     return text;
 }
 
@@ -1383,7 +1632,7 @@ std::string serializeSummaryJson(const WatchState& state, const ProcessTelemetry
     }
     const WatchPeaks& p = state.peaks;
     if (p.rssMb || p.privateMb || p.processCount || p.cpuPct || p.gpuUtilizationPct || p.gpuMemoryUsedMb ||
-        p.gpuTemperatureC) {
+        p.gpuTemperatureC || p.gpuDedicatedMb || p.gpuSharedMb) {
         w.key("peak").beginObject();
         writeWatchPeak(w, "rssMb", p.rssMb, 3, p.rssFromOs ? "os" : "sampled");
         writeWatchPeak(w, "privateMb", p.privateMb, 3, p.privateFromOs ? "os" : "sampled");
@@ -1392,6 +1641,8 @@ std::string serializeSummaryJson(const WatchState& state, const ProcessTelemetry
         writeWatchPeak(w, "gpuUtilizationPct", p.gpuUtilizationPct, 1, "sampled");
         writeWatchPeak(w, "gpuMemoryUsedMb", p.gpuMemoryUsedMb, 1, "sampled");
         writeWatchPeak(w, "gpuTemperatureC", p.gpuTemperatureC, 1, "sampled");
+        writeWatchPeak(w, "gpuDedicatedMb", p.gpuDedicatedMb, 3, "sampled");
+        writeWatchPeak(w, "gpuSharedMb", p.gpuSharedMb, 3, "sampled");
         w.endObject();
     }
     w.key("metrics").beginObject();
@@ -1405,22 +1656,7 @@ std::string serializeSummaryJson(const WatchState& state, const ProcessTelemetry
         w.key("stepsPerSec").number(*stepsPerSec, 4);
     if (etaSeconds)
         w.key("etaSeconds").number(*etaSeconds, 2);
-    if (gpu.probed) {
-        w.key("gpuAvailable").boolean(gpu.available);
-        if (gpu.available) {
-            w.key("gpus").beginArray();
-            for (const auto& g : gpu.gpus) {
-                w.beginObject();
-                w.key("index").integer(g.index);
-                w.key("utilizationPct").number(g.utilizationPct, 1);
-                w.key("memoryUsedMb").number(g.memoryUsedMb, 1);
-                w.key("memoryTotalMb").number(g.memoryTotalMb, 1);
-                w.key("temperatureC").number(g.temperatureC, 1);
-                w.endObject();
-            }
-            w.endArray();
-        }
-    }
+    writeGpuJson(w, gpu);
     if (slurm.probed) {
         w.key("slurmAvailable").boolean(slurm.available);
         if (slurm.available) {
@@ -1448,6 +1684,150 @@ std::string serializeSummaryJson(const WatchState& state, const ProcessTelemetry
 
 } // namespace
 
+
+std::vector<const DxgiAdapter*> gpuCounterAdapters(const DxgiAdapters& dxgi)
+{
+    std::vector<const DxgiAdapter*> adapters;
+    for (const DxgiAdapter& adapter : dxgi.rows)
+        if (adapter.described && !adapter.software && adapter.vendorId != pciVendorNvidia)
+            adapters.push_back(&adapter);
+    return adapters;
+}
+
+std::expected<GpuInstance, std::string> parseGpuInstance(std::string_view name)
+{
+    std::string_view rest = name;
+    auto fail = [&](std::string_view part) {
+        return std::unexpected("GPU counter instance \"" + std::string(name) + "\": bad " + std::string(part));
+    };
+    // Consumes `literal`, then the digits (base 10 or 16) after it up to the next '_' or the end.
+    auto field = [&](std::string_view literal, int base, std::uint64_t& value) {
+        if (!rest.starts_with(literal))
+            return false;
+        rest.remove_prefix(literal.size());
+        std::size_t end = rest.find('_');
+        std::string_view digits = rest.substr(0, end);
+        if (digits.empty() || digits.size() > (base == 16 ? 8u : 19u))
+            return false;
+        auto [ptr, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), value, base);
+        if (ec != std::errc() || ptr != digits.data() + digits.size())
+            return false;
+        rest.remove_prefix(digits.size());
+        return true;
+    };
+    GpuInstance instance;
+    std::uint64_t value = 0;
+    if (rest.starts_with("pid_")) {
+        if (!field("pid_", 10, value))
+            return fail("pid");
+        instance.pid = value;
+        if (!rest.starts_with("_"))
+            return fail("pid");
+        rest.remove_prefix(1);
+    }
+    if (!field("luid_0x", 16, value) || !rest.starts_with("_"))
+        return fail("luid high part");
+    instance.luidHigh = static_cast<std::uint32_t>(value);
+    rest.remove_prefix(1);
+    if (!field("0x", 16, value))
+        return fail("luid low part");
+    instance.luidLow = static_cast<std::uint32_t>(value);
+    if (!rest.starts_with("_"))
+        return fail("phys");
+    rest.remove_prefix(1);
+    if (!field("phys_", 10, value) || value > 0xFFFFFFFFu)
+        return fail("phys");
+    instance.phys = static_cast<std::uint32_t>(value);
+    if (rest.empty())
+        return instance;
+    if (!rest.starts_with("_") || !(rest.remove_prefix(1), field("eng_", 10, value)) || value > 0xFFFFFFFFu)
+        return fail("eng");
+    instance.engine = static_cast<std::uint32_t>(value);
+    if (!rest.starts_with("_engtype_")) // the type may be empty: a real engine has been seen with none
+        return fail("engtype");
+    instance.engineType = std::string(rest.substr(9));
+    return instance;
+}
+
+std::expected<double, std::string> gpuBusiestEngine(std::span<const GpuCounterRow> engines, std::uint32_t luidHigh,
+                                                    std::uint32_t luidLow)
+{
+    std::map<std::pair<std::uint32_t, std::uint32_t>, double> perEngine; // (phys, eng) -> sum over processes
+    for (const GpuCounterRow& row : engines) {
+        auto instance = parseGpuInstance(row.instance);
+        if (!instance)
+            return std::unexpected(instance.error());
+        if (!instance->engine)
+            return std::unexpected("GPU Engine instance \"" + row.instance + "\" has no engine");
+        if (instance->luidHigh == luidHigh && instance->luidLow == luidLow)
+            perEngine[{ instance->phys, *instance->engine }] += row.value;
+    }
+    double busiest = 0.0;
+    for (const auto& [engine, percent] : perEngine)
+        busiest = std::max(busiest, percent);
+    return busiest;
+}
+
+std::expected<std::optional<double>, std::string> gpuAdapterBytes(std::span<const GpuCounterRow> rows,
+                                                                  std::uint32_t luidHigh, std::uint32_t luidLow)
+{
+    std::optional<double> bytes;
+    for (const GpuCounterRow& row : rows) {
+        auto instance = parseGpuInstance(row.instance);
+        if (!instance)
+            return std::unexpected(instance.error());
+        if (instance->luidHigh == luidHigh && instance->luidLow == luidLow)
+            bytes = bytes.value_or(0.0) + row.value;
+    }
+    return bytes;
+}
+
+std::expected<double, std::string> gpuProcessBytes(std::span<const GpuCounterRow> rows,
+                                                   std::span<const std::uint64_t> pids)
+{
+    double bytes = 0.0;
+    for (const GpuCounterRow& row : rows) {
+        auto instance = parseGpuInstance(row.instance);
+        if (!instance)
+            return std::unexpected(instance.error());
+        if (!instance->pid)
+            return std::unexpected("GPU Process Memory instance \"" + row.instance + "\" has no pid");
+        if (std::find(pids.begin(), pids.end(), *instance->pid) != pids.end())
+            bytes += row.value;
+    }
+    return bytes;
+}
+
+std::vector<NvidiaSmiGpu> parseNvidiaSmi(std::string_view text)
+{
+    std::vector<NvidiaSmiGpu> gpus;
+    for (std::string_view line : splitLines(text)) {
+        line = trim(line);
+        if (line.empty())
+            continue;
+        std::vector<std::string_view> parts;
+        std::size_t pos = 0;
+        while (parts.size() < 5) { // the sixth column, the name, is the rest of the line
+            std::size_t comma = line.find(',', pos);
+            if (comma == std::string_view::npos)
+                break;
+            parts.push_back(trim(line.substr(pos, comma - pos)));
+            pos = comma + 1;
+        }
+        if (parts.size() < 5)
+            continue;
+        auto index = parseUint64Arg(parts[0]);
+        auto util = parseFiniteDoubleArg(parts[1]);
+        auto used = parseFiniteDoubleArg(parts[2]);
+        auto total = parseFiniteDoubleArg(parts[3]);
+        auto temp = parseFiniteDoubleArg(parts[4]);
+        if (!index || !util || !used || !total || !temp)
+            continue;
+        gpus.push_back(NvidiaSmiGpu{ static_cast<int>(*index), *util, *used, *total, *temp,
+                                     std::string(trim(line.substr(pos))) });
+    }
+    return gpus;
+}
 // Records `value` seen at `atSec` if it exceeds the stored peak; a tie keeps the earlier time.
 void watchUpdatePeak(std::optional<std::pair<double, double>>& peak, double value, double atSec)
 {
@@ -1733,6 +2113,9 @@ int watchCommand(std::span<const std::string_view> args, Sink out, Sink err)
 
     ProcessTelemetry lastProc;
     GpuSnapshot lastGpu;
+#ifdef _WIN32
+    GpuProbeState gpuState;
+#endif
     SlurmSnapshot lastSlurm;
 
     for (;;) {
@@ -1812,15 +2195,24 @@ int watchCommand(std::span<const std::string_view> args, Sink out, Sink err)
             }
         }
 
-        if (opts.gpu)
-            lastGpu = probeNvidiaSmi();
-        if (opts.gpu && lastGpu.available) {
+        if (opts.gpu) {
+#ifdef _WIN32
+            lastGpu = probeGpus(gpuState, lastProc.alive ? std::span<const std::uint64_t>(lastProc.pids) : std::span<const std::uint64_t>());
+#else
+            lastGpu = probeGpus();
+#endif
             double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - state.startWall).count();
+            auto peak = [&](WatchPeak& slot, const std::optional<double>& value) {
+                if (value)
+                    watchUpdatePeak(slot, *value, sec);
+            };
             for (const auto& g : lastGpu.gpus) {
-                watchUpdatePeak(state.peaks.gpuUtilizationPct, g.utilizationPct, sec);
-                watchUpdatePeak(state.peaks.gpuMemoryUsedMb, g.memoryUsedMb, sec);
-                watchUpdatePeak(state.peaks.gpuTemperatureC, g.temperatureC, sec);
+                peak(state.peaks.gpuUtilizationPct, g.utilizationPct);
+                peak(state.peaks.gpuMemoryUsedMb, g.memoryUsedMb);
+                peak(state.peaks.gpuTemperatureC, g.temperatureC);
             }
+            peak(state.peaks.gpuDedicatedMb, lastGpu.processDedicatedMb);
+            peak(state.peaks.gpuSharedMb, lastGpu.processSharedMb);
         }
         if (opts.slurmJobId)
             lastSlurm = probeSlurmJob(*opts.slurmJobId);
