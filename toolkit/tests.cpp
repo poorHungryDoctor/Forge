@@ -807,6 +807,60 @@ void hardwareMeasure()
         CHECK(!pick(65536, 32768).has_value());   // 32 KiB is not above the smaller level
     }
 
+    // The plan from an injected cache table, so its rules hold on any machine. Chase sizes by hand:
+    // the curve point (4096 x 2^(k/2), rounded down to a multiple of 256) that is the largest at
+    // most half of the level and above the level before it.
+    {
+        auto cache = [](unsigned level, std::string kind, std::uint64_t bytes) {
+            MachineCache made;
+            made.level = level;
+            made.kind = std::move(kind);
+            made.bytes = bytes;
+            made.lineBytes = 64;
+            return made;
+        };
+        auto chaseBytes = [](const MeasurePlan& plan) {
+            std::vector<std::uint64_t> bytes;
+            for (std::size_t index : plan.picked)
+                bytes.push_back(plan.sizes[index]);
+            return bytes;
+        };
+        // An i5-1035G4 as Windows reports it: k = 5 gives 23170.5, k = 19 gives 2965820.8.
+        const std::vector<MachineCache> laptop = { cache(1, "data", 49152), cache(1, "instruction", 32768), cache(2, "unified", 524288),
+                                                   cache(3, "unified", 6291456) };
+        auto plan = measurePlan(laptop, false);
+        CHECK(plan && plan->levels == std::vector<std::size_t>({ 0, 2, 3 }) && chaseBytes(*plan) == std::vector<std::uint64_t>({ 23040, 262144, 2965760 }));
+        CHECK(plan && plan->memoryBytes == 16 * 6291456 && plan->memoryUnmeasured.empty());
+        auto quickPlan = measurePlan(laptop, true);
+        CHECK(quickPlan && quickPlan->memoryBytes == 4 * 6291456);
+        // Memory needs a buffer at least twice the last level and at most 256 MiB, so 128 MiB is
+        // the largest last level with memory measured. Over it, as on some of GitHub's Linux
+        // runners (480 MiB for cpu0), memory is not measured, with the reason, and the levels above
+        // keep their sizes (k = 4, 14); the last level's chase is the curve's top, 128 MiB.
+        auto table = [&](std::uint64_t last) {
+            return std::vector<MachineCache>{ cache(1, "data", 32768), cache(2, "unified", 1048576), cache(3, "unified", last) };
+        };
+        auto runner = measurePlan(table(503316480), false);
+        CHECK(runner && chaseBytes(*runner) == std::vector<std::uint64_t>({ 16384, 524288, 134217728 }));
+        CHECK(runner && runner->memoryBytes == 0 && runner->memoryUnmeasured == "last level cache of 503316480 bytes is too large to measure memory in 256 MiB");
+        auto largest = measurePlan(table(134217728), true);
+        CHECK(largest && largest->memoryBytes == 268435456 && largest->memoryUnmeasured.empty());
+        auto over = measurePlan(table(134217728 + 64), false);
+        CHECK(over && over->memoryBytes == 0 && !over->memoryUnmeasured.empty());
+        // A table measure cannot use is a named error: no data cache, a line size the chase does
+        // not support, a level no curve size fits (an L2 of 48 KiB: the largest point at most half
+        // of it, 23040, is not above the 32 KiB L1).
+        auto refused = [&](std::vector<MachineCache> caches, std::string_view named) {
+            auto wrong = measurePlan(caches, false);
+            return !wrong && wrong.error().find(named) != std::string::npos;
+        };
+        MachineCache narrow = cache(1, "data", 32768);
+        narrow.lineBytes = 32;
+        CHECK(refused({ cache(1, "instruction", 32768) }, "no data cache"));
+        CHECK(refused({ narrow }, "line size 32"));
+        CHECK(refused({ cache(1, "data", 32768), cache(2, "unified", 49152) }, "L2 cache of 49152"));
+    }
+
     // CPUID bits, from the Intel SDM: leaf 1 ECX bit 12 FMA, 27 OSXSAVE, 28 AVX; leaf 7 EBX bit 5 AVX2;
     // XCR0 bits 1 and 2 are XMM and YMM state.
     {
@@ -887,11 +941,21 @@ void hardwareMeasure()
         noIssue.issuePerCycle.reset();
         auto bare = parseJson(machineModelJson(noIssue));
         CHECK(bare && !bare->get("issue") && readMachineModel(machineModelJson(noIssue)) == noIssue);
+        // Unmeasured memory: no "memory", the reason under "unmeasured", read back equal.
+        MachineModel noMemory = model;
+        noMemory.memoryLatencyNs = noMemory.memoryReadGBs = 0.0;
+        noMemory.memoryUnmeasured = "last level cache of 503316480 bytes is too large to measure memory in 256 MiB";
+        auto unmeasured = parseJson(machineModelJson(noMemory));
+        CHECK(unmeasured && !unmeasured->get("memory") && unmeasured->get("unmeasured") && unmeasured->get("unmeasured")->get("memory") &&
+              unmeasured->get("unmeasured")->get("memory")->strOr() == noMemory.memoryUnmeasured);
+        CHECK(readMachineModel(machineModelJson(noMemory)) == noMemory);
+        CHECK(doc && !doc->get("unmeasured"));
         // Each rule of the reader, by the path its error names.
         for (auto [text, path] : { std::pair{ R"({"schema":"forge-machine-2"})", "forge-machine-1" },
                                    std::pair{ R"({"schema":"forge-machine-1","cpu":{"name":5}})", "cpu.name" },
                                    std::pair{ R"({"schema":"forge-machine-1","caches":[{"level":1,"latencyCycles":-5}]})", "caches[0].latencyCycles" },
                                    std::pair{ R"({"schema":"forge-machine-1","ops":{"fadd.scalar":{"latency":4}}})", "ops.fadd.scalar" },
+                                   std::pair{ R"({"schema":"forge-machine-1","unmeasured":{"memory":5}})", "unmeasured.memory" },
                                    std::pair{ R"({"schema":"forge-machine-1","coreToCore":{"logical":[0,1],"oneWayNs":[[0,40]]}})", "coreToCore.oneWayNs" } }) {
             auto wrong = readMachineModel(text);
             CHECK(!wrong && wrong.error().find(path) != std::string::npos);
@@ -908,61 +972,63 @@ void hardwareMeasure()
         CHECK(both.code == 2 && both.out.empty());
     }
 
-    // Live, --quick: only what is physically certain on any machine. A last level over half the
-    // memory buffer's 256 MiB is refused by name (README, `memory`), and some of GitHub's Linux
-    // runners report a 480 MiB one: there the refusal must name a size that large.
-    const char* tooLarge = "forge hardware measure: last level cache of ";
-    if (Result live = runForge({ "hardware", "measure", "--quick" }); live.code == 1 && live.err.find(tooLarge) != std::string::npos) {
-        const std::string named = live.err.substr(live.err.find(tooLarge) + std::strlen(tooLarge));
-        const auto bytes = parseUnsignedInt64(std::string_view(named).substr(0, named.find(' ')));
-        CHECK(bytes && *bytes > (std::uint64_t{ 128 } << 20) && live.out.empty());
-        std::fprintf(stderr, "hardware: measure refused, as documented: last level cache of %s", named.c_str());
-    } else {
-        CHECK(live.code == 0);
-        if (live.code != 0)
-            std::fprintf(stderr, "%s", live.err.c_str());
-        auto doc = parseJson(live.out);
-        CHECK(doc.has_value() && doc->get("schema") && doc->get("schema")->strOr() == "forge-machine-1");
-        if (doc && doc->get("ops")) {
-            auto good = [](const JsonValue* v) { return v && v->isNumber() && std::isfinite(v->numVal) && v->numVal > 0.0; };
-            CHECK(good(doc->get("clock")->get("cyclesPerSecond")));
-            const JsonValue* ops = doc->get("ops");
-            CHECK(ops->get("fadd.scalar") && ops->get("iadd.scalar") && ops->get("fdiv.v128"));
-            for (std::size_t i = 0; i < ops->objKeys.size(); ++i) {
-                const JsonValue& op = ops->objVals[i];
-                CHECK(good(op.get("latency")) && good(op.get("perCycle")));
-                // Independent operations never finish slower than the chain of dependent ones.
-                if (good(op.get("latency")) && good(op.get("perCycle")))
-                    CHECK(op.get("perCycle")->numVal >= 1.0 / op.get("latency")->numVal);
-            }
-            // The issue width: independent one-cycle instructions issue at least one a cycle on any
-            // x86-64 core.
-            CHECK(doc->get("issue") && good(doc->get("issue")->get("perCycle")) && doc->get("issue")->get("perCycle")->numVal >= 1.0);
-            const JsonValue* caches = doc->get("caches");
-            double l1Cycles = 0.0;
-            for (const JsonValue& cache : caches->arrVal) {
-                if (cache.get("kind")->strOr() == "instruction") continue;
-                CHECK(good(cache.get("latencyCycles")) && good(cache.get("readBytesPerCycle")) && good(cache.get("bytes")));
-                // The first data cache alone has its store bandwidth measured.
-                CHECK(good(cache.get("writeBytesPerCycle")) == (l1Cycles == 0.0));
-                if (l1Cycles == 0.0 && good(cache.get("latencyCycles"))) l1Cycles = cache.get("latencyCycles")->numVal;
-            }
-            CHECK(good(doc->get("load")->get("latencyCycles")));
-            const JsonValue* memory = doc->get("memory");
-            CHECK(good(memory->get("latencyNs")) && good(memory->get("readGBs")));
-            // The smallest buffer is served faster than main memory.
-            if (good(memory->get("latencyNs")))
-                CHECK(l1Cycles / doc->get("clock")->get("cyclesPerSecond")->numVal * 1e9 < memory->get("latencyNs")->numVal);
-            const JsonValue* c2c = doc->get("coreToCore");
-            std::size_t n = c2c->get("logical")->arrVal.size();
-            CHECK(n >= 1 && c2c->get("oneWayNs")->arrVal.size() == n);
-            for (std::size_t i = 0; i < n; ++i)
-                for (std::size_t j = 0; j < n; ++j) {
-                    const JsonValue& cell = c2c->get("oneWayNs")->arrVal[i].arrVal[j];
-                    CHECK(i == j ? cell.numVal == 0.0 : good(&cell));
-                    CHECK(cell.numVal == c2c->get("oneWayNs")->arrVal[j].arrVal[i].numVal);
-                }
+    // Live, --quick: only what is physically certain on any machine. Memory needs a buffer at least
+    // twice the last level and at most 256 MiB (README, `memory`), and some of GitHub's Linux
+    // runners report a 480 MiB last level: there memory is absent and its reason, which stderr also
+    // gives, is under "unmeasured".
+    Result live = runForge({ "hardware", "measure", "--quick" });
+    CHECK(live.code == 0);
+    if (live.code != 0)
+        std::fprintf(stderr, "%s", live.err.c_str());
+    auto doc = parseJson(live.out);
+    CHECK(doc.has_value() && doc->get("schema") && doc->get("schema")->strOr() == "forge-machine-1");
+    if (doc && doc->get("ops")) {
+        auto good = [](const JsonValue* v) { return v && v->isNumber() && std::isfinite(v->numVal) && v->numVal > 0.0; };
+        CHECK(good(doc->get("clock")->get("cyclesPerSecond")));
+        const JsonValue* ops = doc->get("ops");
+        CHECK(ops->get("fadd.scalar") && ops->get("iadd.scalar") && ops->get("fdiv.v128"));
+        for (std::size_t i = 0; i < ops->objKeys.size(); ++i) {
+            const JsonValue& op = ops->objVals[i];
+            CHECK(good(op.get("latency")) && good(op.get("perCycle")));
+            // Independent operations never finish slower than the chain of dependent ones.
+            if (good(op.get("latency")) && good(op.get("perCycle")))
+                CHECK(op.get("perCycle")->numVal >= 1.0 / op.get("latency")->numVal);
         }
+        // The issue width: independent one-cycle instructions issue at least one a cycle on any
+        // x86-64 core.
+        CHECK(doc->get("issue") && good(doc->get("issue")->get("perCycle")) && doc->get("issue")->get("perCycle")->numVal >= 1.0);
+        const JsonValue* caches = doc->get("caches");
+        double l1Cycles = 0.0;
+        std::int64_t lastLevel = 0;
+        for (const JsonValue& cache : caches->arrVal) {
+            if (cache.get("kind")->strOr() == "instruction") continue;
+            CHECK(good(cache.get("latencyCycles")) && good(cache.get("readBytesPerCycle")) && good(cache.get("bytes")));
+            // The first data cache alone has its store bandwidth measured.
+            CHECK(good(cache.get("writeBytesPerCycle")) == (l1Cycles == 0.0));
+            if (l1Cycles == 0.0 && good(cache.get("latencyCycles"))) l1Cycles = cache.get("latencyCycles")->numVal;
+            lastLevel = cache.get("bytes")->intOr(0);
+        }
+        CHECK(good(doc->get("load")->get("latencyCycles")));
+        const JsonValue* memory = doc->get("memory");
+        const JsonValue* unmeasured = doc->get("unmeasured") ? doc->get("unmeasured")->get("memory") : nullptr;
+        if (lastLevel > (std::int64_t{ 128 } << 20)) {
+            CHECK(!memory && unmeasured && !unmeasured->strOr().empty() && live.err.find(unmeasured->strOr()) != std::string::npos);
+            std::fprintf(stderr, "hardware: measure left memory out, as documented: %s\n", unmeasured ? std::string(unmeasured->strOr()).c_str() : "");
+        } else {
+            CHECK(!unmeasured && memory && good(memory->get("latencyNs")) && good(memory->get("readGBs")));
+            // The smallest buffer is served faster than main memory.
+            if (memory && good(memory->get("latencyNs")))
+                CHECK(l1Cycles / doc->get("clock")->get("cyclesPerSecond")->numVal * 1e9 < memory->get("latencyNs")->numVal);
+        }
+        const JsonValue* c2c = doc->get("coreToCore");
+        std::size_t n = c2c->get("logical")->arrVal.size();
+        CHECK(n >= 1 && c2c->get("oneWayNs")->arrVal.size() == n);
+        for (std::size_t i = 0; i < n; ++i)
+            for (std::size_t j = 0; j < n; ++j) {
+                const JsonValue& cell = c2c->get("oneWayNs")->arrVal[i].arrVal[j];
+                CHECK(i == j ? cell.numVal == 0.0 : good(&cell));
+                CHECK(cell.numVal == c2c->get("oneWayNs")->arrVal[j].arrVal[i].numVal);
+            }
     }
 }
 

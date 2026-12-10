@@ -251,6 +251,7 @@ struct MachineModel {
     double memoryLatencyNs = 0.0;
     double memoryReadGBs = 0.0;
     double memorySpread = 0.0;
+    std::string memoryUnmeasured;            // why memory was not measured (then 0 above); empty when it was
     std::vector<unsigned> coreLogical;      // logical processors measured
     std::vector<std::vector<double>> coreNs; // [i][j] one-way ns between coreLogical[i] and [j]
 
@@ -259,7 +260,8 @@ struct MachineModel {
 
 // The model as compact forge-machine-1 JSON. The key "load" repeats the first data cache's latency
 // for readers of the file; readMachineModel takes it from "caches". Values keep three decimals
-// (cyclesPerSecond none); the spreads and the caches' ways are not written.
+// (cyclesPerSecond none); the spreads and the caches' ways are not written. With memoryUnmeasured
+// set, "memory" is absent and "unmeasured": {"memory": reason} is written in its place.
 std::string machineModelJson(const MachineModel& model);
 // A forge-machine-1 file as a MachineModel: what machineModelJson wrote reads back equal. An absent
 // key leaves the default; another schema, a value of the wrong kind, a negative number, an
@@ -290,6 +292,20 @@ std::vector<std::uint64_t> measureCurveSizes(std::uint64_t lastLevelBytes);
 // there), or nullopt when none.
 std::optional<std::size_t> measurePickLevel(std::span<const std::uint64_t> sizes, std::uint64_t cacheBytes,
                                             std::uint64_t smallerBytes);
+// What `forge hardware measure` measures the data caches and memory with, from the cache table
+// alone.
+struct MeasurePlan {
+    unsigned lineBytes = 0;           // the first data cache's line
+    std::vector<std::uint64_t> sizes; // the latency curve: measureCurveSizes of the last data level
+    std::vector<std::size_t> levels;  // the data levels, as indices in the table, ascending
+    std::vector<std::size_t> picked;  // for each of levels, the index in sizes of its chase
+    std::uint64_t memoryBytes = 0;    // the memory buffer; 0 when memory is not measured
+    std::string memoryUnmeasured;     // why memory is not measured; empty when it is
+};
+// The plan for caches, a table as hardwareCaches gives it. quick: the --quick memory buffer. A
+// named error for a table with no data cache, an unsupported line size, or a level no curve size
+// fits.
+std::expected<MeasurePlan, std::string> measurePlan(std::span<const MachineCache> caches, bool quick);
 // Whether the 256-bit and FMA kernels may run, from CPUID leaf 1 ECX, leaf 7 EBX and XCR0: AVX and
 // OSXSAVE set, the OS saving XMM and YMM state, and the AVX2 and FMA bits set.
 bool measureHasAvx2Fma(std::uint32_t ecx1, std::uint32_t ebx7, std::uint64_t xcr0);

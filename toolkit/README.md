@@ -139,13 +139,20 @@ under a second) is for tests.
   chase). On the i5-1035G4 five full runs gave 58.8 to 63.4 bytes a cycle, and the level's spread,
   the worst of its three measurements, 11.7 to 85.0%, against 12.5 and 15.6% in two runs without the
   store probe: the minimum holds, the slowest repetition varies. Instruction caches are listed
-  without measured fields. Curve buffers are alive together (about 3.4
-  times the largest), so the top footprint is the smaller of 4 times the last level and 128 MiB.
-- `memory`: the full random cycle over a buffer 16 times the last level (256 MiB at most; a last level
-  too large for that is an error). It includes 4 KiB page walks, and about 6% of the loads can still
-  hit the last level. It is not page-local: the same walk gave 63 to 68 ns against 154 to 169 ns for
-  full random, a gap too large to tell address translation from a prefetcher or DRAM row hits, so
-  the figure that cannot be a prefetcher hit is kept. Bandwidth is one thread.
+  without measured fields. Curve buffers are alive together, and from 1 MiB each spans twice its
+  footprint, so they take 7 to 8 times the top footprint (computed from the sizes: 872 MiB for a
+  128 MiB top, 200 MiB for the i5-1035G4's 24 MiB; a `--quick` run there peaked at 203 MiB of
+  private bytes, and at 883 MiB in a temporary build whose cache table had a 480 MiB last level); the
+  top footprint is therefore the smaller of 4 times the last level and 128 MiB.
+- `memory`: the full random cycle over a buffer 16 times the last level, 256 MiB at most. Under twice
+  the last level most loads would hit it, so a last level over 128 MiB (some of GitHub's Linux runners
+  report 480 MiB for cpu0) leaves `memory` out: `unmeasured.memory` gives the reason, stderr gives the
+  same, every other value is measured and the exit code is 0. Each level's chase size follows the
+  rule above (a 480 MiB last level is chased at the curve's top, 128 MiB). It includes 4 KiB page
+  walks, and about 6% of the loads can still hit the last level. It is not page-local: the same walk
+  gave 63 to 68 ns against 154 to 169 ns for full random, a gap too large to tell address translation
+  from a prefetcher or DRAM row hits, so the figure that cannot be a prefetcher hit is kept. Bandwidth
+  is one thread.
 - `coreToCore`: two threads pinned to logical processors i and j pass one atomic counter in its own
   cache line back and forth; one-way ns is elapsed over twice the round trips. The two directions are
   not told apart, so the matrix is symmetric by construction; the diagonal is 0 (same processor). Only

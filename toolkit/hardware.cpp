@@ -3166,6 +3166,37 @@ std::optional<std::size_t> measurePickLevel(std::span<const std::uint64_t> sizes
     return std::nullopt;
 }
 
+std::expected<MeasurePlan, std::string> measurePlan(std::span<const MachineCache> caches, bool quick)
+{
+    MeasurePlan plan;
+    for (std::size_t i = 0; i < caches.size(); ++i)
+        if (caches[i].kind != "instruction") plan.levels.push_back(i);
+    if (plan.levels.empty()) return std::unexpected("no data cache found");
+    plan.lineBytes = caches[plan.levels.front()].lineBytes;
+    if (plan.lineBytes == 0 || plan.lineBytes % 64 != 0 || plan.lineBytes > 256)
+        return std::unexpected("cache line size " + std::to_string(plan.lineBytes) + " is not supported");
+    const std::uint64_t lastLevel = caches[plan.levels.back()].bytes;
+    plan.sizes = measureCurveSizes(lastLevel);
+    std::uint64_t smaller = 0;
+    for (std::size_t level : plan.levels) {
+        const MachineCache& cache = caches[level];
+        auto pick = measurePickLevel(plan.sizes, cache.bytes, smaller);
+        if (!pick) return std::unexpected("no buffer size well inside the L" + std::to_string(cache.level) + " cache of " + std::to_string(cache.bytes) + " bytes");
+        plan.picked.push_back(*pick);
+        smaller = cache.bytes;
+    }
+    // Memory is a chase over sixteen times the last level, which leaves about 6% of the loads to
+    // hit in it (a quick run: four times), at most measureMaxBufferBytes. Under twice the last
+    // level most loads would hit in it, which is not memory, so a last level over half of
+    // measureMaxBufferBytes leaves memory unmeasured.
+    if (lastLevel > measureMaxBufferBytes / 2)
+        plan.memoryUnmeasured = "last level cache of " + std::to_string(lastLevel) + " bytes is too large to measure memory in " +
+                                std::to_string(measureMaxBufferBytes >> 20) + " MiB";
+    else
+        plan.memoryBytes = std::min<std::uint64_t>((quick ? 4 : 16) * lastLevel, measureMaxBufferBytes);
+    return plan;
+}
+
 bool measureHasAvx2Fma(std::uint32_t ecx1, std::uint32_t ebx7, std::uint64_t xcr0)
 {
     const bool osSavesYmm = (ecx1 >> 27 & 1) && (ecx1 >> 28 & 1) && (xcr0 & 6) == 6;
@@ -3198,8 +3229,11 @@ std::string machineModelText(const MachineModel& model)
         text += cache.writeBytesPerCycle ? fixed(*cache.writeBytesPerCycle, 2) : "-";
         text += "  " + fixed(cache.spread * 100, 1) + "%\n";
     }
-    text += "\nmemory: " + fixed(model.memoryLatencyNs, 1) + " ns load-to-use, " + fixed(model.memoryReadGBs, 2) +
-            " GB/s read (one thread), spread " + fixed(model.memorySpread * 100, 1) + "%\n";
+    if (model.memoryUnmeasured.empty())
+        text += "\nmemory: " + fixed(model.memoryLatencyNs, 1) + " ns load-to-use, " + fixed(model.memoryReadGBs, 2) +
+                " GB/s read (one thread), spread " + fixed(model.memorySpread * 100, 1) + "%\n";
+    else
+        text += "\nmemory: not measured: " + model.memoryUnmeasured + "\n";
     text += "\ncore to core, one-way ns (rows and columns: logical processor)\n      ";
     for (unsigned cpu : model.coreLogical) {
         std::string head = std::to_string(cpu);
@@ -3228,7 +3262,10 @@ std::string_view measureUsage()
            "load-to-use latency and read bandwidth of each cache level and of memory, the\n"
            "first data cache's store bandwidth, and the one-way cost of moving a cache line\n"
            "between each pair of logical processors. Each value is the minimum over several\n"
-           "interleaved repetitions. A value the CPU cannot give (no AVX2: no v256) is absent.\n"
+           "interleaved repetitions. A value the CPU cannot give (no AVX2: no v256) is\n"
+           "absent. Memory needs a buffer at least twice the last level cache and at most\n"
+           "256 MiB, so with a last level over 128 MiB it is absent and \"unmeasured\" and\n"
+           "stderr say why.\n"
            "Runs a few seconds; keep the machine otherwise idle. x86-64 only.\n"
            "\n"
            "options:\n"
@@ -3779,85 +3816,59 @@ std::expected<void, std::string> measureOps(const Timing& timing, bool wide, Sin
     return {};
 }
 
-// The cache levels that hold data, ascending: one per level, "unified" or "data".
-std::vector<std::size_t> dataLevels(const std::vector<MachineCache>& caches)
-{
-    std::vector<std::size_t> levels;
-    for (std::size_t i = 0; i < caches.size(); ++i)
-        if (caches[i].kind != "instruction") levels.push_back(i);
-    return levels;
-}
-
-std::expected<void, std::string> measureCaches(const Timing& timing, bool wide, Sink progress, MachineModel& model)
+std::expected<void, std::string> measureCaches(const Timing& timing, bool wide, const MeasurePlan& plan, Sink progress, MachineModel& model)
 {
     say(progress, "measure: caches\n");
-    std::vector<std::size_t> levels = dataLevels(model.caches);
-    if (levels.empty()) return std::unexpected("no data cache found");
-    const std::uint64_t lastLevel = model.caches[levels.back()].bytes;
-    const unsigned lineBytes = model.caches[levels.front()].lineBytes;
-    if (lineBytes == 0 || lineBytes % 64 != 0 || lineBytes > 256) return std::unexpected("cache line size " + std::to_string(lineBytes) + " is not supported");
-    const std::vector<std::uint64_t> sizes = measureCurveSizes(lastLevel);
-
+    const std::vector<std::uint64_t>& sizes = plan.sizes;
     std::vector<AlignedBytes> buffers;
     std::vector<Probe> probes;
     probes.push_back(clockProbe(timing.opSeconds * 3));
     for (std::size_t i = 0; i < sizes.size(); ++i) {
         const bool pageLocal = sizes[i] >= measurePageLocalBytes;
-        const std::uint64_t span = pageLocal ? sizes[i] * std::max<unsigned>(1, 128 / lineBytes) : sizes[i];
+        const std::uint64_t span = pageLocal ? sizes[i] * std::max<unsigned>(1, 128 / plan.lineBytes) : sizes[i];
         buffers.push_back(allocateAligned(span));
-        std::uintptr_t start = buildChase(buffers.back().get(), span, lineBytes, 1000 + i, pageLocal);
-        probes.push_back(chaseProbe(start, sizes[i] / lineBytes, timing.chaseSeconds));
+        std::uintptr_t start = buildChase(buffers.back().get(), span, plan.lineBytes, 1000 + i, pageLocal);
+        probes.push_back(chaseProbe(start, sizes[i] / plan.lineBytes, timing.chaseSeconds));
     }
     // Bandwidth probes: one per level, over the same buffers.
-    std::vector<std::size_t> pickedSize(levels.size());
-    std::uint64_t smaller = 0;
-    for (std::size_t n = 0; n < levels.size(); ++n) {
-        MachineCache& cache = model.caches[levels[n]];
-        auto pick = measurePickLevel(sizes, cache.bytes, smaller);
-        if (!pick) return std::unexpected("no buffer size well inside the L" + std::to_string(cache.level) + " cache of " + std::to_string(cache.bytes) + " bytes");
-        pickedSize[n] = *pick;
-        smaller = cache.bytes;
-        probes.push_back(bandwidthProbe(wide ? measureReadWide : measureReadBase, buffers[*pick].get(), sizes[*pick], timing.readSeconds));
-    }
+    for (std::size_t pick : plan.picked)
+        probes.push_back(bandwidthProbe(wide ? measureReadWide : measureReadBase, buffers[pick].get(), sizes[pick], timing.readSeconds));
     // Store bandwidth of the first data cache alone, over a buffer of its own of the read probe's
     // size: the read probe's buffer holds a chase.
-    AlignedBytes written = allocateAligned(sizes[pickedSize[0]]);
-    probes.push_back(bandwidthProbe(wide ? measureWriteWide : measureWriteBase, written.get(), sizes[pickedSize[0]], timing.readSeconds));
+    AlignedBytes written = allocateAligned(sizes[plan.picked[0]]);
+    probes.push_back(bandwidthProbe(wide ? measureWriteWide : measureWriteBase, written.get(), sizes[plan.picked[0]], timing.readSeconds));
     runRounds(probes, timing.rounds);
     auto clockResult = clockHz(probes[0]);
     if (!clockResult) return std::unexpected(clockResult.error());
-    for (std::size_t n = 0; n < levels.size(); ++n) {
-        MachineCache& cache = model.caches[levels[n]];
-        const Probe& latency = probes[1 + pickedSize[n]];
+    for (std::size_t n = 0; n < plan.levels.size(); ++n) {
+        MachineCache& cache = model.caches[plan.levels[n]];
+        const Probe& latency = probes[1 + plan.picked[n]];
         const Probe& read = probes[1 + sizes.size() + n];
         cache.latencyCycles = latency.perUnit() * *clockResult;
         cache.readBytesPerCycle = 1.0 / (read.perUnit() * *clockResult);
         cache.spread = std::max(latency.spread(), read.spread());
     }
     const Probe& write = probes.back();
-    MachineCache& first = model.caches[levels[0]];
+    MachineCache& first = model.caches[plan.levels[0]];
     first.writeBytesPerCycle = 1.0 / (write.perUnit() * *clockResult);
     first.spread = std::max(first.spread, write.spread());
     return {};
 }
 
-std::expected<void, std::string> measureMemory(const Timing& timing, bool wide, Sink progress, MachineModel& model)
+std::expected<void, std::string> measureMemory(const Timing& timing, bool wide, const MeasurePlan& plan, Sink progress, MachineModel& model)
 {
+    if (!plan.memoryUnmeasured.empty()) {
+        say(progress, "measure: memory not measured: " + plan.memoryUnmeasured + "\n");
+        model.memoryUnmeasured = plan.memoryUnmeasured;
+        return {};
+    }
     say(progress, "measure: memory\n");
-    std::vector<std::size_t> levels = dataLevels(model.caches);
-    const std::uint64_t lastLevel = model.caches[levels.back()].bytes;
-    const unsigned lineBytes = model.caches[levels.front()].lineBytes;
-    // Sixteen times the last level leaves about 6% of the loads to hit in it; a quick run takes
-    // four times. measureMaxBufferBytes bounds the memory a run takes; under twice the last level
-    // most loads would hit in it, which is not memory, so that is an error.
-    std::uint64_t bytes = std::min<std::uint64_t>((timing.quick ? 4 : 16) * lastLevel, measureMaxBufferBytes);
-    if (bytes < 2 * lastLevel) return std::unexpected("last level cache of " + std::to_string(lastLevel) + " bytes is too large to measure memory in " + std::to_string(measureMaxBufferBytes >> 20) + " MiB");
-    AlignedBytes buffer = allocateAligned(bytes);
-    std::uintptr_t start = buildChase(buffer.get(), bytes, lineBytes, 99, false);
+    AlignedBytes buffer = allocateAligned(plan.memoryBytes);
+    std::uintptr_t start = buildChase(buffer.get(), plan.memoryBytes, plan.lineBytes, 99, false);
     std::vector<Probe> probes;
     probes.push_back(clockProbe(timing.opSeconds * 3));
     probes.push_back(chaseProbe(start, 0, timing.chaseSeconds));
-    probes.push_back(bandwidthProbe(wide ? measureReadWide : measureReadBase, buffer.get(), bytes / 256 * 256, timing.readSeconds));
+    probes.push_back(bandwidthProbe(wide ? measureReadWide : measureReadBase, buffer.get(), plan.memoryBytes / 256 * 256, timing.readSeconds));
     runRounds(probes, timing.rounds);
     auto clockResult = clockHz(probes[0]);
     if (!clockResult) return std::unexpected(clockResult.error());
@@ -3902,10 +3913,12 @@ std::expected<MachineModel, std::string> measureMachine(bool quick, Sink progres
         auto caches = hardwareCaches();
         if (!caches) return std::unexpected(caches.error());
         model.caches = *caches;
+        auto plan = measurePlan(model.caches, quick);
+        if (!plan) return std::unexpected(plan.error());
         double hz = 0.0;
         if (auto done = measureOps(timing, wide, progress, model, hz); !done) return std::unexpected(done.error());
-        if (auto done = measureCaches(timing, wide, progress, model); !done) return std::unexpected(done.error());
-        if (auto done = measureMemory(timing, wide, progress, model); !done) return std::unexpected(done.error());
+        if (auto done = measureCaches(timing, wide, *plan, progress, model); !done) return std::unexpected(done.error());
+        if (auto done = measureMemory(timing, wide, *plan, progress, model); !done) return std::unexpected(done.error());
         if (auto done = measureCoreToCore(timing, progress, model); !done) return std::unexpected(done.error());
         return model;
     } catch (const std::bad_alloc&) {

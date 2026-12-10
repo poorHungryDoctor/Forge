@@ -3812,8 +3812,12 @@ std::string machineModelJson(const MachineModel& model)
         json.endObject();
     }
     json.endArray();
-    json.key("memory").beginObject().key("latencyNs").number(model.memoryLatencyNs, 3);
-    json.key("readGBs").number(model.memoryReadGBs, 3).endObject();
+    if (model.memoryUnmeasured.empty()) {
+        json.key("memory").beginObject().key("latencyNs").number(model.memoryLatencyNs, 3);
+        json.key("readGBs").number(model.memoryReadGBs, 3).endObject();
+    } else {
+        json.key("unmeasured").beginObject().key("memory").string(model.memoryUnmeasured).endObject();
+    }
     json.key("coreToCore").beginObject().key("logical").beginArray();
     for (unsigned cpu : model.coreLogical)
         json.integer(cpu);
@@ -3909,6 +3913,8 @@ std::expected<MachineModel, std::string> readMachineModel(std::string_view text)
     const JsonValue* memory = ofKind(at(&*json, "memory"), "memory", Kind::object, "an object");
     model.memoryLatencyNs = number(at(memory, "latencyNs"), "memory.latencyNs").value_or(0.0);
     model.memoryReadGBs = number(at(memory, "readGBs"), "memory.readGBs").value_or(0.0);
+    const JsonValue* unmeasured = ofKind(at(&*json, "unmeasured"), "unmeasured", Kind::object, "an object");
+    model.memoryUnmeasured = string(at(unmeasured, "memory"), "unmeasured.memory");
     const JsonValue* cores = ofKind(at(&*json, "coreToCore"), "coreToCore", Kind::object, "an object");
     if (const JsonValue* logical = ofKind(at(cores, "logical"), "coreToCore.logical", Kind::array, "an array"))
         for (std::size_t i = 0; i < logical->arrVal.size(); ++i)
