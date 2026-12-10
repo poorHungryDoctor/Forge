@@ -2800,7 +2800,16 @@ the include graph and the names each file uses, without recompiling:
   header compiles alone, so it withholds a verdict but gives none. Each verdict is for that
   `#include` deleted alone: two removable ones can be each other's replacement (two `#include`s of
   one header).
-  A line with `// IWYU pragma: keep` or `// forge-headers: keep` is never reported.
+  A line with `// IWYU pragma: keep` or `// forge-headers: keep` is never reported. Each row's
+  `kind` says what deleting it gives up. `unused`: no code after it in its own file uses a name it
+  brings in (declared in the file it names or in one that file includes, entered or skipped), so it
+  can go under any policy. `alsoThrough`: that code uses such a name, which another `#include`
+  brings in too, so deleting it trades an explicit `#include` for one line less, which projects
+  that include what they use keep. `alsoThrough` names that other line: the file's own first
+  `#include`, by line, through which the name's first declaration comes once the line is deleted
+  (for a header the replay does not judge alone, it may be the unit's). A name the file declares
+  itself before the use needs no `#include`. `removableUnusedCount` and `removableAlsoThroughCount`
+  count each kind.
 - **Needed only by other files:** an `#include` whose own file needs nothing from it but other
   files' code does, each named with its first use: a later header that does not include what it
   uses, or a unit relying on a header's includes.
@@ -2929,7 +2938,8 @@ pays at least what it costs.
 `lateUses` counts uses met only by a declaration after them (a template's later specialization,
 say), which a replay only requires to stay declared somewhere.
 
-Stdout is compact JSON (`forwardDeclarationsLeftOut`, `costUnit`, `removable`, `neededOnlyBy`,
+Stdout is compact JSON (`removableUnusedCount`, `removableAlsoThroughCount`,
+`forwardDeclarationsLeftOut`, `costUnit`, `removable`, `neededOnlyBy`,
 `changesConditions`, `forwardDeclarations`, `notSelfContained`, `unjudgedAlone`, `directiveCosts`,
 `heavyHeaders`, `heaviestUnits`, `notReplayed`, `cut` with `--cut`, `pch` with `--pch`) or a
 human-readable table with `--text`. Progress, a line per unit as it is analysed, goes to stderr.

@@ -52,9 +52,11 @@ std::string headersHelp()
            "once with libclang " +
            std::string(clangFormatVersion) +
            ", and deleting each project #include is replayed\n"
-           "against the names every file uses. Also reports #includes needed only by other\n"
-           "files, headers that do not compile alone with what gives them the missing name,\n"
-           "what each #include alone brings in, which ones forward declarations can replace,\n"
+           "against the names every file uses. Each that can go is `unused`, no code after\n"
+           "it in its file using what it brings in, or `alsoThrough` the #include named,\n"
+           "which brings that in too. Also reports #includes needed only by other files,\n"
+           "headers that do not compile alone with what gives them the missing name, what\n"
+           "each #include alone brings in, which ones forward declarations can replace,\n"
            "heavy-header blast radius and the heaviest units. Read-only.\n"
            "\n"
            "  --all            Analyze all units in compile_commands.json (default).\n"
@@ -428,6 +430,10 @@ struct UnitHeaderReport {
         // write.
         std::vector<std::string> forward;
         bool forwardLeftOut = false;
+        // When it can go: whether code in its own file uses a name it brings in, which is then met
+        // through another #include too, and the first such #include (noIndex for none).
+        bool usedHere = false;
+        std::size_t alsoThrough = noIndex;
     };
     std::vector<Verdict> verdicts; // empty when model.problem is set
     std::size_t lateUses = 0;      // uses no declaration before them meets (judgeIncludes)
@@ -1293,7 +1299,8 @@ UnitModel buildUnitModel(const LibClangApi& lib, CXTranslationUnit tu, std::stri
 class Replayer
 {
 public:
-    explicit Replayer(const UnitModel& model) : model_(model), entered_(model.files.size(), 0)
+    explicit Replayer(const UnitModel& model)
+        : model_(model), entered_(model.files.size(), 0), enteredAt_(model.entries.size(), noIndex)
     {
         firstSlot_.reserve(model.entries.size());
         for (const UnitModel::Entry& entry : model.entries) {
@@ -1362,6 +1369,7 @@ public:
             }
             if (child == noIndex)
                 continue;
+            enteredAt_[child] = at.instances[slot];
             stack_.push_back({ child, 0 });
             if (watchDepth == noIndex && instance.directive == watch)
                 watchDepth = stack_.size();
@@ -1371,6 +1379,9 @@ public:
     }
 
     const std::vector<std::size_t>& moved() const { return moved_; }
+
+    // The instance at which the last walk entered entry, one it entered other than its root.
+    std::size_t enteredAt(std::size_t entry) const { return enteredAt_[entry]; }
 
     // Whether the replay enters file once, at the first #include left naming it.
     bool once(std::size_t file) const { return once_[file] != 0; }
@@ -1388,13 +1399,19 @@ public:
     bool met(const UnitModel::Use& use, const std::vector<std::size_t>& order, bool late,
              std::pair<std::size_t, std::size_t> without = {}) const
     {
+        return metBy(use, order, late, [&](const UnitModel::Place& place) {
+            return place.entry < without.first || place.entry >= without.second;
+        });
+    }
+
+    // Whether a declaration that passes test, given its place, meets use in order (see met).
+    template <class Test>
+    bool metBy(const UnitModel::Use& use, const std::vector<std::size_t>& order, bool late, Test test) const
+    {
         const std::size_t useAt = at(order, use.entry, use.slot);
-        for (std::size_t p : model_.entities[use.entity].places) {
-            const UnitModel::Place& place = model_.places[p];
-            if ((place.entry < without.first || place.entry >= without.second) &&
-                meetsAt(use, useAt, place, order, late) != noIndex)
+        for (std::size_t p : model_.entities[use.entity].places)
+            if (test(model_.places[p]) && meetsAt(use, useAt, model_.places[p], order, late) != noIndex)
                 return true;
-        }
         return false;
     }
 
@@ -1434,6 +1451,7 @@ private:
     std::vector<std::size_t> firstSlot_; // entry -> index of its slot 0 in an order
     std::vector<char> entered_;          // file -> entered so far in this walk
     std::vector<char> once_;             // file -> enters once (see once)
+    std::vector<std::size_t> enteredAt_; // entry -> the instance the last walk entered it at
     std::vector<std::size_t> moved_;
     std::vector<std::pair<std::size_t, std::size_t>> stack_; // (entry, next slot)
 };
@@ -1559,6 +1577,72 @@ void judgeIncludes(const UnitModel& model, UnitHeaderReport& report)
         }
     };
 
+    // Which kind of removable #include d is (README "forge headers"). Code in d's own file uses a
+    // name d brings in when a declaration that meets a use after d lies in a file d brings in (the
+    // file it names and every file that one includes, entered or skipped) and none lies in the file
+    // itself, which needs no #include for a name it declares. Such a use is met through another
+    // #include too: the one, in the use's file or else in root's, through which the declaration
+    // meeting it first comes once d is deleted, in a replay from root (d's header when the header
+    // is replayed standing alone, else the unit). Sets verdict.usedHere, and verdict.alsoThrough to
+    // the first such #include, the use's file's before root's, then by line.
+    std::vector<std::vector<std::size_t>> includes(model.files.size());
+    for (const UnitModel::Directive& directive : model.directives)
+        includes[directive.from].push_back(directive.to);
+    std::vector<char> brought(model.files.size());
+    std::vector<std::size_t> pending;
+    const auto classify = [&](std::size_t d, std::size_t root, UnitHeaderReport::Verdict& verdict) {
+        const UnitModel::Directive& directive = model.directives[d];
+        std::fill(brought.begin(), brought.end(), 0);
+        brought[directive.to] = 1;
+        pending.assign(1, directive.to);
+        while (!pending.empty()) {
+            const std::size_t f = pending.back();
+            pending.pop_back();
+            for (std::size_t to : includes[f]) {
+                if (brought[to] == 0) {
+                    brought[to] = 1;
+                    pending.push_back(to);
+                }
+            }
+        }
+        const auto rank = [&](std::size_t x) {
+            return std::pair{ model.directives[x].from != directive.from, model.directives[x].line };
+        };
+        const auto inOwnFile = [&](const UnitModel::Place& place) {
+            return model.entries[place.entry].file == directive.from;
+        };
+        const auto inBrought = [&](const UnitModel::Place& place) { return brought[model.entries[place.entry].file] != 0; };
+        bool walked = false;
+        for (std::size_t e : model.files[directive.from].entries) {
+            const std::vector<std::size_t>& met = model.entries[e].instances;
+            std::size_t after = 0; // the slot just after d
+            while (after < met.size() && model.instances[met[after]].directive != d)
+                ++after;
+            ++after;
+            for (std::size_t u : usesIn[e]) {
+                const UnitModel::Use& use = model.uses[u];
+                if (use.slot < after || replayer.metBy(use, baseline, late[u], inOwnFile) ||
+                    !replayer.metBy(use, baseline, late[u], inBrought))
+                    continue;
+                verdict.usedHere = true;
+                if (!walked) {
+                    replayer.walk(root, d, order);
+                    walked = true;
+                }
+                const std::size_t place = replayer.provider(use, order, late[u]);
+                std::size_t entry = place == noIndex ? root : model.places[place].entry;
+                std::size_t through = noIndex;
+                while (entry != root && entry != use.entry) {
+                    through = replayer.enteredAt(entry);
+                    entry = model.instances[through].entry;
+                }
+                if (through != noIndex &&
+                    (verdict.alsoThrough == noIndex || rank(model.instances[through].directive) < rank(verdict.alsoThrough)))
+                    verdict.alsoThrough = model.instances[through].directive;
+            }
+        }
+    };
+
     for (std::size_t d = 0; d < model.directives.size(); ++d) {
         const UnitModel::Directive& directive = model.directives[d];
         const UnitModel::File& from = model.files[directive.from];
@@ -1626,6 +1710,8 @@ void judgeIncludes(const UnitModel& model, UnitHeaderReport& report)
         if (verdict.neededHere) {
             verdict.neededBy.clear();
             verdict.conditions.clear();
+        } else if (verdict.neededBy.empty() && verdict.conditions.empty()) {
+            classify(d, alone[directive.from] != 0 ? from.entries[0] : 0, verdict);
         }
         report.verdicts.push_back(std::move(verdict));
     }
@@ -1840,6 +1926,12 @@ struct IncludeSummary {
     std::set<std::string> forward; // declarations that can replace it, over units (Verdict::forward)
     std::size_t forwardUnits = 0;  // units where only declarations its own file needs depend on it
     bool forwardLeftOut = false;   // in one of them, a declaration forwardDeclaration cannot write
+    // In a unit where it can go, code in its own file uses a name it brings in (Verdict::usedHere),
+    // and the first unit's other #include that brings the name too: file, line and as written.
+    bool usedHere = false;
+    std::string alsoThroughFile;
+    unsigned alsoThroughLine = 0;
+    std::string alsoThroughInclude;
 
     bool removable() const { return !keep && unjudged == 0 && needed == 0 && conditions.empty() && neededBy.empty(); }
     bool neededOnlyByOthers() const
@@ -2000,6 +2092,13 @@ HeadersAnalysis aggregateHeaderReports(const std::vector<UnitHeaderReport>& unit
                 auto [it, added] = summary.conditions.emplace(in.rel.empty() ? in.path : in.rel, line);
                 if (!added)
                     it->second = std::min(it->second, line);
+            }
+            summary.usedHere = summary.usedHere || verdict.usedHere;
+            if (verdict.alsoThrough != noIndex && summary.alsoThroughFile.empty()) {
+                const UnitModel::Directive& other = model.directives[verdict.alsoThrough];
+                summary.alsoThroughFile = model.files[other.from].rel;
+                summary.alsoThroughLine = other.line;
+                summary.alsoThroughInclude = rep.written[verdict.alsoThrough];
             }
             if (directive.from == 0 && rep.kept[verdict.directive] == 0 && !verdict.neededHere && verdict.neededBy.empty() &&
                 verdict.conditions.empty())
@@ -2364,9 +2463,11 @@ std::vector<const IncludeSummary*> costliestIncludes(const HeadersAnalysis& anal
 void writeHeadersJson(Sink out, const HeadersAnalysis& analysis, std::span<const FailedUnit> failed)
 {
     std::size_t removable = 0;
+    std::size_t alsoThrough = 0;
     std::size_t forwardLeftOut = 0;
     for (const IncludeSummary& summary : analysis.includes) {
         removable += summary.removable() ? 1 : 0;
+        alsoThrough += summary.removable() && summary.usedHere ? 1 : 0;
         forwardLeftOut += summary.forwardable() && summary.forwardLeftOut ? 1 : 0;
     }
     JsonWriter json;
@@ -2379,6 +2480,10 @@ void writeHeadersJson(Sink out, const HeadersAnalysis& analysis, std::span<const
         .integer(analysis.directIncludesChecked)
         .key("removableCount")
         .integer(removable)
+        .key("removableUnusedCount")
+        .integer(removable - alsoThrough)
+        .key("removableAlsoThroughCount")
+        .integer(alsoThrough)
         .key("forwardDeclarationsLeftOut")
         .integer(forwardLeftOut)
         .key("heavyHeaderCount")
@@ -2401,7 +2506,19 @@ void writeHeadersJson(Sink out, const HeadersAnalysis& analysis, std::span<const
             .string(summary.include)
             .key("units")
             .integer(summary.units)
-            .endObject();
+            .key("kind")
+            .string(summary.usedHere ? "alsoThrough" : "unused");
+        if (summary.usedHere && !summary.alsoThroughFile.empty())
+            json.key("alsoThrough")
+                .beginObject()
+                .key("file")
+                .string(summary.alsoThroughFile)
+                .key("line")
+                .integer(summary.alsoThroughLine)
+                .key("include")
+                .string(summary.alsoThroughInclude)
+                .endObject();
+        json.endObject();
     }
     json.endArray().key("neededOnlyBy").beginArray();
     for (const IncludeSummary& summary : analysis.includes) {
@@ -2623,10 +2740,12 @@ void writeHeadersText(Sink out, const HeadersAnalysis& analysis, std::size_t top
         else if (summary.changesConditions())
             changesConditions.push_back(&summary);
     }
+    const std::size_t unused = static_cast<std::size_t>(
+        std::count_if(removable.begin(), removable.end(), [](const IncludeSummary* row) { return !row->usedHere; }));
     std::ostringstream text;
     text << "forge headers: " << analysis.unitsAnalyzed << " unit" << (analysis.unitsAnalyzed == 1 ? "" : "s") << ", "
-         << analysis.directIncludesChecked << " direct #includes, " << removable.size() << " removable, "
-         << analysis.heavyHeaders.size() << " heavy headers tracked";
+         << analysis.directIncludesChecked << " direct #includes, " << removable.size() << " removable (" << unused
+         << " unused), " << analysis.heavyHeaders.size() << " heavy headers tracked";
     if (failedUnits > 0)
         text << ", " << failedUnits << " failed to parse";
     text << "\n";
@@ -2647,6 +2766,12 @@ void writeHeadersText(Sink out, const HeadersAnalysis& analysis, std::size_t top
     };
     list("Removable #includes", removable, [&](const IncludeSummary& row) {
         text << "  (" << row.units << " unit" << (row.units == 1 ? "" : "s") << ")";
+        if (!row.usedHere)
+            text << ", unused";
+        else if (!row.alsoThroughFile.empty())
+            text << ", also through " << row.alsoThroughFile << ":" << row.alsoThroughLine;
+        else
+            text << ", also declared by the file including it";
     });
     if (removable.empty())
         text << "\nNo removable #includes.\n";
@@ -3501,6 +3626,37 @@ int runHeadersTests()
             CHECK_HEADERS(gap.get("header")->strOr("") == "s.h" && gap.get("line")->intOr(0) == 2 &&
                           gap.get("include")->strOr("") == "<string>" &&
                           std::string_view(gap.get("provider")->strOr("")).ends_with("/string"));
+        }
+    }
+
+    // 8d. Kinds of removable #include. kind.cpp uses A, which a.h declares and b2.h brings in too, so
+    //     kind.cpp:1 can go but its code uses what it brings: also through kind.cpp:2. Nothing uses
+    //     u.h, so kind.cpp:3 is unused, and so is kind.cpp:5, which only code before it could use.
+    //     own.cpp declares A itself before naming it, so its a.h is unused too.
+    if (!libClangPath(toolchainCacheRoot()).empty()) {
+        LibClangFixture fixture(
+            { { "kind.cpp", "#include \"a.h\"\n#include \"b2.h\"\n#include \"u.h\"\nint k() { A a{ 3 }; return a.v + b2Value(); }\n"
+                            "#include \"a.h\"\n" },
+              { "own.cpp", "#include \"a.h\"\nstruct A;\nint o(A* p);\n" } },
+            { { "a.h", "#pragma once\nstruct A { int v; };\n" },
+              { "b2.h", "#pragma once\n#include \"a.h\"\ninline int b2Value() { A a{ 2 }; return a.v; }\n" },
+              { "u.h", "#pragma once\nint unusedHelper(int);\n" } });
+        HeadersSinkBuffer out, err;
+        CHECK_HEADERS(headersCommand(std::array<std::string_view, 1>{ "--all" }, out.sink(), err.sink()) == 0);
+        const auto doc = parseJson(out.text);
+        CHECK_HEADERS(doc.has_value());
+        if (doc) {
+            const JsonValue* also = jsonRow(*doc, "removable", "kind.cpp", 1);
+            const JsonValue* through = also != nullptr ? also->get("alsoThrough") : nullptr;
+            CHECK_HEADERS(also != nullptr && also->get("kind")->strOr("") == "alsoThrough" && through != nullptr &&
+                          through->get("file")->strOr("") == "kind.cpp" && through->get("line")->intOr(0) == 2 &&
+                          through->get("include")->strOr("") == "\"b2.h\"");
+            for (const auto& [file, line] : { std::pair{ "kind.cpp", 3 }, std::pair{ "kind.cpp", 5 }, std::pair{ "own.cpp", 1 } }) {
+                const JsonValue* row = jsonRow(*doc, "removable", file, line);
+                CHECK_HEADERS(row != nullptr && row->get("kind")->strOr("") == "unused" && row->get("alsoThrough") == nullptr);
+            }
+            CHECK_HEADERS(doc->get("removableCount")->intOr(-1) == 4 && doc->get("removableUnusedCount")->intOr(-1) == 3 &&
+                          doc->get("removableAlsoThroughCount")->intOr(-1) == 1);
         }
     }
 
