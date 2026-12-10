@@ -399,6 +399,9 @@ if [ "$platform" = windows ]; then
     if [ -n "$msvcPinned" ] && [ -d "$sysroot" ]; then
         flags+=(/winsysroot "$(cygpath -m "$sysroot")")
         linkFlags+=(/winsysroot "$(cygpath -m "$sysroot")")
+        echo "standard library and SDK: pinned MSVC $msvcPinned from $(cygpath -m "$sysroot")" >&2
+    else
+        echo "standard library and SDK: the installed Visual Studio's (no $(cygpath -m "$sysroot"))" >&2
     fi
     if [ "$san" -eq 1 ]; then
         # Clang 23.1.1's use-after-return instrumentation breaks nested x64 exception unwinding.

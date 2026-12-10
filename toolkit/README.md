@@ -1540,7 +1540,9 @@ On Windows (Git Bash) it finds clang-cl 23 or newer (the major version of the LL
 23 or newer in `${XDG_CACHE_HOME:-~/.cache}/toolchains/llvm-23.1.1/bin` or on `PATH`. Nobody sets a path.
 The Windows link uses that LLVM's lld-link, and the build passes `/winsysroot` when
 `%LOCALAPPDATA%\toolchains\msvc-<msvcToolsVersion>` exists: the MSVC and Windows SDK headers and libraries
-`bash toolkit/fetchMsvc.sh` offers to fetch on a machine with no Visual Studio. `forge` itself sets `INCLUDE`
+`bash toolkit/fetchMsvc.sh` offers to fetch on a machine with no Visual Studio; with `--force` it fetches
+there too, so the build uses the pinned standard library and a header it does not include itself fails
+everywhere (CI does this). The build prints which standard library it uses. `forge` itself sets `INCLUDE`
 and `LIB` to that directory for its own process when `INCLUDE` is unset, so the commands that parse or
 compile C/C++ find the standard headers there too.
 On a new machine, `bash toolkit/fetchLlvm.sh` puts the pinned LLVM in the first of those: it checks free

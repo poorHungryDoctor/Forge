@@ -5,8 +5,10 @@
 # expects, into the per-user toolchain cache: %LOCALAPPDATA%\toolchains\msvc-<msvcToolsVersion>, where
 # build.sh and forge look. The location is fixed so every tool finds it; the script names it and asks
 # before downloading (--yes answers for a script). Does nothing when the files are already there, when
-# Visual Studio or a Windows SDK is installed, or on Linux. The files are Microsoft's, from the Visual
-# Studio 2022 17.14 release manifest, and their use is under the Visual Studio licence terms.
+# Visual Studio or a Windows SDK is installed (unless --force: a machine that builds with the pinned
+# standard library rather than its own, so a header the pinned one does not include fails there too), or
+# on Linux. The files are Microsoft's, from the Visual Studio 2022 17.14 release manifest, and their use
+# is under the Visual Studio licence terms.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -20,12 +22,17 @@ if [ -f forge.h ]; then
     fi
 fi
 yes=0
-if [ "$#" -eq 1 ] && [ "$1" = --yes ]; then
-    yes=1
-elif [ "$#" -ne 0 ]; then
-    echo "usage: bash fetchMsvc.sh [--yes]" >&2
-    exit 1
-fi
+force=0
+for arg in "$@"; do
+    case "$arg" in
+    --yes) yes=1 ;;
+    --force) force=1 ;;
+    *)
+        echo "usage: bash fetchMsvc.sh [--yes] [--force]" >&2
+        exit 1
+        ;;
+    esac
+done
 
 case "$(uname -s)" in
 MINGW* | MSYS*) ;;
@@ -61,7 +68,7 @@ if [ -n "${VCToolsInstallDir:-}" ] || [ -n "${INCLUDE:-}" ]; then installed="a d
 for place in "/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" "/c/Program Files (x86)/Windows Kits/10/Include"; do
     if [ -z "$installed" ] && [ -e "$place" ]; then installed="$place"; fi
 done
-if [ -n "$installed" ]; then
+if [ -n "$installed" ] && [ "$force" -eq 0 ]; then
     echo "fetchMsvc.sh: found $installed; nothing fetched" >&2
     exit 0
 fi
