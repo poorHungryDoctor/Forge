@@ -226,9 +226,70 @@ compileObject() {
     mv -f -- "$object.tmp.obj" "$object"
 }
 
+# Sets testMacroSources to " source ... ": the sources that name the test macro, or include a
+# project header that does (followed through the headers those include). Such a source compiles a
+# second time, with the macro defined, for tests.exe; the object of any other source is the same in
+# both programs and is built once. An include is looked up in toolkit/, then in the build output;
+# one found in neither is a system header. Two greps, one for the macro and one for the includes,
+# read the sources and the headers beside them all at once, and again for any header found
+# elsewhere: on Windows, where each process takes tens of ms to start, a grep and a sed per file
+# cost every build 8.8 s against 0.23 s for the two greps (best of five runs each, 4-core laptop).
+findTestMacroSources() {
+    local file line header head changed
+    local -a pending=("${sources[@]}") found
+    local -A scanned=() names=() includes=()
+    for file in *.h "$output"/*.h; do
+        if [ -f "$file" ]; then pending+=("$file"); fi
+    done
+    while [ "${#pending[@]}" -gt 0 ]; do
+        for file in "${pending[@]}"; do scanned["$file"]=1; done
+        while IFS= read -r file; do
+            names["$file"]=1
+        done < <(grep -lw FORGE_TESTS -- "${pending[@]}")
+        found=()
+        while IFS= read -r line; do
+            file="${line%%:*}"
+            header="${line#*\"}"
+            header="${header%%\"*}"
+            if [[ ! -f "$header" ]]; then header="$output/$header"; fi
+            if [[ ! -f "$header" ]]; then continue; fi
+            # build/../forge.h, as embedded.cpp includes it, is forge.h.
+            while [[ "$header" == */../* ]]; do
+                head="${header%%/../*}"
+                if [[ "$head" == */* ]]; then head="${head%/*}/"; else head=; fi
+                header="$head${header#*/../}"
+            done
+            includes["$file"]+=" $header"
+            if [ -z "${scanned[$header]:-}" ]; then
+                scanned["$header"]=1
+                found+=("$header")
+            fi
+        done < <(grep -H '^[[:space:]]*#[[:space:]]*include[[:space:]]*"' -- "${pending[@]}")
+        pending=(${found[@]+"${found[@]}"})
+    done
+    changed=1
+    while [ "$changed" -eq 1 ]; do
+        changed=0
+        for file in "${!includes[@]}"; do
+            if [ -n "${names[$file]:-}" ]; then continue; fi
+            for header in ${includes[$file]}; do
+                if [ -n "${names[$header]:-}" ]; then
+                    names["$file"]=1
+                    changed=1
+                    break
+                fi
+            done
+        done
+    done
+    testMacroSources=" "
+    for file in "${sources[@]}"; do
+        if [ -n "${names[$file]:-}" ]; then testMacroSources+="$file "; fi
+    done
+}
+
 buildObjects() {
     local compilerIdentity key file stem object guarded pid var status
-    local active=() failed=0 allVariants=0
+    local active=() failed=0
     compilerIdentity="$(stat -Lc '%d %i %s %y %z' -- "$cc")"
     key="$(
         {
@@ -245,13 +306,10 @@ buildObjects() {
     local cache="$output/obj/$key"
     mkdir -p "$cache"
 
-    # A test macro in a shared header can change any including TU; do not share in that case.
-    if grep -rqw --exclude-dir=build --include='*.h' --include='*.hpp' --include='*.inc' FORGE_TESTS .; then
-        allVariants=1
-    fi
     local files=() objects=() defines=()
     testObjects=("$cache/tests.test.obj")
     forgeObjects=()
+    findTestMacroSources
     for file in "${sources[@]}"; do
         stem="${file##*/}"
         stem="${stem%.cpp}"
@@ -261,7 +319,7 @@ buildObjects() {
         defines+=("")
         forgeObjects+=("$object")
         guarded=0
-        if [[ "$allVariants" == 1 ]] || { [[ -f "$file" ]] && grep -qw FORGE_TESTS -- "$file"; }; then
+        if [[ "$testMacroSources" == *" $file "* ]]; then
             guarded=1
         fi
         if [[ "$guarded" == 1 ]]; then

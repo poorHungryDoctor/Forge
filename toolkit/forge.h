@@ -3383,11 +3383,10 @@ int shakeCommand(std::span<const std::string_view> args, Sink out, Sink err);
 int fileCommand(std::span<const std::string_view> args, Sink out, Sink err);
 int runFileTests();
 
-#ifdef FORGE_TESTS
 // <toolkit>/fixtures/ with a trailing '/', found from the running tests binary's own path
-// (tests.cpp).
+// (tests.cpp). Defined in the test build only; declared unguarded because a header naming the test
+// macro makes build.sh compile every source that includes it twice.
 std::string fixturesDirectory();
-#endif
 
 // --- forge lines: line ranges, head, tail and counts ---
 
