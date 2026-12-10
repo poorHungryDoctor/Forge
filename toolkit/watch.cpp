@@ -1290,7 +1290,13 @@ std::expected<ChildHandle, std::string> launchChildProcess(std::span<const std::
             cmdLine.append(arg);
     };
 
-    appendArg(utf8ToUtf16(cmd[0]));
+    auto module = programModulePath(cmd[0]);
+    if (!module) {
+        CloseHandle(pipeRead);
+        CloseHandle(pipeWrite);
+        return std::unexpected(module.error());
+    }
+    appendArg(*module);
     for (std::size_t i = 1; i < cmd.size(); ++i) {
         cmdLine.push_back(L' ');
         appendArg(utf8ToUtf16(cmd[i]));
@@ -1488,11 +1494,12 @@ void writeGpuJson(JsonWriter& w, const GpuSnapshot& gpu)
 }
 
 std::string serializeSampleJson(const ProcessTelemetry& proc, const GpuSnapshot& gpu, const SlurmSnapshot& slurm,
-                                std::uint64_t logBytes)
+                                std::uint64_t logBytes, double atSec)
 {
     JsonWriter w;
     w.beginObject();
     w.key("type").string("sample");
+    w.key("atSec").number(atSec, 2);
     if (proc.queried) {
         w.key("pid").integer(proc.pid);
         w.key("alive").boolean(proc.alive);
@@ -1762,9 +1769,14 @@ std::expected<double, std::string> gpuBusiestEngine(std::span<const GpuCounterRo
         if (instance->luidHigh == luidHigh && instance->luidLow == luidLow)
             perEngine[{ instance->phys, *instance->engine }] += row.value;
     }
+    // The counters can exceed 100 for one engine: it is the running time of work packets that
+    // finished in the interval divided by the interval, so a short interval can receive a long
+    // packet whole. Measured on an AMD laptop: one engine at 115.1% in PDH alone, samples of 184.6
+    // at 50 ms and 40 to 111 at 1000 ms. An engine cannot run more than all of the time: cap its
+    // sum at 100.
     double busiest = 0.0;
     for (const auto& [engine, percent] : perEngine)
-        busiest = std::max(busiest, percent);
+        busiest = std::max(busiest, std::min(percent, 100.0));
     return busiest;
 }
 
@@ -1954,6 +1966,7 @@ int watchCommand(std::span<const std::string_view> args, Sink out, Sink err)
         if (toStdout) {
             say(out, jsonLine);
             say(out, "\n");
+            flushSink(out);
         }
     };
 
@@ -2217,7 +2230,9 @@ int watchCommand(std::span<const std::string_view> args, Sink out, Sink err)
         if (opts.slurmJobId)
             lastSlurm = probeSlurmJob(*opts.slurmJobId);
 
-        emitJsonLine(serializeSampleJson(lastProc, lastGpu, lastSlurm, state.logReadOffset), opts.json && !opts.once);
+        emitJsonLine(serializeSampleJson(lastProc, lastGpu, lastSlurm, state.logReadOffset,
+                                         std::chrono::duration<double>(std::chrono::steady_clock::now() - state.startWall).count()),
+                     opts.json && !opts.once);
 
         if (opts.once)
             break;

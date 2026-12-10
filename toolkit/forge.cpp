@@ -931,6 +931,12 @@ void say(Sink sink, std::string_view text)
     sink.write(sink.context, text);
 }
 
+void flushSink(Sink sink)
+{
+    if (sink.flush)
+        sink.flush(sink.context);
+}
+
 bool terminalHelpColor(FILE* stream)
 {
 #ifdef _WIN32
@@ -2436,17 +2442,9 @@ BOOL WINAPI ignoreConsoleBreak(DWORD event)
 } // namespace
 #endif
 
-std::expected<int, std::string> runProcessInherited(std::string_view program, std::span<const std::string> arguments,
-                                                    std::span<const std::pair<std::string, std::string>> envOverrides,
-                                                    bool outputToStderr)
-{
-    std::fflush(stdout);
-    std::fflush(stderr);
 #ifdef _WIN32
-    // A program named with a directory part is that file, from the current directory, so it is
-    // passed in full. CreateProcessW searched for `dir/app.exe` as for a bare name, a search that
-    // skips the current directory when NoDefaultCurrentDirectoryInExePath is set: it failed to
-    // start (Windows error 2) where `dir\app.exe` and `./dir/app.exe` ran.
+std::expected<std::wstring, std::string> programModulePath(std::string_view program)
+{
     std::wstring module = utf8ToUtf16(program);
     if (program.find_first_of("\\/") != std::string_view::npos) {
         std::error_code error;
@@ -2455,6 +2453,21 @@ std::expected<int, std::string> runProcessInherited(std::string_view program, st
             return std::unexpected("cannot start " + std::string(program) + ": " + error.message());
         module = full.wstring();
     }
+    return module;
+}
+#endif
+
+std::expected<int, std::string> runProcessInherited(std::string_view program, std::span<const std::string> arguments,
+                                                    std::span<const std::pair<std::string, std::string>> envOverrides,
+                                                    bool outputToStderr)
+{
+    std::fflush(stdout);
+    std::fflush(stderr);
+#ifdef _WIN32
+    auto resolved = programModulePath(program);
+    if (!resolved)
+        return std::unexpected(resolved.error());
+    std::wstring module = *resolved;
     // Without STARTF_USESTDHANDLES a console child takes the parent's standard handles, whether
     // they are the console, a file or a pipe. With it the child gets the handles named, which must
     // be inheritable: inheritable copies of forge's own.
@@ -4011,6 +4024,11 @@ void writeStream(void* context, std::string_view text)
 {
     std::fwrite(text.data(), 1, text.size(), static_cast<FILE*>(context));
 }
+
+void flushStream(void* context)
+{
+    std::fflush(static_cast<FILE*>(context));
+}
 } // namespace
 
 #ifdef _WIN32
@@ -4030,8 +4048,8 @@ int wmain(int argc, wchar_t** argv)
     for (int i = 1; i < argc; ++i)
         owned.push_back(utf16ToUtf8(argv[i]));
     std::vector<std::string_view> args(owned.begin(), owned.end());
-    return run(args, Sink{stdout, writeStream, terminalHelpColor(stdout)},
-               Sink{stderr, writeStream, terminalHelpColor(stderr)});
+    return run(args, Sink{ stdout, writeStream, terminalHelpColor(stdout), flushStream },
+               Sink{ stderr, writeStream, terminalHelpColor(stderr) });
 }
 #else
 // Linux argv is already UTF-8 bytes, so no conversion is needed here as wmain's is on Windows.
@@ -4042,8 +4060,8 @@ int main(int argc, char** argv)
     // writeAllThenClose to handle.
     std::signal(SIGPIPE, SIG_IGN);
     std::vector<std::string_view> args(argv + 1, argv + argc);
-    return run(args, Sink{stdout, writeStream, terminalHelpColor(stdout)},
-               Sink{stderr, writeStream, terminalHelpColor(stderr)});
+    return run(args, Sink{ stdout, writeStream, terminalHelpColor(stdout), flushStream },
+               Sink{ stderr, writeStream, terminalHelpColor(stderr) });
 }
 #endif
 #endif

@@ -33,10 +33,16 @@ struct Sink
     void* context;
     void (*write)(void* context, std::string_view text);
     bool colorHelp = false;
+    // Called after each whole record a streaming command writes, so a reader (or a kill) never sees
+    // half of it; null when the sink is not buffered.
+    void (*flush)(void* context) = nullptr;
 };
 
 // Writes text to a sink. sink: where the text goes. text: what to write.
 void say(Sink sink, std::string_view text);
+
+// Flushes a sink that buffers (stdout), so what was written so far survives a kill. sink: the sink.
+void flushSink(Sink sink);
 
 // Help-only styling. Data/progress sinks and captured help remain byte-for-byte plain.
 bool terminalHelpColor(FILE* stream);
@@ -535,6 +541,14 @@ std::wstring utf8ToUtf16(std::string_view text);
 // import by ordinal; ordinal: that import's ordinal; error: the Windows error code.
 std::string delayLoadFailureMessage(bool loadFailed, const char* dll, const char* function, unsigned long ordinal,
                                     unsigned long error);
+
+// The program CreateProcessW is given for `program`. A name with a directory part is that file,
+// from the current directory, so it is made absolute: CreateProcessW searched for `dir/app.exe` as
+// for a bare name, a search that skips the current directory when
+// NoDefaultCurrentDirectoryInExePath is set, and failed to start it where `dir\app.exe` and
+// `./dir/app.exe` ran. A bare name is left to the search.
+// program: UTF-8. The error names the program.
+std::expected<std::wstring, std::string> programModulePath(std::string_view program);
 
 // Closes a Windows HANDLE (CloseHandle), so this header needs no windows.h. handle: an open handle.
 void closeNativeHandle(void* handle) noexcept;

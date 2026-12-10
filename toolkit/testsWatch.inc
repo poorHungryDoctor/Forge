@@ -549,6 +549,91 @@ void testWatchGpuEndToEnd()
 }
 #endif
 
+// The counters can report an engine above 100%: a short interval can receive a long work packet's
+// whole running time. Seen on a Radeon 8060S: one "compute 0" instance at 115.1% in PDH alone, samples
+// of 184.6 at --interval-ms 50. An engine cannot run more than all of the time, so each engine's sum
+// is capped at 100, as Task Manager's is.
+void testWatchGpuEngineCapsAtOneHundred()
+{
+    const std::string a = "luid_0x00000000_0x000158b9_phys_0";
+    // One instance of 115.1; two processes of 60 and 70 on one engine (sum 130); a second engine of 40.
+    // The adapter's busiest engine is 100 either way, not 115.1 or 130.
+    auto single = gpuBusiestEngine(std::vector<GpuCounterRow>{ { "pid_1_" + a + "_eng_0_engtype_Compute", 115.1 } }, 0, 0x158b9);
+    CHECK(single && *single == 100.0);
+    auto summed = gpuBusiestEngine(std::vector<GpuCounterRow>{ { "pid_1_" + a + "_eng_0_engtype_3D", 60.0 },
+                                                               { "pid_2_" + a + "_eng_0_engtype_3D", 70.0 },
+                                                               { "pid_1_" + a + "_eng_1_engtype_Copy", 40.0 } },
+                                   0, 0x158b9);
+    CHECK(summed && *summed == 100.0);
+    // Below the cap nothing changes.
+    auto below = gpuBusiestEngine(std::vector<GpuCounterRow>{ { "pid_1_" + a + "_eng_0_engtype_3D", 99.5 } }, 0, 0x158b9);
+    CHECK(below && *below == 99.5);
+}
+
+// A program named with a directory part and forward slashes, relative to the working directory, is
+// that file: CreateProcessW searched for it as for a bare name and failed to start it. The child
+// reads no stdin: watch runs here in-process, so the child inherits the suite's stdin.
+void testWatchChildRelativeProgramPath()
+{
+    std::error_code ec;
+    std::string relative = std::filesystem::relative(pathFromUtf8(testExecutablePath()), std::filesystem::current_path(ec)).generic_string();
+    CHECK(!ec && relative.find('/') != std::string::npos && !isAbsolutePath(relative));
+    Result r = runForge({ "watch", "--json", "--interval-ms", "50", "--", relative, "--child", "exit", "0" });
+    CHECK(r.code == 0);
+    auto lines = splitLines(trim(r.out));
+    CHECK(!lines.empty());
+    if (!lines.empty()) {
+        auto summary = parseJsonDetailed(lines.back());
+        CHECK(summary && summary->get("exitCode") && summary->get("exitCode")->intOr(-1) == 0);
+    }
+}
+
+// Every sample says when it was taken: seconds since the watch started, the name the summary's peaks use.
+void testWatchSamplesCarryTime()
+{
+#ifdef _WIN32
+    Result r = runForge({ "watch", "--json", "--interval-ms", "100", "--", "ping", "-n", "3", "127.0.0.1" });
+#else
+    Result r = runForge({ "watch", "--json", "--interval-ms", "100", "--", "/bin/sh", "-c", "sleep 1" });
+#endif
+    double previous = -1.0;
+    int samples = 0;
+    for (std::string_view line : splitLines(trim(r.out))) {
+        auto parsed = parseJsonDetailed(line);
+        if (!parsed || !parsed->get("type") || parsed->get("type")->strOr() != "sample")
+            continue;
+        ++samples;
+        const JsonValue* at = parsed->get("atSec");
+        CHECK(at && at->doubleOr(-1.0) >= previous && at->doubleOr(-1.0) >= 0.0);
+        previous = at ? at->doubleOr(-1.0) : previous;
+    }
+    CHECK(samples >= 2 && previous > 0.0);
+}
+
+// Killed from outside (here by a timeout), a watch writing --json to a file or pipe leaves every
+// record that was written whole: each record is flushed, as the CRT would otherwise hold up to its
+// buffer (8192 bytes were seen) and cut the last line.
+void testWatchJsonSurvivesKill()
+{
+    const std::string dir = makeTempDir();
+    const std::string log = dir + "watch killed.jsonl";
+    ProcessControl control;
+    control.timeoutMs = 1500;
+    control.outputPath = log;
+    auto result = runProcess(testExecutablePath(), std::vector<std::string>{ "--child", "watch-self" }, "", {}, {}, control);
+    CHECK(result && result->timedOut);
+    auto text = readFile(log);
+    CHECK(text && !text->empty() && text->back() == '\n');
+    int lines = 0;
+    if (text)
+        for (std::string_view line : splitLines(*text)) {
+            ++lines;
+            CHECK(parseJsonDetailed(line).has_value());
+        }
+    CHECK(lines >= 2);
+    removeAll(dir);
+}
+
 } // namespace
 
 void runWatchTestSuite()
@@ -565,6 +650,10 @@ void runWatchTestSuite()
     testWatchStallTimeoutIsMilliseconds();
     testWatchUpdatePeak();
     testWatchSummaryReportsPeaks();
+    testWatchGpuEngineCapsAtOneHundred();
+    testWatchChildRelativeProgramPath();
+    testWatchSamplesCarryTime();
+    testWatchJsonSurvivesKill();
     testWatchGpuInstanceNames();
     testWatchGpuAggregation();
     testWatchGpuCounterAdaptersExcludeNvidiaAndSoftware();

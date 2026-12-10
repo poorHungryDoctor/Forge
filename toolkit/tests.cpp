@@ -1219,11 +1219,12 @@ private:
 
 // Acts as a controllable child process for the runProcess tests. Mode "echo": args[2] is the exit
 // code, args[3..] are written one per line, then everything read from stdin is copied to stdout,
-// then a fixed line goes to stderr. Mode "flood": floodSize bytes go to stdout before stdin is read
-// at all (proving the pipes are full-duplex, not sequential), then the stdin byte count goes to
-// stderr. Mode "guard": reads one byte past the end of a GuardedBuffer, proving it crashes (design
-// "Tests" item 4) rather than exiting 0. args: this process's own arguments; args[0] is "--child",
-// args[1] the mode.
+// then a fixed line goes to stderr. Mode "exit": exits with args[2] at once, reading nothing, for a
+// child that inherits the suite's stdin (a shell may hold it open forever, and "echo" then waits on
+// it). Mode "flood": floodSize bytes go to stdout before stdin is read at all (proving the pipes
+// are full-duplex, not sequential), then the stdin byte count goes to stderr. Mode "guard": reads
+// one byte past the end of a GuardedBuffer, proving it crashes (design "Tests" item 4) rather than
+// exiting 0. args: this process's own arguments; args[0] is "--child", args[1] the mode.
 std::optional<std::string> getEnvVar(const char* name);
 
 int runChildMode(const std::vector<std::string>& args)
@@ -1281,6 +1282,8 @@ int runChildMode(const std::vector<std::string>& args)
         }
     }
 #endif
+    if (mode == "exit" && args.size() == 3)
+        return std::atoi(args[2].c_str());
     if (mode == "echo") {
         int exitCode = args.size() > 2 ? std::atoi(args[2].c_str()) : 0;
         for (std::size_t i = 3; i < args.size(); ++i) {
@@ -1484,6 +1487,16 @@ int runChildMode(const std::vector<std::string>& args)
         if (args.size() == 3)
             std::this_thread::sleep_for(std::chrono::seconds(60));
         return 0;
+    }
+    if (mode == "watch-self") {
+        // Runs `forge watch --pid <this process> --json --interval-ms 50` writing to the real
+        // stdout as forge's own main does (same sink, which flushes each record), until killed from
+        // outside.
+        std::string pid = std::to_string(testProcessId());
+        std::vector<std::string_view> views{ "watch", "--pid", pid, "--json", "--interval-ms", "50" };
+        auto write = [](void* context, std::string_view text) { std::fwrite(text.data(), 1, text.size(), static_cast<FILE*>(context)); };
+        auto flush = [](void* context) { std::fflush(static_cast<FILE*>(context)); };
+        return run(views, Sink{ stdout, write, false, flush }, Sink{ stderr, write, false, flush });
     }
     if (mode == "plan-run" && args.size() > 3) {
         // Acts as forge: publishes its pid in args[2], then runs `forge plan` with args[3..], so a
@@ -23067,9 +23080,10 @@ int runCleanTests()
 
 int runWatchTests()
 {
-    int before = failures;
+    int before = checks, failedBefore = failures;
     runWatchTestSuite();
-    return failures == before ? 0 : 1;
+    std::fprintf(stderr, "watch: %d checks, %d failures\n", checks - before, failures - failedBefore);
+    return failures == failedBefore ? 0 : 1;
 }
 
 void benchAlternatesPairsAndGatesOnTheInterval()

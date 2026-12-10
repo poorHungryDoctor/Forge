@@ -844,12 +844,19 @@ false, `gpuReason` says why (for example `nvidia-smi not found; no hardware WDDM
 
 For a `pdh` adapter: `memoryUsedMb` is the counter's dedicated usage and `memoryTotalMb` DXGI's dedicated
 video memory; `sharedUsedMb` and `sharedTotalMb` are the same for shared system memory.
-`utilizationPct` sums each engine over the processes using it and takes the busiest engine. Microsoft
+`utilizationPct` sums each engine over the processes using it and takes the busiest engine. Each
+engine's sum is capped at 100: the counter is the running time of work packets that finished in the
+interval over the interval, so a short interval can receive a long packet whole. Measured (reasoned
+mechanism, measured excess) on a Radeon 8060S: one engine at 115.1% in PDH alone, samples of 184.6
+at `--interval-ms 50` and 40 to 111 at 1000. The cap is the physical bound, as Task Manager applies it. Microsoft
 describes Task Manager's figure the same way: "Instead we opted to pick the percentage utilization of
 the busiest engine as a representative of the overall GPU usage." (DirectX developer blog, "GPUs in the
 Task Manager"). It is a rate between two counter collections, so the first sample lacks it (`--once`
 never has it); one counter query stays open for the whole watch. An adapter no process uses has no
 engine instance and reads 0, a measurement.
+
+Every sample has `atSec`, seconds since the watch started (the field the summary's peaks use), and
+`--json` records are flushed one by one, so a watch killed from outside leaves every written line whole.
 
 With a watched process (`--pid`, `--tree`, or a child command) every sample also has `gpuDedicatedMb`
 and `gpuSharedMb`: that process's (or tree's) `GPU Process Memory` summed over every adapter, with the
