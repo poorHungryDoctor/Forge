@@ -2484,10 +2484,19 @@ loop gives `file`, `line`, `column`, `versions`, `findings`, and `remarks`: thos
 `loop-unroll` and the register allocator's spill counts, on the innermost loop whose lines hold them.
 Each version gives:
 
-- `function`, `depth` (1 for an outermost loop), `blocks`, `instructions` (in its own blocks, inner
-  loops excluded), `vectorWidth` (lanes of its widest vector type), `elementsPerIteration` (its
-  induction's step), `operations` (counts by opcode or intrinsic), `properties` (of its `!llvm.loop`
-  node).
+- `function` (the linkage name), `qualifiedName`, `depth` (1 for an outermost loop), `blocks`,
+  `instructions` (in its own blocks, inner loops excluded), `vectorWidth` (lanes of its widest vector
+  type), `elementsPerIteration` (its induction's step), `operations` (counts by opcode or intrinsic),
+  `properties` (of its `!llvm.loop` node).
+- `qualifiedName` is the function's name in its debug information behind the namespaces and classes
+  of its scope there (`ns::Box::sum`), as `forge cache gaps` names functions; `--text` prints it in
+  place of the linkage name, and each listed remark gives its function's too. The names come from
+  the front end's IR, which still defines the functions the optimizer later inlines everywhere and
+  drops; remarks name those too, and line tables give a DISubprogram no linkage name to find it by
+  in the optimized IR. CodeView (Windows) records the scopes; DWARF line tables (Linux) do not, so
+  there it is the bare name (`sum`: seen in the IR this clang writes with
+  `--target=x86_64-unknown-linux-gnu -gline-tables-only`; not run on Linux). A function without
+  debug information has none. Remark messages keep LLVM's text, which names callees by linkage name.
 - `tripCount`: a `constant`, or the `bound` its exit compare tests and the `parameter` that comes from
   through casts and arithmetic with literals (none when a phi, such as an outer loop's counter, is on
   the way).

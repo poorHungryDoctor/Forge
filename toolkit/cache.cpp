@@ -852,30 +852,6 @@ struct GapFunction {
     GapCounts counts;
 };
 
-bool isIrNameChar(char c)
-{
-    return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '.' || c == '$' || c == '-';
-}
-
-// The global name at text[at] == '@' (quoted or not) and whether a '(' follows it, as for a
-// function's name in a define or a call.
-std::pair<std::string_view, bool> irGlobalName(std::string_view text, std::size_t at)
-{
-    std::size_t start = at + 1, end = start, after = start;
-    if (start < text.size() && text[start] == '"') {
-        end = text.find('"', start + 1);
-        if (end == std::string_view::npos)
-            return {};
-        ++start;
-        after = end + 1;
-    } else {
-        while (end < text.size() && isIrNameChar(text[end]))
-            ++end;
-        after = end;
-    }
-    return { text.substr(start, end - start), after < text.size() && text[after] == '(' };
-}
-
 // The function a call or invoke names directly (`memcpy`), or empty for an indirect call, inline
 // assembly or any other instruction. op: the instruction from its opcode on. A direct callee is the
 // first global the instruction names, and a '(' follows it; an indirect call's first global, if
@@ -967,25 +943,6 @@ Callee classifyCallee(std::string_view name)
             if (name.find(part) != std::string_view::npos)
                 return Callee::masked;
     return Callee::other;
-}
-
-// The qualified name of a DISubprogram: its name behind those of the classes and namespaces its
-// scope chain passes through.
-std::string subprogramName(std::string_view subprogram, const std::vector<std::string_view>& records)
-{
-    std::string name = unquote(metadataField(subprogram, "name"));
-    long scope = parseReference(metadataField(subprogram, "scope"));
-    // Scopes nest a few levels; the bound stops a cycle in malformed IR.
-    for (int depth = 0; depth < 256; ++depth) {
-        const std::string_view record = metadataRecord(records, scope).value_or(std::string_view());
-        const bool isNamespace = record.starts_with("!DINamespace(");
-        if (!isNamespace && !record.starts_with("!DICompositeType("))
-            break;
-        const std::string part = unquote(metadataField(record, "name"));
-        name = (part.empty() ? isNamespace ? "(anonymous namespace)" : "(anonymous)" : part) + "::" + name;
-        scope = parseReference(metadataField(record, "scope"));
-    }
-    return name;
 }
 
 // The function a define line begins: its names and, from its debug information when it has some,

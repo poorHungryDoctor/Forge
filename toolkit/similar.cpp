@@ -622,6 +622,23 @@ std::expected<std::string, std::string> scopeFile(const std::vector<std::string_
     return std::unexpected("a cyclic scope chain");
 }
 
+std::string subprogramName(std::string_view subprogram, const std::vector<std::string_view>& records)
+{
+    std::string name = unquote(metadataField(subprogram, "name"));
+    long scope = parseReference(metadataField(subprogram, "scope"));
+    // Scopes nest a few levels; the bound stops a cycle in malformed IR.
+    for (int depth = 0; depth < 256; ++depth) {
+        const std::string_view record = metadataRecord(records, scope).value_or(std::string_view());
+        const bool isNamespace = record.starts_with("!DINamespace(");
+        if (!isNamespace && !record.starts_with("!DICompositeType("))
+            break;
+        const std::string part = unquote(metadataField(record, "name"));
+        name = (part.empty() ? isNamespace ? "(anonymous namespace)" : "(anonymous)" : part) + "::" + name;
+        scope = parseReference(metadataField(record, "scope"));
+    }
+    return name;
+}
+
 namespace {
 
 // What the IR's debug metadata says about the unit: its records, which DIFile is the unit itself,
@@ -2113,6 +2130,23 @@ std::expected<IrSignature, std::string> irSignature(std::string_view line, const
 long definitionSubprogram(std::string_view line)
 {
     return attachedSubprogram(irTokens(line));
+}
+
+std::pair<std::string_view, bool> irGlobalName(std::string_view text, std::size_t at)
+{
+    std::size_t start = at + 1, end = start, after = start;
+    if (start < text.size() && text[start] == '"') {
+        end = text.find('"', start + 1);
+        if (end == std::string_view::npos)
+            return {};
+        ++start;
+        after = end + 1;
+    } else {
+        while (end < text.size() && isNameChar(text[end]))
+            ++end;
+        after = end;
+    }
+    return { text.substr(start, end - start), after < text.size() && text[after] == '(' };
 }
 
 std::expected<IrModule, std::string> readIrModule(std::string_view ir)

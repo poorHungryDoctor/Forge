@@ -2438,10 +2438,18 @@ std::expected<int, std::string> metadataInteger(std::string_view record, std::st
 // scope itself when it is a DIFile, else the DIFile of the first `file:` its chain of `scope:`
 // records names; or a named error.
 std::expected<std::string, std::string> scopeFile(const std::vector<std::string_view>& records, long id);
+// The qualified name of a DISubprogram record subprogram: its name behind those of the classes and
+// namespaces its chain of scopes in records (readMetadataRecords' table) passes through. CodeView
+// debug information records them; DWARF line tables (`-gline-tables-only` off Windows) give a
+// function its file as scope, so there it is the bare name.
+std::string subprogramName(std::string_view subprogram, const std::vector<std::string_view>& records);
 // N of the `!dbg !N` that a define line attaches to its function (the function's DISubprogram), -1
 // without one. Read from the line's tokens, so that a quoted name holding " !dbg " is not taken for
 // it.
 long definitionSubprogram(std::string_view line);
+// The global name at text[at] == '@', without the '@' and any quotes, and whether a '(' follows it,
+// as for a function's name in a define or a call.
+std::pair<std::string_view, bool> irGlobalName(std::string_view text, std::size_t at);
 // N of `!N`, or -1 when text is not a metadata reference.
 long parseReference(std::string_view text);
 // A quoted metadata string without its quotes, with \\ and \XX (two hex digits) escapes decoded.

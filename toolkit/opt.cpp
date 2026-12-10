@@ -18,8 +18,10 @@ struct OptOptions {
     std::optional<std::string> profile;
 };
 
-// One optimization remark. args: its named arguments (`VectorizationFactor`, `NumSpills`) with
-// their values; reason: every argument's value, concatenated.
+// One optimization remark. function: the linkage name of the function it is in. args: its named
+// arguments (`VectorizationFactor`, `NumSpills`) with their values; reason: every argument's value,
+// concatenated. qualifiedName: the function's name from debug information (definedNames), which
+// only --loops gives (empty otherwise).
 struct OptRemark {
     std::string kind; // "missed", "passed", "analysis"
     std::string pass;
@@ -30,6 +32,7 @@ struct OptRemark {
     int column = 0;
     std::string reason;
     std::vector<std::pair<std::string, std::string>> args;
+    std::string qualifiedName;
 };
 
 struct OptSummary {
@@ -479,8 +482,10 @@ std::string formatOptJson(const OptReport& report, const std::vector<LoopReport>
             .key("name")
             .string(r.name)
             .key("function")
-            .string(r.function)
-            .key("file")
+            .string(r.function);
+        if (!r.qualifiedName.empty())
+            w.key("qualifiedName").string(r.qualifiedName);
+        w.key("file")
             .string(r.file)
             .key("line")
             .integer(r.line)
@@ -530,7 +535,7 @@ std::string formatOptText(const OptReport& report, const std::vector<LoopReport>
         out += "]";
         if (!r.function.empty()) {
             out += " in ";
-            out += r.function;
+            out += r.qualifiedName.empty() ? r.function : r.qualifiedName;
         }
         out += ": ";
         out += r.reason;
@@ -816,10 +821,12 @@ std::string sourceName(std::string_view name)
 // else the terminator of the preheader (the only predecessor outside the loop, when it branches to
 // nothing else), else the header's terminator. own: the blocks of no inner loop. instructions: own
 // instructions. vectorWidth: the most lanes of any own instruction's type. step: elements per
-// iteration, the literal step of the induction the exit test compares.
+// iteration, the literal step of the induction the exit test compares. functionName: the function's
+// linkage name; qualifiedName: its name from debug information (definedNames), empty without it.
 struct LoopVersion {
     std::size_t function = 0;
     std::string functionName;
+    std::string qualifiedName;
     NaturalLoop loop;
     IrLocation location;
     std::vector<std::string> properties;
@@ -877,7 +884,7 @@ std::expected<std::vector<LoopVersion>, std::string> loopVersions(const IrModule
 
         for (std::size_t k = 0; k < loops->size(); ++k) {
             const NaturalLoop& loop = (*loops)[k];
-            LoopVersion version{ f, function.name, loop, {}, {}, {}, 0, 1, {}, {}, {}, {}, {}, {} };
+            LoopVersion version{ f, function.name, {}, loop, {}, {}, {}, 0, 1, {}, {}, {}, {}, {}, {} };
             auto inLoop = [&](std::size_t block) { return std::ranges::binary_search(loop.blocks, block); };
             auto invariant = [&](const std::string& value) {
                 auto found = value.starts_with('%') ? definition.find(value) : definition.end();
@@ -1129,6 +1136,33 @@ std::expected<std::vector<std::string>, std::string> stagedFlags(const std::vect
     if (!hasOptLevel)
         flags.push_back(clStyle ? "/O2" : "-O2");
     return flags;
+}
+
+// The qualified name (subprogramName) of each function ir defines with debug information, by its
+// linkage name. Read from the front end's IR, which still defines the functions that the optimizer
+// drops once it has inlined them everywhere, and remarks name those too; forge opt's line tables
+// give a DISubprogram no linkage name to find them by in the optimized IR. A `!dbg` that names no
+// DISubprogram is a named error.
+std::expected<std::unordered_map<std::string, std::string>, std::string> definedNames(std::string_view ir)
+{
+    auto records = readMetadataRecords(ir);
+    if (!records)
+        return std::unexpected(records.error());
+    std::unordered_map<std::string, std::string> names;
+    for (std::size_t start = 0; start < ir.size();) {
+        const std::size_t end = std::min(ir.find('\n', start), ir.size());
+        const std::string_view line = ir.substr(start, end - start);
+        start = end + 1;
+        const long id = line.starts_with("define ") ? definitionSubprogram(line) : -1;
+        if (id < 0)
+            continue;
+        const std::string_view name = irGlobalName(line, line.find('@')).first;
+        auto subprogram = metadataRecord(*records, id);
+        if (!subprogram || !subprogram->starts_with("!DISubprogram("))
+            return std::unexpected("@" + std::string(name) + ": !dbg !" + std::to_string(id) + " is not a DISubprogram");
+        names.emplace(name, subprogramName(*subprogram, *records));
+    }
+    return names;
 }
 
 // One unit compiled in three runs of its driver, so that counterfactual compiles can share the
@@ -1915,7 +1949,10 @@ void writeLoopReports(JsonWriter& w, const std::vector<LoopReport>& loops)
         w.beginObject().key("file").string(loop.file).key("line").integer(loop.line).key("column").integer(loop.column);
         w.key("versions").beginArray();
         for (const LoopVersion& version : loop.versions) {
-            w.beginObject().key("function").string(version.functionName).key("depth").integer(version.loop.depth);
+            w.beginObject().key("function").string(version.functionName);
+            if (!version.qualifiedName.empty())
+                w.key("qualifiedName").string(version.qualifiedName);
+            w.key("depth").integer(version.loop.depth);
             w.key("blocks").integer(version.loop.blocks.size()).key("instructions").integer(version.instructions);
             w.key("vectorWidth").integer(version.vectorWidth).key("elementsPerIteration");
             if (version.step)
@@ -2021,7 +2058,8 @@ std::string formatLoopText(const std::vector<LoopReport>& loops)
         out += loop.file + ":" + std::to_string(loop.line) + ":" + std::to_string(loop.column) + ": loop, " + std::to_string(loop.versions.size()) +
                (loop.versions.size() == 1 ? " version" : " versions") + (loop.samples > 0 ? ", " + std::to_string(loop.samples) + " samples\n" : "\n");
         for (const LoopVersion& version : loop.versions) {
-            out += "  " + version.functionName + ": depth " + std::to_string(version.loop.depth) + ", vector width " + std::to_string(version.vectorWidth) +
+            out += "  " + (version.qualifiedName.empty() ? version.functionName : version.qualifiedName) + ": depth " + std::to_string(version.loop.depth) +
+                   ", vector width " + std::to_string(version.vectorWidth) +
                    ", " + (version.step ? std::to_string(*version.step) : std::string("?")) + " elements per iteration, " +
                    std::to_string(version.instructions) + " instructions";
             if (version.tripCount && version.tripCount->constant)
@@ -2293,6 +2331,15 @@ int optCommand(std::span<const std::string_view> args, Sink out, Sink err)
                     for (std::size_t f = 0; f < module->functions.size(); ++f)
                         if ((samples[f] = functionSamples(module->functions[f], *profile)) > 0)
                             sampled.insert(module->functions[f].name);
+                auto names = definedNames(staged->frontEnd);
+                if (!names)
+                    return fail(unit.file + ": " + names.error());
+                for (LoopVersion& version : *versions)
+                    if (auto found = names->find(version.functionName); found != names->end())
+                        version.qualifiedName = found->second;
+                for (OptRemark& remark : staged->remarks)
+                    if (auto found = names->find(remark.function); found != names->end())
+                        remark.qualifiedName = found->second;
                 std::vector<OptRemark> located = staged->remarks;
                 for (OptRemark& remark : located)
                     if (!remark.file.empty())
@@ -2836,7 +2883,7 @@ int runOptTests()
 
         const std::string file = reportPath("/src/p.c", "/src", "/src");
         auto remark = [&](std::string name, std::string function, std::vector<std::pair<std::string, std::string>> args) {
-            return OptRemark{ "missed", "regalloc", std::move(name), std::move(function), file, 4, 5, "", std::move(args) };
+            return OptRemark{ "missed", "regalloc", std::move(name), std::move(function), file, 4, 5, "", std::move(args), {} };
         };
         const std::vector<OptRemark> remarks{ remark("LoopSpillReloadCopies", "patterns", { { "NumSpills", "2" }, { "String", " spills " }, { "NumFoldedSpills", "1" }, { "NumReloads", "3" } }),
                                               remark("SpillReloadCopies", "patterns", { { "NumSpills", "40" }, { "NumReloads", "40" } }),
@@ -2887,7 +2934,7 @@ int runOptTests()
     // module no longer defines. Listed: f's; left out: g's missed and the other's, 2 (the passed one
     // is not listed either way). The summary still counts every kind.
     {
-        auto remark = [](std::string kind, std::string function) { return OptRemark{ std::move(kind), "inline", "N", std::move(function), "", 0, 0, "", {} }; };
+        auto remark = [](std::string kind, std::string function) { return OptRemark{ std::move(kind), "inline", "N", std::move(function), "", 0, 0, "", {}, {} }; };
         const std::vector<OptRemark> remarks{ remark("missed", "f"), remark("missed", "g"), remark("passed", "g"), remark("missed", "gone") };
         const std::set<std::string, std::less<>> sampled{ "f" };
         OptReport profiled;
@@ -2897,6 +2944,23 @@ int runOptTests()
         OptReport everything;
         appendOptRemarks(everything, remarks, std::nullopt, true);
         OPT_CHECK(everything.remarks.size() == 3 && !everything.leftOut);
+    }
+
+    // 11. Names from the front end's IR: a member of struct Box in namespace ns by its quoted
+    // linkage name, scopes as clang writes them for CodeView line tables (no linkage name in the
+    // DISubprogram); a function without debug information has none; a `!dbg` on something else is
+    // an error.
+    {
+        const std::string debug = "!1 = !DIFile(filename: \"k.cpp\", directory: \"C:\\\\proj\")\n"
+                                  "!3 = !DICompositeType(tag: DW_TAG_structure_type, name: \"Box\", scope: !4, file: !1, line: 1)\n"
+                                  "!4 = !DINamespace(name: \"ns\", scope: null)\n"
+                                  "!5 = distinct !DISubprogram(name: \"f\", scope: !3, file: !1, line: 2, unit: !0)\n";
+        const std::string defines = "define void @\"?f@Box@ns@@QEAAXXZ\"(ptr %this) !dbg !5 {\n  ret void\n}\n"
+                                    "define void @plain() {\n  ret void\n}\n";
+        auto names = definedNames(defines + debug);
+        OPT_CHECK(names && *names == (std::unordered_map<std::string, std::string>{ { "?f@Box@ns@@QEAAXXZ", "ns::Box::f" } }));
+        auto wrong = definedNames("define void @g() !dbg !4 {\n  ret void\n}\n" + debug);
+        OPT_CHECK(!wrong && wrong.error().find("@g") != std::string::npos);
     }
 
 #undef OPT_CHECK
