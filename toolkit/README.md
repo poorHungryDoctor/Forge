@@ -2811,11 +2811,14 @@ the include graph and the names each file uses, without recompiling:
   itself before the use needs no `#include`. `removableUnusedCount` and `removableAlsoThroughCount`
   count each kind.
 - **Needed only by other files:** an `#include` whose own file needs nothing from it but other
-  files' code does, each named with its first use: a later header that does not include what it
-  uses, or a unit relying on a header's includes.
+  project files' code does, each named with its first use: a later header that does not include
+  what it uses, or a unit relying on a header's includes.
 - **Left unjudged:** an `#include` whose deletion would change what an `#if`, `#ifdef` or `#elif`
   decides (its macro no longer defined before it), which the replay does not evaluate again;
-  `changesConditions` names each such line. It is neither removable nor shown as needed.
+  `changesConditions` names each such line. `unjudged` gives the others, each with a `reason`:
+  `neededOnlyBySystemHeaders`, with `by` naming each file outside the project that needs it and
+  its first use there: the replay's known false needs arise in such files (a template's overload
+  set, a redeclaration; below), so it claims none. It is neither removable nor shown as needed.
 - **Forward declarations:** an `#include` that only its own file needs, and that only for
   declarations (a pointer or reference, a function declaration taking one), also with the file
   standing alone when it is a header. `forwardDeclarations` gives the lines that can replace it
@@ -2884,9 +2887,10 @@ What it cannot see (reasoned from libclang's interface unless marked):
   sees, an operator needs none: the instantiation takes the operator built into a fundamental type,
   or one argument-dependent lookup finds with the class or enum, so only an operator declared
   outside its class's namespace is missed. Any other name needs each overload, so an `#include` that
-  only adds an overload the instantiation never takes is kept, as needed by the template: MSVC's
-  `<mutex>` calls `std::swap` in a template, and a unit that includes `<array>`, which adds the
-  overload for arrays, before it keeps that line, though it compiles without it (measured).
+  only adds an overload the instantiation never takes is needed by the template, and left unjudged
+  when that lies outside the project: MSVC's `<mutex>` calls `std::swap` in a template, and a unit
+  that includes `<array>`, which adds the overload for arrays, before it gets that line left
+  unjudged, though it compiles without it (measured).
 - A name found through a `using` declaration: libclang reports the declaration it names. A name a
   namespace qualifies but declared outside it (`std::isfinite`, which MSVC's `<cmath>` brings into
   `std` from the C library with `using ::isfinite;`) also needs a `using` declaration of that name
@@ -2897,10 +2901,10 @@ What it cannot see (reasoned from libclang's interface unless marked):
   used unqualified that a `using` declaration or `using namespace` brings in.
 - A function or variable declared again takes on the earlier declaration's default arguments,
   linkage and attributes, so a redeclaration needs an earlier declaration where the parse met one.
-  Where two headers declare the same function, the `#include` of the first is kept, as needed by the
-  second, though the second alone would do: a unit that includes `<cstdio>`, then `<cstdlib>`, keeps
-  `<cstdio>` for the C library's second declaration of `perror`, though it compiles without it
-  (measured).
+  Where two headers declare the same function, the `#include` of the first is needed by the second,
+  though the second alone would do, and left unjudged when the second lies outside the project: a
+  unit that includes `<cstdio>`, then `<cstdlib>`, gets `<cstdio>` left unjudged for the C
+  library's second declaration of `perror`, though it compiles without it (measured).
 - An `#if` is not evaluated again. A deletion that leaves a macro an `#if` tests undefined there
   leaves the `#include` unjudged (above). A file entered at every `#include` whose later entries
   only test macros its first entry defines (a guard include guard detection misses, such as one
@@ -2941,8 +2945,8 @@ pays at least what it costs.
 say), which a replay only requires to stay declared somewhere.
 
 Stdout is compact JSON (`removableUnusedCount`, `removableAlsoThroughCount`,
-`forwardDeclarationsLeftOut`, `costUnit`, `removable`, `neededOnlyBy`,
-`changesConditions`, `forwardDeclarations`, `notSelfContained`, `unjudgedAlone`, `directiveCosts`,
+`forwardDeclarationsLeftOut`, `costUnit`, `removable`, `neededOnlyBy`, `changesConditions`,
+`unjudged`, `forwardDeclarations`, `notSelfContained`, `unjudgedAlone`, `directiveCosts`,
 `heavyHeaders`, `heaviestUnits`, `notReplayed`, `cut` with `--cut`, `pch` with `--pch`) or a
 human-readable table with `--text`. Progress, a line per unit as it is analysed, goes to stderr.
 Read-only (never edits source files). A unit that fails to parse does not stop the run: the others

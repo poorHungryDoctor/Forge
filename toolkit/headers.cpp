@@ -54,9 +54,9 @@ std::string headersHelp()
            ", and deleting each project #include is replayed\n"
            "against the names every file uses. Each that can go is `unused`, no code after\n"
            "it in its file using what it brings in, or `alsoThrough` the #include named,\n"
-           "which brings that in too. Also reports #includes needed only by other files,\n"
-           "headers that do not compile alone with what gives them the missing name, what\n"
-           "each #include alone brings in, which ones forward declarations can replace,\n"
+           "which brings that in too. Also reports #includes needed only by other project\n"
+           "files, headers that do not compile alone with what gives them the missing name,\n"
+           "what each #include alone brings in, which ones forward declarations can replace,\n"
            "heavy-header blast radius and the heaviest units. Read-only.\n"
            "\n"
            "  --all            Analyze all units in compile_commands.json (default).\n"
@@ -83,7 +83,9 @@ std::string headersHelp()
            "An #include line with `// IWYU pragma: keep` or `// forge-headers: keep` is\n"
            "never reported. A unit whose #includes cannot be replayed exactly is listed in\n"
            "JSON `notReplayed` with the reason, and its #includes are left unjudged. So is\n"
-           "an #include whose deletion changes what an #if decides (`changesConditions`).\n"
+           "an #include whose deletion changes what an #if decides (`changesConditions`),\n"
+           "and one only system headers need (`unjudged`), where the replay's known false\n"
+           "needs arise.\n"
            "A header where an #if would decide otherwise standing alone is not judged\n"
            "alone (`unjudgedAlone`), but keeps an #include it would miss a name without.\n"
            "Needs compile_commands.json at the repository root (or working directory\n"
@@ -1963,7 +1965,11 @@ struct IncludeSummary {
     std::size_t units = 0;    // units that met it
     std::size_t unjudged = 0; // of those, units whose #includes cannot be replayed
     std::size_t needed = 0;   // of those, units where code in its own file needs it
-    std::map<std::string, unsigned> neededBy; // other file -> first line whose code needs it
+    std::map<std::string, unsigned> neededBy; // other project file -> first line whose code needs it
+    // A file outside the project -> first line whose code needs it. The replay's known false needs
+    // arise there (README "forge headers": what it cannot see), so one only such files need is left
+    // unjudged.
+    std::map<std::string, unsigned> systemNeededBy;
     std::map<std::string, unsigned> conditions; // file -> first #if line whose decision deleting it changes
     double savings = 0; // what only it brings in, summed over the units whose graph is complete (directiveSavings)
     std::size_t savingUnits = 0; // the judged units where that is more than nothing
@@ -1977,10 +1983,18 @@ struct IncludeSummary {
     unsigned alsoThroughLine = 0;
     std::string alsoThroughInclude;
 
-    bool removable() const { return !keep && unjudged == 0 && needed == 0 && conditions.empty() && neededBy.empty(); }
+    bool removable() const
+    {
+        return !keep && unjudged == 0 && needed == 0 && conditions.empty() && neededBy.empty() && systemNeededBy.empty();
+    }
     bool neededOnlyByOthers() const
     {
         return !keep && unjudged == 0 && needed == 0 && conditions.empty() && !neededBy.empty();
+    }
+    // Only files outside the project need it, a need the replay cannot back: left unjudged.
+    bool neededOnlyBySystem() const
+    {
+        return !keep && unjudged == 0 && needed == 0 && conditions.empty() && neededBy.empty() && !systemNeededBy.empty();
     }
     // Deleting it would change what an #if decides, which the replay does not evaluate again.
     bool changesConditions() const { return !keep && unjudged == 0 && needed == 0 && !conditions.empty(); }
@@ -2127,7 +2141,7 @@ HeadersAnalysis aggregateHeaderReports(const std::vector<UnitHeaderReport>& unit
             }
             for (const auto& [file, line] : verdict.neededBy) {
                 const UnitModel::File& by = model.files[file];
-                auto [it, added] = summary.neededBy.emplace(by.rel.empty() ? by.path : by.rel, line);
+                auto [it, added] = (by.rel.empty() ? summary.systemNeededBy : summary.neededBy).emplace(by.rel.empty() ? by.path : by.rel, line);
                 if (!added)
                     it->second = std::min(it->second, line);
             }
@@ -2598,6 +2612,25 @@ void writeHeadersJson(Sink out, const HeadersAnalysis& analysis, std::span<const
             json.beginObject().key("file").string(file).key("line").integer(line).endObject();
         json.endArray().endObject();
     }
+    json.endArray().key("unjudged").beginArray();
+    for (const IncludeSummary& summary : analysis.includes) {
+        if (!summary.neededOnlyBySystem())
+            continue;
+        json.beginObject()
+            .key("file")
+            .string(summary.file)
+            .key("line")
+            .integer(summary.line)
+            .key("include")
+            .string(summary.include)
+            .key("reason")
+            .string("neededOnlyBySystemHeaders")
+            .key("by")
+            .beginArray();
+        for (const auto& [file, line] : summary.systemNeededBy)
+            json.beginObject().key("file").string(file).key("line").integer(line).endObject();
+        json.endArray().endObject();
+    }
     json.endArray().key("forwardDeclarations").beginArray();
     for (const IncludeSummary& summary : analysis.includes) {
         if (!summary.forwardable() || summary.forwardLeftOut)
@@ -2776,6 +2809,7 @@ void writeHeadersText(Sink out, const HeadersAnalysis& analysis, std::size_t top
     std::vector<const IncludeSummary*> removable;
     std::vector<const IncludeSummary*> neededOnlyBy;
     std::vector<const IncludeSummary*> changesConditions;
+    std::vector<const IncludeSummary*> neededOnlyBySystem;
     for (const IncludeSummary& summary : analysis.includes) {
         if (summary.removable())
             removable.push_back(&summary);
@@ -2783,6 +2817,8 @@ void writeHeadersText(Sink out, const HeadersAnalysis& analysis, std::size_t top
             neededOnlyBy.push_back(&summary);
         else if (summary.changesConditions())
             changesConditions.push_back(&summary);
+        else if (summary.neededOnlyBySystem())
+            neededOnlyBySystem.push_back(&summary);
     }
     const std::size_t unused = static_cast<std::size_t>(
         std::count_if(removable.begin(), removable.end(), [](const IncludeSummary* row) { return !row->usedHere; }));
@@ -2829,6 +2865,12 @@ void writeHeadersText(Sink out, const HeadersAnalysis& analysis, std::size_t top
         for (const auto& [file, line] : row.conditions)
             text << " " << file << ":" << line;
     });
+    list("Left unjudged: only system headers need it, which the replay cannot back", neededOnlyBySystem,
+         [&](const IncludeSummary& row) {
+             text << "  needed by";
+             for (const auto& [file, line] : row.systemNeededBy)
+                 text << " " << file << ":" << line;
+         });
     std::vector<const IncludeSummary*> forwardable;
     std::size_t forwardLeftOut = 0;
     for (const IncludeSummary& summary : analysis.includes) {
@@ -3705,6 +3747,50 @@ int runHeadersTests()
             CHECK_HEADERS(doc->get("removableCount")->intOr(-1) == 4 && doc->get("removableUnusedCount")->intOr(-1) == 3 &&
                           doc->get("removableAlsoThroughCount")->intOr(-1) == 1);
         }
+    }
+
+    // 8e. A need only files outside the project have is left unjudged: the replay's false needs arise
+    //     there (a template's overload set, a redeclaration). arr.h and mtx.h lie outside the
+    //     fixture; mtx.h calls s::sw in a template, so each overload declared before it counts,
+    //     arr.h's too, as tidy.cpp's <array> does for Microsoft's <mutex>. need.cpp:1 is so left
+    //     unjudged, needed by mtx.h:3. The project header pa.h needs mixed.cpp:1 too, at its line 2,
+    //     so that one stays needed only by other files, naming pa.h alone.
+    if (!libClangPath(toolchainCacheRoot()).empty()) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path system = fs::temp_directory_path(ec) /
+                                ("forge-headers-system-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::create_directories(system, ec);
+        writeHeadersTestFile(system / "arr.h", "#pragma once\nnamespace s {\ntemplate <class T> struct Arr { T v; };\n"
+                                               "template <class T> void sw(Arr<T>& a, Arr<T>& b) { }\n}\n");
+        writeHeadersTestFile(system / "mtx.h", "#pragma once\nnamespace s { template <class T> void sw(T& a, T& b) { } }\n"
+                                               "namespace s { template <class T> struct Lock { T m; void swap(Lock& o) { sw(m, o.m); } }; }\n");
+        const std::string dir = slashes(pathToUtf8(system));
+        const std::string both = "#include \"" + dir + "/arr.h\"\n#include \"" + dir + "/mtx.h\"\n";
+        {
+            LibClangFixture fixture({ { "need.cpp", both + "int n;\n" }, { "mixed.cpp", both + "#include \"pa.h\"\n" } },
+                                    { { "pa.h", "#pragma once\ninline int pa() { s::Arr<int> a{ 1 }; return a.v; }\n" } });
+            HeadersSinkBuffer out, err;
+            CHECK_HEADERS(headersCommand(std::array<std::string_view, 1>{ "--all" }, out.sink(), err.sink()) == 0);
+            const auto doc = parseJson(out.text);
+            CHECK_HEADERS(doc.has_value());
+            if (doc) {
+                const JsonValue* need = jsonRow(*doc, "unjudged", "need.cpp", 1);
+                const JsonValue* by = need != nullptr ? need->get("by") : nullptr;
+                CHECK_HEADERS(need != nullptr && need->get("reason")->strOr("") == "neededOnlyBySystemHeaders" &&
+                              by != nullptr && by->arrVal.size() == 1 &&
+                              std::string_view(by->arrVal[0].get("file")->strOr("")).ends_with("/mtx.h") &&
+                              by->arrVal[0].get("line")->intOr(0) == 3);
+                CHECK_HEADERS(jsonRow(*doc, "neededOnlyBy", "need.cpp", 1) == nullptr &&
+                              jsonRow(*doc, "removable", "need.cpp", 1) == nullptr);
+                const JsonValue* mixed = jsonRow(*doc, "neededOnlyBy", "mixed.cpp", 1);
+                CHECK_HEADERS(mixed != nullptr && mixed->get("by")->arrVal.size() == 1 &&
+                              mixed->get("by")->arrVal[0].get("file")->strOr("") == "pa.h" &&
+                              mixed->get("by")->arrVal[0].get("line")->intOr(0) == 2);
+                CHECK_HEADERS(jsonRow(*doc, "unjudged", "mixed.cpp", 1) == nullptr);
+            }
+        }
+        fs::remove_all(system, ec);
     }
 
     // 9. Directive costs. On a chain each #include saves its whole tail; in a diamond, d3.h, which
