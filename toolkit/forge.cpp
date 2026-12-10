@@ -3782,6 +3782,148 @@ std::vector<std::size_t> immediateDominators(const std::vector<std::vector<std::
     return idom;
 }
 
+// --- forge-machine-1 files (`forge hardware measure` writes, `forge opt --machine` reads) ---
+
+std::string machineModelJson(const MachineModel& model)
+{
+    JsonWriter json;
+    json.beginObject().key("schema").string("forge-machine-1");
+    json.key("cpu").beginObject().key("name").string(model.cpuName).key("logical").integer(model.logical).endObject();
+    json.key("clock").beginObject().key("cyclesPerSecond").number(model.cyclesPerSecond, 0);
+    json.key("method").string(model.clockMethod).endObject();
+    json.key("ops").beginObject();
+    for (const MachineOp& op : model.ops)
+        json.key(op.name).beginObject().key("latency").number(op.latency, 3).key("perCycle").number(op.perCycle, 3).endObject();
+    json.endObject();
+    for (const MachineCache& cache : model.caches)
+        if (cache.latencyCycles) {
+            json.key("load").beginObject().key("latencyCycles").number(*cache.latencyCycles, 3).endObject();
+            break;
+        }
+    json.key("caches").beginArray();
+    for (const MachineCache& cache : model.caches) {
+        json.beginObject().key("level").integer(cache.level).key("kind").string(cache.kind);
+        json.key("bytes").integer(cache.bytes).key("lineBytes").integer(cache.lineBytes);
+        if (cache.latencyCycles) json.key("latencyCycles").number(*cache.latencyCycles, 3);
+        if (cache.readBytesPerCycle) json.key("readBytesPerCycle").number(*cache.readBytesPerCycle, 3);
+        json.endObject();
+    }
+    json.endArray();
+    json.key("memory").beginObject().key("latencyNs").number(model.memoryLatencyNs, 3);
+    json.key("readGBs").number(model.memoryReadGBs, 3).endObject();
+    json.key("coreToCore").beginObject().key("logical").beginArray();
+    for (unsigned cpu : model.coreLogical)
+        json.integer(cpu);
+    json.endArray().key("oneWayNs").beginArray();
+    for (const std::vector<double>& row : model.coreNs) {
+        json.beginArray();
+        for (double ns : row)
+            json.number(ns, 3);
+        json.endArray();
+    }
+    json.endArray().endObject().endObject();
+    return json.text();
+}
+
+std::expected<MachineModel, std::string> readMachineModel(std::string_view text)
+{
+    using Kind = JsonValue::Kind;
+    auto json = parseJson(text);
+    const JsonValue* schema = json ? json->get("schema") : nullptr;
+    if (schema == nullptr || schema->strOr() != "forge-machine-1")
+        return std::unexpected(std::string("not a forge-machine-1 file: its \"schema\" is not \"forge-machine-1\""));
+    // error: the first value of the wrong kind or out of range, by its path in the file.
+    std::string error;
+    auto fail = [&](const std::string& path, const std::string& what) {
+        if (error.empty())
+            error = path + " " + what;
+    };
+    auto at = [](const JsonValue* object, std::string_view key) { return object != nullptr ? object->get(key) : nullptr; };
+    // value when it is of kind (or absent), else nullptr and an error.
+    auto ofKind = [&](const JsonValue* value, const std::string& path, Kind kind, std::string_view name) -> const JsonValue* {
+        if (value == nullptr || value->kind == kind)
+            return value;
+        fail(path, "is not " + std::string(name));
+        return nullptr;
+    };
+    auto number = [&](const JsonValue* value, const std::string& path) -> std::optional<double> {
+        if ((value = ofKind(value, path, Kind::number, "a number")) == nullptr)
+            return std::nullopt;
+        if (value->numVal < 0)
+            fail(path, "is negative");
+        return value->numVal;
+    };
+    // The parser also gives a fractional number an intVal, truncated; numVal tells them apart.
+    auto whole = [&](const JsonValue* value, const std::string& path, std::uint64_t most) -> std::uint64_t {
+        if ((value = ofKind(value, path, Kind::number, "a number")) == nullptr)
+            return 0;
+        if (!value->intVal || *value->intVal < 0 || static_cast<std::uint64_t>(*value->intVal) > most ||
+            value->numVal != static_cast<double>(*value->intVal)) {
+            fail(path, "is not a whole number from 0 to " + std::to_string(most));
+            return 0;
+        }
+        return static_cast<std::uint64_t>(*value->intVal);
+    };
+    auto string = [&](const JsonValue* value, const std::string& path) {
+        value = ofKind(value, path, Kind::string, "a string");
+        return value != nullptr ? value->strVal : std::string();
+    };
+    constexpr std::uint64_t unsignedMost = std::numeric_limits<unsigned>::max();
+
+    MachineModel model;
+    const JsonValue* cpu = ofKind(at(&*json, "cpu"), "cpu", Kind::object, "an object");
+    model.cpuName = string(at(cpu, "name"), "cpu.name");
+    model.logical = static_cast<unsigned>(whole(at(cpu, "logical"), "cpu.logical", unsignedMost));
+    const JsonValue* clock = ofKind(at(&*json, "clock"), "clock", Kind::object, "an object");
+    model.cyclesPerSecond = number(at(clock, "cyclesPerSecond"), "clock.cyclesPerSecond").value_or(0.0);
+    model.clockMethod = string(at(clock, "method"), "clock.method");
+    if (const JsonValue* ops = ofKind(at(&*json, "ops"), "ops", Kind::object, "an object"))
+        for (std::size_t i = 0; i < ops->objKeys.size(); ++i) {
+            const std::string path = "ops." + ops->objKeys[i];
+            const JsonValue* op = ofKind(&ops->objVals[i], path, Kind::object, "an object");
+            MachineOp measured{ ops->objKeys[i], number(at(op, "latency"), path + ".latency").value_or(0.0),
+                                number(at(op, "perCycle"), path + ".perCycle").value_or(0.0), 0.0 };
+            if (measured.latency <= 0 || measured.perCycle <= 0)
+                fail(path, "needs a positive latency and perCycle");
+            model.ops.push_back(std::move(measured));
+        }
+    if (const JsonValue* caches = ofKind(at(&*json, "caches"), "caches", Kind::array, "an array"))
+        for (std::size_t i = 0; i < caches->arrVal.size(); ++i) {
+            const std::string path = "caches[" + std::to_string(i) + "]";
+            const JsonValue* entry = ofKind(&caches->arrVal[i], path, Kind::object, "an object");
+            MachineCache cache;
+            cache.level = static_cast<unsigned>(whole(at(entry, "level"), path + ".level", unsignedMost));
+            cache.kind = string(at(entry, "kind"), path + ".kind");
+            cache.bytes = whole(at(entry, "bytes"), path + ".bytes", std::numeric_limits<std::int64_t>::max());
+            cache.lineBytes = static_cast<unsigned>(whole(at(entry, "lineBytes"), path + ".lineBytes", unsignedMost));
+            cache.latencyCycles = number(at(entry, "latencyCycles"), path + ".latencyCycles");
+            cache.readBytesPerCycle = number(at(entry, "readBytesPerCycle"), path + ".readBytesPerCycle");
+            model.caches.push_back(std::move(cache));
+        }
+    const JsonValue* memory = ofKind(at(&*json, "memory"), "memory", Kind::object, "an object");
+    model.memoryLatencyNs = number(at(memory, "latencyNs"), "memory.latencyNs").value_or(0.0);
+    model.memoryReadGBs = number(at(memory, "readGBs"), "memory.readGBs").value_or(0.0);
+    const JsonValue* cores = ofKind(at(&*json, "coreToCore"), "coreToCore", Kind::object, "an object");
+    if (const JsonValue* logical = ofKind(at(cores, "logical"), "coreToCore.logical", Kind::array, "an array"))
+        for (std::size_t i = 0; i < logical->arrVal.size(); ++i)
+            model.coreLogical.push_back(static_cast<unsigned>(whole(&logical->arrVal[i], "coreToCore.logical[" + std::to_string(i) + "]", unsignedMost)));
+    if (const JsonValue* rows = ofKind(at(cores, "oneWayNs"), "coreToCore.oneWayNs", Kind::array, "an array"))
+        for (std::size_t i = 0; i < rows->arrVal.size(); ++i) {
+            const std::string path = "coreToCore.oneWayNs[" + std::to_string(i) + "]";
+            std::vector<double>& row = model.coreNs.emplace_back();
+            if (const JsonValue* entries = ofKind(&rows->arrVal[i], path, Kind::array, "an array"))
+                for (std::size_t j = 0; j < entries->arrVal.size(); ++j)
+                    row.push_back(number(&entries->arrVal[j], path + "[" + std::to_string(j) + "]").value_or(0.0));
+            if (row.size() != model.coreLogical.size())
+                fail(path, "does not hold one entry per processor of coreToCore.logical");
+        }
+    if (model.coreNs.size() != model.coreLogical.size())
+        fail("coreToCore.oneWayNs", "does not hold one row per processor of coreToCore.logical");
+    if (!error.empty())
+        return std::unexpected(error);
+    return model;
+}
+
 #ifndef FORGE_TESTS
 namespace
 {

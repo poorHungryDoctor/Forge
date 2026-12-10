@@ -3172,47 +3172,6 @@ bool measureHasAvx2Fma(std::uint32_t ecx1, std::uint32_t ebx7, std::uint64_t xcr
     return osSavesYmm && (ecx1 >> 12 & 1) && (ebx7 >> 5 & 1);
 }
 
-std::string machineModelJson(const MachineModel& model)
-{
-    JsonWriter json;
-    json.beginObject().key("schema").string("forge-machine-1");
-    json.key("cpu").beginObject().key("name").string(model.cpuName).key("logical").integer(model.logical).endObject();
-    json.key("clock").beginObject().key("cyclesPerSecond").number(model.cyclesPerSecond, 0);
-    json.key("method").string(model.clockMethod).endObject();
-    json.key("ops").beginObject();
-    for (const MachineOp& op : model.ops)
-        json.key(op.name).beginObject().key("latency").number(op.latency, 3).key("perCycle").number(op.perCycle, 3).endObject();
-    json.endObject();
-    for (const MachineCache& cache : model.caches)
-        if (cache.latencyCycles) {
-            json.key("load").beginObject().key("latencyCycles").number(*cache.latencyCycles, 3).endObject();
-            break;
-        }
-    json.key("caches").beginArray();
-    for (const MachineCache& cache : model.caches) {
-        json.beginObject().key("level").integer(cache.level).key("kind").string(cache.kind);
-        json.key("bytes").integer(cache.bytes).key("lineBytes").integer(cache.lineBytes);
-        if (cache.latencyCycles) json.key("latencyCycles").number(*cache.latencyCycles, 3);
-        if (cache.readBytesPerCycle) json.key("readBytesPerCycle").number(*cache.readBytesPerCycle, 3);
-        json.endObject();
-    }
-    json.endArray();
-    json.key("memory").beginObject().key("latencyNs").number(model.memoryLatencyNs, 3);
-    json.key("readGBs").number(model.memoryReadGBs, 3).endObject();
-    json.key("coreToCore").beginObject().key("logical").beginArray();
-    for (unsigned cpu : model.coreLogical)
-        json.integer(cpu);
-    json.endArray().key("oneWayNs").beginArray();
-    for (const std::vector<double>& row : model.coreNs) {
-        json.beginArray();
-        for (double ns : row)
-            json.number(ns, 3);
-        json.endArray();
-    }
-    json.endArray().endObject().endObject();
-    return json.text();
-}
-
 std::string machineModelText(const MachineModel& model)
 {
     std::string text = model.cpuName + ", " + std::to_string(model.logical) + " logical, core clock " +

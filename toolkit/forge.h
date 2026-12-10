@@ -212,6 +212,8 @@ struct MachineCache {
     std::optional<double> latencyCycles; // load-to-use, pointer chase well inside the cache
     std::optional<double> readBytesPerCycle;
     double spread = 0.0; // worst (max / min - 1) over the repetitions of the two measurements
+
+    bool operator==(const MachineCache&) const = default;
 };
 
 // The machine's caches, one entry per level and kind, as the OS reports them (Windows:
@@ -231,9 +233,12 @@ struct MachineOp {
     double latency = 0.0;  // core cycles from an operand to the result
     double perCycle = 0.0; // independent results per core cycle
     double spread = 0.0;   // worst (max / min - 1) over the repetitions of the two measurements
+
+    bool operator==(const MachineOp&) const = default;
 };
 
-// What `forge hardware measure` finds; machineModelJson writes the forge-machine-1 schema.
+// What `forge hardware measure` finds and `forge opt --machine` reads: machineModelJson writes it
+// as a forge-machine-1 file, readMachineModel reads one back.
 struct MachineModel {
     std::string cpuName;
     unsigned logical = 0;
@@ -246,10 +251,19 @@ struct MachineModel {
     double memorySpread = 0.0;
     std::vector<unsigned> coreLogical;      // logical processors measured
     std::vector<std::vector<double>> coreNs; // [i][j] one-way ns between coreLogical[i] and [j]
+
+    bool operator==(const MachineModel&) const = default;
 };
 
-// The model as compact forge-machine-1 JSON. The key "load" is the first data cache's latency.
+// The model as compact forge-machine-1 JSON. The key "load" repeats the first data cache's latency
+// for readers of the file; readMachineModel takes it from "caches". Values keep three decimals
+// (cyclesPerSecond none); the spreads and the caches' ways are not written.
 std::string machineModelJson(const MachineModel& model);
+// A forge-machine-1 file as a MachineModel: what machineModelJson wrote reads back equal. An absent
+// key leaves the default; another schema, a value of the wrong kind, a negative number, an
+// operation without a positive latency and perCycle, or a coreToCore matrix without one row and one
+// column per processor is a named error.
+std::expected<MachineModel, std::string> readMachineModel(std::string_view text);
 // The model as a table for people.
 std::string machineModelText(const MachineModel& model);
 // Measures this machine. quick: a run well under a second whose values are only roughly right.

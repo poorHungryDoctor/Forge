@@ -119,7 +119,8 @@ under a second) is for tests.
   with no extra instruction between the empty `#APP`/`#NO_APP` pairs; `fdiv` uses `c / x` so the
   operands stay full-mantissa).
 - `caches[]` and `load`: load-to-use latency is a pointer chase at a size at most half the level and
-  above the next smaller one. `load.latencyCycles` is the first data cache's latency. Below 1 MiB the
+  above the next smaller one. `load.latencyCycles` repeats the first data cache's latency for readers
+  of the file; `forge opt --machine` takes it from `caches`. Below 1 MiB the
   chase is one random cycle through every 64-byte line (Sattolo's algorithm; a test walks the
   cycle). From 1 MiB up it is a page-local walk: pages in random order, each page finished before the
   next, one random line from each 128-byte pair in random order (the adjacent-line prefetcher fetches
@@ -2527,8 +2528,11 @@ to map instructions back to loops and tell spill slots from other stack traffic.
 
 ### Bounds (--machine)
 
-`--machine <file>` reads a `forge-machine-1` file (`forge hardware measure`) and adds `bounds` to each
-version, in cycles per iteration, and each cycle's `latency`:
+`--machine <file>` reads a `forge-machine-1` file (`forge hardware measure`, which writes the model
+this reads: a file it wrote reads back equal). It uses the operations' `latency` and `perCycle` and
+the level 1 data cache's `latencyCycles` and `readBytesPerCycle`; a value of the wrong kind, a
+negative number, or an operation without a positive `latency` and `perCycle` is an error. It adds
+`bounds` to each version, in cycles per iteration, and each cycle's `latency`:
 
 - `recurrence`: the slowest loop-carried cycle, the longest path of operation latencies from the
   header phi back to it. An `fmuladd` without FMA hardware is a multiply and an add; a chain through

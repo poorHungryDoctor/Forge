@@ -800,14 +800,16 @@ void hardwareMeasure()
     CHECK(parseSysfsCacheSize("12") == 12u); // digits alone are bytes, as `forge cache run --geometry` takes them
     CHECK(!parseSysfsCacheSize("").has_value() && !parseSysfsCacheSize("K").has_value() && !parseSysfsCacheSize("1T").has_value());
 
-    // JSON: keys and units, and a key the machine cannot measure is absent.
+    // JSON: keys and units, and a key the machine cannot measure is absent. readMachineModel reads
+    // the file back to an equal model: values have at most three decimals, as the file keeps them,
+    // and the spreads and ways, which the file leaves out, are 0.
     {
         MachineModel model;
         model.cpuName = "Test CPU";
         model.logical = 2;
         model.cyclesPerSecond = 3.0e9;
         model.clockMethod = "m";
-        model.ops = { { "fadd.scalar", 4.0, 2.0, 0.0 }, { "fma.v256", 4.0, 2.0, 0.0 } };
+        model.ops = { { "fadd.scalar", 4.25, 1.875, 0.0 }, { "fma.v256", 4.0, 2.0, 0.0 } };
         MachineCache l1;
         l1.level = 1;
         l1.kind = "data";
@@ -846,6 +848,17 @@ void hardwareMeasure()
             CHECK(doc->get("memory")->get("latencyNs")->numVal == 80.0 && doc->get("memory")->get("readGBs")->numVal == 12.5);
             const JsonValue* c2c = doc->get("coreToCore");
             CHECK(c2c->get("logical")->arrVal.size() == 2 && c2c->get("oneWayNs")->arrVal[0].arrVal[1].numVal == 40.0);
+        }
+        auto read = readMachineModel(machineModelJson(model));
+        CHECK(read.has_value() && *read == model);
+        // Each rule of the reader, by the path its error names.
+        for (auto [text, path] : { std::pair{ R"({"schema":"forge-machine-2"})", "forge-machine-1" },
+                                   std::pair{ R"({"schema":"forge-machine-1","cpu":{"name":5}})", "cpu.name" },
+                                   std::pair{ R"({"schema":"forge-machine-1","caches":[{"level":1,"latencyCycles":-5}]})", "caches[0].latencyCycles" },
+                                   std::pair{ R"({"schema":"forge-machine-1","ops":{"fadd.scalar":{"latency":4}}})", "ops.fadd.scalar" },
+                                   std::pair{ R"({"schema":"forge-machine-1","coreToCore":{"logical":[0,1],"oneWayNs":[[0,40]]}})", "coreToCore.oneWayNs" } }) {
+            auto wrong = readMachineModel(text);
+            CHECK(!wrong && wrong.error().find(path) != std::string::npos);
         }
     }
 
@@ -21928,8 +21941,8 @@ void optAnalysesLoops()
     db.string("clang").string("-c").string("-O2").string("-fmath-errno").string("k.c").endArray().endObject().endArray();
     writeFixture(dir + "compile_commands.json", db.text());
     writeFixture(dir + "machine.json", R"({"schema":"forge-machine-1","ops":{"fadd.scalar":{"latency":4.25,"perCycle":2},"fmul.scalar":{"latency":4,"perCycle":2},)"
-                                       R"("iadd.scalar":{"latency":1,"perCycle":4}},"load":{"latencyCycles":5},)"
-                                       R"("caches":[{"level":1,"kind":"data","readBytesPerCycle":64}]})");
+                                       R"("iadd.scalar":{"latency":1,"perCycle":4}},)"
+                                       R"("caches":[{"level":1,"kind":"data","latencyCycles":5,"readBytesPerCycle":64}]})");
     JsonWriter profile;
     profile.beginObject().key("schemaVersion").integer(3).key("functions").beginArray();
     for (auto [name, hits, line] : { std::tuple{ "k.exe!sines", 30, 14 }, std::tuple{ "k.exe!dot", 70, 1 }, std::tuple{ "k.exe!rows", 0, 8 } })
