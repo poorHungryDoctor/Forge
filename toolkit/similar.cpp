@@ -86,12 +86,6 @@ std::expected<void, std::string> hashFile(Hasher& hasher, std::string_view path)
 
 namespace {
 
-struct FileStatMeta {
-    bool exists = false;
-    std::uint64_t size = 0;
-    std::int64_t mtimeTicks = 0;
-};
-
 FileStatMeta statFileMeta(std::string_view path)
 {
     FileStatMeta meta;
@@ -145,11 +139,6 @@ std::int64_t racyGuardWindowTicks()
 #endif
 }
 
-struct CachedDirListing {
-    bool ok = false;
-    std::vector<std::string> names; // sorted original entry names
-};
-
 CachedDirListing readDirectoryListing(const std::string& path)
 {
     CachedDirListing listing;
@@ -177,58 +166,47 @@ void hashCachedDirectoryListing(Hasher& hasher, const std::string& path, const C
         hasher.add(name);
 }
 
-// Per-invocation thread-safe cache so validating N passes reads each unique header and lists each
-// unique directory once instead of 2*N times.
-struct ValidationCache {
-    struct FileEntry {
-        bool ok = false;
-        std::string contentsOrError;
-        FileStatMeta meta;
-        std::uint64_t contentHash = 0;
-    };
+} // namespace
 
-    std::mutex mutex;
-    std::unordered_map<std::string, std::shared_ptr<FileEntry>> files;
-    std::unordered_map<std::string, std::shared_ptr<CachedDirListing>> dirs;
-
-    std::shared_ptr<FileEntry> getFile(const std::string& path)
+// Validating N passes or units reads each unique header and lists each unique directory once
+// instead of N times.
+std::shared_ptr<ValidationCache::FileEntry> ValidationCache::getFile(const std::string& path)
+{
     {
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            if (auto it = files.find(path); it != files.end())
-                return it->second;
-        }
-        auto entry = std::make_shared<FileEntry>();
-        entry->meta = statFileMeta(path);
-        auto bytes = readFile(path);
-        if (bytes) {
-            entry->ok = true;
-            Hasher h;
-            h.add(*bytes);
-            entry->contentHash = h.value;
-            entry->contentsOrError = std::move(*bytes);
-        } else {
-            entry->ok = false;
-            entry->contentsOrError = bytes.error();
-        }
         std::lock_guard<std::mutex> lock(mutex);
-        auto [it, inserted] = files.try_emplace(path, std::move(entry));
-        return it->second;
+        if (auto it = files.find(path); it != files.end())
+            return it->second;
     }
+    auto entry = std::make_shared<FileEntry>();
+    entry->meta = statFileMeta(path);
+    auto bytes = readFile(path);
+    if (bytes) {
+        entry->ok = true;
+        entry->contentHash = contentHash(*bytes);
+        entry->contentsOrError = std::move(*bytes);
+    } else {
+        entry->ok = false;
+        entry->contentsOrError = bytes.error();
+    }
+    std::lock_guard<std::mutex> lock(mutex);
+    auto [it, inserted] = files.try_emplace(path, std::move(entry));
+    return it->second;
+}
 
-    std::shared_ptr<CachedDirListing> getDir(const std::string& path)
+std::shared_ptr<CachedDirListing> ValidationCache::getDir(const std::string& path)
+{
     {
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            if (auto it = dirs.find(path); it != dirs.end())
-                return it->second;
-        }
-        auto listing = std::make_shared<CachedDirListing>(readDirectoryListing(path));
         std::lock_guard<std::mutex> lock(mutex);
-        auto [it, inserted] = dirs.try_emplace(path, std::move(listing));
-        return it->second;
+        if (auto it = dirs.find(path); it != dirs.end())
+            return it->second;
     }
-};
+    auto listing = std::make_shared<CachedDirListing>(readDirectoryListing(path));
+    std::lock_guard<std::mutex> lock(mutex);
+    auto [it, inserted] = dirs.try_emplace(path, std::move(listing));
+    return it->second;
+}
+
+namespace {
 
 std::vector<std::string> extractIncludeDirectories(const CompileCommand& command, std::string_view relativeTo)
 {
@@ -287,8 +265,10 @@ struct ShadowScope {
     }
 };
 
+} // namespace
+
 // Adds the listing of each directory holding one of files, kept to the entries that can shadow
-// (ShadowScope). cache: the run's shared listings, or null to read each directory.
+// (ShadowScope).
 void hashDirectoriesOf(Hasher& hasher, const std::vector<std::string>& files, ValidationCache* cache)
 {
     ShadowScope scope;
@@ -300,7 +280,7 @@ void hashDirectoriesOf(Hasher& hasher, const std::vector<std::string>& files, Va
 }
 
 // Adds the full listing of each include directory command names, relative ones resolved against
-// relativeTo. cache: the run's shared listings, or null to read each directory.
+// relativeTo.
 void hashIncludeDirectories(Hasher& hasher, const CompileCommand& command, std::string_view relativeTo,
                             ValidationCache* cache)
 {
@@ -310,16 +290,238 @@ void hashIncludeDirectories(Hasher& hasher, const CompileCommand& command, std::
         hashDirectoryListing(hasher, directory, nullptr, cache);
 }
 
-} // namespace
+// --- The per-unit result cache of forge keys, headers, layout, odr, traits and traps ---
 
-void hashDirectoriesOf(Hasher& hasher, const std::vector<std::string>& files)
+KeyedFile keyedFileOnDisk(const std::string& path, ValidationCache* cache)
 {
-    hashDirectoriesOf(hasher, files, nullptr);
+    if (cache != nullptr) {
+        auto entry = cache->getFile(path);
+        return { path, entry->ok ? std::optional<std::uint64_t>(entry->contentHash) : std::nullopt };
+    }
+    auto bytes = readFile(path);
+    return { path, bytes ? std::optional<std::uint64_t>(contentHash(*bytes)) : std::nullopt };
 }
 
-void hashIncludeDirectories(Hasher& hasher, const CompileCommand& command, std::string_view relativeTo)
+namespace {
+
+// Adds files to a key: their count, then each one's path, whether it could be read and its content
+// hash.
+void hashKeyedFiles(Hasher& hasher, std::span<const KeyedFile> files)
 {
-    hashIncludeDirectories(hasher, command, relativeTo, nullptr);
+    hasher.add(static_cast<std::uint64_t>(files.size()));
+    for (const KeyedFile& file : files) {
+        hasher.add(file.path);
+        hasher.add(static_cast<std::uint64_t>(file.contentHash.has_value()));
+        if (file.contentHash)
+            hasher.add(*file.contentHash);
+    }
+}
+
+} // namespace
+
+std::string resultKey(std::string_view context, const CompileCommand& command, std::span<const KeyedFile> files,
+                      std::span<const KeyedFile> extraFiles, ValidationCache* cache)
+{
+    Hasher hasher;
+    hasher.add(context);
+    hasher.add(command.directory);
+    hasher.add(command.file);
+    hasher.add(static_cast<std::uint64_t>(command.arguments.size()));
+    for (const std::string& argument : command.arguments) {
+        hasher.add(argument);
+        // clang-cl adds the directories a variable these name holds as system include directories.
+        for (std::string_view option : { std::string_view("/external:env:"), std::string_view("-external:env:") })
+            if (argument.starts_with(option))
+                hasher.add(environmentValue(std::string_view(argument).substr(option.size())));
+    }
+    hashKeyedFiles(hasher, files);
+    hashKeyedFiles(hasher, extraFiles);
+    hashIncludeDirectories(hasher, command, command.directory, cache);
+    std::vector<std::string> paths;
+    paths.reserve(files.size());
+    for (const KeyedFile& file : files)
+        paths.push_back(file.path);
+    hashDirectoriesOf(hasher, paths, cache);
+    return hasher.hex();
+}
+
+// Every byte of the executable rather than forgeVersion, which names every build of a dirty tree
+// alike. Reading and hashing the 15,978,496-byte forge.exe took 28 ms (7.1 ms reading, 20.4 ms
+// hashing; minimum of 15, i5-1035G4, 2026-12-10), once per run that has a unit to look up.
+std::expected<std::string, std::string> forgeIdentity()
+{
+    static const std::expected<std::string, std::string> identity = []() -> std::expected<std::string, std::string> {
+#ifdef _WIN32
+        std::wstring path(32768, L'\0');
+        const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+        if (length == 0 || length >= path.size())
+            return std::unexpected("cannot name forge's own executable: Windows error " + std::to_string(GetLastError()));
+        path.resize(length);
+        auto bytes = readFile(utf16ToUtf8(path));
+#else
+        auto bytes = readFile("/proc/self/exe");
+#endif
+        if (!bytes)
+            return std::unexpected(bytes.error());
+        Hasher hasher;
+        hasher.add(*bytes);
+        return hasher.hex();
+    }();
+    return identity;
+}
+
+std::string resultCacheContext(std::string_view identity, std::string_view command, std::string_view root,
+                               std::string_view libclang, std::span<const std::string> options)
+{
+    Hasher hasher;
+    hasher.add(identity);
+    hasher.add(command);
+    hasher.add(root);
+    hasher.add(libclang);
+    hasher.add(static_cast<std::uint64_t>(options.size()));
+    for (const std::string& option : options)
+        hasher.add(option);
+    for (std::string_view name : resultCacheEnvironment) {
+        hasher.add(name);
+        hasher.add(environmentValue(name));
+    }
+    return hasher.hex();
+}
+
+std::expected<std::vector<std::string>, std::string> keyedArguments(std::span<const std::string_view> args,
+                                                                    std::span<const std::string_view> valued,
+                                                                    std::span<const std::string_view> unkeyed,
+                                                                    std::span<const std::string> paths)
+{
+    const auto listed = [](std::span<const std::string_view> list, std::string_view name) {
+        return std::find(list.begin(), list.end(), name) != list.end();
+    };
+    std::vector<std::string> keyed;
+    std::vector<std::string> found;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string_view argument = args[i];
+        if (!argument.starts_with('-')) {
+            found.emplace_back(argument);
+            continue;
+        }
+        const std::string_view name = argument.substr(0, argument.find('='));
+        const bool takesNext = name == argument && listed(valued, name) && i + 1 < args.size();
+        if (!listed(unkeyed, name)) {
+            keyed.emplace_back(argument);
+            if (takesNext)
+                keyed.emplace_back(args[i + 1]);
+        }
+        if (takesNext)
+            ++i;
+    }
+    if (!std::equal(found.begin(), found.end(), paths.begin(), paths.end()))
+        return std::unexpected("cannot key the cache: the arguments taken for unit paths are not the paths the "
+                               "arguments name (an option that takes a value is missing from the cache's list)");
+    return keyed;
+}
+
+std::string resultCacheHelp(std::string_view command, std::string_view keyedOptions)
+{
+    // Laid out for the longest folder, build/headers/, within 80 columns.
+    const std::string folder = "build/" + std::string(command) + "/";
+    return "Cache: each unit's result is kept in " + folder +
+           " under the root and\n"
+           "reused while its key is unchanged: this forge executable, libclang's path\n"
+           "and version, the root, the options below, the unit's database entry, the\n"
+           "contents of every file its parse read, the file names in its include\n"
+           "directories and those beside the files read that could shadow one, and the\n"
+           "variables INCLUDE, EXTERNAL_INCLUDE, CPATH, C_INCLUDE_PATH,\n"
+           "CPLUS_INCLUDE_PATH, VCToolsInstallDir, VCINSTALLDIR, WindowsSdkDir,\n"
+           "UniversalCRTSdkDir, WindowsSDKVersion, UCRTVersion and any /external:env:\n"
+           "names. A toolset clang finds by itself (on PATH, through the Visual Studio\n"
+           "setup API or the registry, or a GCC installation on Linux) is not keyed:\n"
+           "after installing one side by side, delete " +
+           folder +
+           " to clear the\n"
+           "cache, or a stale result can be served. The summary says how many units\n"
+           "came from the cache.\n"
+           "Keyed options: " +
+           (keyedOptions.empty() ? std::string("none") : std::string(keyedOptions)) + ".\n";
+}
+
+// The folder is made before any key lists a directory. Made by the first store instead, it would
+// change the listing of the root (or of build/) that keys made earlier in the run had hashed when a
+// file read has build (or the command's name) as a component, so the next run would miss every slot
+// this one stored (reasoned, not observed). A folder that cannot be made is named by the store that
+// needs it.
+ResultCache::ResultCache(std::string_view root, std::string_view command, std::string context)
+    : directory_(joinPath(joinPath(root, "build"), command)), context_(std::move(context))
+{
+    std::error_code ignored;
+    std::filesystem::create_directories(pathFromUtf8(directory_), ignored);
+}
+
+// The arguments give each database entry of one source its own slot: keyed by the source alone,
+// each entry's result replaced the other's, and a second forge keys run over a 27-entry database
+// took only its 11 sources listed once from the cache, not all 27 entries (2026-12-08).
+std::string ResultCache::slotPath(const CompileCommand& command) const
+{
+    Hasher hasher;
+    hasher.add(command.directory);
+    hasher.add(command.file);
+    for (const std::string& argument : command.arguments)
+        hasher.add(argument);
+    return joinPath(directory_, hasher.hex() + ".json");
+}
+
+std::optional<JsonValue> ResultCache::load(const CompileCommand& command)
+{
+    auto text = readFile(slotPath(command));
+    if (!text)
+        return std::nullopt;
+    auto slot = parseJson(*text);
+    if (!slot || !slot->isObject())
+        return std::nullopt;
+    const auto onDisk = [&](std::string_view name) -> std::optional<std::vector<KeyedFile>> {
+        const JsonValue* list = slot->get(name);
+        if (list == nullptr || !list->isArray())
+            return std::nullopt;
+        std::vector<KeyedFile> files;
+        for (const JsonValue& path : list->arrVal) {
+            if (!path.isString())
+                return std::nullopt;
+            files.push_back(keyedFileOnDisk(path.strVal, &validation_));
+        }
+        return files;
+    };
+    const JsonValue* key = slot->get("key");
+    JsonValue* result = slot->getMut("result");
+    if (key == nullptr || !key->isString() || result == nullptr)
+        return std::nullopt;
+    auto files = onDisk("files");
+    auto extraFiles = onDisk("extraFiles");
+    if (!files || !extraFiles || key->strVal != resultKey(context_, command, *files, *extraFiles, &validation_))
+        return std::nullopt;
+    return std::move(*result);
+}
+
+std::expected<void, std::string> ResultCache::store(const CompileCommand& command, std::span<const KeyedFile> files,
+                                                    std::span<const std::string> extraFiles, const std::function<void(JsonWriter&)>& write)
+{
+    std::vector<KeyedFile> extra;
+    extra.reserve(extraFiles.size());
+    for (const std::string& path : extraFiles)
+        extra.push_back(keyedFileOnDisk(path, &validation_));
+    JsonWriter json;
+    json.beginObject().key("key").string(resultKey(context_, command, files, extra, &validation_)).key("files").beginArray();
+    for (const KeyedFile& file : files)
+        json.string(file.path);
+    json.endArray().key("extraFiles").beginArray();
+    for (const KeyedFile& file : extra)
+        json.string(file.path);
+    json.endArray().key("result");
+    write(json);
+    json.endObject();
+    std::error_code error;
+    std::filesystem::create_directories(pathFromUtf8(directory_), error);
+    if (error)
+        return std::unexpected("cannot create " + directory_ + ": " + error.message());
+    return writeFileAtomically(slotPath(command), json.text());
 }
 
 namespace {

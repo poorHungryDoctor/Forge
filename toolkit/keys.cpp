@@ -12,10 +12,11 @@
 
 #include <clang-c/Index.h>
 
+#include "libclang.h"
+
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <fstream>
 #include <set>
 #include <tuple>
 #include <type_traits>
@@ -418,6 +419,7 @@ KeyVerdict checkKey(const KeySet& set, std::string_view key)
     X(clang_disposeTokens)                  \
     X(clang_getRangeStart)                  \
     X(clang_getInclusions)                  \
+    X(clang_getFileContents)                \
     X(clang_getCursorDefinition)            \
     X(clang_getTemplateCursorKind)          \
     X(clang_visitCXXBaseClasses)
@@ -2088,61 +2090,25 @@ KeysUnitResult checkUnit(const ParsedUnit& unit, KeysSchemaCache& cache)
     return UnitChecker(unit, cache).run();
 }
 
-std::vector<std::string> unitInclusions(const ParsedUnit& unit)
-{
-    struct Visit {
-        const LibClang* library;
-        std::set<std::string> files;
-    } visit{ unit.library, {} };
-    unit.library->clang_getInclusions(
-        unit.unit,
-        [](CXFile file, CXSourceLocation*, unsigned, CXClientData data) {
-            Visit& visit = *static_cast<Visit*>(data);
-            visit.files.insert(fileNameOf(*visit.library, file));
-        },
-        &visit);
-    return std::vector<std::string>(visit.files.begin(), visit.files.end());
-}
+// --- The cache (keys design, "Command": "The cache"; the shared ResultCache of forge.h) ---
 
-// --- The cache (keys design, "Command": "The cache") ---
-
-// The key of a unit (keys design, "The cache"): the libclang version, the unit's arguments as
-// passed to libclang, the path and contents of each file the parse read and each schema file the
-// annotations reached (a missing one hashed as missing), and the entries of each include directory
-// and of the directory of each file the parse read. The counts keep the end of one list from
-// running into the start of the next.
+// The key of a unit, from what is on disk now: resultKey with version as its context, the unit's
+// libClangArguments, inclusions as the files the parse read and schemaFiles as those the analysis
+// read itself.
 std::expected<std::string, std::string> unitKey(std::string_view version, const CompileCommand& command,
                                                 const std::vector<std::string>& inclusions, const std::set<std::string>& schemaFiles)
 {
-    auto arguments = libClangArguments(command);
-    if (!arguments)
+    if (auto arguments = libClangArguments(command); !arguments)
         return std::unexpected(arguments.error());
-    Hasher hasher;
-    hasher.add(version);
-    hasher.add(static_cast<std::uint64_t>(arguments->size()));
-    for (const std::string& argument : *arguments)
-        hasher.add(argument);
-    hasher.add(static_cast<std::uint64_t>(inclusions.size()));
+    std::vector<KeyedFile> files, schemas;
     for (const std::string& path : inclusions)
-        (void)hashFile(hasher, path);
-    hasher.add(static_cast<std::uint64_t>(schemaFiles.size()));
+        files.push_back(keyedFileOnDisk(path, nullptr));
     for (const std::string& path : schemaFiles)
-        (void)hashFile(hasher, path);
-    hashIncludeDirectories(hasher, command, command.directory);
-    hashDirectoriesOf(hasher, inclusions);
-    return hasher.hex();
+        schemas.push_back(keyedFileOnDisk(path, nullptr));
+    return resultKey(version, command, files, schemas, nullptr);
 }
 
 namespace {
-
-// What one unit's slot in build/keys/ holds: the key the result was stored under, the files the
-// parse read, and the result. Everything the summary and the output need from the unit is in
-// result.
-struct KeysSlot {
-    std::string key;
-    std::vector<std::string> inclusions;
-    KeysUnitResult result;
-};
 
 const char* const findingKindNames[] = { "notValid", "unchecked", "error" };
 
@@ -2160,19 +2126,17 @@ void writeStrings(JsonWriter& json, const Strings& strings)
     json.endArray();
 }
 
-std::string slotText(const KeysSlot& slot)
+// Writes what the run takes from a unit's result: its annotated parameters, the calls it checked
+// and its findings. The schema files it was made from are kept by the slot itself, as files of its
+// key.
+void writeKeysResult(JsonWriter& json, const KeysUnitResult& result)
 {
-    JsonWriter json;
-    json.beginObject().key("key").string(slot.key).key("inclusions");
-    writeStrings(json, slot.inclusions);
-    json.key("schemas");
-    writeStrings(json, slot.result.schemaFiles);
-    json.key("parameters");
-    writeStrings(json, slot.result.annotatedParameters);
+    json.beginObject().key("parameters");
+    writeStrings(json, result.annotatedParameters);
     json.key("calls");
-    writeStrings(json, slot.result.callsChecked);
+    writeStrings(json, result.callsChecked);
     json.key("findings").beginArray();
-    for (const KeysFinding& finding : slot.result.findings) {
+    for (const KeysFinding& finding : result.findings) {
         json.beginObject().key("kind").string(findingKindNames[static_cast<int>(finding.kind)]).key("location");
         writeLocation(json, finding.location);
         json.key("message").string(finding.message).key("spelling");
@@ -2183,7 +2147,6 @@ std::string slotText(const KeysSlot& slot)
         json.endObject();
     }
     json.endArray().endObject();
-    return json.text();
 }
 
 std::optional<std::vector<std::string>> readStrings(const JsonValue* value)
@@ -2212,27 +2175,20 @@ std::optional<KeysLocation> readLocation(const JsonValue* value)
     return KeysLocation{ file->strVal, static_cast<unsigned>(*line->intVal), static_cast<unsigned>(*column->intVal) };
 }
 
-// The slot text holds, or nothing unless it has exactly the shape slotText writes: a slot that does
-// not parse, or lacks or mistypes a field, is never trusted.
-std::optional<KeysSlot> parseSlot(std::string_view text)
+// The result writeKeysResult wrote, or nothing unless stored has exactly that shape: a slot that
+// lacks or mistypes a field is never trusted.
+std::optional<KeysUnitResult> readKeysResult(const JsonValue& stored)
 {
-    auto document = parseJson(text);
-    if (!document || !document->isObject())
+    if (!stored.isObject())
         return std::nullopt;
-    const JsonValue* key = document->get("key");
-    auto inclusions = readStrings(document->get("inclusions"));
-    auto schemas = readStrings(document->get("schemas"));
-    auto parameters = readStrings(document->get("parameters"));
-    auto calls = readStrings(document->get("calls"));
-    const JsonValue* findings = document->get("findings");
-    if (key == nullptr || !key->isString() || !inclusions || !schemas || !parameters || !calls || findings == nullptr || !findings->isArray())
+    auto parameters = readStrings(stored.get("parameters"));
+    auto calls = readStrings(stored.get("calls"));
+    const JsonValue* findings = stored.get("findings");
+    if (!parameters || !calls || findings == nullptr || !findings->isArray())
         return std::nullopt;
-    KeysSlot slot;
-    slot.key = key->strVal;
-    slot.inclusions = std::move(*inclusions);
-    slot.result.schemaFiles.insert(schemas->begin(), schemas->end());
-    slot.result.annotatedParameters.insert(parameters->begin(), parameters->end());
-    slot.result.callsChecked.insert(calls->begin(), calls->end());
+    KeysUnitResult result;
+    result.annotatedParameters.insert(parameters->begin(), parameters->end());
+    result.callsChecked.insert(calls->begin(), calls->end());
     for (const JsonValue& entry : findings->arrVal) {
         if (!entry.isObject())
             return std::nullopt;
@@ -2256,57 +2212,9 @@ std::optional<KeysSlot> parseSlot(std::string_view text)
             if (!finding.spelling)
                 return std::nullopt;
         }
-        slot.result.findings.push_back(std::move(finding));
+        result.findings.push_back(std::move(finding));
     }
-    return slot;
-}
-
-// Where a unit's result is kept: one file per unit under root, named by a hash of the unit. The
-// arguments give each database entry of one source its own slot: keyed by the source alone, each
-// entry's result replaced the other's, and a second run over a 27-entry database took only its 11
-// sources listed once from the cache, not all 27 entries (2026-12-08).
-std::string slotPath(std::string_view root, const CompileCommand& command)
-{
-    Hasher hasher;
-    hasher.add(command.directory);
-    hasher.add(command.file);
-    for (const std::string& argument : command.arguments)
-        hasher.add(argument);
-    return joinPath(joinPath(root, "build/keys"), hasher.hex() + ".json");
-}
-
-// The stored result of a unit whose key still matches what is on disk, else nothing.
-std::optional<KeysUnitResult> cachedResult(const LibClang& library, const CompileCommand& command, const std::string& path)
-{
-    auto text = readFile(path);
-    if (!text)
-        return std::nullopt;
-    auto slot = parseSlot(*text);
-    if (!slot || slot->key != unitKey(libClangVersion(library), command, slot->inclusions, slot->result.schemaFiles))
-        return std::nullopt;
-    return std::move(slot->result);
-}
-
-// Stores result under the key of the files the parse of unit read and the annotations reached.
-// Returns a named error when the slot cannot be written.
-std::expected<void, std::string> storeResult(const LibClang& library, const CompileCommand& command, const ParsedUnit& unit, const KeysUnitResult& result,
-                                             const std::string& path)
-{
-    KeysSlot slot{ "", unitInclusions(unit), result };
-    auto key = unitKey(libClangVersion(library), command, slot.inclusions, slot.result.schemaFiles);
-    if (!key)
-        return std::unexpected(key.error());
-    slot.key = std::move(*key);
-    std::error_code error;
-    std::filesystem::create_directories(pathFromUtf8(path).parent_path(), error);
-    if (error)
-        return std::unexpected("cannot create " + slashes(pathFromUtf8(path).parent_path().string()) + ": " + error.message());
-    std::ofstream file(pathFromUtf8(path), std::ios::binary);
-    file << slotText(slot);
-    file.close();
-    if (!file)
-        return std::unexpected("cannot write " + path);
-    return {};
+    return result;
 }
 
 } // namespace
@@ -2364,15 +2272,12 @@ std::string keysHelp()
            "    <path>:<line>:<column>: note: the key is written here. Paths are relative\n"
            "    to the root; a finding in a header appears once per run.\n"
            "stderr: progress, each error (an unparsable unit, a bad schema reference) as\n"
-           "    <path>:<line>:<column>: error: <message>, then a summary. A unit's result is\n"
-           "    kept in build/keys/ under the root and reused while the libclang version,\n"
-           "    the unit's arguments, the contents of every file its parse read and of\n"
-           "    every schema file its annotations reached, and the file names in its\n"
-           "    include directories are unchanged; the summary says how many units came\n"
-           "    from the cache.\n"
+           "    <path>:<line>:<column>: error: <message>, then a summary.\n"
            "Exit 0 when no key is outside its set and there are no errors, 1 otherwise.\n"
            "Unchecked places do not fail the run. A run that finds no annotated parameter\n"
-           "is an error.\n";
+           "is an error, as is a cache slot that cannot be written.\n"
+           "\n" +
+           resultCacheHelp("keys", "") + "The key also covers every schema file the unit's annotations reached.\n";
 }
 
 // line with the repository root removed from its start, as formatKeysFinding does for a location.
@@ -2434,11 +2339,19 @@ int keysCommand(std::span<const std::string_view> args, Sink out, Sink err)
         }
         selected.push_back(*unit);
     }
-    auto library = loadLibClang(libClangPath(toolchainCacheRoot()), clangFormatVersion);
+    const std::string libClangFile = libClangPath(toolchainCacheRoot());
+    auto library = loadLibClang(libClangFile, clangFormatVersion);
     if (!library) {
         say(err, name + library.error() + "\n");
         return 1;
     }
+    auto identity = forgeIdentity();
+    if (!identity) {
+        say(err, name + identity.error() + "\n");
+        return 1;
+    }
+    // forge keys has no option a result depends on: paths and --compile-commands select units.
+    ResultCache results(root, "keys", resultCacheContext(*identity, "keys", root, libClangFile + "\n" + libClangVersion(**library), {}));
 
     KeysSchemaCache cache;
     std::set<std::string> reported;
@@ -2454,8 +2367,9 @@ int keysCommand(std::span<const std::string_view> args, Sink out, Sink err)
     for (std::size_t u = 0; u < selected.size(); ++u) {
         const DatabaseUnit& unit = *selected[u];
         say(err, name + std::to_string(u + 1) + " of " + std::to_string(selected.size()) + ": " + unit.file + "\n");
-        std::string slot = slotPath(root, unit.command);
-        std::optional<KeysUnitResult> stored = cachedResult(**library, unit.command, slot);
+        std::optional<KeysUnitResult> stored;
+        if (std::optional<JsonValue> slot = results.load(unit.command))
+            stored = readKeysResult(*slot);
         if (stored) {
             ++fromCache;
         } else {
@@ -2472,7 +2386,11 @@ int keysCommand(std::span<const std::string_view> args, Sink out, Sink err)
                 continue;
             }
             stored = checkUnit(**parsed, cache);
-            if (auto written = storeResult(**library, unit.command, **parsed, *stored, slot); !written) {
+            ParsedFiles read;
+            addParsedFiles(**library, (*parsed)->unit, read);
+            const std::vector<std::string> schemas(stored->schemaFiles.begin(), stored->schemaFiles.end());
+            auto written = results.store(unit.command, read.keyed(), schemas, [&](JsonWriter& json) { writeKeysResult(json, *stored); });
+            if (!written) {
                 ++errors;
                 say(err, name + written.error() + "\n");
             }

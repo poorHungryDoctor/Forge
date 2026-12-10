@@ -13510,6 +13510,142 @@ void aUnitKeyFollowsEveryInputItIsMadeOf()
     removeAll(dir);
 }
 
+// Sets the environment variable name to value, or unsets it for nothing, until the end of the
+// scope.
+struct ScopedVariable {
+    std::string name;
+    std::optional<std::string> saved;
+    ScopedVariable(std::string variable, const std::optional<std::string>& value) : name(std::move(variable)), saved(getEnvVar(name.c_str()))
+    {
+        set(value);
+    }
+    ~ScopedVariable() { set(saved); }
+    void set(const std::optional<std::string>& value)
+    {
+#ifdef _WIN32
+        _putenv_s(name.c_str(), value ? value->c_str() : "");
+#else
+        if (value)
+            setenv(name.c_str(), value->c_str(), 1);
+        else
+            unsetenv(name.c_str());
+#endif
+    }
+};
+
+// What every unit of a run shares changes with each of its inputs: forge's identity, the command,
+// the root, libclang, the keyed options and each variable clang's include search reads.
+void aRunContextFollowsEveryInputItIsMadeOf()
+{
+    const std::vector<std::string> none;
+    auto context = [&](std::string_view identity, std::string_view command, std::string_view root, std::string_view libclang,
+                       const std::vector<std::string>& options) { return resultCacheContext(identity, command, root, libclang, options); };
+    const std::string base = context("forge", "layout", "C:/repo", "libclang 23.1.1", none);
+    CHECK(base == context("forge", "layout", "C:/repo", "libclang 23.1.1", none));
+    CHECK(base != context("another forge", "layout", "C:/repo", "libclang 23.1.1", none));
+    CHECK(base != context("forge", "odr", "C:/repo", "libclang 23.1.1", none));
+    CHECK(base != context("forge", "layout", "C:/elsewhere", "libclang 23.1.1", none));
+    CHECK(base != context("forge", "layout", "C:/repo", "libclang 23.1.2", none));
+    CHECK(base != context("forge", "layout", "C:/repo", "libclang 23.1.1", { "--include-all" }));
+    for (std::string_view variable : resultCacheEnvironment) {
+        ScopedVariable changed(std::string(variable), "C:/forge-test-include");
+        if (context("forge", "layout", "C:/repo", "libclang 23.1.1", none) == base)
+            std::fprintf(stderr, "the variable %.*s is not keyed\n", static_cast<int>(variable.size()), variable.data());
+        CHECK(context("forge", "layout", "C:/repo", "libclang 23.1.1", none) != base);
+    }
+    CHECK(base == context("forge", "layout", "C:/repo", "libclang 23.1.1", none));
+    // forge's identity is a hash of the bytes of the executable that runs.
+    auto identity = forgeIdentity();
+    auto bytes = readFile(testExecutablePath());
+    Hasher expected;
+    if (bytes)
+        expected.add(*bytes);
+    CHECK(identity && bytes && *identity == expected.hex());
+}
+
+// Of a run's arguments, the options a result depends on are keyed, with their values, and the unit
+// paths and the options listed as unkeyed are not; a valued option missing from the list would key
+// its value as a path, and is named instead.
+void keyedArgumentsLeaveOutPathsAndTheOptionsThatOnlySelectOrShape()
+{
+    using Views = std::vector<std::string_view>;
+    const Views valued = { "--check", "-j", "--base" };
+    const Views unkeyed = { "-j", "--text", "--all", "--base" };
+    const std::vector<std::string> paths = { "a.cpp", "b.cpp" };
+    auto keyed = keyedArguments(Views{ "--check", "x", "a.cpp", "-j", "4", "--include-all", "--check=y", "--text", "--base", "main", "b.cpp" }, valued,
+                                unkeyed, paths);
+    const std::vector<std::string> expected = { "--check", "x", "--include-all", "--check=y" };
+    CHECK(keyed && *keyed == expected);
+    auto missing = keyedArguments(Views{ "--top", "5", "a.cpp", "b.cpp" }, valued, unkeyed, paths);
+    CHECK(!missing && missing.error().starts_with("cannot key the cache"));
+}
+
+// A stored result is reused while the key of what is on disk matches the one it was stored under,
+// and not once any input of the key changes; a slot that is not what store writes is a miss.
+void aStoredResultIsReusedOnlyWhileItsKeyHolds()
+{
+    std::string dir = makeTempDir();
+    std::filesystem::create_directories(dir + "inc");
+    writeFixture(dir + "a.h", "one\n");
+    writeFixture(dir + "extra.json", "{}");
+    CompileCommand command{ dir, "a.c", { "clang-cl", "-Iinc", "/external:env:FORGE_TEST_EXTERNAL", "-c", "a.c" } };
+    const std::vector<KeyedFile> files = { { dir + "a.h", contentHash("one\n") } };
+    const std::vector<std::string> extra = { dir + "extra.json" };
+    auto write = [](JsonWriter& json) { json.beginObject().key("n").integer(1).endObject(); };
+    auto hit = [&](const std::string& context) {
+        ResultCache cache(dir, "test", context);
+        auto stored = cache.load(command);
+        return stored && stored->isObject() && stored->get("n") != nullptr;
+    };
+    {
+        ResultCache cache(dir, "test", "context");
+        CHECK(cache.store(command, files, extra, write).has_value());
+        CHECK(filesInDir(dir + "build/test/").size() == 1);
+    }
+    CHECK(hit("context"));
+    CHECK(!hit("another context"));
+    writeFixture(dir + "a.h", "two\n");
+    CHECK(!hit("context"));
+    writeFixture(dir + "a.h", "one\n");
+    CHECK(hit("context"));
+    writeFixture(dir + "extra.json", "{ }");
+    CHECK(!hit("context"));
+    writeFixture(dir + "extra.json", "{}");
+    CHECK(hit("context"));
+    {
+        ScopedVariable external("FORGE_TEST_EXTERNAL", "C:/forge-test-include");
+        CHECK(!hit("context"));
+    }
+    CHECK(hit("context"));
+    writeFixture(dir + "inc/a.h", "shadow\n");
+    CHECK(!hit("context"));
+    std::filesystem::remove(pathFromUtf8(dir + "inc/a.h"));
+    CHECK(hit("context"));
+    // Contents a parse read that differ from the file on disk now, as when the file was edited
+    // while the unit was parsed, are a miss.
+    {
+        ResultCache cache(dir, "test", "context");
+        CHECK(cache.store(command, std::vector<KeyedFile>{ { dir + "a.h", contentHash("edited during the parse\n") } }, extra, write).has_value());
+    }
+    CHECK(!hit("context"));
+    {
+        ResultCache cache(dir, "test", "context");
+        CHECK(cache.store(command, files, extra, write).has_value());
+    }
+    const std::string slot = dir + "build/test/" + filesInDir(dir + "build/test/").front();
+    auto text = readFile(slot);
+    CHECK(hit("context") && text);
+    for (std::string field : { "\"key\"", "\"files\"", "\"extraFiles\"", "\"result\"" }) {
+        std::string lacking = *text;
+        lacking.replace(lacking.find(field), field.size(), "\"other\"");
+        writeFixture(slot, lacking);
+        CHECK(!hit("context"));
+    }
+    writeFixture(slot, text->substr(0, text->size() / 2));
+    CHECK(!hit("context"));
+    removeAll(dir);
+}
+
 void aSlotThatDoesNotParseOrLacksAFieldIsRecomputedAndNotTrusted()
 {
     if (pinnedLibClang() == nullptr)
@@ -13610,6 +13746,9 @@ int runKeysTests()
     aHeaderBesideTheIncludingFileThatShadowsAQuotedIncludeRechecksTheUnit();
     everyIncludeDirectoryOptionTheDesignListsKeysTheDirectorysFileNames();
     aUnitKeyFollowsEveryInputItIsMadeOf();
+    aRunContextFollowsEveryInputItIsMadeOf();
+    keyedArgumentsLeaveOutPathsAndTheOptionsThatOnlySelectOrShape();
+    aStoredResultIsReusedOnlyWhileItsKeyHolds();
     aSlotThatDoesNotParseOrLacksAFieldIsRecomputedAndNotTrusted();
     aMissingLibclangIsTheRunsError();
     keysHelpIsUsageOnStdoutAndAnUnknownOptionIsNamed();

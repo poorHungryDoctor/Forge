@@ -15,6 +15,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <span>
@@ -2342,20 +2343,172 @@ std::filesystem::path pathFromUtf8(std::string_view text);
 // Returns the read error for a file that cannot be read, after hashing that fact.
 std::expected<void, std::string> hashFile(Hasher& hasher, std::string_view path);
 
+// The hash a cache key takes of a file's contents: Hasher over bytes. One function, so that the
+// contents a parse used and the same contents read from disk later hash alike.
+inline std::uint64_t contentHash(std::string_view bytes)
+{
+    Hasher hasher;
+    hasher.add(bytes);
+    return hasher.value;
+}
+
+// A file's existence, size and last write time (FILETIME ticks on Windows, file_time_type ticks
+// elsewhere), as forge similar's corpus manifest compares them.
+struct FileStatMeta {
+    bool exists = false;
+    std::uint64_t size = 0;
+    std::int64_t mtimeTicks = 0;
+};
+
+// A directory's entry names, sorted; ok is false when it could not be listed.
+struct CachedDirListing {
+    bool ok = false;
+    std::vector<std::string> names;
+};
+
+// What validating many cache keys in one run shares: each file is read and hashed once and each
+// directory listed once, however many units name them. Thread-safe.
+struct ValidationCache {
+    // ok: the file could be read; contentsOrError: then its contents, else the read error.
+    struct FileEntry {
+        bool ok = false;
+        std::string contentsOrError;
+        FileStatMeta meta;
+        std::uint64_t contentHash = 0;
+    };
+
+    // The file at path (UTF-8), read on the first call of the run.
+    std::shared_ptr<FileEntry> getFile(const std::string& path);
+    // The directory at path (UTF-8), listed on the first call of the run.
+    std::shared_ptr<CachedDirListing> getDir(const std::string& path);
+
+private:
+    std::mutex mutex;
+    std::unordered_map<std::string, std::shared_ptr<FileEntry>> files;
+    std::unordered_map<std::string, std::shared_ptr<CachedDirListing>> dirs;
+};
+
 // Adds to a cache key the sorted entry names of every include directory the command names (keys
 // design, "The cache"), so that a new header that would shadow the one a unit read changes the key.
-// The directories are the arguments of -I, -isystem, -iquote, -idirafter, /I, /imsvc, /external:I and
-// -external:I, joined or as the next argument. hasher: the key being built. command: the database
-// entry. relativeTo: what a relative directory is relative to: the command's directory for forge
-// keys, whose libclang is told it; empty (forge's working directory) for forge similar, whose clang
-// runs there. A directory that cannot be listed is hashed as such.
-void hashIncludeDirectories(Hasher& hasher, const CompileCommand& command, std::string_view relativeTo);
+// The directories are the arguments of -I, -isystem, -iquote, -idirafter, /I, /imsvc, /external:I
+// and -external:I, joined or as the next argument. hasher: the key being built. command: the
+// database entry. relativeTo: what a relative directory is relative to: the command's directory for
+// forge keys, whose libclang is told it; empty (forge's working directory) for forge similar, whose
+// clang runs there. A directory that cannot be listed is hashed as such. cache: the run's listings,
+// or null to list each directory.
+void hashIncludeDirectories(Hasher& hasher, const CompileCommand& command, std::string_view relativeTo,
+                            ValidationCache* cache = nullptr);
 
-// Adds to a cache key the entry names of the directory of each of files (the files a unit read) that
-// equal, case aside, a component of one of their paths. A quoted include is looked up beside the
-// including file before any include directory, so a header that appears there and shadows the one read
-// changes the key though the command names no new directory. hasher: the key being built. files: UTF-8 paths.
-void hashDirectoriesOf(Hasher& hasher, const std::vector<std::string>& files);
+// Adds to a cache key the entry names of the directory of each of files (the files a unit read)
+// that equal, case aside, a component of one of their paths. A quoted include is looked up beside
+// the including file before any include directory, so a header that appears there and shadows the
+// one read changes the key though the command names no new directory. hasher: the key being built.
+// files: UTF-8 paths. cache: the run's listings, or null to list each directory.
+void hashDirectoriesOf(Hasher& hasher, const std::vector<std::string>& files, ValidationCache* cache = nullptr);
+
+// --- The per-unit result cache of forge keys, headers, layout, odr, traits and traps (README,
+// "forge keys": the cache) ---
+
+// A file a stored result was made from: its path (UTF-8), and the hash (contentHash) of the
+// contents the result was made from, or nothing when the file could not be read.
+struct KeyedFile {
+    std::string path;
+    std::optional<std::uint64_t> contentHash;
+};
+
+// The file at path as it is on disk now. cache: the run's reads, or null to read the file.
+KeyedFile keyedFileOnDisk(const std::string& path, ValidationCache* cache);
+
+// The key of one unit's stored result. context: what every unit of the run shares
+// (resultCacheContext). command: the database entry, whose directory, file and arguments are keyed
+// (what libclang is given is made from them by forge, whose identity the context keys), and whose
+// /external:env: and -external:env: variables are keyed by value. files: the path and content hash
+// of each file the parse read; extraFiles: those of each file the analysis read itself. Then the
+// names in each include directory command names (hashIncludeDirectories, relative to its directory)
+// and, beside each of files, the names that could shadow one (hashDirectoriesOf). Counts keep one
+// list from running into the next. cache: the run's listings, or null to list each directory.
+std::string resultKey(std::string_view context, const CompileCommand& command, std::span<const KeyedFile> files,
+                      std::span<const KeyedFile> extraFiles, ValidationCache* cache);
+
+// The environment variables clang's include search reads: they are keyed by name and value.
+// clang-cl takes its system include directories from INCLUDE and EXTERNAL_INCLUDE, else finds a
+// toolset from VCToolsInstallDir or VCINSTALLDIR and a Windows SDK from WindowsSdkDir,
+// UniversalCRTSdkDir, WindowsSDKVersion and UCRTVersion; clang reads CPATH, C_INCLUDE_PATH and
+// CPLUS_INCLUDE_PATH. A toolset clang finds by itself (through PATH, the Visual Studio setup API or
+// the registry) is not keyed (README, "forge keys").
+inline constexpr std::string_view resultCacheEnvironment[] = {
+    "INCLUDE",
+    "EXTERNAL_INCLUDE",
+    "CPATH",
+    "C_INCLUDE_PATH",
+    "CPLUS_INCLUDE_PATH",
+    "VCToolsInstallDir",
+    "VCINSTALLDIR",
+    "WindowsSdkDir",
+    "UniversalCRTSdkDir",
+    "WindowsSDKVersion",
+    "UCRTVersion",
+};
+
+// The value of the environment variable name, empty when it is unset. On Windows it is read with
+// GetEnvironmentVariableW, which sees what forge itself set (adoptFetchedMsvc) as libclang does.
+std::string environmentValue(std::string_view name);
+
+// The identity of the running forge: a hash (Hasher) of its executable's bytes, read once per
+// process (GetModuleFileNameW on Windows, /proc/self/exe on Linux). A result stored by another
+// build of forge never matches. A named error when the executable cannot be read.
+std::expected<std::string, std::string> forgeIdentity();
+
+// The key of what every unit of one run shares: identity (forgeIdentity), the command's name, the
+// repository root, libclang (its path and the version it reports), options (keyedArguments) and the
+// value of each variable of resultCacheEnvironment.
+std::string resultCacheContext(std::string_view identity, std::string_view command, std::string_view root,
+                               std::string_view libclang, std::span<const std::string> options);
+
+// The arguments of one run that a unit's result can depend on: args less each unit path and less
+// each option in unkeyed (with its value), which only select units or shape the output. A path is
+// an argument not starting with '-' that no option takes as its value. valued: every option of the
+// command that takes its value as the next argument; `--name=value` is one argument. paths: the
+// paths the command's own parse found. A named error when the arguments taken for paths differ from
+// paths: valued then misses an option, and a key would leave out its value.
+std::expected<std::vector<std::string>, std::string> keyedArguments(std::span<const std::string_view> args,
+                                                                    std::span<const std::string_view> valued,
+                                                                    std::span<const std::string_view> unkeyed,
+                                                                    std::span<const std::string> paths);
+
+// The paragraph of a command's --help that says what its result cache keys and where it is kept.
+// command: the command's name, also its folder under build/. keyedOptions: the options its results
+// depend on, as the help names them ("--include-all"), or empty when none is.
+std::string resultCacheHelp(std::string_view command, std::string_view keyedOptions);
+
+// One command's stored per-unit results for one run: a slot file per database entry in
+// <root>/build/<command>/, holding the key its result was stored under (resultKey), the files the
+// key covers and the result. Deleting the folder clears it. Thread-safe.
+class ResultCache
+{
+public:
+    // root: the repository root. command: the folder's name. context: resultCacheContext's key.
+    ResultCache(std::string_view root, std::string_view command, std::string context);
+
+    // The slot of a database entry: a file named by a hash of its directory, file and arguments, so
+    // that each entry of a source the database lists more than once has its own.
+    std::string slotPath(const CompileCommand& command) const;
+
+    // The result stored for command when the key of what is on disk now still matches the stored one;
+    // nothing for a missing slot, one that does not parse or lacks a field, or a key that changed.
+    std::optional<JsonValue> load(const CompileCommand& command);
+
+    // Stores the result write writes for command under the key of files (each with the hash of the
+    // contents the parse read) and extraFiles (read from disk now). Returns a named error, with the
+    // slot's path, when the slot cannot be written.
+    std::expected<void, std::string> store(const CompileCommand& command, std::span<const KeyedFile> files,
+                                           std::span<const std::string> extraFiles, const std::function<void(JsonWriter&)>& write);
+
+private:
+    std::string directory_;
+    std::string context_;
+    ValidationCache validation_;
+};
 
 // Entries of a compile database (similar design, "Input"). Supports both the "arguments" array form
 // and quote-aware splitting of the "command" string form. Missing required fields or empty commands
@@ -3200,17 +3353,11 @@ struct KeysSchemaCache {
 // directory of the file holding the annotated declaration and read through cache.
 KeysUnitResult checkUnit(const ParsedUnit& unit, KeysSchemaCache& cache);
 
-// The path of every file the parse of unit read (clang_getInclusions, the unit's own file among
-// them), sorted and without repeats: the files whose contents the unit's cache key covers.
-std::vector<std::string> unitInclusions(const ParsedUnit& unit);
-
-// The cache key of a unit (keys design, "The cache"): a hash of the libclang version,
-// libClangArguments of command, the path and contents of each file in inclusions (the files the
-// parse read) and in schemaFiles (the schema files the annotations reached; one that cannot be read
-// is hashed as missing), and the file names in each include directory of command, a relative one
-// taken relative to the command's directory, and in the directory of each file in inclusions.
-// version: what libClangVersion reports. A command libClangArguments rejects has no key: its named
-// error.
+// The cache key of a unit (keys design, "The cache") from the files on disk now: resultKey with
+// version as its context, libClangArguments of command, the files in inclusions (those the parse
+// read) and the files in schemaFiles (the schema files the annotations reached; one that cannot be
+// read is hashed as missing). forge keys itself keys the run's context (resultCacheContext) and the
+// contents each parse used. A command libClangArguments rejects has no key: its named error.
 std::expected<std::string, std::string> unitKey(std::string_view version, const CompileCommand& command,
                                                 const std::vector<std::string>& inclusions, const std::set<std::string>& schemaFiles);
 

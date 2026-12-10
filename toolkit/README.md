@@ -3770,16 +3770,34 @@ true for every header read after it. The rules:
   without `-DFORGE_KEYS`.
 - Every run checks every unit, every entry of a source the database lists more than once among them;
   a unit's result is kept in `build/keys/` under the root, in a file named by its directory, source
-  and arguments, and reused only
-  while its key is unchanged: the libclang version, the unit's arguments as passed to libclang, the path
-  and contents of every file the parse read and of every schema file its annotations reached (a missing
-  one included, so one that appears changes the key), and the sorted file names in every include
-  directory the command names (`-I`, `-isystem`, `-iquote`, `-idirafter`, `/I`, `/imsvc`, `/external:I`,
-  `-external:I`) and, beside each file the parse read, the names equal (case aside) to a component of a
-  path it read, so a new header that shadows an included one changes the key while a build output
-  written beside a source does not. A slot that does not parse, or whose fields are wrong, is
-  recomputed. A unit that does not parse is not stored. On this repository's 14 units: 39 s with no
-  cache, 0.65 s with every unit cached (2026-10-27, the development machine).
+  and arguments, and reused only while its key is unchanged:
+  - this forge executable: a hash of its bytes, so a result made by another build of forge is never
+    reused (reading and hashing the 16 MB `forge.exe` takes 28 ms, 2026-12-10, the development
+    machine);
+  - the command's name, the repository root, and libclang's path and the version it reports;
+  - the unit's database entry: its directory, file and arguments, which forge turns into what libclang
+    is given;
+  - the path and contents of every file the parse read, as libclang read them, and of every schema
+    file its annotations reached (a missing one included, so one that appears changes the key);
+  - the sorted file names in every include directory the command names (`-I`, `-isystem`, `-iquote`,
+    `-idirafter`, `/I`, `/imsvc`, `/external:I`, `-external:I`) and, beside each file the parse read,
+    the names equal (case aside) to a component of a path it read, so a new header that shadows an
+    included one changes the key while a build output written beside a source does not;
+  - the environment variables clang's include search reads: `INCLUDE`, `EXTERNAL_INCLUDE`, `CPATH`,
+    `C_INCLUDE_PATH`, `CPLUS_INCLUDE_PATH`, `VCToolsInstallDir`, `VCINSTALLDIR`, `WindowsSdkDir`,
+    `UniversalCRTSdkDir`, `WindowsSDKVersion` and `UCRTVersion`, and each variable a `/external:env:`
+    argument names.
+
+  Not keyed: a toolset clang finds by itself when none of those variables names one, on `PATH` or
+  through the Visual Studio setup API or the registry, and on Linux the GCC installation whose
+  headers clang selects. After installing a second toolset side by side, delete `build/keys/`, which
+  clears the cache; otherwise a stale result can be served. Also not keyed: where a symbolic link
+  points (the contents of the file it pointed to are), and a file that appears beside an including
+  file under a name no file read has as a component, which matters only to a `__has_include` that
+  did not find it. A slot that does not parse, or whose fields are wrong, is recomputed and written
+  again. A unit that does not parse is not stored; a slot that cannot be written is an error. On
+  this repository's 14 units: 39 s with no cache, 0.65 s with every unit cached (2026-10-27, the
+  development machine).
 - Exit 0 when no key is outside its set and there are no errors; 1 otherwise, which includes an
   argument, a path the database lacks, a missing libclang and a run in which no parameter carries
   `forge.keys` (the codebase's macro is not reaching forge). Unchecked places do not fail the run.

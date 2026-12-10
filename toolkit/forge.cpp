@@ -2697,6 +2697,15 @@ bool hasTool(std::string_view dir, std::string_view tool)
 #endif
 } // namespace
 
+std::string environmentValue(std::string_view name)
+{
+#ifdef _WIN32
+    return utf16ToUtf8(environmentVariable(utf8ToUtf16(name).c_str()));
+#else
+    return environmentVariable(std::string(name).c_str());
+#endif
+}
+
 std::string toolchainDirectory(std::string_view cacheRoot)
 {
     if (cacheRoot.empty())

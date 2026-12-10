@@ -1,6 +1,6 @@
 // The run-time loaded libclang C API and shared helpers for commands that walk compile database
-// units. forge.h stays free of libclang's header; only layout, traits, headers, odr, and traps
-// include it.
+// units. forge.h stays free of libclang's header; only keys, layout, traits, headers, odr, and
+// traps include it.
 #pragma once
 
 #include "forge.h"
@@ -406,6 +406,72 @@ struct ParsedLibClangTu {
             lib->clang_disposeTranslationUnit(tu);
     }
 };
+
+// The files the parses of one unit read, for its result cache key (forge.h, ResultCache): each path
+// with the hash (contentHash) of the contents a parse used, or nothing when libclang gave none.
+// consistent turns false when two parses read one file with different contents: the file changed
+// between them, and a result made from both is not stored.
+struct ParsedFiles {
+    std::map<std::string, std::optional<std::uint64_t>> hashes;
+    bool consistent = true;
+
+    // Adds path, read with contents that hash to hash.
+    void add(const std::string& path, std::optional<std::uint64_t> hash)
+    {
+        auto [at, added] = hashes.emplace(path, hash);
+        if (!added && at->second != hash)
+            consistent = false;
+    }
+
+    // The files as a key takes them, sorted by path.
+    std::vector<KeyedFile> keyed() const
+    {
+        std::vector<KeyedFile> files;
+        files.reserve(hashes.size());
+        for (const auto& [path, hash] : hashes)
+            files.push_back({ path, hash });
+        return files;
+    }
+};
+
+// Adds to files every file tu's parse read (clang_getInclusions: the unit's own file and each file
+// it entered), by its real path, else the name it was reached by, with the hash of the buffer
+// libclang parsed. Hashing that buffer rather than reading the file again keeps an edit made while
+// the unit was parsed from matching a result made from the contents before it. mainContents: for a
+// parse given the unit's own file unsaved with more appended, the file's contents as read, which
+// its hash is then taken of. lib: LibClangApi, or forge keys' LibClang.
+template <class Lib>
+void addParsedFiles(const Lib& lib, CXTranslationUnit tu, ParsedFiles& files, std::optional<std::string_view> mainContents = std::nullopt)
+{
+    struct Visit {
+        const Lib* lib;
+        CXTranslationUnit tu;
+        ParsedFiles* files;
+        std::optional<std::string_view> mainContents;
+    } visit{ &lib, tu, &files, mainContents };
+    lib.clang_getInclusions(
+        tu,
+        [](CXFile file, CXSourceLocation*, unsigned depth, CXClientData data) {
+            Visit& visit = *static_cast<Visit*>(data);
+            const Lib& api = *visit.lib;
+            const auto take = [&](CXString text) {
+                const char* chars = api.clang_getCString(text);
+                std::string copy = chars != nullptr ? chars : "";
+                api.clang_disposeString(text);
+                return copy;
+            };
+            std::string path = take(api.clang_File_tryGetRealPathName(file));
+            if (path.empty())
+                path = take(api.clang_getFileName(file));
+            std::size_t size = 0;
+            const char* bytes = api.clang_getFileContents(visit.tu, file, &size);
+            std::optional<std::string_view> contents = bytes != nullptr ? std::optional<std::string_view>(std::string_view(bytes, size)) : std::nullopt;
+            if (depth == 0 && visit.mainContents)
+                contents = visit.mainContents;
+            visit.files->add(path, contents ? std::optional<std::uint64_t>(contentHash(*contents)) : std::nullopt);
+        },
+        &visit);
+}
 
 // Runs perUnit(lib, index, unitIndex) across setup.jobs workers and serializes onDone(doneCount,
 // unitIndex) under a mutex for progress reporting.
