@@ -423,7 +423,7 @@ struct UnitHeaderReport {
         // file -> first #if line whose decision deleting it would change, which the replay does not
         // evaluate again: the #include is then left unjudged
         std::map<std::size_t, unsigned> conditions;
-        // When only its own file needs it and only for declarations: the lines declaring them, or
+        // When only its own file needs it and only for declarations: the lines declaring them, and
         // forwardLeftOut when one of them is no class, struct or union forwardDeclaration can
         // write.
         std::vector<std::string> forward;
@@ -1614,8 +1614,6 @@ void judgeIncludes(const UnitModel& model, UnitHeaderReport& report)
             }
             std::sort(verdict.forward.begin(), verdict.forward.end());
             verdict.forward.erase(std::unique(verdict.forward.begin(), verdict.forward.end()), verdict.forward.end());
-            if (verdict.forwardLeftOut)
-                verdict.forward.clear();
         }
         if (verdict.neededHere) {
             verdict.neededBy.clear();
@@ -3471,12 +3469,15 @@ int runHeadersTests()
     // 8c. A name a system header gives, declared in a header that one includes: the provider is the
     //     outermost system header a project file includes, `<string>`, with its #include as written,
     //     though std::string is declared deeper (`<xstring>` in Microsoft's library, a bits/ header
-    //     in GCC's). pub.h befriends Parser, which only pub.cpp defines, after it: a use met only
-    //     later, which pub.h alone does not miss.
+    //     in GCC's). s.h names std::string again after its #include of t.h, but uses between two
+    //     #includes count once, so its gap names the first, line 2. pub.h befriends Parser, which
+    //     only pub.cpp defines, after it: a use met only later, which pub.h alone does not miss.
     if (!libClangPath(toolchainCacheRoot()).empty()) {
         LibClangFixture fixture({ { "str.cpp", "#include <string>\n#include \"s.h\"\n" },
                                   { "pub.cpp", "#include \"pub.h\"\nstruct Parser { int read(Pub& p) { return p.v; } };\n" } },
-                                { { "s.h", "#pragma once\ninline std::string name() { return \"s\"; }\n" },
+                                { { "s.h", "#pragma once\ninline std::string name() { return \"s\"; }\n#include \"t.h\"\n"
+                                           "inline std::string other() { return \"t\"; }\n" },
+                                  { "t.h", "#pragma once\nint t();\n" },
                                   { "pub.h", "#pragma once\nstruct Pub {\n    friend struct Parser;\n    int v;\n};\n" } });
         HeadersSinkBuffer out, err;
         CHECK_HEADERS(headersCommand(std::array<std::string_view, 1>{ "--all" }, out.sink(), err.sink()) == 0);
