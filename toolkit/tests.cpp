@@ -810,6 +810,7 @@ void hardwareMeasure()
         model.cyclesPerSecond = 3.0e9;
         model.clockMethod = "m";
         model.ops = { { "fadd.scalar", 4.25, 1.875, 0.0 }, { "fma.v256", 4.0, 2.0, 0.0 } };
+        model.issuePerCycle = 4.95;
         MachineCache l1;
         l1.level = 1;
         l1.kind = "data";
@@ -817,6 +818,7 @@ void hardwareMeasure()
         l1.lineBytes = 64;
         l1.latencyCycles = 5.0;
         l1.readBytesPerCycle = 64.0;
+        l1.writeBytesPerCycle = 32.0;
         MachineCache i1;
         i1.level = 1;
         i1.kind = "instruction";
@@ -828,7 +830,7 @@ void hardwareMeasure()
         model.coreLogical = { 0, 1 };
         model.coreNs = { { 0.0, 40.0 }, { 40.0, 0.0 } };
         auto doc = parseJson(machineModelJson(model));
-        CHECK(doc.has_value() && doc->objKeys == std::vector<std::string>({ "schema", "cpu", "clock", "ops", "load", "caches", "memory", "coreToCore" }));
+        CHECK(doc.has_value() && doc->objKeys == std::vector<std::string>({ "schema", "cpu", "clock", "ops", "issue", "load", "caches", "memory", "coreToCore" }));
         if (doc) {
             CHECK(doc->get("schema")->strOr() == "forge-machine-1");
             CHECK(doc->get("cpu")->get("name")->strOr() == "Test CPU" && doc->get("cpu")->get("logical")->intOr(0) == 2);
@@ -837,20 +839,28 @@ void hardwareMeasure()
             CHECK(ops->objKeys == std::vector<std::string>({ "fadd.scalar", "fma.v256" }));
             CHECK(ops->get("fma.v256")->get("latency")->numVal == 4.0 && ops->get("fma.v256")->get("perCycle")->numVal == 2.0);
             CHECK(!ops->get("fma.v128") && !ops->get("fadd.v256"));
+            CHECK(doc->get("issue") && doc->get("issue")->get("perCycle")->numVal == 4.95);
             CHECK(doc->get("load")->get("latencyCycles")->numVal == 5.0);
             const JsonValue* caches = doc->get("caches");
             CHECK(caches->arrVal.size() == 2);
             const JsonValue& data = caches->arrVal[0];
             CHECK(data.get("level")->intOr(0) == 1 && data.get("kind")->strOr() == "data" && data.get("bytes")->intOr(0) == 32768);
             CHECK(data.get("lineBytes")->intOr(0) == 64 && data.get("latencyCycles")->numVal == 5.0 && data.get("readBytesPerCycle")->numVal == 64.0);
+            CHECK(data.get("writeBytesPerCycle") && data.get("writeBytesPerCycle")->numVal == 32.0);
             const JsonValue& instruction = caches->arrVal[1];
-            CHECK(instruction.get("kind")->strOr() == "instruction" && !instruction.get("latencyCycles") && !instruction.get("readBytesPerCycle"));
+            CHECK(instruction.get("kind")->strOr() == "instruction" && !instruction.get("latencyCycles") && !instruction.get("readBytesPerCycle") &&
+                  !instruction.get("writeBytesPerCycle"));
             CHECK(doc->get("memory")->get("latencyNs")->numVal == 80.0 && doc->get("memory")->get("readGBs")->numVal == 12.5);
             const JsonValue* c2c = doc->get("coreToCore");
             CHECK(c2c->get("logical")->arrVal.size() == 2 && c2c->get("oneWayNs")->arrVal[0].arrVal[1].numVal == 40.0);
         }
         auto read = readMachineModel(machineModelJson(model));
         CHECK(read.has_value() && *read == model);
+        // An issue width the machine could not measure is absent, and reads back absent.
+        MachineModel noIssue = model;
+        noIssue.issuePerCycle.reset();
+        auto bare = parseJson(machineModelJson(noIssue));
+        CHECK(bare && !bare->get("issue") && readMachineModel(machineModelJson(noIssue)) == noIssue);
         // Each rule of the reader, by the path its error names.
         for (auto [text, path] : { std::pair{ R"({"schema":"forge-machine-2"})", "forge-machine-1" },
                                    std::pair{ R"({"schema":"forge-machine-1","cpu":{"name":5}})", "cpu.name" },
@@ -890,11 +900,16 @@ void hardwareMeasure()
                 if (good(op.get("latency")) && good(op.get("perCycle")))
                     CHECK(op.get("perCycle")->numVal >= 1.0 / op.get("latency")->numVal);
             }
+            // The issue width: independent one-cycle instructions issue at least one a cycle on any
+            // x86-64 core.
+            CHECK(doc->get("issue") && good(doc->get("issue")->get("perCycle")) && doc->get("issue")->get("perCycle")->numVal >= 1.0);
             const JsonValue* caches = doc->get("caches");
             double l1Cycles = 0.0;
             for (const JsonValue& cache : caches->arrVal) {
                 if (cache.get("kind")->strOr() == "instruction") continue;
                 CHECK(good(cache.get("latencyCycles")) && good(cache.get("readBytesPerCycle")) && good(cache.get("bytes")));
+                // The first data cache alone has its store bandwidth measured.
+                CHECK(good(cache.get("writeBytesPerCycle")) == (l1Cycles == 0.0));
                 if (l1Cycles == 0.0 && good(cache.get("latencyCycles"))) l1Cycles = cache.get("latencyCycles")->numVal;
             }
             CHECK(good(doc->get("load")->get("latencyCycles")));
@@ -21941,8 +21956,8 @@ void optAnalysesLoops()
     db.string("clang").string("-c").string("-O2").string("-fmath-errno").string("k.c").endArray().endObject().endArray();
     writeFixture(dir + "compile_commands.json", db.text());
     writeFixture(dir + "machine.json", R"({"schema":"forge-machine-1","ops":{"fadd.scalar":{"latency":4.25,"perCycle":2},"fmul.scalar":{"latency":4,"perCycle":2},)"
-                                       R"("iadd.scalar":{"latency":1,"perCycle":4}},)"
-                                       R"("caches":[{"level":1,"kind":"data","latencyCycles":5,"readBytesPerCycle":64}]})");
+                                       R"("iadd.scalar":{"latency":1,"perCycle":4}},"issue":{"perCycle":5},)"
+                                       R"("caches":[{"level":1,"kind":"data","latencyCycles":5,"readBytesPerCycle":64,"writeBytesPerCycle":32}]})");
     JsonWriter profile;
     profile.beginObject().key("schemaVersion").integer(3).key("functions").beginArray();
     for (auto [name, hits, line] : { std::tuple{ "k.exe!sines", 30, 14 }, std::tuple{ "k.exe!dot", 70, 1 }, std::tuple{ "k.exe!rows", 0, 8 } })
@@ -21970,6 +21985,8 @@ void optAnalysesLoops()
         };
         // The dot product: unrolled four times, one fmuladd chain through the addend: 4 x 4.25 = 17
         // cycles per 4 elements; ceil(4.25 x 2) = 9 accumulators would keep fadd busy, it has 1.
+        // Its machine loop, from the back end's assembly: 4 loads of x, 4 multiplies by y in
+        // memory, 4 adds, the index's add, and the compare fused with its jump: 14 issue slots.
         auto run = runForge({ "opt", "k.c", "--machine", "machine.json" });
         auto doc = parseJson(run.out);
         CHECK(run.code == 0);
@@ -21982,6 +21999,8 @@ void optAnalysesLoops()
                     main = &version;
         const JsonValue* bounds = main != nullptr ? main->get("bounds") : nullptr;
         CHECK(bounds && bounds->get("recurrence")->numVal == 17 && bounds->get("binds")->strOr() == "recurrence" && bounds->get("cyclesPerElement")->numVal == 4.25);
+        const JsonValue* issue = bounds != nullptr ? bounds->get("uses")->get("issue") : nullptr;
+        CHECK(issue && issue->numVal == 14 && !bounds->get("slotsUnknown"));
         const JsonValue* accumulators = bounds != nullptr ? bounds->get("accumulators") : nullptr;
         CHECK(accumulators && accumulators->get("class")->strOr() == "fadd.scalar" && accumulators->get("needed")->intOr() == 9 && accumulators->get("chosen")->intOr() == 1);
         CHECK(patterns(dot).empty());

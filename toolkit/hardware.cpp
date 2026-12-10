@@ -3183,7 +3183,9 @@ std::string machineModelText(const MachineModel& model)
         text += row + fixed(op.latency, 2) + std::string(18 - fixed(op.latency, 2).size(), ' ') + fixed(op.perCycle, 2) +
                 std::string(11 - fixed(op.perCycle, 2).size(), ' ') + fixed(op.spread * 100, 1) + "%\n";
     }
-    text += "\ncache          bytes      line  latency (cycles)  read bytes/cycle  spread\n";
+    if (model.issuePerCycle)
+        text += "\nissue: " + fixed(*model.issuePerCycle, 2) + " instructions per cycle\n";
+    text += "\ncache          bytes      line  latency (cycles)  read bytes/cycle  write bytes/cycle  spread\n";
     for (const MachineCache& cache : model.caches) {
         std::string row = "L" + std::to_string(cache.level) + " " + cache.kind;
         row.resize(15, ' ');
@@ -3192,6 +3194,8 @@ std::string machineModelText(const MachineModel& model)
         text += cache.latencyCycles ? fixed(*cache.latencyCycles, 2) : "-";
         text += "  ";
         text += cache.readBytesPerCycle ? fixed(*cache.readBytesPerCycle, 2) : "-";
+        text += "  ";
+        text += cache.writeBytesPerCycle ? fixed(*cache.writeBytesPerCycle, 2) : "-";
         text += "  " + fixed(cache.spread * 100, 1) + "%\n";
     }
     text += "\nmemory: " + fixed(model.memoryLatencyNs, 1) + " ns load-to-use, " + fixed(model.memoryReadGBs, 2) +
@@ -3220,8 +3224,9 @@ std::string_view measureUsage()
            "\n"
            "Measures this machine and prints the forge-machine-1 JSON that forge opt reads:\n"
            "the core clock, the latency and per-cycle throughput of fadd fmul fma fdiv iadd\n"
-           "imul at scalar, v128 and v256 width, load-to-use latency and read bandwidth of\n"
-           "each cache level and of memory, and the one-way cost of moving a cache line\n"
+           "imul at scalar, v128 and v256 width, the instructions the core issues per cycle,\n"
+           "load-to-use latency and read bandwidth of each cache level and of memory, the\n"
+           "first data cache's store bandwidth, and the one-way cost of moving a cache line\n"
            "between each pair of logical processors. Each value is the minimum over several\n"
            "interleaved repetitions. A value the CPU cannot give (no AVX2: no v256) is absent.\n"
            "Runs a few seconds; keep the machine otherwise idle. x86-64 only.\n"
@@ -3450,6 +3455,24 @@ using MeasureValue = std::conditional_t<
             __asm__ volatile("" : "+x"(x));                                                                            \
     }
 
+// Defines name(base, bytes, passes): passes sequential write passes over bytes (a multiple of 8 *
+// sizeof(V)) of one value, as FORGE_MEASURE_READ_KERNEL reads them. The value is opaque, so the
+// stores cannot become a `memset`, and the memory clobber keeps each pass's stores.
+#define FORGE_MEASURE_WRITE_KERNEL(name, features, V, store, set)                                                \
+    __attribute__((target(features), noinline)) void name(void* base, std::uint64_t bytes, std::uint64_t passes) \
+    {                                                                                                            \
+        V value = set(static_cast<long long>(passes));                                                           \
+        __asm__ volatile("" : "+x"(value));                                                                      \
+        unsigned char* end = static_cast<unsigned char*>(base) + bytes;                                          \
+        for (std::uint64_t pass = 0; pass < passes; ++pass) {                                                    \
+            for (unsigned char* p = static_cast<unsigned char*>(base); p < end; p += 8 * sizeof(V)) {            \
+                for (int j = 0; j < 8; ++j)                                                                      \
+                    store(reinterpret_cast<V*>(p) + j, value);                                                   \
+            }                                                                                                    \
+            __asm__ volatile("" ::: "memory");                                                                   \
+        }                                                                                                        \
+    }
+
 constexpr int measureUnroll = 4;
 // More chains than latency x units on any x86-64 core: the slowest case, fma at 4 cycles x 2 units,
 // needs 8; fdiv, imul and the vector integer multiply need fewer.
@@ -3459,6 +3482,31 @@ FORGE_MEASURE_KERNEL(measureKernelBase, "sse2")
 FORGE_MEASURE_KERNEL(measureKernelWide, "avx2,fma")
 FORGE_MEASURE_READ_KERNEL(measureReadBase, "sse2", __m128i, _mm_loadu_si128, _mm_add_epi64)
 FORGE_MEASURE_READ_KERNEL(measureReadWide, "avx2", __m256i, _mm256_loadu_si256, _mm256_add_epi64)
+FORGE_MEASURE_WRITE_KERNEL(measureWriteBase, "sse2", __m128i, _mm_storeu_si128, _mm_set1_epi64x)
+FORGE_MEASURE_WRITE_KERNEL(measureWriteWide, "avx2", __m256i, _mm256_storeu_si256, _mm256_set1_epi64x)
+
+// Issue slots per iteration of measureIssue: 192 instructions and the loop's dec and jnz, which the
+// core issues as one (macro-fusion).
+constexpr double measureIssueSlots = 193;
+
+// iterations x measureIssueSlots issue slots of independent single-cycle work that no execution
+// unit limits: 64-bit adds to four registers alternating with 4-byte `nopl`, which takes an issue
+// slot and no execution port. Adds alone run at the integer units' rate (3.9 a cycle on an
+// i5-1035G4, which has 4); there `nopl` alone, zero idioms, this mix and adds with loads all ran
+// 4.95.
+__attribute__((noinline)) void measureIssue(std::uint64_t iterations)
+{
+    __asm__ volatile("1:\n\t"
+                     ".rept 24\n\t"
+                     "addq $1, %%r8\n\tnopl 0(%%rax)\n\taddq $1, %%r9\n\tnopl 0(%%rax)\n\t"
+                     "addq $1, %%r10\n\tnopl 0(%%rax)\n\taddq $1, %%r11\n\tnopl 0(%%rax)\n\t"
+                     ".endr\n\t"
+                     "decq %0\n\t"
+                     "jnz 1b"
+                     : "+r"(iterations)
+                     :
+                     : "r8", "r9", "r10", "r11", "cc");
+}
 
 using OpKernel = void (*)(std::uint64_t);
 
@@ -3660,13 +3708,15 @@ Probe chaseProbe(std::uintptr_t start, std::size_t warmLines, double targetSecon
         1.0, targetSeconds);
 }
 
-// A probe of sequential read bandwidth over bytes of base: units are bytes. One untimed pass first.
-Probe readProbe(const unsigned char* base, std::uint64_t bytes, bool wide, double targetSeconds)
+// A probe of sequential bandwidth over bytes of base: units are bytes. kernel(base, bytes, passes)
+// reads or writes them passes times; one untimed pass first.
+template <typename Kernel>
+Probe bandwidthProbe(Kernel kernel, unsigned char* base, std::uint64_t bytes, double targetSeconds)
 {
     return makeProbe(
         [=](std::uint64_t passes) {
-            (wide ? measureReadWide : measureReadBase)(base, bytes, 1);
-            return timed([&] { (wide ? measureReadWide : measureReadBase)(base, bytes, passes); });
+            kernel(base, bytes, 1);
+            return timed([&] { kernel(base, bytes, passes); });
         },
         static_cast<double>(bytes), targetSeconds);
 }
@@ -3701,6 +3751,8 @@ std::expected<void, std::string> measureOps(const Timing& timing, bool wide, Sin
     say(progress, "measure: operations\n");
     std::vector<Probe> probes;
     probes.push_back(clockProbe(timing.opSeconds * 3));
+    probes.push_back(makeProbe([](std::uint64_t iterations) { return timed([&] { measureIssue(iterations); }); }, measureIssueSlots, timing.opSeconds));
+    constexpr std::size_t firstOp = 2;
     std::vector<std::size_t> indices;
     for (std::size_t index = 0; index < 18; ++index) {
         if (measureNeedsWide(static_cast<MeasureOp>(index / 3), static_cast<MeasureWidth>(index % 3)) && !wide) continue;
@@ -3716,9 +3768,10 @@ std::expected<void, std::string> measureOps(const Timing& timing, bool wide, Sin
     hz = *clockResult;
     model.cyclesPerSecond = hz;
     model.clockMethod = "minimum over interleaved runs of a chain of dependent 64-bit adds, taken as 1 cycle each; cycles elsewhere use the clock measured in the same phase";
+    model.issuePerCycle = 1.0 / (probes[1].perUnit() * hz);
     for (std::size_t n = 0; n < indices.size(); ++n) {
-        const Probe& latency = probes[1 + 2 * n];
-        const Probe& throughput = probes[2 + 2 * n];
+        const Probe& latency = probes[firstOp + 2 * n];
+        const Probe& throughput = probes[firstOp + 1 + 2 * n];
         model.ops.push_back({ std::string(measureOpNames[indices[n] / 3]) + "." + measureWidthNames[indices[n] % 3],
                               latency.perUnit() * hz, 1.0 / (throughput.perUnit() * hz),
                               std::max(latency.spread(), throughput.spread()) });
@@ -3764,8 +3817,12 @@ std::expected<void, std::string> measureCaches(const Timing& timing, bool wide, 
         if (!pick) return std::unexpected("no buffer size well inside the L" + std::to_string(cache.level) + " cache of " + std::to_string(cache.bytes) + " bytes");
         pickedSize[n] = *pick;
         smaller = cache.bytes;
-        probes.push_back(readProbe(buffers[*pick].get(), sizes[*pick], wide, timing.readSeconds));
+        probes.push_back(bandwidthProbe(wide ? measureReadWide : measureReadBase, buffers[*pick].get(), sizes[*pick], timing.readSeconds));
     }
+    // Store bandwidth of the first data cache alone, over a buffer of its own of the read probe's
+    // size: the read probe's buffer holds a chase.
+    AlignedBytes written = allocateAligned(sizes[pickedSize[0]]);
+    probes.push_back(bandwidthProbe(wide ? measureWriteWide : measureWriteBase, written.get(), sizes[pickedSize[0]], timing.readSeconds));
     runRounds(probes, timing.rounds);
     auto clockResult = clockHz(probes[0]);
     if (!clockResult) return std::unexpected(clockResult.error());
@@ -3777,6 +3834,10 @@ std::expected<void, std::string> measureCaches(const Timing& timing, bool wide, 
         cache.readBytesPerCycle = 1.0 / (read.perUnit() * *clockResult);
         cache.spread = std::max(latency.spread(), read.spread());
     }
+    const Probe& write = probes.back();
+    MachineCache& first = model.caches[levels[0]];
+    first.writeBytesPerCycle = 1.0 / (write.perUnit() * *clockResult);
+    first.spread = std::max(first.spread, write.spread());
     return {};
 }
 
@@ -3796,7 +3857,7 @@ std::expected<void, std::string> measureMemory(const Timing& timing, bool wide, 
     std::vector<Probe> probes;
     probes.push_back(clockProbe(timing.opSeconds * 3));
     probes.push_back(chaseProbe(start, 0, timing.chaseSeconds));
-    probes.push_back(readProbe(buffer.get(), bytes / 256 * 256, wide, timing.readSeconds));
+    probes.push_back(bandwidthProbe(wide ? measureReadWide : measureReadBase, buffer.get(), bytes / 256 * 256, timing.readSeconds));
     runRounds(probes, timing.rounds);
     auto clockResult = clockHz(probes[0]);
     if (!clockResult) return std::unexpected(clockResult.error());

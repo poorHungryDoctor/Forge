@@ -2,6 +2,7 @@
 
 #include <array>
 #include <chrono>
+#include <queue>
 #include <system_error>
 
 namespace {
@@ -63,9 +64,10 @@ std::string optHelp()
                                              "  --loops          Also report each loop: its versions in the optimized IR,\n"
                                              "                   their loop-carried cycles, trip counts and operations.\n"
                                              "  --machine <file> Bound each loop version's cycles per iteration by its\n"
-                                             "                   slowest cycle and its busiest operation class, from a\n"
-                                             "                   forge-machine-1 file (forge hardware measure). Implies\n"
-                                             "                   --loops.\n"
+                                             "                   slowest cycle and its busiest resource (an operation\n"
+                                             "                   class, L1 loads or stores, or the issue slots of its\n"
+                                             "                   machine loop), from a forge-machine-1 file (forge\n"
+                                             "                   hardware measure). Implies --loops.\n"
                                              "  --what-if <file>:<line>\n"
                                              "                   Compile the loop at that line again with one promise\n"
                                              "                   each (__restrict, reassociation, alignment, a trip\n"
@@ -767,13 +769,14 @@ struct CycleLatency {
 
 // A loop version's bounds on a machine (--machine), in cycles per iteration. cycles: the latency of
 // each of the version's cycles, in order; nothing for one whose period is not one path.
-// recurrence: the largest; cycle: its index, -1 without one. uses: operations per iteration by
-// class (`fadd.v128`; `load` counts bytes). resource: the largest of uses / perCycle (bytes / L1
-// read bandwidth for `load`); resourceClass: that class. unmeasured: operations without a
-// measurement, left out of both bounds (an exit compare, a store). For a reduction cycle that
-// binds: accumulatorClass, the class of its chain; accumulatorsNeeded, ceil(latency x perCycle) of
-// that class, the independent chains that keep it busy (Little's law); accumulators, the reduction
-// cycles of that class the compiler made (parallel phis).
+// recurrence: the largest; cycle: its index, -1 without one. uses: what one iteration takes of each
+// resource by class: operations (`fadd.v128`), bytes (`load`, `store`), and issue slots (`issue`,
+// iterationSlots of the back end's machine loop). resource: the largest of uses over its rate
+// (resourceRate); resourceClass: that class. unmeasured: classes without a rate or a count, left out
+// of both bounds (an exit compare); slotsUnknown: why `issue` has no count, empty when it has one.
+// For a reduction cycle that binds: accumulatorClass, the class of its chain; accumulatorsNeeded,
+// ceil(latency x perCycle) of that class, the independent chains that keep it busy (Little's law);
+// accumulators, the reduction cycles of that class the compiler made (parallel phis).
 struct VersionBounds {
     std::vector<std::optional<CycleLatency>> cycles;
     double recurrence = 0;
@@ -782,9 +785,15 @@ struct VersionBounds {
     double resource = 0;
     std::string resourceClass;
     std::set<std::string> unmeasured;
+    std::string slotsUnknown;
     std::string accumulatorClass;
     int accumulatorsNeeded = 0;
     int accumulators = 0;
+
+    // Whether the recurrence binds: a cycle at least as long as the busiest resource.
+    bool recurrenceBinds() const { return cycle >= 0 && recurrence >= resource; }
+    // The bound: the larger of the recurrence and the busiest resource.
+    double predicted() const { return std::max(recurrence, resource); }
 };
 
 // A pattern the optimizer leaves in a loop, with the source change that removes it. pattern:
@@ -1166,12 +1175,13 @@ std::expected<std::unordered_map<std::string, std::string>, std::string> defined
 
 // One unit compiled in three runs of its driver, so that counterfactual compiles can share the
 // first: the front end alone (`-Xclang -disable-llvm-passes`) writes frontEnd, the optimizer turns
-// it into optimized, and the back end compiles that to an object. On the kernels of the README the
+// it into optimized, and the back end compiles that to assembly. On the kernels of the README the
 // optimized IR equals a whole compile's but for value names, and the back end's machine code equals
 // a whole compile's. remarks: the optimizer's and the back end's optimization records.
 struct StagedCompile {
     std::string frontEnd;
     std::string optimized;
+    std::string assembly;
     std::vector<OptRemark> remarks;
     std::vector<std::string> flags; // stagedFlags', for further optimizer runs
     bool clStyle = false;
@@ -1188,6 +1198,7 @@ std::expected<StagedCompile, std::string> compileStaged(const std::string& drive
         return std::unexpected(flags.error());
     const std::string frontEnd = pathToUtf8(directory / "unit.fe.ll");
     const std::string optimized = pathToUtf8(directory / "unit.opt.ll");
+    const std::string assembly = pathToUtf8(directory / "unit.s");
     const std::string optimizerYaml = pathToUtf8(directory / "optimizer.yaml");
     const std::string backEndYaml = pathToUtf8(directory / "backend.yaml");
     // The front end alone: IR before any LLVM pass. Value names keep the source's parameter names
@@ -1207,12 +1218,12 @@ std::expected<StagedCompile, std::string> compileStaged(const std::string& drive
     const std::array<std::string, 4> optimizerFlags{ recordFlag, recordFile, "-Xclang", "-emit-llvm-uselists" };
     if (auto ran = runClang(driver, irStageArguments(*flags, cl, false, optimizerFlags, frontEnd, optimized), command); !ran)
         return std::unexpected("optimizer: " + ran.error());
-    if (auto ran = runClang(driver, irStageArguments(*flags, cl, true, remarkFlags(backEndYaml), optimized, pathToUtf8(directory / "unit.obj")), command); !ran)
+    if (auto ran = runClang(driver, irStageArguments(*flags, cl, true, remarkFlags(backEndYaml), optimized, assembly), command); !ran)
         return std::unexpected("back end: " + ran.error());
     StagedCompile staged;
     staged.flags = std::move(*flags);
     staged.clStyle = cl;
-    for (auto [path, text] : { std::pair{ &frontEnd, &staged.frontEnd }, std::pair{ &optimized, &staged.optimized } }) {
+    for (auto [path, text] : { std::pair{ &frontEnd, &staged.frontEnd }, std::pair{ &optimized, &staged.optimized }, std::pair{ &assembly, &staged.assembly } }) {
         auto read = readFile(*path);
         if (!read)
             return std::unexpected(read.error());
@@ -1351,7 +1362,343 @@ std::vector<LoopReport> sourceLoops(const IrModule& module, std::vector<LoopVers
     return loops;
 }
 
+// --- Machine code (the back end's assembly) ---
+
+// A machine basic block of the back end's assembly: from a `.LBB<f>_<n>:` label or a `# %bb.<n>:`
+// line (a block nothing jumps to) to the next. irBlock: the IR block named by the comment on its
+// label's line, `# %vector.body`; empty for a numbered IR block, a block the back end made itself
+// (a split edge), and a block whose label's line says machine code takes its address (clang then
+// names it on the next line). loop: the innermost machine loop holding it, an index into its
+// function's loops, -1 for none. successors: the blocks its jumps name and, unless it ends in an
+// unconditional jump, the next block in layout, each with the issue slots taken on the way: its
+// instructions up to the jump that leaves for it, all of them for the next block. A compare, test,
+// add, sub, and, inc or dec directly followed by a conditional jump takes one slot for the pair:
+// the core decodes the two as one (macro-fusion; Intel 64 and IA-32 Architectures Optimization
+// Reference Manual, "Macro-fusion": Intel cores since Sandy Bridge fuse all of these, AMD's fuse
+// compare and test), so counting each pair once keeps the count a lower bound on both.
+struct MachineBlock {
+    std::string irBlock;
+    int loop = -1;
+    std::vector<std::pair<std::size_t, int>> successors;
+};
+
+// A machine loop: header, the index of its header block; parent, the index of the loop around it,
+// -1 for an outermost one.
+struct MachineLoop {
+    std::size_t header = 0;
+    int parent = -1;
+};
+
+// One function of the back end's assembly: its blocks in layout order, the entry first, and its
+// machine loops as the back end's loop analysis found them and printed them in each block's
+// comments: `# =>This Inner Loop Header: Depth=2` (or `This Loop Header`) on a header with
+// `#   Parent Loop BB0_1 Depth=1` for each loop around it, `#   in Loop: Header=BB0_4 Depth=2` on
+// any other block of a loop.
+struct MachineFunction {
+    std::vector<MachineBlock> blocks;
+    std::vector<MachineLoop> loops;
+};
+
+// Whether mnemonic sets flags that a following conditional jump fuses with: cmp, test, add, sub,
+// and, inc, dec, in Intel syntax or with an AT&T size suffix.
+bool fusesWithJump(std::string_view mnemonic)
+{
+    for (std::string_view base : { "cmp", "test", "add", "sub", "and", "inc", "dec" })
+        if (mnemonic == base || (mnemonic.size() == base.size() + 1 && mnemonic.starts_with(base) && std::string_view("bwlq").contains(mnemonic.back())))
+            return true;
+    return false;
+}
+
+// The number n of the machine block `BB<f>_<n>` that text starts with, or -1.
+long machineBlockNumber(std::string_view text)
+{
+    const std::size_t underscore = text.find('_');
+    long number = -1;
+    if (text.starts_with("BB") && underscore != std::string_view::npos)
+        std::from_chars(text.data() + underscore + 1, text.data() + text.size(), number);
+    return number;
+}
+
+// The functions of the back end's assembly (`clang -S`, AT&T or Intel syntax) by linkage name, as
+// the `# -- Begin function` comments name them. A jump to anything but a block (through a register
+// or memory, or to a function: a tail call) may go to any block a jump table of the function lists
+// (`.long .LBB0_6-.LJTI0_0`) or whose address it takes (`# Block address taken` on a label just
+// before the block's own: the targets of a computed `goto`), the only blocks LLVM's indirect jumps
+// reach. Listing them all for every such jump can only shorten the lightest iteration, and no loop
+// holds a tail call's block.
+std::map<std::string, MachineFunction, std::less<>> readAssembly(std::string_view text)
+{
+    std::map<std::string, MachineFunction, std::less<>> functions;
+    // A block being read: its label and number, the jumps out of it with the slots taken up to
+    // each, its slots so far, and the loop comments on it: whether it heads a loop, the header of
+    // its innermost loop when it does not, and the header of the loop around it when it does.
+    struct Pending {
+        std::string label;
+        long number = -1;
+        std::vector<std::pair<std::string, int>> jumps;
+        int slots = 0;
+        int indirectSlots = -1; // slots taken at a jump to anything but a block, -1 without one
+        bool fallsThrough = true;
+        bool afterFusable = false;
+        bool addressTaken = false;
+        bool header = false;
+        long inLoop = -1;
+        long parent = -1;
+        long parentDepth = 0;
+    };
+    std::string function;
+    bool inFunction = false;
+    bool takenNext = false; // a `.Ltmp` label before the next block said its address is taken
+    MachineFunction machine;
+    std::vector<Pending> pending;
+    std::vector<std::string> tableTargets;
+    auto finish = [&] {
+        std::unordered_map<std::string_view, std::size_t> index;
+        std::unordered_map<long, int> loopOf; // header block number -> loop
+        for (std::size_t b = 0; b < pending.size(); ++b) {
+            index.emplace(pending[b].label, b);
+            if (pending[b].header) {
+                loopOf.emplace(pending[b].number, static_cast<int>(machine.loops.size()));
+                machine.loops.push_back({ b, -1 });
+            }
+        }
+        for (MachineLoop& loop : machine.loops)
+            if (auto parent = loopOf.find(pending[loop.header].parent); parent != loopOf.end())
+                loop.parent = parent->second;
+        std::vector<std::size_t> indirect; // where a jump to anything but a block may go
+        for (const std::string& target : tableTargets)
+            if (auto found = index.find(target); found != index.end())
+                indirect.push_back(found->second);
+        for (std::size_t b = 0; b < pending.size(); ++b)
+            if (pending[b].addressTaken)
+                indirect.push_back(b);
+        for (std::size_t b = 0; b < pending.size(); ++b) {
+            const long header = pending[b].header ? pending[b].number : pending[b].inLoop;
+            if (auto loop = loopOf.find(header); loop != loopOf.end())
+                machine.blocks[b].loop = loop->second;
+            auto edge = [&](std::size_t to, int slots) {
+                auto& successors = machine.blocks[b].successors;
+                auto same = std::ranges::find(successors, to, &std::pair<std::size_t, int>::first);
+                if (same == successors.end())
+                    successors.emplace_back(to, slots);
+                else
+                    same->second = std::min(same->second, slots);
+            };
+            for (const auto& [target, slots] : pending[b].jumps)
+                if (auto found = index.find(target); found != index.end())
+                    edge(found->second, slots);
+            if (pending[b].indirectSlots >= 0)
+                for (std::size_t to : indirect)
+                    edge(to, pending[b].indirectSlots);
+            if (pending[b].fallsThrough && b + 1 < pending.size())
+                edge(b + 1, pending[b].slots);
+        }
+        functions.insert_or_assign(std::move(function), std::move(machine));
+        machine = {};
+        pending.clear();
+        tableTargets.clear();
+        takenNext = false;
+    };
+    for (std::size_t start = 0; start < text.size();) {
+        const std::size_t end = std::min(text.find('\n', start), text.size());
+        std::string_view line = text.substr(start, end - start);
+        start = end + 1;
+        if (!line.empty() && line.back() == '\r')
+            line.remove_suffix(1);
+        if (std::size_t at = line.find("# -- Begin function "); at != std::string_view::npos) {
+            function = std::string(trim(line.substr(at + 20)));
+            inFunction = true;
+            continue;
+        }
+        if (line.find("# -- End function") != std::string_view::npos) {
+            if (inFunction)
+                finish();
+            inFunction = false;
+            continue;
+        }
+        if (!inFunction || line.empty())
+            continue;
+        const std::size_t hash = line.find('#');
+        const std::string_view code = trim(line.substr(0, hash));
+        std::string_view comment = hash == std::string_view::npos ? std::string_view() : trim(line.substr(hash + 1));
+        std::string label;
+        long number = -1;
+        if (line.starts_with(".LBB") && code.ends_with(':')) {
+            label = std::string(code.substr(0, code.size() - 1));
+            number = machineBlockNumber(code.substr(2));
+        } else if (line.starts_with("# %bb.") && line.find(':') != std::string_view::npos) {
+            const std::size_t colon = line.find(':');
+            label = std::string(line.substr(2, colon - 2));
+            std::from_chars(line.data() + 6, line.data() + colon, number);
+            const std::size_t next = line.find('#', colon);
+            comment = next == std::string_view::npos ? std::string_view() : trim(line.substr(next + 1));
+        }
+        const bool labelLine = !label.empty();
+        if (labelLine) {
+            MachineBlock block;
+            if (comment.starts_with('%')) {
+                std::string_view name = comment.substr(1);
+                const std::size_t close = name.starts_with('"') ? name.find('"', 1) : std::string_view::npos;
+                block.irBlock = std::string(close != std::string_view::npos ? name.substr(1, close - 1) : name.substr(0, name.find_first_of(" \t")));
+            }
+            machine.blocks.push_back(std::move(block));
+            Pending next;
+            next.label = std::move(label);
+            next.number = number;
+            next.addressTaken = takenNext;
+            pending.push_back(std::move(next));
+            takenNext = false;
+        } else if (comment.starts_with("Block address taken")) {
+            takenNext = true;
+        }
+        if (pending.empty())
+            continue;
+        Pending& block = pending.back();
+        // The loop analysis's comments, on the label's line or the comment lines after it.
+        if (block.slots == 0 && (labelLine || code.empty())) {
+            if (comment.find("Loop Header: Depth=") != std::string_view::npos)
+                block.header = true;
+            if (std::size_t at = comment.find("in Loop: Header="); at != std::string_view::npos)
+                block.inLoop = machineBlockNumber(comment.substr(at + 16));
+            if (std::size_t at = comment.find("Parent Loop "); at != std::string_view::npos) {
+                const std::size_t depth = comment.find("Depth=", at);
+                long levels = 0;
+                if (depth != std::string_view::npos)
+                    std::from_chars(comment.data() + depth + 6, comment.data() + comment.size(), levels);
+                if (levels > block.parentDepth) {
+                    block.parent = machineBlockNumber(comment.substr(at + 12));
+                    block.parentDepth = levels;
+                }
+            }
+        }
+        if (code.empty() || (line[0] != '\t' && line[0] != ' '))
+            continue;
+        std::string_view mnemonic = code.substr(0, code.find_first_of(" \t"));
+        std::string_view operand = trim(code.substr(mnemonic.size()));
+        // `notrack` (no indirect branch tracking, -fcf-protection) prefixes a jump without changing
+        // it.
+        if (mnemonic == "notrack") {
+            mnemonic = operand.substr(0, operand.find_first_of(" \t"));
+            operand = trim(operand.substr(mnemonic.size()));
+        }
+        if (mnemonic.starts_with('.')) {
+            // A jump table's entry: `.long .LBB0_6-.LJTI0_0` or `.quad .LBB0_6`.
+            if ((mnemonic == ".long" || mnemonic == ".quad") && operand.starts_with(".LBB"))
+                tableTargets.emplace_back(operand.substr(0, operand.find_first_of("-+@ \t")));
+            continue;
+        }
+        const bool unconditional = mnemonic == "jmp" || mnemonic == "jmpq";
+        const bool conditional = mnemonic.starts_with('j') && !unconditional;
+        if (!(conditional && block.afterFusable))
+            ++block.slots;
+        block.afterFusable = !conditional && fusesWithJump(mnemonic);
+        if (unconditional) {
+            block.fallsThrough = false;
+            if (operand.starts_with(".LBB"))
+                block.jumps.emplace_back(std::string(operand), block.slots);
+            else
+                block.indirectSlots = block.slots;
+        } else if (conditional && operand.starts_with(".LBB")) {
+            block.jumps.emplace_back(std::string(operand), block.slots);
+        }
+    }
+    return functions;
+}
+
+// The fewest issue slots one iteration of an IR loop's machine loop can take: the lightest path
+// from the machine loop's header back to it through its blocks, those of loops inside it included,
+// a block without an IR name counted where the path takes it. Only the loop's blocks are followed,
+// so a block that ends in a return or a tail call, which no loop holds, adds no way around it. The
+// machine loop is the innermost one holding a block of IR block header; when no such block is in a
+// loop, the innermost one holding blocks of own, the IR loop's own blocks: the back end copies a
+// header that only compares and branches into its predecessors, and its name is then gone. A named
+// error when no machine loop or more than one is found so, or when the jumps give no way around it.
+std::expected<int, std::string> iterationSlots(const MachineFunction& machine, std::string_view header, std::span<const std::string> own)
+{
+    // The innermost machine loops of the blocks whose IR block's name satisfies named.
+    auto loopsOf = [&](auto named) {
+        std::set<int> found;
+        for (const MachineBlock& block : machine.blocks)
+            if (block.loop >= 0 && named(block.irBlock))
+                found.insert(block.loop);
+        return found;
+    };
+    std::set<int> found = loopsOf([&](std::string_view name) { return name == header; });
+    if (found.empty())
+        found = loopsOf([&](std::string_view name) { return !name.empty() && std::ranges::find(own, name) != own.end(); });
+    if (found.size() != 1)
+        return std::unexpected((found.empty() ? std::string("no machine loop holds") : std::to_string(found.size()) + " machine loops hold") +
+                               " blocks of the IR loop with header %" + std::string(header));
+    const int loop = *found.begin();
+    auto inside = [&](std::size_t b) {
+        for (int l = machine.blocks[b].loop; l >= 0; l = machine.loops[static_cast<std::size_t>(l)].parent)
+            if (l == loop)
+                return true;
+        return false;
+    };
+    // Dijkstra from the header over the loop's blocks; slots are never negative.
+    const std::size_t start = machine.loops[static_cast<std::size_t>(loop)].header;
+    std::vector<long long> reach(machine.blocks.size(), -1);
+    using Entry = std::pair<long long, std::size_t>;
+    std::priority_queue<Entry, std::vector<Entry>, std::greater<>> queue;
+    reach[start] = 0;
+    queue.emplace(0, start);
+    long long lightest = -1;
+    while (!queue.empty()) {
+        const auto [slots, u] = queue.top();
+        queue.pop();
+        if (slots != reach[u])
+            continue;
+        for (const auto& [v, taken] : machine.blocks[u].successors) {
+            const long long through = slots + taken;
+            if (v == start) {
+                if (lightest < 0 || through < lightest)
+                    lightest = through;
+            } else if (inside(v) && (reach[v] < 0 || through < reach[v])) {
+                reach[v] = through;
+                queue.emplace(through, v);
+            }
+        }
+    }
+    if (lightest < 0)
+        return std::unexpected("the jumps give no way around the machine loop of the IR loop with header %" + std::string(header));
+    return static_cast<int>(lightest);
+}
+
 // --- Bounds from a machine file (--machine) ---
+
+// What model gives a resource class per cycle: an operation's perCycle, the L1 data cache's read
+// (`load`) or write (`store`) bytes per cycle, or the issue width (`issue`); 0 when it has no
+// measurement.
+double resourceRate(const MachineModel& model, std::string_view name)
+{
+    const MachineCache* l1 = firstDataCache(model);
+    if (name == "load")
+        return l1 != nullptr ? l1->readBytesPerCycle.value_or(0.0) : 0.0;
+    if (name == "store")
+        return l1 != nullptr ? l1->writeBytesPerCycle.value_or(0.0) : 0.0;
+    if (name == "issue")
+        return model.issuePerCycle.value_or(0.0);
+    const MachineOp* op = machineOp(model, name);
+    return op != nullptr ? op->perCycle : 0.0;
+}
+
+// Sets bounds.resource and resourceClass to the busiest of bounds.uses on model, each class's use
+// over its rate; a class without a rate goes to bounds.unmeasured instead.
+void resourceBound(VersionBounds& bounds, const MachineModel& model)
+{
+    for (const auto& [name, count] : bounds.uses) {
+        const double rate = resourceRate(model, name);
+        if (rate <= 0) {
+            bounds.unmeasured.insert(name);
+            continue;
+        }
+        if (count / rate > bounds.resource) {
+            bounds.resource = count / rate;
+            bounds.resourceClass = name;
+        }
+    }
+}
 
 // The features of a function's `"target-features"` attribute (`+avx`, `-sse4a`).
 std::set<std::string, std::less<>> targetFeatures(std::string_view attributes)
@@ -1391,24 +1738,24 @@ int elementBits(std::string_view type)
 }
 
 // One use of an execution resource: its class (`fadd.v128`, `load`) and how much: register
-// operations, or bytes for `load`.
+// operations, or bytes for `load` and `store`.
 using ResourceUse = std::pair<std::string, double>;
 
 // The resources instruction uses on a target with features. fadd and fsub use fadd, fmul fmul, fdiv
 // fdiv, the fma intrinsic fma, fmuladd fma with `+fma` and fmul then fadd without it, add, sub and
 // disjoint or iadd, mul imul, each at the width of the register its type fills (256 bits for
 // floating point with `+avx` and for integers with `+avx2`, otherwise 128), once per register a
-// wider type needs. A load uses `load` for its bytes. Phis, getelementptr (folded into addressing)
-// and branches use nothing; any other operation returns its operationName with 0: the model does
-// not measure it.
+// wider type needs. A load uses `load` for its bytes, a store `store`. Phis, getelementptr (folded
+// into addressing) and branches use nothing; any other operation returns its operationName with 0:
+// the model does not measure it.
 std::vector<ResourceUse> resourceUses(const IrInstruction& instruction, const std::set<std::string, std::less<>>& features)
 {
     const std::string name = operationName(instruction);
     if (name == "phi" || name == "getelementptr" || name == "br")
         return {};
-    if (name == "load") {
+    if (name == "load" || name == "store") {
         const int bits = elementBits(instruction.type);
-        return { { "load", bits == 0 ? 0.0 : vectorLanes(instruction.type) * bits / 8.0 } };
+        return { { name, bits == 0 ? 0.0 : vectorLanes(instruction.type) * bits / 8.0 } };
     }
     std::vector<std::string> classes;
     if (name == "fadd" || name == "fsub")
@@ -1514,8 +1861,9 @@ std::optional<CycleLatency> cycleLatency(const IrDefinition& function, const Nat
     return result;
 }
 
-// version's bounds on model; function: the function version is in.
-VersionBounds versionBounds(const LoopVersion& version, const IrDefinition& function, const MachineModel& model)
+// version's bounds on model; function: the function version is in; slots: the issue slots of one
+// iteration of its machine loop (iterationSlots), or why there is no count.
+VersionBounds versionBounds(const LoopVersion& version, const IrDefinition& function, const MachineModel& model, const std::expected<int, std::string>& slots)
 {
     const auto features = targetFeatures(function.attributes);
     VersionBounds bounds;
@@ -1537,22 +1885,15 @@ VersionBounds versionBounds(const LoopVersion& version, const IrDefinition& func
                 else
                     bounds.uses[cost] += count;
             }
-    const MachineCache* l1 = firstDataCache(model);
-    for (const auto& [cost, count] : bounds.uses) {
-        const MachineOp* op = machineOp(model, cost);
-        const double perCycle = cost == "load" ? (l1 != nullptr ? l1->readBytesPerCycle.value_or(0.0) : 0.0) : op != nullptr ? op->perCycle
-                                                                                                                             : 0.0;
-        if (perCycle <= 0) {
-            bounds.unmeasured.insert(cost);
-            continue;
-        }
-        if (count / perCycle > bounds.resource) {
-            bounds.resource = count / perCycle;
-            bounds.resourceClass = cost;
-        }
+    if (slots) {
+        bounds.uses["issue"] = *slots;
+    } else {
+        bounds.unmeasured.insert("issue");
+        bounds.slotsUnknown = slots.error();
     }
+    resourceBound(bounds, model);
     // A reduction that binds: the chains its class needs (Little's law) against those it has.
-    if (bounds.cycle >= 0 && bounds.recurrence >= bounds.resource && version.cycles[static_cast<std::size_t>(bounds.cycle)].kind == "reduction") {
+    if (bounds.recurrenceBinds() && version.cycles[static_cast<std::size_t>(bounds.cycle)].kind == "reduction") {
         auto chainClass = [&](const LoopCycle& cycle) {
             for (auto [b, i] : cycle.members)
                 if (const IrInstruction& instruction = function.blocks[b].instructions[i]; instruction.opcode != "phi") {
@@ -1574,19 +1915,21 @@ VersionBounds versionBounds(const LoopVersion& version, const IrDefinition& func
 // The bounds of a version as JSON members of the open object; step: elements per iteration.
 void writeBounds(JsonWriter& w, const VersionBounds& bounds, std::optional<long long> step)
 {
-    const double predicted = std::max(bounds.recurrence, bounds.resource);
     w.key("bounds").beginObject().key("recurrence").number(bounds.recurrence, 3).key("resource").number(bounds.resource, 3);
-    w.key("resourceClass").string(bounds.resourceClass).key("predicted").number(predicted, 3);
-    w.key("binds").string(bounds.cycle >= 0 && bounds.recurrence >= bounds.resource ? "recurrence" : "resource");
+    w.key("resourceClass").string(bounds.resourceClass).key("predicted").number(bounds.predicted(), 3);
+    w.key("binds").string(bounds.recurrenceBinds() ? "recurrence" : "resource");
     w.key("cyclesPerElement");
     if (step && *step > 0)
-        w.number(predicted / static_cast<double>(*step), 3);
+        w.number(bounds.predicted() / static_cast<double>(*step), 3);
     else
         w.null();
     w.key("unmeasured").beginArray();
     for (const std::string& name : bounds.unmeasured)
         w.string(name);
-    w.endArray().key("uses").beginObject();
+    w.endArray();
+    if (!bounds.slotsUnknown.empty())
+        w.key("slotsUnknown").string(bounds.slotsUnknown);
+    w.key("uses").beginObject();
     for (const auto& [cost, count] : bounds.uses)
         w.key(cost).number(count, 3);
     w.endObject();
@@ -2047,9 +2390,8 @@ std::string formatLoopText(const std::vector<LoopReport>& loops)
             for (const LoopCycle& cycle : version.cycles)
                 out += "    " + cycle.kind + " at line " + std::to_string(cycle.line) + ": " + countList(cycle.operations) + "\n";
             if (const auto& bounds = version.bounds) {
-                const bool recurrence = bounds->cycle >= 0 && bounds->recurrence >= bounds->resource;
-                out += std::format("    predicts {:.2f} cycles per iteration: ", std::max(bounds->recurrence, bounds->resource));
-                if (recurrence)
+                out += std::format("    predicts {:.2f} cycles per iteration: ", bounds->predicted());
+                if (bounds->recurrenceBinds())
                     out += std::format("the {} at line {} takes {:.2f} per iteration", version.cycles[static_cast<std::size_t>(bounds->cycle)].kind,
                                        version.cycles[static_cast<std::size_t>(bounds->cycle)].line, bounds->recurrence);
                 else
@@ -2061,6 +2403,8 @@ std::string formatLoopText(const std::vector<LoopReport>& loops)
                         out += " " + name;
                     out += "\n";
                 }
+                if (!bounds->slotsUnknown.empty())
+                    out += "    no issue slot count: " + bounds->slotsUnknown + "\n";
                 if (bounds->accumulatorsNeeded > 0)
                     out += std::format("    the reduction has {} {} chain{}; {} keep it busy\n", bounds->accumulators, bounds->accumulatorClass,
                                        bounds->accumulators == 1 ? "" : "s", bounds->accumulatorsNeeded);
@@ -2195,17 +2539,17 @@ std::vector<std::string> irStageArguments(std::span<const std::string> flags, bo
     std::vector<std::string> arguments{ "--no-default-config" };
     auto clang = [&](std::string_view flag) { arguments.push_back((clStyle ? "/clang:" : "") + std::string(flag)); };
     arguments.insert(arguments.end(), flags.begin(), flags.end());
-    if (backEnd) {
-        arguments.insert(arguments.end(), { "-Xclang", "-disable-llvm-passes", clStyle ? "/c" : "-c" });
-    } else {
-        clang("-S");
+    if (backEnd)
+        arguments.insert(arguments.end(), { "-Xclang", "-disable-llvm-passes" });
+    clang("-S");
+    if (!backEnd)
         clang("-emit-llvm");
-    }
     for (const std::string& flag : extra)
         clang(flag);
     arguments.emplace_back(input);
+    // clang-cl names an assembly file with /Fa and an IR file, as an object, with /Fo.
     if (clStyle)
-        arguments.push_back("/Fo" + std::string(output));
+        arguments.push_back((backEnd ? "/Fa" : "/Fo") + std::string(output));
     else
         arguments.insert(arguments.end(), { "-o", std::string(output) });
     return arguments;
@@ -2298,9 +2642,21 @@ int optCommand(std::span<const std::string_view> args, Sink out, Sink err)
                 auto versions = loopVersions(*module);
                 if (!versions)
                     return fail(unit.file + ": " + versions.error());
-                if (machine)
-                    for (LoopVersion& version : *versions)
-                        version.bounds = versionBounds(version, module->functions[version.function], *machine);
+                if (machine) {
+                    // Each version's issue slots come from its machine loop in the back end's
+                    // assembly.
+                    const auto machineCode = readAssembly(staged->assembly);
+                    for (LoopVersion& version : *versions) {
+                        const IrDefinition& function = module->functions[version.function];
+                        std::vector<std::string> own;
+                        for (std::size_t b : version.own)
+                            own.push_back(function.blocks[b].label);
+                        auto code = machineCode.find(function.name);
+                        const auto slots = code == machineCode.end() ? std::expected<int, std::string>(std::unexpected("the back end's assembly has no function " + function.name))
+                                                                     : iterationSlots(code->second, function.blocks[version.loop.header].label, own);
+                        version.bounds = versionBounds(version, function, *machine, slots);
+                    }
+                }
                 // Each function's self samples in the profile, and the names of those with some.
                 std::vector<long long> samples(module->functions.size(), 0);
                 std::set<std::string, std::less<>> sampled;
@@ -2769,16 +3125,18 @@ int runOptTests()
         auto versions = module ? loopVersions(*module) : std::unexpected(module.error());
         OPT_CHECK(versions && versions->size() == 3);
         if (machine && versions && versions->size() == 3) {
-            const VersionBounds filter = versionBounds((*versions)[2], module->functions[2], *machine);
+            // No assembly here: each version's issue slots are uncounted, and say why.
+            const std::expected<int, std::string> uncounted = std::unexpected(std::string("uncounted"));
+            const VersionBounds filter = versionBounds((*versions)[2], module->functions[2], *machine, uncounted);
             const LoopCycle* product = filter.cycle >= 0 ? &(*versions)[2].cycles[static_cast<std::size_t>(filter.cycle)] : nullptr;
             OPT_CHECK(product && product->kind == "recurrence" && filter.recurrence == 8.25 && filter.accumulatorsNeeded == 0);
-            const VersionBounds dot = versionBounds((*versions)[0], module->functions[0], *machine);
-            const VersionBounds fma = versionBounds((*versions)[1], module->functions[1], *machine);
+            const VersionBounds dot = versionBounds((*versions)[0], module->functions[0], *machine, uncounted);
+            const VersionBounds fma = versionBounds((*versions)[1], module->functions[1], *machine, uncounted);
             const LoopCycle* sum = dot.cycle >= 0 ? &(*versions)[0].cycles[static_cast<std::size_t>(dot.cycle)] : nullptr;
             OPT_CHECK(sum && sum->kind == "reduction" && dot.recurrence == 8.5 && fma.recurrence == 10);
             OPT_CHECK(dot.resource == 1 && dot.resourceClass == "fadd.scalar" && fma.resource == 1 && fma.resourceClass == "fma.scalar");
             const std::map<std::string, double> uses{ { "fadd.scalar", 2 }, { "fmul.scalar", 2 }, { "iadd.scalar", 1 }, { "load", 16 } };
-            OPT_CHECK(dot.uses == uses && dot.unmeasured == std::set<std::string>{ "icmp" });
+            OPT_CHECK((dot.uses == uses && dot.unmeasured == std::set<std::string>{ "icmp", "issue" } && dot.slotsUnknown == "uncounted"));
             OPT_CHECK(dot.accumulatorClass == "fadd.scalar" && dot.accumulatorsNeeded == 9 && dot.accumulators == 1);
             OPT_CHECK(fma.accumulatorClass == "fma.scalar" && fma.accumulatorsNeeded == 10 && fma.accumulators == 1);
             const auto induction = std::ranges::find((*versions)[0].cycles, std::string("induction"), &LoopCycle::kind) - (*versions)[0].cycles.begin();
@@ -2793,6 +3151,16 @@ int runOptTests()
         wide.opcode = "add";
         wide.type = "<8 x i32>";
         OPT_CHECK((resourceUses(wide, { "+avx" }) == std::vector<ResourceUse>{ { "iadd.v128", 2.0 } }));
+        // A store uses the bytes it writes: the stored value's type, as the reader gives it.
+        auto stores = readIrModule("define void @s(ptr %p, <4 x float> %v) {\n"
+                                   "entry:\n"
+                                   "  store <4 x float> %v, ptr %p, align 4\n"
+                                   "  ret void\n"
+                                   "}\n");
+        const IrInstruction* store = stores && stores->functions.size() == 1 && !stores->functions[0].blocks.empty() && !stores->functions[0].blocks[0].instructions.empty()
+                                         ? &stores->functions[0].blocks[0].instructions.front()
+                                         : nullptr;
+        OPT_CHECK(store && (resourceUses(*store, {}) == std::vector<ResourceUse>{ { "store", 16.0 } }));
     }
 
     // 8. Patterns the optimizer leaves in a loop, each beside a near miss that must not fire: a
@@ -2936,6 +3304,198 @@ int runOptTests()
         OPT_CHECK(names && *names == (std::unordered_map<std::string, std::string>{ { "?f@Box@ns@@QEAAXXZ", "ns::Box::f" } }));
         auto wrong = definedNames("define void @g() !dbg !4 {\n  ret void\n}\n" + debug);
         OPT_CHECK(!wrong && wrong.error().find("@g") != std::string::npos);
+    }
+
+    // 12. Machine code from assembly, hand-written after clang's: AT&T (`clang -S`) and Intel
+    // (clang-cl), each block's loop from the loop analysis's comments. In ?f, the lightest
+    // iteration of %loop goes header (`addl`, `testb`+`je` fused: 2) -> .LBB0_3, a block without an
+    // IR name (`addl`: 1) -> %latch (`decl`+`jne` fused: 1) = 4; the other way takes %bb.2, a second
+    // block of IR block %loop (3 `imull` and a `jmp`: 4). Without fusion it would be 6, skipping the
+    // unnamed block 3. In table (-fcf-protection), the header (`movl`, `movslq`, `addq`, then a
+    // `notrack` jump through a register: 4) goes only to the jump table's blocks: %one (`addl`,
+    // `cmpl`+`jl` fused: 2 back to the header; its `jmp` after the `jl` is not on that way) or %two,
+    // next in layout (`addl`, `imull`, `jmp`: 3), so 6; counting %one's whole block, or falling into
+    // %two alone, would make it 7. In rotated, the back end copied the IR loop's header %cond, a
+    // compare and a branch, into %entry and %inc: the machine loop starts at %body (`call`: 1) and
+    // %inc (`add`, `cmp`+`jne` fused: 2), 3, found only through the IR loop's blocks. In nest, tail
+    // merging gave the inner machine loop's header the name of %guard, a block before the IR loop:
+    // its iteration is %guard (`test`+`je` fused: 1) and %inner (4 `imul`, `dec`, `jmp`: 6), 7, not
+    // the 3 of leaving through %latch (`dec`+`jne` fused: 1) and %outer (`mov`: 1), blocks of the
+    // outer loop only; the outer iteration passes through %guard, a block of the loop inside it: 3.
+    // Own blocks in both loops are an error. In labels, the jump of a computed `goto` (1) goes only to
+    // the block whose address is taken, %op (`add`, `jmp`: 2): 3, where any block would allow 1.
+    {
+        const std::string assembly = "\t.globl\t\"?f@@YAXXZ\"                     # -- Begin function ?f@@YAXXZ\n"
+                                     "\"?f@@YAXXZ\":                            # @\"?f@@YAXXZ\"\n"
+                                     "# %bb.0:                                # %entry\n"
+                                     "\ttestl\t%ecx, %ecx\n"
+                                     "\tjle\t.LBB0_5\n"
+                                     ".LBB0_1:                                # %loop\n"
+                                     "                                        # =>This Inner Loop Header: Depth=1\n"
+                                     "\taddl\t$1, %eax\n"
+                                     "\ttestb\t$1, %al\n"
+                                     "\tje\t.LBB0_3\n"
+                                     "# %bb.2:                                # %loop\n"
+                                     "                                        #   in Loop: Header=BB0_1 Depth=1\n"
+                                     "\timull\t%eax, %edx\n"
+                                     "\timull\t%eax, %edx\n"
+                                     "\timull\t%eax, %edx\n"
+                                     "\tjmp\t.LBB0_4\n"
+                                     ".LBB0_3:                                #   in Loop: Header=BB0_1 Depth=1\n"
+                                     "\taddl\t$2, %edx\n"
+                                     ".Ltmp0:\n"
+                                     ".LBB0_4:                                # %latch\n"
+                                     "                                        #   in Loop: Header=BB0_1 Depth=1\n"
+                                     "\t.cv_loc\t0 1 6 5                         # f.c:6:5\n"
+                                     "\tdecl\t%ecx\n"
+                                     "\t.cv_loc\t0 1 6 7                         # f.c:6:7\n"
+                                     "\tjne\t.LBB0_1\n"
+                                     ".LBB0_5:                                # %exit\n"
+                                     "\tretq\n"
+                                     "                                        # -- End function\n"
+                                     "\t.globl\ttable                           # -- Begin function table\n"
+                                     "table:                                  # @table\n"
+                                     "# %bb.0:                                # %entry\n"
+                                     "\txorl\t%eax, %eax\n"
+                                     "\tleaq\t.LJTI1_0(%rip), %rdx\n"
+                                     "\tjmp\t.LBB1_1\n"
+                                     ".LBB1_3:                                # %exit\n"
+                                     "\tretq\n"
+                                     ".LBB1_1:                                # %body\n"
+                                     "                                        # =>This Inner Loop Header: Depth=1\n"
+                                     "\tmovl\t%eax, %ecx\n"
+                                     "\tmovslq\t(%rdx,%rcx,4), %rcx\n"
+                                     "\taddq\t%rdx, %rcx\n"
+                                     "\tnotrack\t\tjmpq\t*%rcx\n"
+                                     ".LBB1_4:                                # %two\n"
+                                     "                                        #   in Loop: Header=BB1_1 Depth=1\n"
+                                     "\taddl\t$2, %eax\n"
+                                     "\timull\t%eax, %eax\n"
+                                     "\tjmp\t.LBB1_1\n"
+                                     ".LBB1_2:                                # %one\n"
+                                     "                                        #   in Loop: Header=BB1_1 Depth=1\n"
+                                     "\taddl\t$1, %eax\n"
+                                     "\tcmpl\t$100, %eax\n"
+                                     "\tjl\t.LBB1_1\n"
+                                     "\tjmp\t.LBB1_3\n"
+                                     "\t.section\t.rodata,\"a\",@progbits\n"
+                                     "\t.p2align\t2, 0x0\n"
+                                     ".LJTI1_0:\n"
+                                     "\t.long\t.LBB1_2-.LJTI1_0\n"
+                                     "\t.long\t.LBB1_4-.LJTI1_0\n"
+                                     "                                        # -- End function\n"
+                                     "\t.intel_syntax noprefix\n"
+                                     "\t.globl\trotated                         # -- Begin function rotated\n"
+                                     "rotated:                                # @rotated\n"
+                                     "# %bb.0:                                # %entry\n"
+                                     "\tcmp\trcx, rdx\n"
+                                     "\tje\t.LBB2_3\n"
+                                     ".LBB2_1:                                # %body\n"
+                                     "                                        # =>This Inner Loop Header: Depth=1\n"
+                                     "\tcall\tuse\n"
+                                     "# %bb.2:                                # %inc\n"
+                                     "                                        #   in Loop: Header=BB2_1 Depth=1\n"
+                                     "\tadd\trcx, 24\n"
+                                     "\tcmp\trcx, rdx\n"
+                                     "\tjne\t.LBB2_1\n"
+                                     ".LBB2_3:                                # %end\n"
+                                     "\tret\n"
+                                     "                                        # -- End function\n"
+                                     "\t.globl\tnest                            # -- Begin function nest\n"
+                                     "nest:                                   # @nest\n"
+                                     "# %bb.0:                                # %entry\n"
+                                     "\txor\teax, eax\n"
+                                     ".LBB3_1:                                # %outer\n"
+                                     "                                        # =>This Loop Header: Depth=1\n"
+                                     "                                        #     Child Loop BB3_2 Depth 2\n"
+                                     "\tmov\tecx, edx\n"
+                                     ".LBB3_2:                                # %guard\n"
+                                     "                                        #   Parent Loop BB3_1 Depth=1\n"
+                                     "                                        # =>  This Inner Loop Header: Depth=2\n"
+                                     "\ttest\tecx, ecx\n"
+                                     "\tje\t.LBB3_4\n"
+                                     "# %bb.3:                                # %inner\n"
+                                     "                                        #   in Loop: Header=BB3_2 Depth=2\n"
+                                     "\timul\teax, ecx\n"
+                                     "\timul\teax, ecx\n"
+                                     "\timul\teax, ecx\n"
+                                     "\timul\teax, ecx\n"
+                                     "\tdec\tecx\n"
+                                     "\tjmp\t.LBB3_2\n"
+                                     ".LBB3_4:                                # %latch\n"
+                                     "                                        #   in Loop: Header=BB3_1 Depth=1\n"
+                                     "\tdec\tr8d\n"
+                                     "\tjne\t.LBB3_1\n"
+                                     "# %bb.5:                                # %exit\n"
+                                     "\tret\n"
+                                     "                                        # -- End function\n"
+                                     "\t.globl\tlabels                          # -- Begin function labels\n"
+                                     "labels:                                 # @labels\n"
+                                     "# %bb.0:                                # %entry\n"
+                                     "\tlea\trax, [rip + .Ltmp1]\n"
+                                     ".LBB4_1:                                # %dispatch\n"
+                                     "                                        # =>This Inner Loop Header: Depth=1\n"
+                                     "\tjmp\trax\n"
+                                     ".Ltmp1:                                 # Block address taken\n"
+                                     ".LBB4_2:                                # %op\n"
+                                     "                                        #   in Loop: Header=BB4_1 Depth=1\n"
+                                     "\tadd\tecx, 1\n"
+                                     "\tjmp\t.LBB4_1\n"
+                                     "                                        # -- End function\n";
+        const auto functions = readAssembly(assembly);
+        const bool all = functions.size() == 5 && std::ranges::all_of(std::array{ "?f@@YAXXZ", "table", "rotated", "nest", "labels" },
+                                                                      [&](std::string_view name) { return functions.contains(name); });
+        OPT_CHECK(all);
+        if (all) {
+            auto slots = [&](std::string_view function, std::string_view header, const std::vector<std::string>& own) {
+                return iterationSlots(functions.find(function)->second, header, own);
+            };
+            auto loop = slots("?f@@YAXXZ", "loop", { "loop", "latch" });
+            OPT_CHECK(loop && *loop == 4);
+            auto body = slots("table", "body", { "body", "one", "two" });
+            OPT_CHECK(body && *body == 6);
+            auto cond = slots("rotated", "cond", { "cond", "body", "inc" });
+            OPT_CHECK(cond && *cond == 3);
+            auto lost = slots("rotated", "cond", { "cond" });
+            OPT_CHECK(!lost && lost.error().starts_with("no machine loop"));
+            auto inner = slots("nest", "inner", { "inner" });
+            OPT_CHECK(inner && *inner == 7);
+            auto outer = slots("nest", "outer", { "outer", "latch" });
+            OPT_CHECK(outer && *outer == 3);
+            auto both = slots("nest", "none", { "outer", "inner" });
+            OPT_CHECK(!both && both.error().starts_with("2 machine loops"));
+            auto dispatch = slots("labels", "dispatch", { "dispatch", "op" });
+            OPT_CHECK(dispatch && *dispatch == 3);
+        }
+    }
+
+    // 13. The bound: the larger of the recurrence and the busiest resource, each class's use over
+    // its rate. Uses per iteration: 2 fadd.v128 at 2 a cycle (1), 64 load bytes at 64 (1), 32 store
+    // bytes at 16 (2), 15 issue slots at 5 (3): issue binds at 3. Without an issue width the stores
+    // bind at 2 and issue is unmeasured; a recurrence of 4 binds over both.
+    {
+        MachineModel model;
+        model.ops = { { "fadd.v128", 4, 2, 0 } };
+        MachineCache l1;
+        l1.level = 1;
+        l1.kind = "data";
+        l1.readBytesPerCycle = 64;
+        l1.writeBytesPerCycle = 16;
+        model.caches = { l1 };
+        model.issuePerCycle = 5;
+        VersionBounds bounds;
+        bounds.uses = { { "fadd.v128", 2 }, { "load", 64 }, { "store", 32 }, { "issue", 15 } };
+        VersionBounds issueBinds = bounds;
+        resourceBound(issueBinds, model);
+        OPT_CHECK(issueBinds.resource == 3 && issueBinds.resourceClass == "issue" && issueBinds.predicted() == 3 && issueBinds.unmeasured.empty() &&
+                  !issueBinds.recurrenceBinds());
+        model.issuePerCycle.reset();
+        VersionBounds storeBinds = bounds;
+        storeBinds.recurrence = 4;
+        storeBinds.cycle = 0;
+        resourceBound(storeBinds, model);
+        OPT_CHECK(storeBinds.resource == 2 && storeBinds.resourceClass == "store" && storeBinds.unmeasured == std::set<std::string>{ "issue" });
+        OPT_CHECK(storeBinds.predicted() == 4 && storeBinds.recurrenceBinds());
     }
 
 #undef OPT_CHECK

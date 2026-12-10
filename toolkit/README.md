@@ -118,6 +118,13 @@ under a second) is for tests.
   reassociating the chains (clang-cl accepts it; the compiled listing shows `addsd` / `vdivpd` etc.
   with no extra instruction between the empty `#APP`/`#NO_APP` pairs; `fdiv` uses `c / x` so the
   operands stay full-mantissa).
+- `issue.perCycle`: the instructions the core issues per cycle, from a loop of 64-bit adds to four
+  registers alternating with 4-byte NOPs (`nopl`), which take an issue slot and no execution port:
+  192 an iteration, and the loop's `dec` and `jnz` as one slot (macro-fusion). On an i5-1035G4, 96
+  adds alone ran 3.93 a cycle, the integer units' rate (it has 4), and 96 NOPs, 96 zero idioms
+  (`xor` of a register with itself), this mix, and adds with loads each ran 4.95 (the loop's own
+  instructions not counted), so the mix measures the issue width, not a port. Three full runs there
+  gave 4.99, 4.96 and 5.03.
 - `caches[]` and `load`: load-to-use latency is a pointer chase at a size at most half the level and
   above the next smaller one. `load.latencyCycles` repeats the first data cache's latency for readers
   of the file; `forge opt --machine` takes it from `caches`. Below 1 MiB the
@@ -127,7 +134,12 @@ under a second) is for tests.
   the other line of a pair, so none of its fetches is used; the buffer spans twice its footprint). The
   page-local figures therefore leave out address translation, the full random ones include it (A/B
   below). Read bandwidth is sequential 256-bit (128-bit without AVX2) loads with 8 accumulators.
-  Instruction caches are listed without measured fields. Curve buffers are alive together (about 3.4
+  `writeBytesPerCycle`, for the first data cache only, is sequential stores of one value at the same
+  width, over a buffer of its own of the size the read probe uses (the read probe's buffer holds a
+  chase). On the i5-1035G4 five full runs gave 58.8 to 63.4 bytes a cycle, and the level's spread,
+  the worst of its three measurements, 11.7 to 85.0%, against 12.5 and 15.6% in two runs without the
+  store probe: the minimum holds, the slowest repetition varies. Instruction caches are listed
+  without measured fields. Curve buffers are alive together (about 3.4
   times the largest), so the top footprint is the smaller of 4 times the last level and 128 MiB.
 - `memory`: the full random cycle over a buffer 16 times the last level (256 MiB at most; a last level
   too large for that is an error). It includes 4 KiB page walks, and about 6% of the loads can still
@@ -2529,29 +2541,58 @@ to map instructions back to loops and tell spill slots from other stack traffic.
 ### Bounds (--machine)
 
 `--machine <file>` reads a `forge-machine-1` file (`forge hardware measure`, which writes the model
-this reads: a file it wrote reads back equal). It uses the operations' `latency` and `perCycle` and
-the level 1 data cache's `latencyCycles` and `readBytesPerCycle`; a value of the wrong kind, a
-negative number, or an operation without a positive `latency` and `perCycle` is an error. It adds
-`bounds` to each version, in cycles per iteration, and each cycle's `latency`:
+this reads: a file it wrote reads back equal). It uses the operations' `latency` and `perCycle`, the
+issue width `issue.perCycle`, and the level 1 data cache's `latencyCycles`, `readBytesPerCycle` and
+`writeBytesPerCycle`; a value of the wrong kind, a negative number, or an operation without a
+positive `latency` and `perCycle` is an error. It adds `bounds` to each version, in cycles per
+iteration, and each cycle's `latency`:
 
 - `recurrence`: the slowest loop-carried cycle, the longest path of operation latencies from the
   header phi back to it. An `fmuladd` without FMA hardware is a multiply and an add; a chain through
   its addend waits only for the add.
-- `resource`: the busiest operation class, its uses over its `perCycle`. Classes are `fadd`, `fmul`,
-  `fdiv`, `fma`, `iadd` and `imul` at `scalar`, `v128` or `v256` width (a vector wider than the
-  target's registers counts once per register), and `load`, bytes over the L1 data cache's
-  `readBytesPerCycle`.
+- `resource`: the busiest resource, its use per iteration over its rate; `resourceClass` names it.
+  `uses` gives each class's use: operations `fadd`, `fmul`, `fdiv`, `fma`, `iadd` and `imul` at
+  `scalar`, `v128` or `v256` width (a vector wider than the target's registers counts once per
+  register) over their `perCycle`; `load` and `store`, bytes over the L1 data cache's
+  `readBytesPerCycle` and `writeBytesPerCycle`; and `issue`, the issue slots of one iteration of
+  the version's machine loop over `issue.perCycle`.
 - `predicted`, the larger; `binds`, which one; `cyclesPerElement`, predicted over elements per
   iteration.
-- `unmeasured`: operations the file has no figure for (compares, stores, calls). Both bounds leave
-  them out.
+- `unmeasured`: classes the file has no rate for or that have no count (compares, calls; `issue`
+  when the file has no issue width or the slots cannot be counted). Both bounds leave them out.
+  `slotsUnknown` says why a version has no slot count.
 - `accumulators`, for a reduction that binds: `needed` = ceil(latency x perCycle) of its class, the
   independent chains that keep that unit busy (Little's law), against `chosen`, the chains the
   compiler made: the vectorizer's interleave count, each chain `vectorWidth` lanes wide.
 
-The bound is per run of the loop. It has no cache misses beyond L1, no front end, no branch
-mispredictions, no dependences through memory, no ports shared between classes, and no overlap of
-one run of a short loop with the next.
+Issue slots come from the back end's assembly: with `--machine` the last stage writes assembly
+(`-S`; `/clang:-S` and `/Fa` with clang-cl) in place of an object, the same machine code. clang
+names each machine block's IR block in a comment (`.LBB0_6: # %vector.body`), and the back end's
+loops in others (`# =>This Inner Loop Header: Depth=1` on a header, `#   in Loop: Header=BB0_6
+Depth=1` on its other blocks). A version's machine loop is the innermost one holding a block of its
+IR header; when no such block is in a loop, the innermost one holding blocks of the version's other
+own blocks, since the back end copies a header that only compares and branches into its
+predecessors and its name is then gone. Its slots per iteration are those of the lightest path
+from its header back to it through its blocks, an inner loop's included. Each instruction takes one
+slot, and a compare, test, add, sub, and, inc or dec directly followed by a conditional jump takes
+one for the pair (macro-fusion: Intel cores since Sandy Bridge fuse all of these, AMD's compare and
+test). A block without a name comment (one the back end made, or an IR block without a name) is
+counted where a path takes it. A jump through a register or memory may go to any block of the
+function's jump tables or whose address it takes (a computed goto's target). No such machine loop,
+or more than one, leaves the version without a slot count. The count is a lower bound: an
+instruction the core splits (an indexed memory operand that Intel cores un-laminate) or a pair
+counted as fused that the core does not fuse still counts one. An outer loop's lightest path goes
+through an inner loop at most once and never around it. On `toolkit/sort.cpp` (clang-cl) all 103
+versions got a count. Natural loops computed from the jumps instead gave 98, the same counts for
+those, and 91 without the fallback: two of the five left were in a function with two jump tables,
+where letting each jump through a register reach both tables' blocks leaves the header not
+dominating its loop (reasoned), and three had their IR header inside a machine loop that a block of
+another IR block heads.
+
+The bound is for an iteration inside a run of the loop: it leaves out the work before and after
+each run (runtime checks, the remainder loop), cache misses beyond L1, instruction fetch and decode
+limits, branch mispredictions, dependences through memory, ports shared between classes, and the
+overlap of one run of a short loop with the next.
 
 ### Counterfactuals (--what-if)
 
@@ -2590,36 +2631,46 @@ every remark is listed. On `toolkit/similar.cpp` and `toolkit/forge.cpp` with a 
 ### Accuracy
 
 Measured on an i5-1035G4 (4 cores, 2 threads each, Windows 11) with that machine's `forge hardware
-measure` file, for C kernels compiled at `-O2` for the default x86-64 target (SSE2), in cycles per
-element of the main version. Each timing, about 10^5 cycles after one untimed call, sits between two
-chains of 10^5 dependent adds (one cycle each) and counts when the two agree within 1%; a run takes
-6,001 rounds of one timing per kernel. Other builds ran throughout, so each timing had its core's
-other hyperthread either idle or busy: `idle` is the 5th percentile of a run in which more than 5%
-of the timings had it idle, `busy` that of a run in which almost none did.
+measure` file (`fadd` latency 4.05 cycles, issue width 4.99, L1 reads 59.2 and writes 61.1 bytes a
+cycle), for C kernels compiled at `-O2` for the default x86-64 target (SSE2), in cycles per element
+of the main version. Each timing, about 10^5 cycles after one untimed call, sits between two chains
+of 10^5 dependent adds (one cycle each) and counts when the two agree within 1%; a run takes 6,001
+rounds of one timing per kernel. `Idle` is the least 5th percentile over four runs on a machine
+otherwise idle (CPU 2 to 11% before and after each, no compiler running; every run's median was
+within 2% of it). `Busy` is from earlier runs of the same kernels while other builds ran, the 5th
+percentile of a run in which almost no timing had its core's other hyperthread idle. `Without
+issue` is the bound before it had issue slots and stores, from the same machine file.
 
-| Kernel | Main version | Binds | Predicted | Idle | Busy |
-| --- | --- | --- | --- | --- | --- |
-| dot, n = 2048 | scalar, unrolled 4, one sum | `fadd` chain | 4.22 | 3.85 | 3.86 |
-| pointer chase, 512 nodes in L1 | scalar | load latency | 5.12 | 5.09 | 5.26 |
-| matrix product ijk, n = 48 | k loop: scalar, unrolled 2, one sum | `fadd` chain | 4.22 | 2.70 | 3.66 |
-| dot, n = 48 | scalar, unrolled 4, one sum | `fadd` chain | 4.22 | 1.79 | 2.58 |
-| saxpy, n = 2048 | 4 lanes, 8 elements | L1 loads | 0.145 | 0.339 | 0.444 |
-| matrix product ikj, n = 48 | j loop: 4 lanes, 8 elements | L1 loads | 0.145 | 0.525 | 0.753 |
-| 5-point stencil, 64 x 64 | j loop: 4 lanes, 4 elements | `fadd.v128` | 0.50 | 1.87 | 2.86 |
-| dot, n = 2048, `reassociate` | 4 lanes, 8 elements, two sums | `fadd.v128` chains | 0.50 | 0.484 | 0.515 |
-| dot, n = 2048, `tripMultiple` | scalar, unrolled 4, one sum, no remainder | `fadd` chain | 4.22 | 3.85 | 3.85 |
+| Kernel | Main version | Binds | Without issue | Predicted | Idle | Busy |
+| --- | --- | --- | --- | --- | --- | --- |
+| dot, n = 2048 | scalar, unrolled 4, one sum | `fadd` chain | 4.05 | 4.05 | 3.90 | 3.86 |
+| pointer chase, 512 nodes in L1 | scalar | load latency | 5.03 | 5.03 | 5.04 | 5.26 |
+| matrix product ijk, n = 48 | k loop: scalar, unrolled 2, one sum | `fadd` chain | 4.05 | 4.05 | 2.67 | 3.66 |
+| dot, n = 48 | scalar, unrolled 4, one sum | `fadd` chain | 4.05 | 4.05 | 1.79 | 2.58 |
+| saxpy, n = 2048 | 4 lanes, 8 elements | issue, 12 slots | 0.135 | 0.300 | 0.333 | 0.444 |
+| matrix product ikj, n = 48 | j loop: 4 lanes, 8 elements | issue, 15 slots | 0.135 | 0.375 | 0.514 | 0.753 |
+| 5-point stencil, 64 x 64 | j loop: 4 lanes, 4 elements | issue, 24 slots | 0.505 | 1.20 | 1.83 | 2.86 |
+| dot, n = 2048, `reassociate` | 4 lanes, 8 elements, two sums | `fadd.v128` chains | 0.518 | 0.518 | 0.479 | 0.515 |
+| dot, n = 2048, `tripMultiple` | scalar, unrolled 4, one sum, no remainder | `fadd` chain | 4.05 | 4.05 | 3.90 | 3.85 |
 
 The last two rows are the dot product with the two changes `--what-if` names for it: reassociation
-runs 7.5 to 8 times faster, and a trip count that is a multiple of 4 removes the remainder loop and
-no time, both as the bounds predict. Long recurrences land within 9% of their bound. The dot
-product's timings center on 4.0 (medians 3.97 to 4.04 over eight runs), 5% under the machine
-file's `fadd` latency of 4.22: the file's clock and this harness's differ by about that much
-(reasoned). A short recurrence runs faster than its bound, as out-of-order execution overlaps the
-next run's independent chain (the dot product over 48 elements, 1.79 idle), and slower when the
-other hyperthread takes the units that overlap needs. The vector loops take 2.3 to 3.7 times their
-bound (idle): the model has no issue width. Their IR instructions per element over 5 per cycle come
-to 0.40, 0.53 and 1.65 (guess: 5 is the allocation width this core is documented with, not
-measured, and IR instructions are not machine instructions).
+runs 8 times faster, and a trip count that is a multiple of 4 removes the remainder loop and no
+time, both as the bounds predict. Long recurrences land within 4% of their bound: the dot product's
+timings are 3.90 against the file's `fadd` latency of 4.05, 4% under, which the file's clock and
+this harness's differing by that much would explain (reasoned, not measured). A short recurrence
+runs faster than its bound, as out-of-order execution overlaps the next run's independent chain
+(the dot product over 48 elements, 1.79; the ijk product's 48-element k loop, 2.67), and slower
+when the other hyperthread takes the units that overlap needs.
+
+The vector loops are bound by issue. Saxpy's 12 slots over 4.99 a cycle are 2.40 cycles for 8
+elements, and it runs 11% over that; the bound without issue slots, its L1 loads, was 2.5 times
+under its time. The ikj product and the stencil run 37% and 53% over their inner loop's bound, and
+the rest is the work around each run of it, which that bound leaves out. Counted in the assembly
+along the path these inputs take: the ikj product's k loop adds 28 slots to each run of 6 vector
+iterations (90 slots), 118 for 48 elements, 0.49 cycles per element, which it runs 4% over; the
+stencil's row adds its header and runtime overflow and overlap checks (77 slots), the vector loop's
+exit test (5), 2 scalar iterations for its 62 = 15 x 4 + 2 columns (38) and its latch (9) to 15
+vector iterations (360), 489 for 62 elements, 1.58 cycles per element, which it runs 16% over.
 
 ## forge layout
 

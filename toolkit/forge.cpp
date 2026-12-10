@@ -3795,6 +3795,8 @@ std::string machineModelJson(const MachineModel& model)
     for (const MachineOp& op : model.ops)
         json.key(op.name).beginObject().key("latency").number(op.latency, 3).key("perCycle").number(op.perCycle, 3).endObject();
     json.endObject();
+    if (model.issuePerCycle)
+        json.key("issue").beginObject().key("perCycle").number(*model.issuePerCycle, 3).endObject();
     for (const MachineCache& cache : model.caches)
         if (cache.latencyCycles) {
             json.key("load").beginObject().key("latencyCycles").number(*cache.latencyCycles, 3).endObject();
@@ -3806,6 +3808,7 @@ std::string machineModelJson(const MachineModel& model)
         json.key("bytes").integer(cache.bytes).key("lineBytes").integer(cache.lineBytes);
         if (cache.latencyCycles) json.key("latencyCycles").number(*cache.latencyCycles, 3);
         if (cache.readBytesPerCycle) json.key("readBytesPerCycle").number(*cache.readBytesPerCycle, 3);
+        if (cache.writeBytesPerCycle) json.key("writeBytesPerCycle").number(*cache.writeBytesPerCycle, 3);
         json.endObject();
     }
     json.endArray();
@@ -3887,6 +3890,8 @@ std::expected<MachineModel, std::string> readMachineModel(std::string_view text)
                 fail(path, "needs a positive latency and perCycle");
             model.ops.push_back(std::move(measured));
         }
+    const JsonValue* issue = ofKind(at(&*json, "issue"), "issue", Kind::object, "an object");
+    model.issuePerCycle = number(at(issue, "perCycle"), "issue.perCycle");
     if (const JsonValue* caches = ofKind(at(&*json, "caches"), "caches", Kind::array, "an array"))
         for (std::size_t i = 0; i < caches->arrVal.size(); ++i) {
             const std::string path = "caches[" + std::to_string(i) + "]";
@@ -3898,6 +3903,7 @@ std::expected<MachineModel, std::string> readMachineModel(std::string_view text)
             cache.lineBytes = static_cast<unsigned>(whole(at(entry, "lineBytes"), path + ".lineBytes", unsignedMost));
             cache.latencyCycles = number(at(entry, "latencyCycles"), path + ".latencyCycles");
             cache.readBytesPerCycle = number(at(entry, "readBytesPerCycle"), path + ".readBytesPerCycle");
+            cache.writeBytesPerCycle = number(at(entry, "writeBytesPerCycle"), path + ".writeBytesPerCycle");
             model.caches.push_back(std::move(cache));
         }
     const JsonValue* memory = ofKind(at(&*json, "memory"), "memory", Kind::object, "an object");

@@ -211,7 +211,8 @@ struct MachineCache {
     unsigned ways = 0; // a fully associative cache has bytes / lineBytes; 0 when the OS says none
     std::optional<double> latencyCycles; // load-to-use, pointer chase well inside the cache
     std::optional<double> readBytesPerCycle;
-    double spread = 0.0; // worst (max / min - 1) over the repetitions of the two measurements
+    std::optional<double> writeBytesPerCycle; // sequential stores; measured for the first data cache alone
+    double spread = 0.0; // worst (max / min - 1) over the repetitions of the measurements
 
     bool operator==(const MachineCache&) const = default;
 };
@@ -245,6 +246,7 @@ struct MachineModel {
     double cyclesPerSecond = 0.0;
     std::string clockMethod;
     std::vector<MachineOp> ops;
+    std::optional<double> issuePerCycle; // instructions the core issues per cycle; empty when unmeasured
     std::vector<MachineCache> caches;
     double memoryLatencyNs = 0.0;
     double memoryReadGBs = 0.0;
@@ -2988,8 +2990,8 @@ std::expected<std::vector<std::string>, std::string> unitCompileArguments(const 
 
 // The arguments of a driver run over one IR file of a unit compiled in stages (forge opt, forge
 // similar): no configuration file, flags (the optimizer's level and any unit flags that steer it),
-// then the optimizer to IR text (-S -emit-llvm) or, when backEnd, the back end alone to an object
-// (-Xclang -disable-llvm-passes -c), each of extra (clang flags, spelled /clang:<flag> when
+// then the optimizer to IR text (-S -emit-llvm) or, when backEnd, the back end alone to assembly
+// (-Xclang -disable-llvm-passes -S), each of extra (clang flags, spelled /clang:<flag> when
 // clStyle), input, and the output option for output.
 std::vector<std::string> irStageArguments(std::span<const std::string> flags, bool clStyle, bool backEnd,
                                           std::span<const std::string> extra, std::string_view input, std::string_view output);
