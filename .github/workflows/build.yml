@@ -1,6 +1,7 @@
 # Builds forge and runs its tests, on Windows and Linux, on every push to main, every pull request and
 # on demand. The pinned LLVM is cached under a key made from fetchLlvm.sh, which holds the archive's
-# version and sha256, so a new pin gets a new cache. Actions are pinned by commit, with their release
+# version and sha256, so a new pin gets a new cache; the Windows job's pinned MSVC and Windows SDK
+# likewise, from fetchMsvc.sh. Actions are pinned by commit, with their release
 # tag beside each.
 name: build
 
@@ -23,11 +24,20 @@ jobs:
           fetch-depth: 0
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~\AppData\Local\toolchains
+          path: ~\AppData\Local\toolchains\llvm-*
           key: llvm-windows-x64-${{ hashFiles('toolkit/fetchLlvm.sh') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~\AppData\Local\toolchains\msvc-*
+          key: msvc-windows-x64-${{ hashFiles('toolkit/fetchMsvc.sh') }}
       - name: Fetch LLVM
         shell: bash
         run: bash toolkit/fetchLlvm.sh
+      # The runner's Visual Studio has an older standard library than the pinned one, so without this a
+      # header the pinned one does not include itself would pass here and fail on a machine that has it.
+      - name: Fetch the pinned MSVC standard library and Windows SDK
+        shell: bash
+        run: bash toolkit/fetchMsvc.sh --yes --force
       - name: Build and test
         shell: bash
         run: bash toolkit/build.sh
@@ -120,7 +130,7 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: runner.os == 'Windows'
         with:
-          path: ~\AppData\Local\toolchains
+          path: ~\AppData\Local\toolchains\llvm-*
           key: llvm-windows-x64-${{ hashFiles('toolkit/fetchLlvm.sh') }}
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: runner.os == 'Linux'
