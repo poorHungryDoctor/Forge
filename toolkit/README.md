@@ -2861,12 +2861,12 @@ including one an include guard or `#pragma once` then skipped; `clang_getInclusi
 a file was entered. Probe (libclang 23.1.1, Windows): a unit including a guarded `g.h` and a
 `#pragma once` `p.h` twice each, and `a.h`, which includes both, has 7 directives in the record and
 3 entries. A walk of every cursor gives each file's uses: the declaration each name refers to, and
-whether the use needs a complete type (a member access, a value, a base class) or a declaration
-suffices (a pointer or reference). A macro expanded in a file is a use of its `#define`, and of the
-macros its body names, which libclang does not record. Deleting an `#include` is then replayed: a
-guarded or `#pragma once` file enters at the first remaining `#include` naming it, with the content
-it had (and so does a file guarded in a way include guard detection misses, below), and any other
-file at each one.
+whether the use needs a complete type (a member access, a value, a base class, a handler that
+catches a pointer or reference to it) or a declaration suffices (any other pointer or reference). A
+macro expanded in a file is a use of its `#define`, and of the macros its body names, which libclang
+does not record. Deleting an `#include` is then replayed: a guarded or `#pragma once` file enters at
+the first remaining `#include` naming it, with the content it had (and so does a file guarded in a
+way include guard detection misses, below), and any other file at each one.
 
 What it cannot see (reasoned from libclang's interface unless marked):
 

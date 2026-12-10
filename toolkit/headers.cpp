@@ -1115,6 +1115,14 @@ private:
         const bool definition = lib_.clang_isCursorDefinition(cursor) != 0;
         if (definition && (kind == CXCursor_VarDecl || kind == CXCursor_FieldDecl))
             completeUses(lib_.clang_getCursorType(cursor), where);
+        // A handler that catches by pointer or reference needs the class complete, as one that
+        // catches by value does: no exception declaration may name a pointer or reference to an
+        // incomplete type ([except.handle]).
+        if (kind == CXCursor_VarDecl && lib_.clang_getCursorKind(parent) == CXCursor_CXXCatchStmt) {
+            const CXType type = lib_.clang_getCanonicalType(lib_.clang_getCursorType(cursor));
+            if (type.kind == CXType_Pointer || type.kind == CXType_LValueReference)
+                completeUses(lib_.clang_getPointeeType(type), where);
+        }
         if (definition && isFunctionKind(kind))
             completeUses(lib_.clang_getResultType(lib_.clang_getCursorType(cursor)), where);
 
@@ -3192,14 +3200,17 @@ int runHeadersTests()
                       irregular->model.problem.find("h.h was entered at 2 of the 3 #includes") != std::string::npos);
     }
 
-    // 7. Uses. A pointer parameter needs only a declaration of ns::Widget, a member access its
-    //    definition. Expanding W_TWICE expands W_BASE, which its body names. A macro naming the
-    //    file of an #include belongs before the #include, in the file holding it. So a forward
-    //    declaration can replace pointer.cpp:1 only; tpl.cpp:1 too needs only a declaration, of a
-    //    template, which is left out, and shared.cpp:1 is needed whole by member_w.h after it.
+    // 7. Uses. A pointer parameter needs only a declaration of ns::Widget; a member access, or a
+    //    handler that catches a reference to it, its definition. Expanding W_TWICE expands W_BASE,
+    //    which its body names. A macro naming the file of an #include belongs before the #include,
+    //    in the file holding it. So a forward declaration can replace pointer.cpp:1 only, not
+    //    catch.cpp:1 (clang-cl: cannot catch a reference to an incomplete type); tpl.cpp:1 too
+    //    needs only a declaration, of a template, which is left out, and shared.cpp:1 is needed
+    //    whole by member_w.h after it.
     if (!libClangPath(toolchainCacheRoot()).empty()) {
         LibClangFixture fixture({ { "pointer.cpp", "#include \"w.h\"\nint f(ns::Widget* w);\n" },
                                   { "member.cpp", "#include \"w.h\"\nint g(ns::Widget* w) { return w->x + W_TWICE; }\n" },
+                                  { "catch.cpp", "#include \"w.h\"\nvoid c() { try { } catch (const ns::Widget&) { } }\n" },
                                   { "computed.cpp", "#define W_HEADER \"w.h\"\n#include W_HEADER\nns::Widget made;\n" },
                                   { "tpl.cpp", "#include \"t.h\"\nint h(Box<int>* b);\n" },
                                   { "shared.cpp", "#include \"w.h\"\n#include \"member_w.h\"\nint s(ns::Widget* w);\n" } },
@@ -3214,6 +3225,7 @@ int runHeadersTests()
         if (doc) {
             const JsonValue* forward = doc->get("forwardDeclarations");
             CHECK_HEADERS(forward != nullptr && forward->arrVal.size() == 1);
+            CHECK_HEADERS(jsonRow(*doc, "forwardDeclarations", "catch.cpp", 1) == nullptr);
             const JsonValue* pointer = jsonRow(*doc, "forwardDeclarations", "pointer.cpp", 1);
             CHECK_HEADERS(pointer != nullptr && pointer->get("declarations")->arrVal.size() == 1 &&
                           pointer->get("declarations")->arrVal[0].strOr("") == "namespace ns { struct Widget; }");
