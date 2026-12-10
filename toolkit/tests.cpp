@@ -21998,13 +21998,21 @@ void optAnalysesLoops()
         auto missing = runForge({ "opt", "--what-if", "k.c:3" });
         CHECK(missing.code == 2 && missing.err.find("no loop") != std::string::npos);
 
-        // A profile keeps the loops of functions with samples, the most sampled first.
+        // A profile keeps the loops of functions with samples, the most sampled first, and the
+        // remarks of those functions: rows' copy that aliasing keeps scalar and spill's spills are
+        // missed remarks of functions without samples, so at least 2 are left out.
         auto ranked = runForge({ "opt", "k.c", "--profile", "profile.json" });
         auto rankedDoc = parseJson(ranked.out);
         const JsonValue* loops = rankedDoc ? rankedDoc->get("loops") : nullptr;
         CHECK(ranked.code == 0 && loops && loops->arrVal.size() == 2);
         CHECK(loops && loops->arrVal.size() == 2 && loops->arrVal[0].get("line")->intOr() == 4 && loops->arrVal[0].get("samples")->intOr() == 70 &&
               loops->arrVal[1].get("line")->intOr() == 16);
+        const JsonValue* listed = rankedDoc ? rankedDoc->get("remarks") : nullptr;
+        const JsonValue* leftOut = rankedDoc && rankedDoc->get("summary") ? rankedDoc->get("summary")->get("leftOut") : nullptr;
+        CHECK(listed && !listed->arrVal.empty() && std::ranges::all_of(listed->arrVal, [](const JsonValue& remark) {
+                  return remark.get("function") && (remark.get("function")->strOr() == "dot" || remark.get("function")->strOr() == "sines");
+              }));
+        CHECK(leftOut && leftOut->intOr() >= 2);
     });
     removeAll(dir);
 }

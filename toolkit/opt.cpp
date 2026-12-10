@@ -38,10 +38,13 @@ struct OptSummary {
     std::size_t analysis = 0;
 };
 
+// leftOut: with --profile, the remarks the list would hold but leaves out because the profile has
+// no samples in their function; empty without a profile.
 struct OptReport {
     std::size_t units = 0;
     std::vector<OptRemark> remarks;
     OptSummary summary;
+    std::optional<std::size_t> leftOut;
 };
 
 std::string optHelp()
@@ -68,8 +71,9 @@ std::string optHelp()
                                              "                   versions or instructions per element. Selects the\n"
                                              "                   file's unit when no other is named. Implies --loops.\n"
                                              "  --profile <file> Keep the loops of functions with samples in a profile\n"
-                                             "                   from forge cpu --out, most sampled first. Implies\n"
-                                             "                   --loops.\n"
+                                             "                   from forge cpu --out, most sampled first, and list\n"
+                                             "                   only those functions' remarks; summary.leftOut\n"
+                                             "                   counts the rest. Implies --loops.\n"
                                              "  --changed        Select units changed from HEAD plus untracked units\n"
                                              "                   (default).\n"
                                              "  --base <rev>     Select units changed between the merge base and HEAD;\n"
@@ -416,9 +420,13 @@ std::string reportPath(std::string_view file, std::string_view directory, std::s
     return compilePathUnderRoot(full, root).value_or(std::move(full));
 }
 
+// Adds remarks to report's summary and, those passFilter and missedOnly keep, to its list.
+// directory, root: for reportPath. sampled: with --profile, the linkage names of the functions the
+// profile sampled; a remark of any other function is counted in report.leftOut instead of listed.
 void appendOptRemarks(OptReport& report, std::vector<OptRemark> remarks,
                       const std::optional<std::string>& passFilter, bool missedOnly,
-                      std::string_view directory = {}, std::string_view root = {})
+                      std::string_view directory = {}, std::string_view root = {},
+                      const std::set<std::string, std::less<>>* sampled = nullptr)
 {
     std::string passLower = passFilter ? lowered(*passFilter) : std::string{};
     std::unordered_map<std::string, std::string> locations;
@@ -435,6 +443,10 @@ void appendOptRemarks(OptReport& report, std::vector<OptRemark> remarks,
 
         if (missedOnly && r.kind != "missed")
             continue;
+        if (sampled != nullptr && !sampled->contains(r.function)) {
+            report.leftOut = report.leftOut.value_or(0) + 1;
+            continue;
+        }
         if (!r.file.empty() && !directory.empty()) {
             auto [location, newFile] = locations.try_emplace(r.file);
             if (newFile)
@@ -486,8 +498,10 @@ std::string formatOptJson(const OptReport& report, const std::vector<LoopReport>
         .key("passed")
         .integer(report.summary.passed)
         .key("analysis")
-        .integer(report.summary.analysis)
-        .endObject();
+        .integer(report.summary.analysis);
+    if (report.leftOut)
+        w.key("leftOut").integer(*report.leftOut);
+    w.endObject();
     if (loops != nullptr)
         writeLoopReports(w, *loops);
     w.endObject();
@@ -530,7 +544,10 @@ std::string formatOptText(const OptReport& report, const std::vector<LoopReport>
     out += std::to_string(report.summary.passed);
     out += " passed, ";
     out += std::to_string(report.summary.analysis);
-    out += " analysis\n";
+    out += " analysis";
+    if (report.leftOut)
+        out += "; " + std::to_string(*report.leftOut) + " remarks not listed: their functions have no samples in the profile";
+    out += "\n";
     return out;
 }
 
@@ -2236,6 +2253,8 @@ int optCommand(std::span<const std::string_view> args, Sink out, Sink err)
 
     OptReport report;
     report.units = selected->size();
+    if (profile)
+        report.leftOut = 0;
     std::vector<LoopReport> loops;
     if (selected->empty()) {
         say(err, "forge opt: no matching translation units\n");
@@ -2267,17 +2286,22 @@ int optCommand(std::span<const std::string_view> args, Sink out, Sink err)
                 if (machine)
                     for (LoopVersion& version : *versions)
                         version.bounds = versionBounds(version, module->functions[version.function], *machine);
+                // Each function's self samples in the profile, and the names of those with some.
+                std::vector<long long> samples(module->functions.size(), 0);
+                std::set<std::string, std::less<>> sampled;
+                if (profile)
+                    for (std::size_t f = 0; f < module->functions.size(); ++f)
+                        if ((samples[f] = functionSamples(module->functions[f], *profile)) > 0)
+                            sampled.insert(module->functions[f].name);
                 std::vector<OptRemark> located = staged->remarks;
                 for (OptRemark& remark : located)
                     if (!remark.file.empty())
                         remark.file = reportPath(remark.file, unit.command.directory, root);
                 for (LoopReport& loop : sourceLoops(*module, std::move(*versions), located, unit.command.directory, root)) {
-                    if (profile) {
-                        std::set<std::size_t> functions;
-                        for (const LoopVersion& version : loop.versions)
-                            if (functions.insert(version.function).second)
-                                loop.samples += functionSamples(module->functions[version.function], *profile);
-                    }
+                    std::set<std::size_t> functions;
+                    for (const LoopVersion& version : loop.versions)
+                        if (functions.insert(version.function).second)
+                            loop.samples += samples[version.function];
                     if (opts->whatIf && !whatIfDone && loop.file == whatIfFile && loop.line == opts->whatIf->second) {
                         say(err, "forge opt: what if, at " + loop.file + ":" + std::to_string(loop.line) + "\n");
                         auto matches = [&](const IrLocation& location) {
@@ -2292,7 +2316,8 @@ int optCommand(std::span<const std::string_view> args, Sink out, Sink err)
                     }
                     loops.push_back(std::move(loop));
                 }
-                appendOptRemarks(report, std::move(staged->remarks), opts->passFilter, opts->missedOnly, unit.command.directory, root);
+                appendOptRemarks(report, std::move(staged->remarks), opts->passFilter, opts->missedOnly, unit.command.directory, root,
+                                 profile ? &sampled : nullptr);
                 continue;
             }
             auto compileArgs = optCompileArguments(unit.command, objPath, yamlPath);
@@ -2424,7 +2449,7 @@ int runOptTests()
         }
 
         // 2. --pass filtering and --missed-only vs --all-remarks + JSON structure.
-        OptReport missedInline{ 2, {}, {} };
+        OptReport missedInline{ 2, {}, {}, {} };
         appendOptRemarks(missedInline, parsed, std::string("inline"), true);
         OPT_CHECK(missedInline.units == 2);
         OPT_CHECK(missedInline.remarks.size() == 1);
@@ -2855,6 +2880,23 @@ int runOptTests()
         OPT_CHECK(profile && functionSamples(dot, *profile) == 5);
         dot.subprogram = "idle";
         OPT_CHECK(profile && functionSamples(dot, *profile) == 0);
+    }
+
+    // 10. With a profile, the list keeps the remarks of sampled functions and counts the others it
+    // would have listed: missed in f (sampled), missed and passed in g, missed in a function the
+    // module no longer defines. Listed: f's; left out: g's missed and the other's, 2 (the passed one
+    // is not listed either way). The summary still counts every kind.
+    {
+        auto remark = [](std::string kind, std::string function) { return OptRemark{ std::move(kind), "inline", "N", std::move(function), "", 0, 0, "", {} }; };
+        const std::vector<OptRemark> remarks{ remark("missed", "f"), remark("missed", "g"), remark("passed", "g"), remark("missed", "gone") };
+        const std::set<std::string, std::less<>> sampled{ "f" };
+        OptReport profiled;
+        appendOptRemarks(profiled, remarks, std::nullopt, true, {}, {}, &sampled);
+        OPT_CHECK(profiled.remarks.size() == 1 && profiled.remarks[0].function == "f" && profiled.leftOut == 2u);
+        OPT_CHECK(profiled.summary.missed == 3 && profiled.summary.passed == 1);
+        OptReport everything;
+        appendOptRemarks(everything, remarks, std::nullopt, true);
+        OPT_CHECK(everything.remarks.size() == 3 && !everything.leftOut);
     }
 
 #undef OPT_CHECK
