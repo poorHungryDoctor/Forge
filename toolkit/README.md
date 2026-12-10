@@ -2875,8 +2875,12 @@ What it cannot see (reasoned from libclang's interface unless marked):
   template sees, an operator needs none: the instantiation takes the operator built into a
   fundamental type, or one argument-dependent lookup finds with the class or enum, so only an
   operator declared outside its class's namespace is missed. Any other name needs each overload.
-- A name found through a `using` declaration or `using namespace`: libclang reports the declaration
-  it names, so the `using` is not counted as needed.
+- A name found through a `using` declaration: libclang reports the declaration it names. A name a
+  namespace qualifies but declared outside it (`std::isfinite`, which MSVC's `<cmath>` brings into
+  `std` from the C library with `using ::isfinite;`) also needs a `using` declaration of that name
+  in that namespace before it. Not seen: a typedef named that way (`std::size_t`, `std::uint32_t`),
+  for which libclang shows no reference at all (probe, libclang 23.1.1); a name used unqualified
+  that a `using` declaration or `using namespace` brings in.
 - An `#if` is not evaluated again. A deletion that leaves a macro an `#if` tests undefined there
   leaves the `#include` unjudged (above). A file entered at every `#include` whose later entries
   only test macros its first entry defines (a guard include guard detection misses, such as one

@@ -1059,6 +1059,49 @@ private:
             completeUses(lib_.clang_Type_getTemplateArgumentAsType(type, static_cast<unsigned>(i)), where, depth + 1);
     }
 
+    // The scope whose qualified lookup finds what is declared in space: space through `extern "C"`
+    // blocks, which are no scope, and inline namespaces, whose members are their enclosing
+    // namespace's own. Canonical, so a namespace opened in several places is one cursor.
+    CXCursor lookupScope(CXCursor space) const
+    {
+        for (;;) {
+            const CXCursorKind kind = lib_.clang_getCursorKind(space);
+            if (kind != CXCursor_LinkageSpec && (kind != CXCursor_Namespace || lib_.clang_Cursor_isInlineNamespace(space) == 0))
+                return lib_.clang_getCanonicalCursor(space);
+            space = lib_.clang_getCursorSemanticParent(space);
+        }
+    }
+
+    // The key of the using declarations of name in the namespace space (usingIndex_).
+    std::string usingKey(CXCursor space, const std::string& name) const
+    {
+        return takeCxString(lib_, lib_.clang_getCursorUSR(space)) + "::" + name;
+    }
+
+    // A name a namespace qualifies but declared outside it, such as `std::isfinite`, which MSVC's
+    // `<cmath>` brings into `std` from the C library's `::isfinite` with a using declaration, is
+    // found through a using declaration in that namespace, which the use then needs too. space: the
+    // namespace the qualifier names; target: the declaration the name refers to. A dependent call
+    // in a template refers to no declaration: its overload set holds the using declarations, each a
+    // use (reference).
+    void qualifiedUse(CXCursor space, CXCursor target, const Located& where)
+    {
+        space = lookupScope(space);
+        if (usingIndex_.empty() || lib_.clang_getCursorKind(space) != CXCursor_Namespace || lib_.clang_Cursor_isNull(target) != 0)
+            return;
+        // Windows' C library declares `::fma` in an `extern "C"` block and `::isfinite` in an
+        // `extern "C++"` one inside it: their scope is the global namespace.
+        const CXCursor home = lookupScope(lib_.clang_getCursorSemanticParent(target));
+        const CXCursorKind homeKind = lib_.clang_getCursorKind(home);
+        if (homeKind != CXCursor_Namespace && homeKind != CXCursor_TranslationUnit)
+            return; // a member, which the qualifier reaches through its class
+        if (lib_.clang_equalCursors(home, space) != 0)
+            return; // declared in it
+        const auto it = usingIndex_.find(usingKey(space, takeCxString(lib_, lib_.clang_getCursorSpelling(target))));
+        if (it != usingIndex_.end())
+            addUse(it->second, where, true);
+    }
+
     void declaration(CXCursor cursor, CXCursor parent, CXCursorKind kind, const Located& where)
     {
         if (kind == CXCursor_ParmDecl) {
@@ -1079,6 +1122,23 @@ private:
         const CXCursorKind semanticKind = lib_.clang_getCursorKind(semantic);
         if (isFunctionKind(semanticKind))
             return; // a local: no other file names it
+        if (kind == CXCursor_UsingDeclaration) {
+            // In a namespace, it places the entity of its name there, one for each namespace and
+            // name, which a name the namespace qualifies may need (qualifiedUse). Like a #define,
+            // it is a definition nothing else stands in for, so no forward declaration replaces the
+            // #include that brings it.
+            const CXCursor space = lookupScope(semantic);
+            if (lib_.clang_getCursorKind(space) != CXCursor_Namespace)
+                return;
+            const std::string name = takeCxString(lib_, lib_.clang_getCursorSpelling(cursor));
+            auto [it, added] = usingIndex_.emplace(usingKey(space, name), model_.entities.size());
+            if (added) {
+                model_.entities.push_back({ name, {}, {} });
+                cursors_.push_back(lib_.clang_getNullCursor());
+            }
+            addPlace(it->second, where, true);
+            return;
+        }
         const bool member = isClassScopeKind(semanticKind) || semanticKind == CXCursor_EnumDecl;
         if (member && lib_.clang_equalCursors(semantic, lib_.clang_getCursorLexicalParent(cursor)) == 0)
             useOf(semantic, where, true); // defined outside its class, which must be complete there
@@ -1101,10 +1161,19 @@ private:
             return;
         case CXCursor_NamespaceRef: {
             // Only `using namespace` and a namespace alias need the namespace itself; a name a
-            // qualifier leads to is declared inside it, so needing the name covers the namespace.
+            // qualifier leads to is declared inside it, or brought in by a using declaration there
+            // (qualifiedUse), so needing the name covers the namespace. An expression holds its
+            // qualifier; in a declaration the qualifier comes just before the type name.
             const CXCursorKind parentKind = lib_.clang_getCursorKind(parent);
-            if (parentKind == CXCursor_UsingDirective || parentKind == CXCursor_NamespaceAlias)
+            if (parentKind == CXCursor_UsingDirective || parentKind == CXCursor_NamespaceAlias) {
                 useOf(lib_.clang_getCursorReferenced(cursor), where, false);
+            } else if (lib_.clang_isExpression(parentKind) != 0) {
+                qualifiedUse(lib_.clang_getCursorReferenced(cursor), lib_.clang_getCursorReferenced(parent), where);
+            } else {
+                qualified_ = true;
+                qualifierSpace_ = lib_.clang_getCursorReferenced(cursor);
+                qualifierParent_ = parent;
+            }
             return;
         }
         case CXCursor_OverloadedDeclRef: {
@@ -1122,6 +1191,8 @@ private:
         }
         case CXCursor_TypeRef:
         case CXCursor_TemplateRef: {
+            if (qualified_ && lib_.clang_equalCursors(parent, qualifierParent_) != 0)
+                qualifiedUse(qualifierSpace_, lib_.clang_getCursorReferenced(cursor), where);
             // Naming a type in a declaration needs only its declaration; anywhere else (an
             // expression, a qualifier) the type must be complete, through any alias.
             const bool complete = lib_.clang_isDeclaration(lib_.clang_getCursorKind(parent)) == 0;
@@ -1148,14 +1219,15 @@ private:
             const CXCursorKind kind = lib_.clang_getCursorKind(cursor);
             if (kind >= CXCursor_FirstPreprocessing && kind <= CXCursor_LastPreprocessing)
                 return CXChildVisit_Continue;
-            if (lib_.clang_isStatement(kind) != 0)
-                return CXChildVisit_Recurse;
-            if (const auto where = locate(cursor)) {
-                if (lib_.clang_isDeclaration(kind) != 0)
-                    declaration(cursor, parent, kind, *where);
-                else
-                    reference(cursor, parent, kind, *where);
+            if (lib_.clang_isStatement(kind) == 0) {
+                if (const auto where = locate(cursor)) {
+                    if (lib_.clang_isDeclaration(kind) != 0)
+                        declaration(cursor, parent, kind, *where);
+                    else
+                        reference(cursor, parent, kind, *where);
+                }
             }
+            qualified_ = qualified_ && kind == CXCursor_NamespaceRef; // a qualifier holds for the next cursor
             return CXChildVisit_Recurse;
         });
         // An entity the walk never met declared (one the compiler declares) is placed where its
@@ -1181,7 +1253,11 @@ private:
     std::unordered_map<CXFile, std::string_view> text_; // file -> its text as parsed (inCondition)
     std::unordered_map<std::string, std::size_t> byKey_;
     std::unordered_map<CXCursor, std::size_t, CursorHash, CursorEqual> entityIndex_;
-    std::vector<CXCursor> cursors_; // each entity's canonical cursor; null for a macro
+    std::vector<CXCursor> cursors_; // each entity's canonical cursor; null for a macro or using declarations
+    std::unordered_map<std::string, std::size_t> usingIndex_; // usingKey -> the entity its using declarations place
+    bool qualified_ = false;  // the cursor just visited is a namespace qualifier in a declaration:
+    CXCursor qualifierSpace_{}; // the namespace it names
+    CXCursor qualifierParent_{}; // its parent, which the type name it qualifies shares
     std::unordered_set<std::size_t> defined_;  // entities with a definition among their places
     std::unordered_map<std::string, std::size_t> macroByName_;
     std::unordered_map<std::size_t, std::size_t> macroDefinitions_;    // macro entity -> its latest #define
@@ -3179,6 +3255,59 @@ int runHeadersTests()
             CHECK_HEADERS(header.size() == 1 && header[0].slot == 0);
             const auto made = modelUses(model, "computed.cpp", "Widget");
             CHECK_HEADERS(std::any_of(made.begin(), made.end(), [](const UnitModel::Use& use) { return use.complete; }));
+        }
+    }
+
+    // 7b. A name a namespace qualifies, declared outside it, is found through a using declaration
+    //     there, which the use needs. w.h brings ::gf, ::GS, ::gt and ::gc, declared in an
+    //     `extern "C"` block, into ns, and ::gi into ns's inline namespace v1, so deleting it
+    //     breaks ns::gf (call.cpp), ns::GS (type.cpp), ns::gt in a template (tpl.cpp), ns::gc
+    //     (clink.cpp) and ns::gi (inl.cpp). own.cpp's ns::gf(1.0) takes ns's own gf(double) in
+    //     k.h, its gf(2) the global one and ns::C::gf(3) a member, so w.h can go there. Each
+    //     checked with clang-cl, deleting the line.
+    if (!libClangPath(toolchainCacheRoot()).empty()) {
+        const std::string both = "#include \"g.h\"\n#include \"w.h\"\n";
+        LibClangFixture fixture(
+            { { "call.cpp", both + "int a = ns::gf(1);\n" },
+              { "type.cpp", both + "int f(ns::GS* p);\n" },
+              { "tpl.cpp", both + "template <class T> bool t(T x) { return ns::gt(x); }\n" },
+              { "inl.cpp", both + "int b = ns::gi(1);\n" },
+              { "clink.cpp", both + "int d = ns::gc(1);\n" },
+              { "own.cpp", "#include \"g.h\"\n#include \"k.h\"\n#include \"w.h\"\nint c = ns::gf(1.0) + gf(2) + ns::C::gf(3);\n" } },
+            { { "g.h", "#pragma once\nint gf(int);\nint gi(int);\nstruct GS { int v; };\ntemplate <class T> bool gt(T) { return true; }\nextern \"C\" {\nint gc(int);\n}\n" },
+              { "w.h", "#pragma once\nnamespace ns {\nusing ::gf;\nusing ::GS;\nusing ::gt;\nusing ::gc;\ninline namespace v1 {\nusing ::gi;\n}\n}\n" },
+              { "k.h", "#pragma once\nnamespace ns {\nint gf(double);\nstruct C { static int gf(int); };\n}\n" } });
+        HeadersSinkBuffer out, err;
+        CHECK_HEADERS(headersCommand(std::array<std::string_view, 1>{ "--all" }, out.sink(), err.sink()) == 0);
+        const auto doc = parseJson(out.text);
+        CHECK_HEADERS(doc.has_value());
+        if (doc) {
+            CHECK_HEADERS(jsonRow(*doc, "removable", "call.cpp", 2) == nullptr);
+            CHECK_HEADERS(jsonRow(*doc, "removable", "type.cpp", 2) == nullptr);
+            CHECK_HEADERS(jsonRow(*doc, "removable", "tpl.cpp", 2) == nullptr);
+            CHECK_HEADERS(jsonRow(*doc, "removable", "inl.cpp", 2) == nullptr);
+            CHECK_HEADERS(jsonRow(*doc, "removable", "clink.cpp", 2) == nullptr);
+            CHECK_HEADERS(jsonRow(*doc, "removable", "own.cpp", 3) != nullptr);
+        }
+    }
+
+    // 7c. A using declaration has no forward declaration. f.h declares struct F and brings it into
+    //     ns, and fwd.cpp names ns::F only behind a pointer: without f.h it misses the struct's
+    //     declaration, which `struct F;` could replace, and the using declaration, which nothing
+    //     can, so f.h is needed and no forward-declaration candidate, not even one left out.
+    //     Checked with clang-cl: fwd.cpp compiles neither without the line nor with `struct F;`
+    //     in its place.
+    if (!libClangPath(toolchainCacheRoot()).empty()) {
+        LibClangFixture fixture({ { "fwd.cpp", "#include \"f.h\"\nint f(ns::F* p);\n" } },
+                                { { "f.h", "#pragma once\nstruct F;\nnamespace ns {\nusing ::F;\n}\n" } });
+        HeadersSinkBuffer out, err;
+        CHECK_HEADERS(headersCommand(std::array<std::string_view, 1>{ "--all" }, out.sink(), err.sink()) == 0);
+        const auto doc = parseJson(out.text);
+        CHECK_HEADERS(doc.has_value());
+        if (doc) {
+            CHECK_HEADERS(jsonRow(*doc, "removable", "fwd.cpp", 1) == nullptr);
+            CHECK_HEADERS(jsonRow(*doc, "forwardDeclarations", "fwd.cpp", 1) == nullptr);
+            CHECK_HEADERS(doc->get("forwardDeclarationsLeftOut")->intOr(-1) == 0);
         }
     }
 
