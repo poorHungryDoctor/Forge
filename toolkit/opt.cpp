@@ -1,9 +1,13 @@
 #include "forge.h"
 
 #include <array>
+#include <bit>
 #include <chrono>
+#include <cmath>
+#include <format>
 #include <queue>
 #include <system_error>
+#include <tuple>
 
 namespace {
 
