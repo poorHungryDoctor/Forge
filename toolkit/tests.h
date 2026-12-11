@@ -297,6 +297,7 @@ void helpStylingChangesOnlyPresentation();
 void versionReportsEmbeddedBuildWithoutHelpStyling();
 void noArgumentsPrintsUsageToStderrAndFails();
 void unknownCommandIsNamedAndFails();
+void helpOptionsListsSharedAndRetiredNames();
 void argumentsArriveExactly();
 void stdinComesBackIntact();
 void floodChildFinishesWithBothOutputsComplete();

@@ -82,6 +82,59 @@ void unknownCommandIsNamedAndFails()
     CHECK(r.err.starts_with("forge: unknown command 'frobnicate'"));
 }
 
+// `forge help options` is the option names' record: the names every command shares, then each
+// retired name with its replacement and the commands that had it. The list is written out here, not
+// read from retiredOption's table, so a row or a command the listing drops fails. The index names
+// the topic, and an unknown topic is an error, not the index.
+void helpOptionsListsSharedAndRetiredNames()
+{
+    Result r = runForge({ "help", "options" });
+    CHECK(r.code == 0);
+    CHECK(r.err.empty());
+    CHECK(r.out.starts_with("usage: forge help options\n"));
+    for (std::string_view line : splitLines(r.out))
+        CHECK(line.size() <= 80);
+    for (std::string_view shared : { "\n  -j N, --jobs N  ", "\n  --top N  ", "\n  --<name>-ms N  ", "\n  --apply  " })
+        CHECK(r.out.find(shared) != std::string::npos);
+    constexpr std::string_view retired =
+        "\n"
+        "Retired names. Each exits 2 with one line that names its replacement:\n"
+        "  --threads is now --jobs\n"
+        "      grep, seek, du, deps, impact\n"
+        "  --limit is now --top\n"
+        "      grep, seek, impact, plan critical, similar, json get, json diff, eval\n"
+        "  --workers is now --jobs\n"
+        "      plan schedule, plan diff, plan whatif\n"
+        "  --save is now --out\n"
+        "      buildtime\n"
+        "  --sample is now --sample-ms\n"
+        "      ps\n"
+        "  --interval is now --interval-ms\n"
+        "      ps top, watch\n"
+        "  --timeout is now --timeout-ms\n"
+        "      ps kill, ps wait, locks\n"
+        "  --stall-timeout is now --stall-timeout-ms, which takes milliseconds\n"
+        "      watch\n"
+        "  --report is now --json\n"
+        "      clean\n"
+        "  --yes is now --apply\n"
+        "      ps kill, ps suspend, ps resume, ps priority, locks\n"
+        "  --dry-run is retired: previewing is now the default; --apply makes the change\n"
+        "      ps kill, ps suspend, ps resume, ps priority, locks, clean, plan run\n";
+    CHECK(r.out.ends_with(retired));
+    if (!r.out.ends_with(retired))
+        std::fprintf(stderr, "forge help options printed:\n%s", r.out.c_str());
+
+    CHECK(runForge({ "help" }).out.find("`forge help options`") != std::string::npos);
+
+    for (const auto& args : std::vector<std::vector<std::string_view>>{ { "help", "option" }, { "help", "options", "grep" } }) {
+        Result unknown = runForge(args);
+        CHECK(unknown.code == 1);
+        CHECK(unknown.out.empty());
+        CHECK(unknown.err == "forge help: the only topic is `options`; a command's help is `forge <command> --help`\n");
+    }
+}
+
 void argumentsArriveExactly()
 {
     std::vector<std::string> tricky = {

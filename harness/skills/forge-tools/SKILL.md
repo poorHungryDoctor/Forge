@@ -23,6 +23,9 @@ Forge is a local deterministic CLI; it never calls an AI. Invoke `forge help`
 first for the command index, and `forge <command> --help` before using a command.
 Help is plain text when captured; stdout data must not be mixed with stderr.
 Do not invent flags, capabilities, measurements, or a successful check.
+`forge help options` lists the option names every command shares (`-j`/`--jobs`,
+`--top`, `-ms` durations, `--apply`) and the retired names; a retired name
+exits 2 naming its replacement.
 Use `forge --version` to identify the executable on PATH; it reports the Git
 description of the checkout it was built from. Forge is built from source
 (`toolkit/README.md`, "Build"); there are no packaged releases.

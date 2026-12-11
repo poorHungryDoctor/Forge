@@ -991,6 +991,7 @@ int runAllTests()
     versionReportsEmbeddedBuildWithoutHelpStyling();
     noArgumentsPrintsUsageToStderrAndFails();
     unknownCommandIsNamedAndFails();
+    helpOptionsListsSharedAndRetiredNames();
     retiredOptionsNameTheirReplacement();
     runHardwareTests();
     runCpuTests();

@@ -34,6 +34,22 @@ root, that file also loads as the project's MCP config with
 `${CLAUDE_PLUGIN_ROOT}` unexpanded. Neither exists yet; add only when the first
 one is needed.
 
+## Option names
+
+One name per idea, the same in every command. `forge help options` prints the shared
+names and every retired name with its replacement. It prints them from the `retiredOptions`
+table in `toolkit/forge.cpp`, which is the only copy of that list.
+
+- Before naming an option, run `forge help options`. An option for an idea listed there
+  takes the listed name; a worker count is read by `parseJobsOption`.
+- No command has its own confirm switch. One that previews a change makes it with
+  `--apply`.
+- To rename or remove an option, add the old name to `retiredOptions` and call
+  `retiredOption` from the parser's unknown-option path: the old name then exits 2 with
+  one line naming its replacement. Add no silent alias. Add its case to
+  `retiredOptionsNameTheirReplacement` and its row to
+  `helpOptionsListsSharedAndRetiredNames` in `toolkit/forgeTests.cpp`.
+
 ## Conventions
 
 - Harness Python is one `uv` project at `harness/` (`pyproject.toml`), holding

@@ -796,6 +796,7 @@ constexpr std::string_view usage =
     "usage: forge <command> [arguments]\n"
     "       forge <command> --help\n"
     "       forge help | --help | -h\n"
+    "       forge help options\n"
     "       forge --version\n"
     "\n"
     "source:\n"
@@ -858,6 +859,7 @@ constexpr std::string_view usage =
     "  nudge       agent hook: point a pending tool call at forge commands\n"
     "\n"
     "Run `forge <command> --help` for its forms, options, output and exit codes.\n"
+    "Run `forge help options` for the option names commands share and retired names.\n"
     "Help uses color on terminals only; NO_COLOR=1 or TERM=dumb disables it.\n"
     "AI: the Claude Code plugin in harness/ carries the forge-tools skill.\n"
     "More: https://github.com/poorHungryDoctor/Forge (docs: toolkit/README.md).\n";
@@ -965,57 +967,98 @@ bool terminalHelpColor(FILE* stream)
 #endif
 }
 
+namespace {
+
+struct RetiredOption {
+    std::string_view command;
+    std::string_view name;
+    std::string_view message; // "<name> is now <message>" for an option, else "<name> is retired: <message>"
+};
+
+// Every option name forge has retired, by the command that had it. The one copy: retiredOption
+// refuses from it and `forge help options` lists it.
+constexpr RetiredOption retiredOptions[] = {
+    { "grep", "--threads", "--jobs" },
+    { "grep", "--limit", "--top" },
+    { "seek", "--threads", "--jobs" },
+    { "seek", "--limit", "--top" },
+    { "du", "--threads", "--jobs" },
+    { "deps", "--threads", "--jobs" },
+    { "impact", "--threads", "--jobs" },
+    { "impact", "--limit", "--top" },
+    { "plan schedule", "--workers", "--jobs" },
+    { "plan diff", "--workers", "--jobs" },
+    { "plan whatif", "--workers", "--jobs" },
+    { "plan critical", "--limit", "--top" },
+    { "similar", "--limit", "--top" },
+    { "json get", "--limit", "--top" },
+    { "json diff", "--limit", "--top" },
+    { "eval", "--limit", "--top" },
+    { "buildtime", "--save", "--out" },
+    { "ps", "--sample", "--sample-ms" },
+    { "ps top", "--interval", "--interval-ms" },
+    { "ps kill", "--timeout", "--timeout-ms" },
+    { "ps wait", "--timeout", "--timeout-ms" },
+    { "locks", "--timeout", "--timeout-ms" },
+    { "watch", "--interval", "--interval-ms" },
+    { "watch", "--stall-timeout", "--stall-timeout-ms, which takes milliseconds" },
+    { "clean", "--report", "--json" },
+    { "ps kill", "--yes", "--apply" },
+    { "ps kill", "--dry-run", "previewing is now the default; --apply makes the change" },
+    { "ps suspend", "--yes", "--apply" },
+    { "ps suspend", "--dry-run", "previewing is now the default; --apply makes the change" },
+    { "ps resume", "--yes", "--apply" },
+    { "ps resume", "--dry-run", "previewing is now the default; --apply makes the change" },
+    { "ps priority", "--yes", "--apply" },
+    { "ps priority", "--dry-run", "previewing is now the default; --apply makes the change" },
+    { "locks", "--yes", "--apply" },
+    { "locks", "--dry-run", "previewing is now the default; --apply makes the change" },
+    { "clean", "--dry-run", "previewing is now the default; --apply makes the change" },
+    { "plan run", "--dry-run", "previewing is now the default; --apply makes the change" },
+};
+
+// What a retired name's refusal says after "forge <command>: ".
+std::string retiredNotice(const RetiredOption& retired)
+{
+    return std::string(retired.name) + (retired.message.starts_with("--") ? " is now " : " is retired: ") +
+           std::string(retired.message);
+}
+
+// The text of `forge help options`: the names every command shares, then each retired name with its
+// replacement and, on the next line, the commands that had it, in the table's order.
+std::string optionsHelp()
+{
+    std::string text = "usage: forge help options\n"
+                       "\n"
+                       "An option for one of these ideas has this name in every command:\n"
+                       "  -j N, --jobs N   worker count\n"
+                       "  --top N          the most results or rows to list\n"
+                       "  --<name>-ms N    a duration in milliseconds\n"
+                       "  --apply          make the change; without it the command only previews\n"
+                       "\n"
+                       "Retired names. Each exits 2 with one line that names its replacement:\n";
+    std::vector<std::pair<std::string, std::string>> groups; // notice, the commands it applies to
+    for (const RetiredOption& retired : retiredOptions) {
+        std::string notice = retiredNotice(retired);
+        auto known = std::find_if(groups.begin(), groups.end(), [&](const auto& group) { return group.first == notice; });
+        if (known == groups.end())
+            groups.emplace_back(std::move(notice), std::string(retired.command));
+        else
+            known->second += ", " + std::string(retired.command);
+    }
+    for (const auto& [notice, commands] : groups)
+        text += "  " + notice + "\n      " + commands + "\n";
+    return text;
+}
+
+} // namespace
+
 std::optional<std::string> retiredOption(std::string_view command, std::string_view arg)
 {
-    struct Retired {
-        std::string_view command;
-        std::string_view name;
-        std::string_view message; // "<name> is now <message>" for an option, else "<name> is retired: <message>"
-    };
-    static constexpr Retired retired[] = {
-        { "grep", "--threads", "--jobs" },
-        { "grep", "--limit", "--top" },
-        { "seek", "--threads", "--jobs" },
-        { "seek", "--limit", "--top" },
-        { "du", "--threads", "--jobs" },
-        { "deps", "--threads", "--jobs" },
-        { "impact", "--threads", "--jobs" },
-        { "impact", "--limit", "--top" },
-        { "plan schedule", "--workers", "--jobs" },
-        { "plan diff", "--workers", "--jobs" },
-        { "plan whatif", "--workers", "--jobs" },
-        { "plan critical", "--limit", "--top" },
-        { "similar", "--limit", "--top" },
-        { "json get", "--limit", "--top" },
-        { "json diff", "--limit", "--top" },
-        { "eval", "--limit", "--top" },
-        { "buildtime", "--save", "--out" },
-        { "ps", "--sample", "--sample-ms" },
-        { "ps top", "--interval", "--interval-ms" },
-        { "ps kill", "--timeout", "--timeout-ms" },
-        { "ps wait", "--timeout", "--timeout-ms" },
-        { "locks", "--timeout", "--timeout-ms" },
-        { "watch", "--interval", "--interval-ms" },
-        { "watch", "--stall-timeout", "--stall-timeout-ms, which takes milliseconds" },
-        { "clean", "--report", "--json" },
-        { "ps kill", "--yes", "--apply" },
-        { "ps kill", "--dry-run", "previewing is now the default; --apply makes the change" },
-        { "ps suspend", "--yes", "--apply" },
-        { "ps suspend", "--dry-run", "previewing is now the default; --apply makes the change" },
-        { "ps resume", "--yes", "--apply" },
-        { "ps resume", "--dry-run", "previewing is now the default; --apply makes the change" },
-        { "ps priority", "--yes", "--apply" },
-        { "ps priority", "--dry-run", "previewing is now the default; --apply makes the change" },
-        { "locks", "--yes", "--apply" },
-        { "locks", "--dry-run", "previewing is now the default; --apply makes the change" },
-        { "clean", "--dry-run", "previewing is now the default; --apply makes the change" },
-        { "plan run", "--dry-run", "previewing is now the default; --apply makes the change" },
-    };
     std::string_view name = arg.substr(0, arg.find('='));
-    for (const Retired& r : retired)
-        if (r.command == command && r.name == name)
-            return std::string(name) + (r.message.starts_with("--") ? " is now " : " is retired: ") +
-                   std::string(r.message);
+    for (const RetiredOption& retired : retiredOptions)
+        if (retired.command == command && retired.name == name)
+            return retiredNotice(retired);
     return std::nullopt;
 }
 
@@ -1284,6 +1327,14 @@ int run(std::span<const std::string_view> args, Sink out, Sink err)
     {
         sayHelp(err, usage);
         return 1;
+    }
+    if (args[0] == "help" && args.size() > 1) {
+        if (args.size() != 2 || args[1] != "options") {
+            say(err, "forge help: the only topic is `options`; a command's help is `forge <command> --help`\n");
+            return 1;
+        }
+        sayHelp(out, optionsHelp());
+        return 0;
     }
     if (args[0] == "--help" || args[0] == "-h" || args[0] == "help")
     {
