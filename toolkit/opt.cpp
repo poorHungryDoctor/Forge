@@ -900,6 +900,25 @@ std::expected<std::vector<LoopVersion>, std::string> loopVersions(const IrModule
         for (std::size_t b = 0; b < function.blocks.size(); ++b)
             blockIndex.emplace(function.blocks[b].label, b);
         auto at = [&](std::pair<std::size_t, std::size_t> where) -> const IrInstruction& { return function.blocks[where.first].instructions[where.second]; };
+        // The scalar a broadcast repeats in every lane, so that a vector body and its scalar
+        // remainder name one value: a shufflevector with an all-zero mask of an insertelement into
+        // lane 0 (the vectorizer's `%broadcast.splat`), or a constant `splat (double 3.0)`; any
+        // other value as it is.
+        auto broadcastOf = [&](const std::string& value) -> std::string {
+            if (value.starts_with("splat (") && value.ends_with(')')) {
+                const std::string_view typed = std::string_view(value).substr(7, value.size() - 8);
+                return std::string(trim(typed.substr(typed.find(' ') + 1)));
+            }
+            auto shuffle = definition.find(value);
+            if (shuffle == definition.end() || at(shuffle->second).opcode != "shufflevector" || at(shuffle->second).operands.size() != 3 ||
+                at(shuffle->second).operands[2].value != "zeroinitializer")
+                return value;
+            auto insert = definition.find(at(shuffle->second).operands[0].value);
+            if (insert == definition.end() || at(insert->second).opcode != "insertelement" || at(insert->second).operands.size() != 3 ||
+                integerLiteral(at(insert->second).operands[2].value) != 0)
+                return value;
+            return at(insert->second).operands[1].value;
+        };
 
         for (std::size_t k = 0; k < loops->size(); ++k) {
             const NaturalLoop& loop = (*loops)[k];
@@ -927,7 +946,7 @@ std::expected<std::vector<LoopVersion>, std::string> loopVersions(const IrModule
                     const bool call = instruction.opcode == "call" || instruction.opcode == "invoke";
                     if (instruction.opcode == "fdiv" && instruction.operands.size() == 2 && invariant(instruction.operands[1].value) &&
                         std::ranges::count(instruction.flags, "arcp") + std::ranges::count(instruction.flags, "fast") == 0)
-                        version.findings.push_back({ "invariantDivision", line, "divides by " + instruction.operands[1].value + ", which the loop does not change",
+                        version.findings.push_back({ "invariantDivision", line, "divides by `" + sourceName(broadcastOf(instruction.operands[1].value)) + "`, which the loop does not change",
                                                      "multiply by its reciprocal, computed once before the loop, or allow that with -freciprocal-math "
                                                      "(`arcp`); x/d and x*(1/d) can differ in the last bit" });
                     if (call && instruction.callee.starts_with('@')) {
@@ -3245,7 +3264,7 @@ int runOptTests()
         if (!versions.empty())
             for (const LoopFinding& finding : versions[0].findings)
                 patterns.push_back(finding.pattern + " " + std::to_string(finding.line) + " " + finding.detail);
-        const std::vector<std::string> expected{ "invariantDivision 7 divides by %d, which the loop does not change",
+        const std::vector<std::string> expected{ "invariantDivision 7 divides by `d`, which the loop does not change",
                                                  "errnoCall 0 `sinf` may set errno, so it stays a scalar call",
                                                  "indirectCall 0 calls through %fp, a target the compiler does not know",
                                                  "invoke 0 `mayThrow` may throw, so the call keeps a landing pad" };
@@ -3617,6 +3636,59 @@ int runOptTests()
                 attached[loop.line].push_back(std::format("{}:{}", r.line, r.column));
         const std::map<int, std::vector<std::string>> expected{ { 10, { "10:5" } }, { 11, { "11:9" } }, { 12, { "12:13" } }, { 27, { "27:5" } }, { 28, { "28:9", "27:20" } } };
         OPT_CHECK(loops.size() == 5 && attached == expected);
+    }
+
+    // 15. A division is one finding however many versions of the loop hold it: the vector body
+    // divides by `%broadcast.splat`, the vectorizer's copy of `d` in every lane, and by a constant
+    // splat, where the scalar remainder divides by `%d` and the constant itself (the IR clang -O2
+    // writes for `x[i] / d / 3.0`). Expected, by hand: one finding for each division, naming `d`
+    // and the constant.
+    {
+        constexpr std::string_view ir = "define void @scale3(ptr %x, double %d, i64 %n) !dbg !3 {\n"
+                                        "entry:\n"
+                                        "  %broadcast.splatinsert = insertelement <2 x double> poison, double %d, i64 0\n"
+                                        "  %broadcast.splat = shufflevector <2 x double> %broadcast.splatinsert, <2 x double> poison, <2 x i32> zeroinitializer\n"
+                                        "  br label %vector\n"
+                                        "vector:\n"
+                                        "  %i = phi i64 [ 0, %entry ], [ %i.next, %vector ]\n"
+                                        "  %p = getelementptr double, ptr %x, i64 %i\n"
+                                        "  %v = load <2 x double>, ptr %p, align 8\n"
+                                        "  %q = fdiv <2 x double> %v, %broadcast.splat, !dbg !5\n"
+                                        "  %t = fdiv <2 x double> %q, splat (double 3.000000e+00), !dbg !6\n"
+                                        "  store <2 x double> %t, ptr %p, align 8\n"
+                                        "  %i.next = add i64 %i, 2\n"
+                                        "  %vd = icmp eq i64 %i.next, %n\n"
+                                        "  br i1 %vd, label %scalar, label %vector, !llvm.loop !8\n"
+                                        "scalar:\n"
+                                        "  %j = phi i64 [ %i.next, %vector ], [ %j.next, %scalar ]\n"
+                                        "  %ps = getelementptr double, ptr %x, i64 %j\n"
+                                        "  %s = load double, ptr %ps, align 8\n"
+                                        "  %qs = fdiv double %s, %d, !dbg !5\n"
+                                        "  %ts = fdiv double %qs, 3.000000e+00, !dbg !6\n"
+                                        "  store double %ts, ptr %ps, align 8\n"
+                                        "  %j.next = add i64 %j, 1\n"
+                                        "  %sd = icmp eq i64 %j.next, %n\n"
+                                        "  br i1 %sd, label %exit, label %scalar, !llvm.loop !9\n"
+                                        "exit:\n"
+                                        "  ret void\n"
+                                        "}\n"
+                                        "!1 = !DIFile(filename: \"d.c\", directory: \"/src\")\n"
+                                        "!3 = distinct !DISubprogram(name: \"scale3\", scope: !1, file: !1, line: 1)\n"
+                                        "!5 = !DILocation(line: 4, column: 21, scope: !3)\n"
+                                        "!6 = !DILocation(line: 4, column: 25, scope: !3)\n"
+                                        "!7 = !DILocation(line: 3, column: 5, scope: !3)\n"
+                                        "!8 = distinct !{!8, !7}\n"
+                                        "!9 = distinct !{!9, !7}\n";
+        auto module = readIrModule(ir);
+        auto versions = module ? loopVersions(*module) : std::unexpected(module.error());
+        std::vector<LoopReport> loops = versions ? sourceLoops(*module, *versions, {}, "/src", "/src") : std::vector<LoopReport>{};
+        std::vector<std::string> details;
+        for (const LoopReport& loop : loops)
+            for (const LoopFinding& finding : loop.findings)
+                details.push_back(std::format("{} {} {}", finding.pattern, finding.line, finding.detail));
+        const std::vector<std::string> expected{ "invariantDivision 4 divides by `d`, which the loop does not change",
+                                                 "invariantDivision 4 divides by `3.000000e+00`, which the loop does not change" };
+        OPT_CHECK(loops.size() == 1 && loops[0].versions.size() == 2 && details == expected);
     }
 
 #undef OPT_CHECK

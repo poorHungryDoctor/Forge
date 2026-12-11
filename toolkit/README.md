@@ -2731,7 +2731,10 @@ to its outer loop). Each version gives:
   in no cycle.
 
 `findings` name a pattern that keeps the optimizer from widening or simplifying the loop, with the
-`line` it is on (0 when the IR has no location for it), a `detail` and the `fix`:
+`line` it is on (0 when the IR has no location for it), a `detail` and the `fix`. A pattern that
+several versions hold (a vector body and its remainder) is listed once: a division names its
+divisor by the value the source divides by (`d`), the vector body's broadcast of it
+(`%broadcast.splat`, or `splat (double 3.0)` for a constant) included.
 
 | Pattern | Fires on | Fix |
 | --- | --- | --- |
