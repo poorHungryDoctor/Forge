@@ -969,6 +969,7 @@ int runAllTests()
     memoryHelpValidationAndNativeBoundaryHonorSinks();
 #ifdef _WIN32
     nativeMemoryDispatchAndLiteralUnicodeTarget();
+    windowLooksUpNoHeapSchemaAfterTheTargetExits();
 #endif
     argumentsArriveExactly();
     stdinComesBackIntact();

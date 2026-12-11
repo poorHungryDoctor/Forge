@@ -1695,7 +1695,6 @@ struct TraceData
     std::vector<HeapEvent> events;
     StackMap stacks;
     std::map<std::string, unsigned int> raw;
-    std::map<unsigned int, bool> characterized;
     std::map<unsigned int, std::uint64_t> unsupported;
     std::map<unsigned int, std::uint64_t> metadata;
     std::string error;
@@ -1718,6 +1717,11 @@ bool completeAudit(const TraceData& trace, bool exited, DWORD exitCode, bool con
            trace.events.empty() && trace.stacks.empty();
 }
 
+// The fields tdh.dll (Trace Data Helper) lists for record's event (name, input type, length,
+// flags), for the message about an event that is unclassified or fails to decode. Each call loads
+// tdh.dll, which asks the Windows Management Instrumentation service for the event's class:
+// 0.12-0.35 s per heap event type on the development laptop (2026-12-10), so an event that decodes
+// is never looked up.
 std::string eventSchema(EVENT_RECORD* record)
 {
     HMODULE module = LoadLibraryExW(L"tdh.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -1847,11 +1851,6 @@ void WINAPI consumeEvent(EVENT_RECORD* record)
         HeapEvent event;
         try
         {
-            if (!trace.auditOnly && descriptor.Version == 2 && !trace.characterized[descriptor.Opcode])
-            {
-                std::fprintf(stderr, "heap schema opcode %u: %s\n", descriptor.Opcode, eventSchema(record).c_str());
-                trace.characterized[descriptor.Opcode] = true;
-            }
             event = decodeHeap(record->UserData, record->UserDataLength, pointerWidth(header.Flags),
                                descriptor.Version, descriptor.Opcode);
         }

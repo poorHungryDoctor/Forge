@@ -112,4 +112,30 @@ void nativeMemoryDispatchAndLiteralUnicodeTarget()
     }
     removeAll(dir);
 }
+
+// A window capture reads its exited target's trace without asking tdh.dll for any heap event's
+// schema. Each lookup asks the Windows Management Instrumentation service: the "heap schema opcode"
+// line once printed per event type took 0.12-0.35 s a line and 0.8-3.5 s a capture, all after the
+// target had exited; without them the trace is read in 31-109 ms (i5-1035G4, Windows 11 26300,
+// 2026-12-10). Starting the trace needs Administrators or Performance Log Users, as the Metrics
+// extension host test's window capture already does on GitHub's Windows runner.
+void windowLooksUpNoHeapSchemaAfterTheTargetExits()
+{
+    const std::string executable = testExecutablePath();
+    const std::string forge = executable.substr(0, executable.find_last_of("/\\") + 1) + "forge.exe";
+    const std::string dir = makeTempDir();
+    const std::vector<std::string> args{ "memory", "--window", dir + "window.etl", "--duration-ms", "1000", "--", executable, "--child", "echo", "0" };
+    auto result = runProcess(forge, args, "");
+    CHECK(result.has_value());
+    if (result) {
+        CHECK(result->exitCode == 0);
+        if (result->exitCode != 0)
+            std::fprintf(stderr, "memory: window capture failed:\n%s", result->err.c_str());
+        const auto report = parseJson(result->out);
+        const JsonValue* events = report ? report->get("heapEvents") : nullptr;
+        CHECK(events && events->intOr(0) > 0);
+        CHECK(result->err.find("heap schema") == std::string::npos);
+    }
+    removeAll(dir);
+}
 #endif

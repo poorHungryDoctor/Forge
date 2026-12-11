@@ -450,6 +450,7 @@ int runLayoutCommandTests();
 void memoryHelpValidationAndNativeBoundaryHonorSinks();
 #ifdef _WIN32
 void nativeMemoryDispatchAndLiteralUnicodeTarget();
+void windowLooksUpNoHeapSchemaAfterTheTargetExits();
 #endif
 
 // optTests.cpp
