@@ -41,6 +41,14 @@ jobs:
       - name: Build and test
         shell: bash
         run: bash toolkit/build.sh
+      # The fresh forge runs the plan again and finds every compile and link up to date; one short
+      # test suite stands in for the full run the build step made.
+      - name: Rebuild with nothing changed
+        shell: bash
+        run: |
+          bash toolkit/build.sh --lines 2>&1 | tee "$RUNNER_TEMP/rebuild.log"
+          grep -Eqx 'plan driver: build/forge\.exe' "$RUNNER_TEMP/rebuild.log"
+          grep -Eqx 'forge plan run: [0-9]+ tasks in [0-9]+ ms: [0-9]+ skipped' "$RUNNER_TEMP/rebuild.log"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: forgeWindowsX64
@@ -61,6 +69,13 @@ jobs:
         run: bash toolkit/fetchLlvm.sh
       - name: Build and test
         run: bash toolkit/build.sh
+      # As on Windows: the fresh forge finds every compile and link up to date.
+      - name: Rebuild with nothing changed
+        shell: bash
+        run: |
+          bash toolkit/build.sh --lines 2>&1 | tee "$RUNNER_TEMP/rebuild.log"
+          grep -Eqx 'plan driver: build/forge' "$RUNNER_TEMP/rebuild.log"
+          grep -Eqx 'forge plan run: [0-9]+ tasks in [0-9]+ ms: [0-9]+ skipped' "$RUNNER_TEMP/rebuild.log"
       - name: Verify build/forge needs only glibc
         run: |
           ldd toolkit/build/forge

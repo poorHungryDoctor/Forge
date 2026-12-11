@@ -259,17 +259,24 @@ dependencies, deterministic, auditable end-to-end, and fast on Windows and Linux
 
 **Implemented:** [Toolkit build](toolkit/README.md#build).
 
-- **Mechanism:** Compile translation units in parallel across CPU cores, share
-  object files that do not reference `FORGE_TESTS` between `forge` and `tests`
-  (recompiling only the handful of `FORGE_TESTS`-gated units twice), and key
-  incremental rebuilds on compiler flags plus header dependencies rather than
-  wiping every `.obj` on each run.
+- **Mechanism:** `build.sh` writes every compile and link as a task of a plan that
+  `forge plan run` executes: translation units compile in parallel across CPU cores,
+  object files that do not reference `FORGE_TESTS` are shared between `forge` and
+  `tests`, and a task runs again only when the hash of its command, its source, the
+  toolchain settings or a header its clang depfile named has changed. Objects go to a
+  per-user cache that every worktree shares, so a second checkout restores them.
 - **Why Forge:** Full sequential rebuilds of 37 translation units twice took ~14 min
   on Windows (`clang-cl`, up from ~300 s at 32 units); cutting incremental test loops to
   seconds speeds up every toolkit change without adding an external `ninja` or `cmake`
   dependency.
-- **Tradeoff:** Dependency tracking in shell must never serve a stale `.obj` when a
-  header or flag changes; any ambiguity must fall back to a clean compile.
+- **Tradeoff:** A fresh clone, or a main working tree built before the plan, compiles
+  forge's sources twice: once in a plain loop for the forge that runs the plan, then in
+  the plan. A no-op plan run reads and hashes every input and header, 336 MB for
+  Forge, mostly the 94 objects the links take: 537 ms, where ninja comparing
+  modification times over the same tasks and headers takes 39 ms (minimum of 10
+  interleaved runs, i5-1035G4, Windows 11, 2026-12-10). Two thirds of its CPU samples
+  are that hashing; reusing a recorded hash while a file's size and write time are
+  unchanged would skip it (unmeasured).
 
 ### 24. `forge format --changed <path>...` — Diff-Scoped Formatting on Named Files
 

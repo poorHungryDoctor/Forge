@@ -1,6 +1,7 @@
 """Exercise native help, version output and build-time version embedding."""
 
 import errno
+import json
 import os
 import re
 import shutil
@@ -159,10 +160,6 @@ def versionBuild(tmp_path):
     for name in ("english.txt", "words.txt", "synonyms.txt", "cacheRuntime.c"):
         (toolkit / name).write_text("fixture\n")
     (root / ".gitignore").write_text("build/\n")
-    mocks = root / "mocks"
-    mocks.mkdir()
-    (mocks / "uname").write_text("#!/usr/bin/env bash\nprintf 'Linux\\n'\n", newline="\n")
-    (mocks / "uname").chmod(0o755)
     compiler = root / "cache/toolchains/llvm-23.1.1/bin/clang++"
     compiler.parent.mkdir(parents=True)
     compiler.write_text("#!/usr/bin/env bash\n"
@@ -187,13 +184,10 @@ def versionBuild(tmp_path):
     git("commit", "-m", "Initial fixture")
 
     def build(*args):
-        environment = {**os.environ, "XDG_CACHE_HOME": (root / "cache").as_posix(),
-                       "FIXTURE_MOCKS": mocks.as_posix()}
-        entry = ('mockRoot="$FIXTURE_MOCKS"; '
-                 'if command -v cygpath >/dev/null; then mockRoot="$(cygpath -u "$mockRoot")"; fi; '
-                 'export PATH="$mockRoot:$PATH"; exec bash "$@"')
-        result = subprocess.run([bash, "-c", entry, "fixture", (toolkit / "build.sh").as_posix(),
-                                 *(args or ("--seek",))],
+        # build.sh takes its platform from bash's OSTYPE, which bash keeps when it inherits one: the
+        # Linux plan, whose compiler XDG_CACHE_HOME locates, on every platform.
+        environment = {**os.environ, "XDG_CACHE_HOME": (root / "cache").as_posix(), "OSTYPE": "linux-gnu"}
+        result = subprocess.run([bash, (toolkit / "build.sh").as_posix(), *(args or ("--seek",))],
                                 cwd=root, env=environment, capture_output=True, text=True, timeout=20)
         return result, toolkit / ("build/san/version.h" if "--san" in args else "build/version.h")
 
@@ -232,10 +226,13 @@ def test_sanitized_build_leaves_normal_outputs_alone(versionBuild):
 
     result, header = build("--json", "--san")
     assert result.returncode == 77, result.stdout + result.stderr
-    assert "-fsanitize=address,undefined" in result.stdout.splitlines()
-    assert "-fno-sanitize-recover=all" in result.stdout.splitlines()
-    assert any(arg.startswith("build/san/obj/") and arg.endswith(".obj")
-               for arg in result.stdout.splitlines())
+    # The mock compiler stops the build at the first compile, which bootstraps the plan's driver
+    # (a release build); the sanitizer flags and objects are in the plan that driver would run.
+    plan = json.loads((root / "toolkit/build/san/plan.json").read_text())
+    compile = next(task for task in plan["tasks"] if task["id"] == "build/san/obj/forge.obj")
+    assert "-fsanitize=address,undefined" in compile["run"]
+    assert "-fno-sanitize-recover=all" in compile["run"]
+    assert compile["outputs"] == ["build/san/obj/forge.obj"]
     assert "-dirty" in header.read_text()
     assert release_header.read_bytes() == release_version
     assert database.read_bytes() == compile_commands

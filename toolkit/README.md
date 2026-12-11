@@ -1679,13 +1679,54 @@ On a new machine, `bash toolkit/fetchLlvm.sh` puts the pinned LLVM in the first 
 disk space and the archive's sha256, and unpacks the tools and runtimes Forge uses, plus
 `clang-query`, `llvm-cov` and `llvm-profdata` so other C/C++ builds on the machine use the same set (on Windows
 also the OpenMP runtime, `libomp.dll` and `libomp.lib`, which `clang-cl /openmp` links against). An existing
-install that lacks any of these is fetched again. The build
-compiles in parallel up to the available CPUs; use `-j N` to lower the limit. The two binaries
-share cached objects except where `FORGE_TESTS` affects compilation. Compiler settings and
-Clang's dependency lists determine which objects to rebuild. Delete `toolkit/build/obj` to
-clear the normal object cache (`toolkit/build/san/obj` for `--san`); captures and other outputs
-under `toolkit/build/` are not part of the cache.
-It builds Forge and its tests
+install that lacks any of these is fetched again.
+
+Forge builds itself with `forge plan run` (see "forge plan"). `build.sh` writes `build/plan.json`: one
+compile task per object, with its depfile, and one link task per binary. Each compile's inputs are its
+source and `build/toolchain.key`, which holds what else steers the compiler: its path, file identity and
+version, and the environment variables it reads (`PATH`, `INCLUDE`, `LIB`, `CL` and the rest); the
+depfile adds the headers. The plan runs with `-j N` (default: the available CPUs) and `--cache` set to
+`%LOCALAPPDATA%\forge\buildCache` (`${XDG_CACHE_HOME:-~/.cache}/forge/buildCache` on Linux), which every
+worktree on the machine shares. Objects do not depend on the checkout's path: their argv paths are
+relative, `/Brepro` zeroes the COFF timestamp, and `/clang:-ffile-compilation-dir=.`
+(`-ffile-compilation-dir=.` on Linux) records `.` as the compilation directory. `-fdebug-compilation-dir`
+alone is not enough: clang 23.1.1's driver still passes `-fcoverage-compilation-dir=<cwd>`, which the
+CodeView build-info record keeps. So a second worktree at the same commit, built with the same
+toolchain key (the same compiler and environment, `PATH` included), restores every object and
+compiles nothing. `compile_commands.json` lists the commands without these flags, which serve only
+the cache. Links stay out of the cache (`"cache": false`): lld-link makes the PDB's source paths
+absolute with the directory it links in, so a linked binary belongs to its worktree. The test
+sources (`tests.cpp` and a `<name>Tests.cpp` per source) compile once, with `FORGE_TESTS` defined,
+into `tests` only; every other source compiles once into both binaries, and a second time with
+`FORGE_TESTS` when the macro reaches it.
+
+The plan's driver is the previous build's `build/forge.exe` (`build/forge` on Linux), else the main
+working tree's (the first entry of `git worktree list --porcelain`), the first whose `forge plan run
+--help` offers `--cache`. It is copied to `build/driver/` so that linking `forge.exe` never replaces the
+running binary. When neither is usable (a fresh clone, CI, a main working tree built before the plan),
+or with `--bootstrap` (for a driver whose own `plan run` is broken), a plain job loop with no freshness
+check compiles forge's sources into `build/bootstrap/` and links a driver from them. The plan then
+runs as usual: the bootstrap's objects are not its outputs, so forge's sources compile a second time
+unless the cache holds them. Delete `build/plan` (`build/san/plan` for `--san`) to run every task
+again, restoring what the cache holds; delete the cache too to compile everything.
+
+Measured 2026-12-10 (i5-1035G4 laptop, 4 cores, 7.6 GB, Windows 11, clang-cl 23.1.1, `-j 4`, one
+build at a time; times from the start of `build.sh`; edit and no-op rows are the minimum of 3 runs
+interleaved with the previous `build.sh`, which compared each object's dependency times in bash):
+
+| Build | First compile | Compiles | Links | Tests start | Previous: first compile, tests |
+|---|---|---|---|---|---|
+| Fresh worktree, empty cache | 270.7 s (bootstrap 268.2 s) | 94 in 485.9 s | 2 | 759.2 s | |
+| Second worktree, same commit | | 0, 94 restored | 2 | 10.4 s | |
+| One test source edited | 1.3 s | 1 in 3.5 s | 1 | 6.4 s | 17.0 s, 23.7 s |
+| Nothing changed | | 0 | 0 | 1.6 s | none, 21.1 s |
+
+The previous script also linked both binaries every time. With nothing changed the plan run takes
+0.5 s: it reads and hashes 336 MB, mostly the 94 objects (304.5 MB) the two links take as inputs.
+Run alone, it took 537 ms where ninja, comparing modification times over the same tasks and
+headers, took 39 ms (`forge bench`, minimum of 10 interleaved pairs).
+
+`build.sh` builds Forge and its tests
 (C++23; `/O2 /MT /W4 /WX` with clang-cl, `-O2 -Wall -Wextra -Werror -static-libstdc++ -static-libgcc` with clang++), and runs the
 tests; a compile error, a warning or a failed test fails the build. The Windows `forge.exe` needs no DLL
 beyond Windows' own; the Linux `forge` needs only glibc, one that has every symbol version it references (`forge inspect
