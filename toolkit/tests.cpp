@@ -37,14 +37,23 @@ FORGE_TEST_NOINLINE std::uint64_t forgeCpuTestCaller(int durationMs)
 }
 
 #ifdef _WIN32
-// A TLS callback: the loader runs it at process start, before main, on the initial thread inside
-// `LdrInitializeThunk`, the bottom frame of the process's start. For the `loader-spin` child it
-// spins 200 ms there, so that samples of the process's start are many, not one by chance. It reads
-// the command line, not main's arguments: main has not run yet.
+// When the `loader-spin` child's TLS callback stopped spinning, in QueryPerformanceCounter ticks.
+static std::int64_t forgeLoaderSpinEnd = 0;
+
+// A TLS callback: the loader runs it at process start, before main, inside `LdrInitializeThunk`,
+// the bottom frame of the process's start, on the first thread to run in the process. That is the
+// initial thread unless something started another first: starting a heap trace did, on GitHub's
+// Windows Server 2025 runner. For the `loader-spin` child it spins 200 ms there, so that samples of
+// the process's start are many, not one by chance, then records when it stopped. It reads the
+// command line, not main's arguments: main has not run yet.
 void NTAPI forgeCpuTestTlsCallback(PVOID, DWORD reason, PVOID)
 {
-    if (reason == DLL_PROCESS_ATTACH && std::wcsstr(GetCommandLineW(), L"loader-spin"))
+    if (reason == DLL_PROCESS_ATTACH && std::wcsstr(GetCommandLineW(), L"loader-spin")) {
         forgeCpuBusySink = forgeCpuTestHotspot(200);
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        forgeLoaderSpinEnd = now.QuadPart;
+    }
 }
 
 #pragma comment(linker, "/INCLUDE:_tls_used")
@@ -200,7 +209,12 @@ int runChildMode(const std::vector<std::string>& args)
 {
     std::string mode = args.size() > 1 ? args[1] : std::string();
 #ifdef _WIN32
-    if (mode == "loader-spin") return 0; // the work is in forgeCpuTestTlsCallback
+    if (mode == "loader-spin") {
+        // The work is in forgeCpuTestTlsCallback. args[2], when given: a file to write when it
+        // stopped spinning to, in QueryPerformanceCounter ticks.
+        if (args.size() == 3) std::ofstream(pathFromUtf8(args[2]), std::ios::binary) << forgeLoaderSpinEnd;
+        return 0;
+    }
     if (mode == "realloc-move") {
         // Grows a 64-byte block to 4096 bytes while the block allocated after it is live, so the
         // heap must move it; exits 1 if it did not. The Windows heap calls, unlike malloc and free,
@@ -985,6 +999,8 @@ int runAllTests()
     nativeMemoryDispatchAndLiteralUnicodeTarget();
     windowLooksUpNoHeapSchemaAfterTheTargetExits();
     windowFoldsTheMovedReallocationsOfAFirstLaunch();
+    windowStartsAtTheTargetEntryPoint();
+    windowRefusesDotNetAssemblies();
 #endif
     argumentsArriveExactly();
     stdinComesBackIntact();

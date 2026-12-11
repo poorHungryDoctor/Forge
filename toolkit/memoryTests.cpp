@@ -130,11 +130,11 @@ bool canControlTraceSessions()
     return false;
 }
 
-// Runs forge with args, a window capture, checks it exits 0 and returns its result. Where this
-// process may not start the heap trace (canControlTraceSessions), it checks forge's named refusal
-// instead and returns nothing: the suite then passes for a contributor without those rights, still
-// checking something.
-std::optional<ProcessResult> windowCapture(const std::vector<std::string>& args)
+// Runs forge with args, a window capture, checks it exits with expectedExit and returns its result.
+// Where this process may not start the heap trace (canControlTraceSessions), it checks forge's
+// named refusal instead and returns nothing: the suite then passes for a contributor without those
+// rights, still checking something.
+std::optional<ProcessResult> windowCapture(const std::vector<std::string>& args, int expectedExit = 0)
 {
     const std::string executable = testExecutablePath();
     const std::string forge = executable.substr(0, executable.find_last_of("/\\") + 1) + "forge.exe";
@@ -142,8 +142,8 @@ std::optional<ProcessResult> windowCapture(const std::vector<std::string>& args)
     CHECK(result.has_value());
     if (!result) return std::nullopt;
     if (canControlTraceSessions()) {
-        CHECK(result->exitCode == 0);
-        if (result->exitCode != 0)
+        CHECK(result->exitCode == expectedExit);
+        if (result->exitCode != expectedExit)
             std::fprintf(stderr, "memory: window capture exited %d:\n%s", result->exitCode, result->err.c_str());
         return *result;
     }
@@ -198,6 +198,71 @@ void windowFoldsTheMovedReallocationsOfAFirstLaunch()
         const JsonValue* counts = report ? report->get("counts") : nullptr;
         const JsonValue* moved = counts ? counts->get("movedRealloc") : nullptr;
         CHECK(moved && moved->intOr(0) > 0);
+    }
+    removeAll(dir);
+}
+
+// A window starts when the target's own code does, at its entry point, not when its main thread is
+// resumed: the `loader-spin` child spins 200 ms in a TLS callback the loader runs before the entry
+// point, the entry point comes after the spin's end, which the child writes, and a 10 ms window
+// still holds allocations whose stacks resolve through its PDB. The spin need not come after
+// resume: on GitHub's Windows Server 2025 runner, starting the heap trace ran the loader, the
+// callback included, on a thread of its own before resume, and the entry point came 0.3 ms after
+// it. An x86 target (SysWOW64's hostname.exe, which has no local PDB) reaches its entry point too
+// and runs on.
+void windowStartsAtTheTargetEntryPoint()
+{
+    const std::string dir = makeTempDir();
+    const auto result = windowCapture({ "memory", "--window", dir + "window.etl", "--duration-ms", "10", "--",
+                                        testExecutablePath(), "--child", "loader-spin", dir + "spinEnd.txt" });
+    if (result) {
+        const auto report = parseJson(result->out);
+        const JsonValue* window = report ? report->get("window") : nullptr;
+        const JsonValue* entry = window ? window->get("entryQpc") : nullptr;
+        const auto spinEndText = readFile(dir + "spinEnd.txt");
+        const std::int64_t spinEnd = spinEndText ? std::strtoll(spinEndText->c_str(), nullptr, 10) : 0;
+        CHECK(spinEnd > 0 && entry && entry->isNumber() && entry->intOr(0) >= spinEnd);
+        if (!(spinEnd > 0 && entry && entry->isNumber() && entry->intOr(0) >= spinEnd))
+            std::fprintf(stderr, "memory: loader-spin spun until %lld, window.entryQpc %s:\n%s", static_cast<long long>(spinEnd),
+                         entry && entry->isNumber() ? entry->numRaw.c_str() : "absent or null", result->err.c_str());
+    }
+    wchar_t wow64[MAX_PATH];
+    const UINT length = GetSystemWow64DirectoryW(wow64, MAX_PATH);
+    CHECK(length > 0 && length < MAX_PATH);
+    // Exits 1: the capture fails for want of a local PDB, after the target has run.
+    const auto x86 = windowCapture({ "memory", "--window", dir + "x86.etl", "--duration-ms", "10", "--",
+                                     utf16ToUtf8(std::wstring_view(wow64, length)) + "\\hostname.exe" },
+                                   1);
+    if (x86) {
+        const auto report = parseJson(x86->out);
+        const JsonValue* exitCode = report ? report->get("childExitCode") : nullptr;
+        CHECK(exitCode && exitCode->isNumber() && exitCode->intOr(-1) == 0);
+        const JsonValue* window = report ? report->get("window") : nullptr;
+        const JsonValue* toEntry = window ? window->get("resumeToEntryMs") : nullptr;
+        CHECK(toEntry && toEntry->doubleOr(0) > 0);
+    }
+    removeAll(dir);
+}
+
+// A .NET assembly (it has a CLR header) is refused by name. A window's duration starts at the
+// executable's entry point, and neither the .NET Framework's x64 RegAsm.exe (AddressOfEntryPoint 0)
+// nor its x86 one (an entry stub) could carry the breakpoint there: WriteProcessMemory failed with
+// Windows error 998 on both.
+void windowRefusesDotNetAssemblies()
+{
+    wchar_t windows[MAX_PATH];
+    const UINT length = GetWindowsDirectoryW(windows, MAX_PATH);
+    CHECK(length > 0 && length < MAX_PATH);
+    const std::string dir = makeTempDir();
+    for (const char* framework : { "Framework64", "Framework" }) {
+        const auto result = windowCapture({ "memory", "--window", dir + framework + ".etl", "--duration-ms", "10", "--",
+                                            utf16ToUtf8(std::wstring_view(windows, length)) + "\\Microsoft.NET\\" +
+                                                framework + "\\v4.0.30319\\RegAsm.exe" },
+                                          1);
+        if (!result) continue;
+        const auto report = parseJson(result->out);
+        const JsonValue* error = report ? report->get("error") : nullptr;
+        CHECK(error && error->strOr().starts_with("window needs a native executable; this one is a .NET assembly"));
     }
     removeAll(dir);
 }

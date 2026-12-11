@@ -452,6 +452,8 @@ void memoryHelpValidationAndNativeBoundaryHonorSinks();
 void nativeMemoryDispatchAndLiteralUnicodeTarget();
 void windowLooksUpNoHeapSchemaAfterTheTargetExits();
 void windowFoldsTheMovedReallocationsOfAFirstLaunch();
+void windowStartsAtTheTargetEntryPoint();
+void windowRefusesDotNetAssemblies();
 #endif
 
 // optTests.cpp

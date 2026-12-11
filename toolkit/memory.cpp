@@ -2951,6 +2951,9 @@ struct Image
     GUID pdbSignature{};
     DWORD pdbAge = 0;
     bool codeView = false;
+    DWORD entryPoint = 0; // AddressOfEntryPoint, relative to the image base
+    WORD machine = 0;     // the file header's Machine: IMAGE_FILE_MACHINE_AMD64, _I386, ...
+    bool clrHeader = false; // a .NET assembly's: its COM descriptor directory is not empty
 };
 
 Image readImage(HANDLE file, bool requireCodeView)
@@ -2983,22 +2986,29 @@ Image readImage(HANDLE file, bool requireCodeView)
     WORD magic = 0;
     read(optionalOffset, &magic, sizeof(magic));
     Image image;
+    image.machine = header.Machine;
     IMAGE_DATA_DIRECTORY debug{};
     if (magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC && header.SizeOfOptionalHeader >= sizeof(IMAGE_OPTIONAL_HEADER64))
     {
         IMAGE_OPTIONAL_HEADER64 optional{};
         read(optionalOffset, &optional, sizeof(optional));
         image.size = optional.SizeOfImage;
+        image.entryPoint = optional.AddressOfEntryPoint;
         if (optional.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_DEBUG)
             debug = optional.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG];
+        if (optional.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR)
+            image.clrHeader = optional.DataDirectory[IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR].Size != 0;
     }
     else if (magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC && header.SizeOfOptionalHeader >= sizeof(IMAGE_OPTIONAL_HEADER32))
     {
         IMAGE_OPTIONAL_HEADER32 optional{};
         read(optionalOffset, &optional, sizeof(optional));
         image.size = optional.SizeOfImage;
+        image.entryPoint = optional.AddressOfEntryPoint;
         if (optional.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_DEBUG)
             debug = optional.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG];
+        if (optional.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR)
+            image.clrHeader = optional.DataDirectory[IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR].Size != 0;
     }
     else throw std::runtime_error("unsupported PE optional header");
     if (image.size == 0) throw std::runtime_error("empty PE image size");
@@ -3055,6 +3065,15 @@ struct DebugTarget
     DWORD mainTid = 0, exitCode = STILL_ACTIVE;
     bool owned = false, exited = false, consumedLoader = false;
     bool windowDiagnostics = false;
+    // Window only (breakAtEntry): a one-time int3 on the executable's entry point times the window
+    // from when the target's own code starts, after the loader, DLL initialization and TLS
+    // callbacks. entryAddress: where it is while armed, else UINTPTR_MAX, which no exception
+    // address can be. entryByte: the instruction byte it replaced. entryQpc: when the main thread
+    // reached it, 0 before.
+    bool breakAtEntry = false;
+    std::uintptr_t entryAddress = UINTPTR_MAX;
+    BYTE entryByte = 0;
+    std::uint64_t entryQpc = 0;
     explicit DebugTarget(Capture& owner) : capture(owner) {}
     DebugTarget(const DebugTarget&) = delete;
     DebugTarget& operator=(const DebugTarget&) = delete;
@@ -3108,6 +3127,48 @@ struct DebugTarget
         modules.push_back(std::move(module));
     }
 
+    // Writes value over the target's code byte at address and returns the byte it replaced.
+    BYTE writeCodeByte(std::uintptr_t address, BYTE value)
+    {
+        auto* code = reinterpret_cast<void*>(address);
+        BYTE previous = 0;
+        if (!ReadProcessMemory(capture.child.value, code, &previous, 1, nullptr)) throw winError("ReadProcessMemory(entry point)");
+        if (!WriteProcessMemory(capture.child.value, code, &value, 1, nullptr)) throw winError("WriteProcessMemory(entry point)");
+        if (!FlushInstructionCache(capture.child.value, code, 1)) throw winError("FlushInstructionCache(entry point)");
+        return previous;
+    }
+
+    // Arms the window's breakpoint on the executable's entry point. base: the image base
+    // CREATE_PROCESS reported.
+    void setEntryBreakpoint(const void* base)
+    {
+        if (executableImage.machine != IMAGE_FILE_MACHINE_AMD64 && executableImage.machine != IMAGE_FILE_MACHINE_I386)
+            throw std::runtime_error("window supports x64 and x86 targets; this one's PE machine is " +
+                                     hexValue(executableImage.machine));
+        // The .NET Framework's x64 RegAsm.exe (AddressOfEntryPoint 0) and its x86 one (an entry
+        // stub) both failed the breakpoint's WriteProcessMemory with Windows error 998.
+        if (executableImage.clrHeader)
+            throw std::runtime_error("window needs a native executable; this one is a .NET assembly (it has a CLR "
+                                     "header)");
+        entryAddress = reinterpret_cast<std::uintptr_t>(base) + executableImage.entryPoint;
+        entryByte = writeCodeByte(entryAddress, 0xCC);
+    }
+
+    // Puts the entry point's instruction byte back, and the main thread, which the int3 left one
+    // byte past it, back on it (only the initial thread calls the entry point), then disarms. An
+    // x86 target's thread is stopped in 32-bit code, so its native `Rip` is its `Eip`: setting
+    // `Rip` moved SysWOW64's hostname.exe back too, and it failed when left one byte on.
+    void leaveEntryBreakpoint()
+    {
+        writeCodeByte(entryAddress, entryByte);
+        CONTEXT context{};
+        context.ContextFlags = CONTEXT_CONTROL;
+        if (!GetThreadContext(capture.childThread.value, &context)) throw winError("GetThreadContext(entry point)");
+        context.Rip = entryAddress;
+        if (!SetThreadContext(capture.childThread.value, &context)) throw winError("SetThreadContext(entry point)");
+        entryAddress = UINTPTR_MAX;
+    }
+
     bool pump(bool record, DWORD timeout = 50)
     {
         DEBUG_EVENT event{};
@@ -3130,6 +3191,7 @@ struct DebugTarget
                 const auto& information = event.u.CreateProcessInfo;
                 Handle file(information.hFile);
                 if (record) addModule(file.value, information.lpBaseOfImage, true);
+                if (record && breakAtEntry) setEntryBreakpoint(information.lpBaseOfImage);
             }
             else if (event.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT)
             {
@@ -3146,15 +3208,20 @@ struct DebugTarget
             {
                 const auto& exception = event.u.Exception;
                 const auto pc = reinterpret_cast<std::uintptr_t>(exception.ExceptionRecord.ExceptionAddress);
-                const auto* module = moduleAt(pc, timestampNow());
-                bool loader = false;
-                if (module && event.dwThreadId == mainTid)
-                {
-                    const auto leaf = module->path.substr(module->path.find_last_of(L"\\/") + 1);
-                    loader = _wcsicmp(leaf.c_str(), L"ntdll.dll") == 0;
+                if (pc == entryAddress && event.dwThreadId == mainTid) {
+                    entryQpc = timestampNow();
+                    leaveEntryBreakpoint();
+                    disposition = DBG_CONTINUE;
+                } else {
+                    const auto* module = moduleAt(pc, timestampNow());
+                    bool loader = false;
+                    if (module && event.dwThreadId == mainTid) {
+                        const auto leaf = module->path.substr(module->path.find_last_of(L"\\/") + 1);
+                        loader = _wcsicmp(leaf.c_str(), L"ntdll.dll") == 0;
+                    }
+                    disposition = exceptionDisposition(exception.ExceptionRecord.ExceptionCode,
+                                                       exception.dwFirstChance != 0, loader, consumedLoader);
                 }
-                disposition = exceptionDisposition(exception.ExceptionRecord.ExceptionCode,
-                    exception.dwFirstChance != 0, loader, consumedLoader);
             }
             else if (event.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT)
             {
@@ -3306,6 +3373,8 @@ struct WindowState
         json.key("childContinuedAfterWindow").boolean(childContinued);
         json.key("traceStartRequestedQpc").integer(traceStartRequested);
         json.key("traceReadyQpc").integer(traceReady).key("resumeQpc").integer(target.resumedQpc);
+        json.key("entryQpc");
+        writeIntegerOrNull(json, target.entryQpc != 0, target.entryQpc);
         json.key("stopRequestedQpc").integer(stopRequested).key("stopReturnedQpc").integer(stopReturned);
         json.key("childExitQpc");
         writeIntegerOrNull(json, target.exited, target.endedQpc);
@@ -3313,18 +3382,20 @@ struct WindowState
         writeIntegerOrNull(json, lastObserved != 0, lastObserved);
         json.key("actualTraceActiveMs");
         span(traceReady, stopReturned);
+        json.key("resumeToEntryMs");
+        span(target.resumedQpc, target.entryQpc);
         json.key("resumeToStopRequestedMs");
         span(target.resumedQpc, stopRequested);
         json.key("stopLatencyMs");
         span(stopRequested, stopReturned);
         json.key("deadlineJitterMs");
         if (reason == WindowEnd::Duration)
-            span(target.resumedQpc + monitor.ticks(duration), stopRequested);
+            span(target.entryQpc + monitor.ticks(duration), stopRequested);
         else
             json.null();
         json.key("afterStopToExitMs");
         span(stopReturned, target.endedQpc);
-        json.key("timingScope").string("QPC observation boundaries; actualTraceActiveMs is successful trace-start return to stop return, not exact event coverage. Requested duration starts at resume. STOP flushing is awaited while servicing debug events; it can extend the prefix and delay samples. lastObservedQpc is the last retained heap-event timestamp, not a forced stop bound.");
+        json.key("timingScope").string("QPC observation boundaries; actualTraceActiveMs is successful trace-start return to stop return, not exact event coverage. Requested duration starts at the target's entry point (entryQpc, a one-time breakpoint); the loader work before it is not counted. resumeToEntryMs is resume to entry point, which holds the loader work unless starting the heap trace ran it before resume (it did on Windows Server 2025). STOP flushing is awaited while servicing debug events; it can extend the prefix and delay samples. lastObservedQpc is the last retained heap-event timestamp, not a forced stop bound.");
         json.key("postWindowOverhead").string("Debugger remains attached through exit; heap-hook overhead after STOP is unmeasured, not claimed restored.");
         json.endObject();
     }
@@ -3951,6 +4022,7 @@ int runWindow(const std::wstring& executable, const std::wstring& command, const
     capture.noDebugHeapOverride = true;
     DebugTarget target(capture);
     target.windowDiagnostics = true;
+    target.breakAtEntry = true;
     target.executable = executable; target.command = command; target.targetLog = path + L".target.log";
     ProcessMonitor monitor(options.interval);
     WindowState window;
@@ -3990,7 +4062,8 @@ int runWindow(const std::wstring& executable, const std::wstring& command, const
         if (ResumeThread(capture.childThread.value) == static_cast<DWORD>(-1)) throw winError("ResumeThread(window)");
         progress("resumed");
         const auto deadline = target.resumedQpc + monitor.ticks(60000);
-        const auto windowDeadline = target.resumedQpc + monitor.ticks(options.duration);
+        // The window's end: its duration after the target reached its entry point, none before.
+        auto windowDeadline = [&] { return target.entryQpc ? target.entryQpc + monitor.ticks(options.duration) : UINT64_MAX; };
         while (!target.exited)
         {
             pollCancellation(cancelInput);
@@ -3998,15 +4071,14 @@ int runWindow(const std::wstring& executable, const std::wstring& command, const
             if (timestampNow() >= deadline) throw std::runtime_error("window target deadline expired (60 seconds)");
             target.pump(true, 0);
             if (target.exited) break;
-            if (!window.stopped && windowEnd(false, timestampNow(), windowDeadline) == WindowEnd::Duration)
-            {
+            if (!window.stopped && windowEnd(false, timestampNow(), windowDeadline()) == WindowEnd::Duration) {
                 window.reason = WindowEnd::Duration;
                 window.stop(capture, target, cancelInput);
             }
             if (target.exited) break;
             if (timestampNow() >= deadline) throw std::runtime_error("window target deadline expired (60 seconds)");
             monitor.periodic(capture.child.value, window.stopped ? "afterWindow" : "detail");
-            target.pump(true, monitor.waitMs(window.stopped ? deadline : std::min(deadline, windowDeadline)));
+            target.pump(true, monitor.waitMs(window.stopped ? deadline : std::min(deadline, windowDeadline())));
         }
         progress("target exited");
         monitor.finish(target.endedQpc);
@@ -4358,8 +4430,9 @@ std::string_view memoryUsage()
            "  Timeout defaults to 60000 ms (100..3600000).\n"
            "\n"
            "window:\n"
-           "  Required duration 10..1000 ms from resume; startup heap ETW with stacks and\n"
-           "  child-only _NO_DEBUG_HEAP=1.\n"
+           "  Required duration 10..1000 ms from the target's entry point (a one-time\n"
+           "  breakpoint; loader work before it is not counted); startup heap\n"
+           "  ETW with stacks and child-only _NO_DEBUG_HEAP=1. Native x64 and x86 targets.\n"
            "  STOP/flush may extend the captured prefix; target is not killed at window\n"
            "  end, debug mapping and monitoring continue.\n"
            "  60-second target deadline, 500000 heap/stack event limits, local matching\n"

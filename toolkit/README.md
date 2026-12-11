@@ -1206,12 +1206,18 @@ and is byte-identical to stdout. **Never redirect monitor stdout to the JSON fil
 Progress/errors go to stderr; target output goes to a new target log.
 
 Window is intrusive: heap ETW and stacks cover a startup prefix, synchronous STOP/flush can extend
-it, and a debugger remains attached through target exit. Duration is 10..1,000 ms, interval
-10..10,000 ms (default 50), and window target deadline 60 seconds. Monitor timeout is
-100..3,600,000 ms (default 60,000). Detailed capture is bounded at 500,000 heap/stack records and
-fails on event loss or accounting gaps. The heap logs a reallocation that moves its block as three
-events: an Alloc of the new block, a Free of the old one and the ReAlloc naming both. Forge folds
-the Alloc and Free into the ReAlloc, so `counts.alloc` and `counts.free` leave them out and
+it, and a debugger remains attached through target exit. Duration is 10..1,000 ms, counted from the
+target's entry point, where a one-time breakpoint stops it (`window.entryQpc`); the loader's work
+before it, DLL initialization and TLS callbacks included, is not counted. On Windows 11 26300 that
+work ran after resume, in the trace, and `window.resumeToEntryMs` measured it. On GitHub's Windows
+Server 2025 runner, starting the heap trace ran it on a thread of its own before resume, and the
+entry point came 0.3 ms after resume; whether the trace holds that work's allocations there is
+unchecked. Native x64 and x86 targets; a .NET assembly (it has a CLR header) is refused. Interval
+is 10..10,000 ms (default 50), and window target deadline 60 seconds from resume. Monitor timeout
+is 100..3,600,000 ms (default 60,000). Detailed capture is bounded at 500,000 heap/stack records
+and fails on event loss or accounting gaps. The heap logs a reallocation that moves its block as
+three events: an Alloc of the new block, a Free of the old one and the ReAlloc naming both. Forge
+folds the Alloc and Free into the ReAlloc, so `counts.alloc` and `counts.free` leave them out and
 `counts.movedRealloc` counts the folded reallocations. Window needs the target's matching adjacent
 local PDB; Forge's own PDB is only for development fixture verification, not monitor/window
 runtime. Heap ETW needs Performance Log Users membership or an elevated Administrators token;
