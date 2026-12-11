@@ -2247,6 +2247,13 @@ void startTrace(Capture& capture)
     TRACEHANDLE ownedSession = 0;
     ULONG status = StartTraceW(&ownedSession, sessionName, &properties);
     std::fprintf(stderr, "StartTraceW: %lu; childPid=%lu\n", status, capture.pid);
+    // StartTraceW's documentation: "Only users with administrative privileges, users in the
+    // Performance Log Users group, and services running as LocalSystem, LocalService,
+    // NetworkService can control event tracing sessions." A token with Performance Log Users and
+    // Administrators deny-only got error 5 here; the same user's own token started the trace.
+    if (status == ERROR_ACCESS_DENIED)
+        throw std::runtime_error("StartTraceW: Windows error 5 (access denied): a heap trace needs Performance Log Users "
+                                 "membership or an elevated Administrators token");
     if (status != ERROR_SUCCESS)
         throw winError(status == ERROR_ALREADY_EXISTS ? "session collision (not stopped)" : "StartTraceW", status);
     capture.session = ownedSession;
@@ -4260,6 +4267,7 @@ std::string_view memoryUsage()
            "\n"
            "Capture a known four-worker child; JSON stdout, progress/errors stderr.\n"
            "Uses PID heap ETW, no registry changes, never auto-elevates, local PDB only.\n"
+           "Heap ETW needs Performance Log Users or an elevated Administrators token.\n"
            "Default ETL is forge-memory.etl beside executable. Existing output/session\n"
            "refused. Repeated/unknown switches are rejected.\n"
            "\n"

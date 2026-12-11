@@ -113,24 +113,59 @@ void nativeMemoryDispatchAndLiteralUnicodeTarget()
     removeAll(dir);
 }
 
+// Whether this process may start the heap trace a window capture needs. StartTraceW's documentation
+// of ERROR_ACCESS_DENIED: "Only users with administrative privileges, users in the Performance Log
+// Users group, and services running as LocalSystem, LocalService, NetworkService can control event
+// tracing sessions." Administrators counts only when enabled, that is in an elevated token.
+bool canControlTraceSessions()
+{
+    for (WELL_KNOWN_SID_TYPE type : { WinBuiltinAdministratorsSid, WinBuiltinPerfLoggingUsersSid, WinLocalSystemSid,
+                                      WinLocalServiceSid, WinNetworkServiceSid }) {
+        BYTE sid[SECURITY_MAX_SID_SIZE];
+        DWORD size = sizeof(sid);
+        BOOL member = FALSE;
+        if (CreateWellKnownSid(type, nullptr, sid, &size) && CheckTokenMembership(nullptr, sid, &member) && member)
+            return true;
+    }
+    return false;
+}
+
+// Runs forge with args, a window capture, checks it exits 0 and returns its result. Where this
+// process may not start the heap trace (canControlTraceSessions), it checks forge's named refusal
+// instead and returns nothing: the suite then passes for a contributor without those rights, still
+// checking something.
+std::optional<ProcessResult> windowCapture(const std::vector<std::string>& args)
+{
+    const std::string executable = testExecutablePath();
+    const std::string forge = executable.substr(0, executable.find_last_of("/\\") + 1) + "forge.exe";
+    auto result = runProcess(forge, args, "");
+    CHECK(result.has_value());
+    if (!result) return std::nullopt;
+    if (canControlTraceSessions()) {
+        CHECK(result->exitCode == 0);
+        if (result->exitCode != 0)
+            std::fprintf(stderr, "memory: window capture exited %d:\n%s", result->exitCode, result->err.c_str());
+        return *result;
+    }
+    CHECK(result->exitCode == 1);
+    const auto report = parseJson(result->out);
+    const JsonValue* error = report ? report->get("error") : nullptr;
+    CHECK(error && error->strOr() == "StartTraceW: Windows error 5 (access denied): a heap trace needs Performance Log "
+                                     "Users membership or an elevated Administrators token");
+    return std::nullopt;
+}
+
 // A window capture reads its exited target's trace without asking tdh.dll for any heap event's
 // schema. Each lookup asks the Windows Management Instrumentation service: the "heap schema opcode"
 // line once printed per event type took 0.12-0.35 s a line and 0.8-3.5 s a capture, all after the
 // target had exited; without them the trace is read in 31-109 ms (i5-1035G4, Windows 11 26300,
-// 2026-12-10). Starting the trace needs Administrators or Performance Log Users, as the Metrics
-// extension host test's window capture already does on GitHub's Windows runner.
+// 2026-12-10).
 void windowLooksUpNoHeapSchemaAfterTheTargetExits()
 {
-    const std::string executable = testExecutablePath();
-    const std::string forge = executable.substr(0, executable.find_last_of("/\\") + 1) + "forge.exe";
     const std::string dir = makeTempDir();
-    const std::vector<std::string> args{ "memory", "--window", dir + "window.etl", "--duration-ms", "1000", "--", executable, "--child", "echo", "0" };
-    auto result = runProcess(forge, args, "");
-    CHECK(result.has_value());
+    const auto result = windowCapture({ "memory", "--window", dir + "window.etl", "--duration-ms", "1000", "--",
+                                        testExecutablePath(), "--child", "echo", "0" });
     if (result) {
-        CHECK(result->exitCode == 0);
-        if (result->exitCode != 0)
-            std::fprintf(stderr, "memory: window capture failed:\n%s", result->err.c_str());
         const auto report = parseJson(result->out);
         const JsonValue* events = report ? report->get("heapEvents") : nullptr;
         CHECK(events && events->intOr(0) > 0);
