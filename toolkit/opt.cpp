@@ -2709,7 +2709,13 @@ std::string formatLoopText(const std::vector<LoopReport>& loops)
     for (const LoopReport& loop : loops) {
         out += loop.file + ":" + std::to_string(loop.line) + ":" + std::to_string(loop.column) + ": loop, " + std::to_string(loop.versions.size()) +
                (loop.versions.size() == 1 ? " version" : " versions") + (loop.samples > 0 ? ", " + std::to_string(loop.samples) + " samples\n" : "\n");
-        for (const LoopVersion& version : loop.versions) {
+        // The main body, the version with the most elements per iteration, before its remainders.
+        std::vector<const LoopVersion*> ordered;
+        for (const LoopVersion& version : loop.versions)
+            ordered.push_back(&version);
+        std::ranges::stable_sort(ordered, std::ranges::greater{}, [](const LoopVersion* version) { return version->step.value_or(0); });
+        for (const LoopVersion* listed : ordered) {
+            const LoopVersion& version = *listed;
             out += "  " + (version.qualifiedName.empty() ? version.functionName : version.qualifiedName) + ": depth " + std::to_string(version.loop.depth) +
                    ", vector width " + std::to_string(version.vectorWidth) +
                    ", " + (version.step ? std::to_string(*version.step) : std::string("?")) + " elements per iteration, " +
@@ -2722,7 +2728,10 @@ std::string formatLoopText(const std::vector<LoopReport>& loops)
             for (const LoopCycle& cycle : version.cycles)
                 out += "    " + cycle.kind + " at line " + std::to_string(cycle.line) + ": " + countList(cycle.operations) + "\n";
             if (const auto& bounds = version.bounds) {
-                out += std::format("    predicts {:.2f} cycles per iteration: ", bounds->predicted());
+                out += std::format("    predicts {:.2f} cycles per iteration", bounds->predicted());
+                if (auto perElement = bounds->perElement(version.step))
+                    out += std::format(", {:.2f} per element", *perElement);
+                out += ": ";
                 if (bounds->recurrenceBinds())
                     out += std::format("the {} at line {} takes {:.2f} per iteration", version.cycles[static_cast<std::size_t>(bounds->cycle)].kind,
                                        version.cycles[static_cast<std::size_t>(bounds->cycle)].line, bounds->recurrence);

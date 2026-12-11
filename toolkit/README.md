@@ -2778,7 +2778,8 @@ iteration, and each cycle's `latency`:
   `readBytesPerCycle` and `writeBytesPerCycle`; and `issue`, the issue slots of one iteration of
   the version's machine loop over `issue.perCycle`.
 - `predicted`, the larger; `binds`, which one; `cyclesPerElement`, predicted over elements per
-  iteration.
+  iteration. `--text` prints both, and lists a loop's versions the main version (the most elements
+  per iteration) first.
 - `unmeasured`: classes the file has no rate for or that have no count (compares, calls; `issue`
   when the file has no issue width or the slots cannot be counted). Both bounds leave them out.
   `slotsUnknown` says why a version has no slot count.

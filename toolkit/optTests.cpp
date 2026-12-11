@@ -263,6 +263,11 @@ void optAnalysesLoops()
         const JsonValue* accumulators = bounds != nullptr ? bounds->get("accumulators") : nullptr;
         CHECK(accumulators && accumulators->get("class")->strOr() == "fadd.scalar" && accumulators->get("needed")->intOr() == 9 && accumulators->get("chosen")->intOr() == 1);
         CHECK(patterns(dot).empty());
+        // --text lists the main version, 4 elements per iteration, before the remainder, and gives
+        // its prediction per element too.
+        auto text = runForge({ "opt", "k.c", "--machine", "machine.json", "--text" });
+        CHECK(text.out.contains("k.c:4:5: loop, 2 versions\n  dot: depth 1, vector width 1, 4 elements per iteration") &&
+              text.out.contains("predicts 17.00 cycles per iteration, 4.25 per element"));
         CHECK(patterns(loopAt(doc, 16)) == std::vector<std::string>{ "errnoCall" });
         CHECK(patterns(loopAt(doc, spillLine)) == std::vector<std::string>{ "spills" });
 
