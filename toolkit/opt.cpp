@@ -82,7 +82,9 @@ std::string optHelp()
                                              "                   vector width, copies of the body per iteration\n"
                                              "                   (unrolled), versions and instructions per element,\n"
                                              "                   the fewest predicted cycles per element first with\n"
-                                             "                   --machine, else the fewest instructions per element.\n"
+                                             "                   --machine, else the fewest instructions per element;\n"
+                                             "                   and with every promise at once, listed when that\n"
+                                             "                   beats each promise alone.\n"
                                              "                   Selects the file's unit when no other is named.\n"
                                              "                   Implies --loops.\n"
                                              "  --profile <file> Keep the loops of functions with samples in a profile\n"
@@ -2239,55 +2241,52 @@ std::expected<WhatIfReport, std::string> whatIfVariants(const std::string& drive
     std::size_t entry = function.irLine + 1;
     if (entry < lines.size() && !lines[entry].empty() && lines[entry][0] != ' ' && lines[entry].find(':') != std::string::npos)
         ++entry;
-    auto withAssumptions = [&](const std::vector<std::string>& code) {
-        std::vector<std::string> edited = lines;
-        edited.insert(edited.begin() + static_cast<std::ptrdiff_t>(entry), code.begin(), code.end());
-        if (!frontEnd->declarations.contains("llvm.assume"))
-            edited.emplace_back("declare void @llvm.assume(i1 noundef)");
-        return edited;
-    };
     std::vector<std::string> pointers, pointerNames;
     for (const IrOperand& parameter : function.parameters)
         if (parameter.type == "ptr") {
             pointers.push_back(parameter.value);
             pointerNames.push_back(sourceName(parameter.value));
         }
+    // A promise's edit of the front end's IR: edit changes lines in place, never adding or removing
+    // one, so that the edits of several promises compose; start: the assumptions it adds at the
+    // start of the function.
     struct Variant {
         WhatIf what;
-        std::vector<std::string> lines;
+        std::function<void(std::vector<std::string>&)> edit;
+        std::vector<std::string> start;
     };
     std::vector<Variant> variants;
 
     if (std::ranges::any_of(function.parameters, [](const IrOperand& p) { return p.type == "ptr" && p.attributes.find("noalias") == std::string::npos; })) {
-        std::vector<std::string> edited = lines;
-        edited[function.irLine] = withNoalias(lines[function.irLine], function.name);
         std::string promise = pointers.size() == 1 ? "`" + pointerNames[0] + "` reaches memory no other pointer reaches while `" + functionName + "` runs"
                                                    : "no two of " + nameList(pointerNames) + ", nor any other pointer, reach the same memory while `" +
                                                          functionName + "` runs";
         variants.push_back({ { "noalias", "`__restrict` on " + nameList(pointerNames) + " in `" + functionName + "`", std::move(promise), false, {} },
-                             std::move(edited) });
+                             [&](std::vector<std::string>& edited) { edited[function.irLine] = withNoalias(edited[function.irLine], function.name); },
+                             {} });
     } else
         report.notTried.emplace_back("noalias", pointers.empty() ? "the function has no pointer parameter" : "its pointer parameters are noalias already");
 
     {
-        std::vector<std::string> edited = lines;
-        bool any = false;
+        // Each floating-point operation's line, and the word `reassoc` goes after.
+        std::vector<std::pair<std::size_t, std::string>> places;
         for (std::size_t b : source->loop.blocks)
             for (const IrInstruction& instruction : function.blocks[b].instructions) {
                 const std::string name = operationName(instruction);
                 const bool arithmetic = name == "fadd" || name == "fsub" || name == "fmul" || name == "fdiv";
                 if ((!arithmetic && name != "fmuladd" && name != "fma") || std::ranges::count(instruction.flags, "reassoc") > 0)
                     continue;
-                std::string& line = edited[instruction.irLine];
-                const std::string word = arithmetic ? " " + name + " " : " call ";
-                if (std::size_t at = line.find(word); at != std::string::npos) {
-                    line.insert(at + word.size(), "reassoc ");
-                    any = true;
-                }
+                std::string word = arithmetic ? " " + name + " " : " call ";
+                if (lines[instruction.irLine].find(word) != std::string::npos)
+                    places.emplace_back(instruction.irLine, std::move(word));
             }
-        if (any)
+        if (!places.empty())
             variants.push_back({ { "reassociate", "`#pragma clang fp reassociate(on)` at the top of the loop's body", "the loop's floating-point operations may be evaluated in any order", true, {} },
-                                 std::move(edited) });
+                                 [places](std::vector<std::string>& edited) {
+                                     for (const auto& [line, word] : places)
+                                         edited[line].insert(edited[line].find(word) + word.size(), "reassoc ");
+                                 },
+                                 {} });
         else
             report.notTried.emplace_back("reassociate", "the loop has no floating-point operation to reorder");
     }
@@ -2297,7 +2296,8 @@ std::expected<WhatIfReport, std::string> whatIfVariants(const std::string& drive
         for (const std::string& pointer : pointers)
             code.push_back("  call void @llvm.assume(i1 true) [ \"align\"(ptr " + pointer + ", i64 64) ]");
         variants.push_back({ { "aligned", "`p = __builtin_assume_aligned(p, 64);` at the top of `" + functionName + "` for each p of " + nameList(pointerNames), nameList(pointerNames) + (pointers.size() == 1 ? " is" : " are") + " 64-byte aligned", false, {} },
-                             withAssumptions(code) });
+                             {},
+                             std::move(code) });
     } else
         report.notTried.emplace_back("aligned", "the function has no pointer parameter");
 
@@ -2318,9 +2318,9 @@ std::expected<WhatIfReport, std::string> whatIfVariants(const std::string& drive
         else {
             const std::string m = std::to_string(multiple);
             variants.push_back({ { "tripMultiple", "`__builtin_assume(" + sourceName(parameter) + " % " + m + " == 0);` at the top of `" + functionName + "`", "`" + sourceName(parameter) + "` is a multiple of " + m, false, {} },
-                                 withAssumptions({ "  %forge.rem = and " + declared->type + " " + parameter + ", " + std::to_string(multiple - 1),
-                                                   "  %forge.multiple = icmp eq " + declared->type + " %forge.rem, 0",
-                                                   "  call void @llvm.assume(i1 %forge.multiple)" }) });
+                                 {},
+                                 { "  %forge.rem = and " + declared->type + " " + parameter + ", " + std::to_string(multiple - 1),
+                                   "  %forge.multiple = icmp eq " + declared->type + " %forge.rem, 0", "  call void @llvm.assume(i1 %forge.multiple)" } });
         }
     }
 
@@ -2340,16 +2340,17 @@ std::expected<WhatIfReport, std::string> whatIfVariants(const std::string& drive
                     for (const IrInstruction& instruction : optimized.functions[version.function].blocks[b].instructions)
                         if (std::string callee = errnoCallee(optimized, instruction); !callee.empty())
                             callees.insert(std::move(callee));
-        std::vector<std::string> edited = lines;
+        // Each call's line, and where its arguments end.
+        std::vector<std::pair<std::size_t, std::size_t>> places;
         for (const IrBlock& block : function.blocks)
             for (const IrInstruction& instruction : block.instructions) {
                 if ((instruction.opcode != "call" && instruction.opcode != "invoke") || !callees.contains(sourceName(instruction.callee)))
                     continue;
-                std::string& line = edited[instruction.irLine];
+                const std::string& line = lines[instruction.irLine];
                 const std::size_t at = line.find(instruction.callee + "(");
                 const auto arguments = at == std::string::npos ? std::vector<std::pair<std::size_t, std::size_t>>{} : listItems(line, at + instruction.callee.size());
                 if (!arguments.empty())
-                    line.insert(arguments.back().second + 1, " memory(readwrite, errnomem: none)");
+                    places.emplace_back(instruction.irLine, arguments.back().second + 1);
             }
         // Without a vector math library (-fveclib=) a widened call is the scalar one's instruction
         // or library call in each lane, the same values; a vector library's routines may round
@@ -2359,9 +2360,13 @@ std::expected<WhatIfReport, std::string> whatIfVariants(const std::string& drive
             return at != std::string::npos && flag.substr(at + 9) != "none";
         });
         const std::vector<std::string> names(callees.begin(), callees.end());
-        if (!callees.empty())
+        if (!places.empty())
             variants.push_back({ { "noMathErrno", std::string(noMathErrnoSpelling), "no code reads errno to learn whether " + nameList(names) + ", or another math function the unit calls, failed", vectorLibrary, {} },
-                                 std::move(edited) });
+                                 [places](std::vector<std::string>& edited) {
+                                     for (const auto& [line, end] : places)
+                                         edited[line].insert(end, " memory(readwrite, errnomem: none)");
+                                 },
+                                 {} });
         else
             report.notTried.emplace_back("noMathErrno", "the loop calls no function that may set errno");
     }
@@ -2370,7 +2375,7 @@ std::expected<WhatIfReport, std::string> whatIfVariants(const std::string& drive
         // A function whose memory effects the optimizer knows, a library function's (`sqrt`'s
         // `memory(errnomem: write)` under -fmath-errno), needs no promise, and `memory(none)` would
         // contradict what it knows.
-        std::vector<std::string> edited = lines;
+        std::vector<std::size_t> declarations;
         std::vector<std::string> callees, known;
         for (std::size_t b : source->loop.blocks)
             for (const IrInstruction& instruction : function.blocks[b].instructions) {
@@ -2383,9 +2388,9 @@ std::expected<WhatIfReport, std::string> whatIfVariants(const std::string& drive
                     known.push_back(name);
                     continue;
                 }
-                for (std::string& line : edited)
-                    if (line.starts_with("declare ") && line.find(instruction.callee + "(") != std::string::npos) {
-                        line += " memory(none) nounwind willreturn";
+                for (std::size_t l = 0; l < lines.size(); ++l)
+                    if (lines[l].starts_with("declare ") && lines[l].find(instruction.callee + "(") != std::string::npos) {
+                        declarations.push_back(l);
                         callees.push_back(name);
                         break;
                     }
@@ -2393,52 +2398,108 @@ std::expected<WhatIfReport, std::string> whatIfVariants(const std::string& drive
         const bool one = callees.size() == 1;
         if (!callees.empty())
             variants.push_back({ { "const", "`[[gnu::const]]` on the declaration of " + nameList(callees), nameList(callees) + (one ? " reads and writes no memory, always returns, never throws, and depends only on its arguments" : " read and write no memory, always return, never throw, and depend only on their arguments"), false, {} },
-                                 std::move(edited) });
+                                 [declarations](std::vector<std::string>& edited) {
+                                     for (std::size_t line : declarations)
+                                         edited[line] += " memory(none) nounwind willreturn";
+                                 },
+                                 {} });
         else if (!known.empty())
             report.notTried.emplace_back("const", "the compiler knows what " + nameList(known) + (known.size() == 1 ? " reads and writes" : " read and write"));
         else
             report.notTried.emplace_back("const", "the loop calls no function the unit only declares");
     }
 
-    for (Variant& variant : variants) {
-        const std::string input = pathToUtf8(directory / ("whatIf." + variant.what.name + ".ll"));
-        const std::string output = pathToUtf8(directory / ("whatIf." + variant.what.name + ".opt.ll"));
+    // The front end's IR with the edits of parts, whose start code (every promise's is assumptions)
+    // goes in in their order.
+    auto render = [&](std::span<const Variant* const> parts) {
+        std::vector<std::string> edited = lines;
+        std::vector<std::string> start;
+        for (const Variant* part : parts) {
+            if (part->edit)
+                part->edit(edited);
+            start.insert(start.end(), part->start.begin(), part->start.end());
+        }
+        if (!start.empty()) {
+            edited.insert(edited.begin() + static_cast<std::ptrdiff_t>(entry), start.begin(), start.end());
+            if (!frontEnd->declarations.contains("llvm.assume"))
+                edited.emplace_back("declare void @llvm.assume(i1 noundef)");
+        }
         std::string text;
-        for (const std::string& line : variant.lines)
+        for (const std::string& line : edited)
             text += line + "\n";
-        if (auto written = writeFileAtomically(input, text); !written)
+        return text;
+    };
+    // The loop's shape and the machine code of the functions that hold it (loopMachineCode) when
+    // the optimizer and the back end, with the base's flags, compile ir.
+    auto compile = [&](const std::string& name, const std::string& ir) -> std::expected<std::pair<LoopShape, std::string>, std::string> {
+        const std::string input = pathToUtf8(directory / ("whatIf." + name + ".ll"));
+        const std::string output = pathToUtf8(directory / ("whatIf." + name + ".opt.ll"));
+        const std::string assembly = pathToUtf8(directory / ("whatIf." + name + ".s"));
+        if (auto written = writeFileAtomically(input, ir); !written)
             return std::unexpected(written.error());
         if (auto ran = runClang(driver, irStageArguments(staged.flags, staged.clStyle, false, optimizerFlags(pathToUtf8(directory / "whatIf.yaml")), input, output), unit); !ran)
-            return std::unexpected(variant.what.name + " variant: " + ran.error());
+            return std::unexpected(name + " variant: " + ran.error());
+        if (auto ran = runClang(driver, irStageArguments(staged.flags, staged.clStyle, true, remarkFlags(pathToUtf8(directory / "whatIf.backend.yaml")), output, assembly), unit); !ran)
+            return std::unexpected(name + " variant: back end: " + ran.error());
         auto optimizedText = readFile(output);
         if (!optimizedText)
             return std::unexpected(optimizedText.error());
-        auto module = readIrModule(*optimizedText);
-        if (!module)
-            return std::unexpected(variant.what.name + " variant: " + module.error());
-        auto variantVersions = loopVersions(*module);
-        if (!variantVersions)
-            return std::unexpected(variant.what.name + " variant: " + variantVersions.error());
-        // The variant's own back end, with the base's flags: its machine code, and the issue slots
-        // of its machine loops.
-        const std::string assembly = pathToUtf8(directory / ("whatIf." + variant.what.name + ".s"));
-        if (auto ran = runClang(driver, irStageArguments(staged.flags, staged.clStyle, true, remarkFlags(pathToUtf8(directory / "whatIf.backend.yaml")), output, assembly), unit); !ran)
-            return std::unexpected(variant.what.name + " variant: back end: " + ran.error());
         auto assemblyText = readFile(assembly);
         if (!assemblyText)
             return std::unexpected(assemblyText.error());
+        auto module = readIrModule(*optimizedText);
+        if (!module)
+            return std::unexpected(name + " variant: " + module.error());
+        auto variantVersions = loopVersions(*module);
+        if (!variantVersions)
+            return std::unexpected(name + " variant: " + variantVersions.error());
         const MachineCode machineCode = readAssembly(*assemblyText);
         if (model != nullptr)
             boundVersions(*variantVersions, *module, machineCode, *model);
-        variant.what.shape = loopShape(*variantVersions, matches);
+        LoopShape shape = loopShape(*variantVersions, matches);
         auto machine = loopMachineCode(*variantVersions, matches, machineCode);
         if (!machine)
-            return std::unexpected(variant.what.name + " variant: " + machine.error());
-        variant.what.shape.machineInstructions = machine->second;
-        if (machine->first == baseCode)
+            return std::unexpected(name + " variant: " + machine.error());
+        shape.machineInstructions = machine->second;
+        return std::pair{ shape, std::move(machine->first) };
+    };
+
+    for (Variant& variant : variants) {
+        const std::array<const Variant*, 1> alone{ &variant };
+        auto compiled = compile(variant.what.name, render(alone));
+        if (!compiled)
+            return std::unexpected(compiled.error());
+        variant.what.shape = compiled->first;
+        if (compiled->second == baseCode)
             report.sameCode.push_back(variant.what.name);
         else
-            report.changed.push_back(std::move(variant.what));
+            report.changed.push_back(variant.what);
+    }
+
+    // Promises that help only together: alignment does nothing for a scalar sum through a pointer,
+    // but once reassociation vectorizes it, the vector adds read the aligned operand in place
+    // (SSE's `addpd` folds an aligned load, not an unaligned one): with the test's machine file,
+    // 0.25 cycles per element against reassociation's 0.30. One more compile makes every promise
+    // that applies at once; it is listed when its shape is cheaper than the base's and each
+    // promise's alone.
+    if (variants.size() >= 2) {
+        std::vector<const Variant*> all;
+        WhatIf together;
+        for (const Variant& variant : variants) {
+            all.push_back(&variant);
+            together.name += (together.name.empty() ? "" : "+") + variant.what.name;
+            together.spelling += (together.spelling.empty() ? "" : "; ") + variant.what.spelling;
+            together.promise += (together.promise.empty() ? "" : "; ") + variant.what.promise;
+            together.changesResults = together.changesResults || variant.what.changesResults;
+        }
+        auto compiled = compile("together", render(all));
+        if (!compiled)
+            return std::unexpected(compiled.error());
+        together.shape = compiled->first;
+        const auto cost = shapeCost(together.shape);
+        if (cost < shapeCost(report.base) &&
+            std::ranges::all_of(report.changed, [&](const WhatIf& variant) { return cost < shapeCost(variant.shape); }))
+            report.changed.push_back(std::move(together));
     }
     std::ranges::stable_sort(report.changed, {}, [](const WhatIf& variant) { return shapeCost(variant.shape); });
     return report;

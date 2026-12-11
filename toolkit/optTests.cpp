@@ -334,9 +334,23 @@ void optAnalysesLoops()
         // Reassociated, the sum through a pointer runs 2 to a vector. That vector body keeps no
         // location in its `!llvm.loop`, and its preheader's branch is at the `x[i]` on the line
         // after the `for`; its test is at the `for`, so it is still a version of this loop.
-        auto through = whatIf("k.c:" + std::to_string(accumulateLine), accumulateLine, 1);
+        auto through = whatIf("k.c:" + std::to_string(accumulateLine), accumulateLine, 1, true);
         const JsonValue* reordered = changed(through, "reassociate");
         CHECK(reordered && reordered->get("vectorWidth")->intOr() == 2);
+        // Promises that help only together: alignment does nothing for the scalar sum, but once
+        // reassociation vectorizes it the vector adds read x in place, 2 instructions fewer per
+        // iteration. The compile with every promise beats each alone where issue slots bind (this
+        // machine file leaves vector adds unmeasured), and comes first.
+        const JsonValue* throughChanged = through ? through->get("changed") : nullptr;
+        const JsonValue* every = throughChanged && !throughChanged->arrVal.empty() ? &throughChanged->arrVal[0] : nullptr;
+        CHECK(every && reordered && every->get("name")->strOr().find("reassociate") != std::string::npos &&
+              every->get("name")->strOr().find("aligned") != std::string::npos && every->get("vectorWidth")->intOr() == 2 &&
+              every->get("changesResults")->boolVal && every->get("cyclesPerElement")->numVal < reordered->get("cyclesPerElement")->numVal);
+        // Without --machine the ranking counts the optimized IR's instructions per element, and the
+        // dot product's vector body has as many with every promise as with reassociation alone
+        // (alignment changes how its loads are aligned, not how many there are): not listed.
+        const JsonValue* sumChanged = sum ? sum->get("changed") : nullptr;
+        CHECK(sumChanged && std::ranges::none_of(sumChanged->arrVal, [](const JsonValue& entry) { return entry.get("name")->strOr().contains('+'); }));
         // `__restrict` takes saxpy's runtime check away: the loop keeps its shape and its function
         // loses instructions, so noalias changes the code, where reassociation, with no sum across
         // iterations to reorder, leaves it the same.

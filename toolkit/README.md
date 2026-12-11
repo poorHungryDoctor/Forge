@@ -2865,6 +2865,22 @@ memory effects the optimizer knows, as it knows a library function's: `[[gnu::co
 would promise that it writes no memory, which is false while it may set errno, and `notTried` says
 so.
 
+When two or more promises apply, one more compile makes them all at once. It is listed in
+`changed`, named by its promises joined with `+`, when its shape is cheaper than the base's and
+than each promise's alone. Promises can help only together: alignment changes nothing in a scalar
+sum through a pointer (`*s += x[i]`), but once reassociation vectorizes it, SSE's vector add reads
+an aligned operand in place, 2 instructions fewer per iteration (`addpd (%rdx,%r10), %xmm0` for a
+`movupd` and an `addpd`). With the test's machine file, which leaves vector adds unmeasured so that
+issue slots bind, every promise at once predicts 0.25 cycles per element against 0.30 for
+reassociation alone (verified). With a `forge hardware measure` file of an i5-1035G4 (vector add
+latency 4.24 cycles) the vector body is bound by its 2 chains of vector adds, 1.06 cycles per
+element with or without alignment, and the compile with every promise is not listed (verified).
+Without `--machine` the ranking counts the optimized IR's instructions, and in these loops
+alignment changed none of them: a gain of this kind shows only with `--machine`. It costs one
+compile more: with `--machine`, `--what-if` on the loop of `compareVersion` in `toolkit/sort.cpp`
+took 12.8 s against 10.1 s, and on the two loops of the C file 2.9 s against 2.2 and 2.5 s
+(measured as above).
+
 ### Profiles (--profile)
 
 `--profile <file>` reads a `forge cpu --out` profile and keeps the loops of functions with self samples,
