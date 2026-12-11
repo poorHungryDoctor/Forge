@@ -1323,7 +1323,7 @@ without elevation, and gives the samples to functions and source lines:
 
 | `--counter` | Counts | Windows profile source | Linux `perf` event |
 |---|---|---|---|
-| `llc-misses` | last-level cache misses | `LLCMisses` (Intel; none on AMD, below) | `cache-misses` |
+| `llc-misses` | last-level cache misses | `LLCMisses` (Intel; none on AMD, below) | `cache-misses` (Intel only, below) |
 | `branch-mispredictions` | mispredicted branches | `BranchMispredictions` | `branch-misses` |
 | `cycles` | core clock cycles | `UnhaltedCoreCycles`, else `TotalCycles` | `cycles` |
 | `instructions` | instructions retired | `InstructionRetired` | `instructions` |
@@ -1352,7 +1352,11 @@ A counter the machine has no source for is refused before the child starts, nami
 `--counter` and those the machine has: `this machine has no profile source for --counter
 llc-misses; use --counter branch-mispredictions, cycles or instructions`. The table maps
 only sources seen to deliver samples, so a listed one that gave none (the AMD's
-`CacheMisses`, below) is never taken.
+`CacheMisses`, below) is never taken. On Linux, `llc-misses` is refused the same way on
+every processor whose CPUID vendor is not `GenuineIntel`, where `cache-misses` counts
+something else (below): `this AuthenticAMD machine has no perf event for --counter
+llc-misses: perf's cache-misses event counts them on GenuineIntel processors; use
+--counter branch-mispredictions, cycles or instructions`.
 
 **No samples.** A run without samples states its facts beside the counter, interval and
 elapsed time above: the target's user CPU time (JSON `userCpuMs`, from its process times;
@@ -1446,6 +1450,25 @@ the ELF symbols, which have no lines. A processor or virtual machine without the
 counter, or a kernel setting that refuses it, is a named error. Unverified: it has not
 run on Linux; CI's Linux build compiles it. The `wait4` user CPU time was compiled
 against glibc 2.31 headers and run only under WSL1, whose times are Windows' ticks.
+
+The kernel maps each generic event to one of the vendor's own (`arch/x86/events`, with
+perf's event lists for what each counts, read at the kernel's master branch on
+2026-12-10). `cycles`, `instructions` and `branch-misses` count what they name on both
+vendors: Intel's `0x003c`, `0x00c0` and `0x00c5` are unhalted cycles, retired
+instructions and retired mispredicted branches in perf's Ice Lake list, and AMD's
+`0x0076`, `0x00c0` and `0x00c3` the same in its Zen 5 list. But `cache-misses` is Intel's
+`0x412e`, `LONGEST_LAT_CACHE.MISS`, requests that missed L3, and on every AMD Zen
+`0x0964`, `l2_cache_req_stat.ic_dc_miss_in_l2`, requests from the instruction and data
+caches that missed L2. Kim Phillips' January 2020 patch, "Add missing L2 misses event
+spec to AMD Family 17h's event map", gave it to Zen
+([LKML](https://lkml.iu.edu/hypermail/linux/kernel/2001.1/00910.html)); Sandipan Das'
+March 2024 patch kept it for Zen 2 and later
+([LKML](https://lkml.rescloud.iu.edu/2403.3/04211.html)), and the Zen 4 map, which
+families 1Ah and later also take, has it too. So `llc-misses` is refused there (above),
+and not mapped to a raw AMD event instead: none has been checked against a known count
+of last-level misses on an AMD. The vendor is CPUID's, the one `forge hardware` reports,
+which matched Windows' record of it on the i5. The refusal itself has not run on Linux:
+the self-tests give it each vendor.
 
 Checks (verified: i5-1035G4, 4 cores and 8 threads, Windows 11 26300, memory integrity
 on; other agents' builds kept the machine at 50 to 100% CPU):

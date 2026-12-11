@@ -23,6 +23,13 @@ void hardwareReportsTopologyOrUnsupportedPlatform()
     CHECK(doc.has_value() && doc->isObject());
     // Legacy top-level keys remain intact on bare `forge hardware`
     CHECK(doc->get("cpu") && doc->get("cpu")->get("usableInstructions") && doc->get("cpu")->get("clocks"));
+    // The vendor CPUID spells, against Windows' own record of it.
+    wchar_t vendor[64] = {};
+    DWORD vendorBytes = sizeof vendor;
+    CHECK(RegGetValueW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", L"VendorIdentifier",
+                       RRF_RT_REG_SZ, nullptr, vendor, &vendorBytes) == ERROR_SUCCESS);
+    const JsonValue* reported = doc->get("cpu") ? doc->get("cpu")->get("vendor") : nullptr;
+    CHECK(reported && reported->strOr() == utf16ToUtf8(vendor));
     CHECK(doc->get("physicalCores") && doc->get("logicalProcessors"));
     CHECK(doc->get("groups") && doc->get("packages") && doc->get("cores"));
     CHECK(doc->get("numaNodes") && doc->get("caches"));

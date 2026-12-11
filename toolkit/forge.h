@@ -236,6 +236,9 @@ std::expected<std::vector<MachineCache>, std::string> hardwareCaches();
 // CallNtPowerInformation gives a processor (1,498 MHz on an i5-1035G4 whose bursts ran at 3.0 to
 // 3.3 GHz); none where it gives none, and on Linux, where it is not read.
 std::optional<double> nominalClockHz();
+// The processor's vendor as CPUID leaf 0 spells it ("GenuineIntel", "AuthenticAMD"); empty off
+// x86-64, which has no CPUID.
+std::string cpuVendor();
 // A cache size in bytes: digits with an optional K, M or G (powers of 1024), as sysfs writes it
 // ("48K", "6144K", "32M") and `forge cache run --geometry` takes it; nullopt for anything else,
 // including a size that does not fit 64 bits.

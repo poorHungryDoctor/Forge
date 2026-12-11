@@ -473,6 +473,9 @@ struct RawStackSample {
 // windowsBias: the report's note on how far Windows counts of the kind read from the code's own
 // events on an i5-1035G4 (README "Hardware counters"); empty for rare events, whose samples come
 // too seldom for their handling to add much (reasoned; mispredictions read within 0.4%).
+// linuxVendor: the CPUID vendor on whose processors linuxEvent counts the kind; empty for every
+// vendor. Linux's cache-misses is Intel's last-level miss event, but an L2 miss event on every AMD
+// Zen (README "Hardware counters").
 struct CounterKind {
     std::string_view name;
     std::string_view windowsSource;
@@ -480,9 +483,10 @@ struct CounterKind {
     std::string_view linuxEvent;
     std::uint64_t linuxConfig;
     std::string_view windowsBias;
+    std::string_view linuxVendor = {};
 };
 constexpr std::array<CounterKind, 4> counterKinds{ {
-    { "llc-misses", "LLCMisses", "", "cache-misses", 3, "" },
+    { "llc-misses", "LLCMisses", "", "cache-misses", 3, "", "GenuineIntel" },
     { "branch-mispredictions", "BranchMispredictions", "", "branch-misses", 5, "" },
     { "cycles", "UnhaltedCoreCycles", "TotalCycles", "cycles", 0,
       "cycles include the kernel's handling of each sample and are not exact: on an i5-1035G4 a dot product read up to about "
@@ -492,6 +496,33 @@ constexpr std::array<CounterKind, 4> counterKinds{ {
       "instructions include the kernel's handling of each sample: on an i5-1035G4 they read 0.1 to 1.2% high (a dot product "
       "and a chain of dependent adds); not corrected" },
 } };
+
+// The end of an error refusing one --counter: "; use --counter a, b or c", naming the --counter
+// names in usable, or ", nor for any other --counter" when usable is empty.
+std::string useInstead(const std::vector<std::string_view>& usable)
+{
+    if (usable.empty()) return ", nor for any other --counter";
+    std::string text = "; use --counter ";
+    for (std::size_t i = 0; i < usable.size(); ++i) {
+        if (i != 0) text += i + 1 == usable.size() ? " or " : ", ";
+        text += usable[i];
+    }
+    return text;
+}
+
+// The error refusing --counter kind on Linux, on a processor whose CPUID vendor is vendor (empty
+// off x86-64), naming the --counter names it has events for; empty when it has one for kind.
+std::string linuxCounterRefusal(const CounterKind& kind, std::string_view vendor)
+{
+    const auto counts = [&](const CounterKind& k) { return k.linuxVendor.empty() || k.linuxVendor == vendor; };
+    if (counts(kind)) return "";
+    std::vector<std::string_view> usable;
+    for (const CounterKind& other : counterKinds)
+        if (counts(other)) usable.push_back(other.name);
+    return "this " + std::string(vendor.empty() ? "non-x86-64" : vendor) + " machine has no perf event for --counter " +
+           std::string(kind.name) + ": perf's " + std::string(kind.linuxEvent) + " event counts them on " +
+           std::string(kind.linuxVendor) + " processors" + useInstead(usable);
+}
 
 struct SampleChildOptions {
     std::uint64_t intervalMs = 2;
@@ -1389,11 +1420,12 @@ const char* cpuUsage()
            "  Samples one hardware counter of the child: llc-misses,\n"
            "  branch-mispredictions, cycles or instructions. One counter per run, and\n"
            "  not with --interval-ms, --max-depth, --wall or --symbols. A counter this\n"
-           "  machine has no source for is refused, naming those it has (an AMD Ryzen\n"
-           "  has none for llc-misses). Every 65536 events, the user-mode instruction\n"
-           "  running is sampled (kernel profile objects on Windows, perf_event_open on\n"
-           "  Linux), so events are about samples x 65536, including some the sampling\n"
-           "  causes (see the README).\n"
+           "  machine has no source for is refused, naming those it has: llc-misses\n"
+           "  has none on an AMD Ryzen under Windows, nor under Linux on any processor\n"
+           "  but Intel's. Every 65536 events, the user-mode instruction running is\n"
+           "  sampled (kernel profile objects on Windows, perf_event_open on Linux), so\n"
+           "  events are about samples x 65536, including some the sampling causes (see\n"
+           "  the README).\n"
            "  Reports samples per function and per source line: on Windows to a 16-byte\n"
            "  bucket of code; on Linux functions only. The JSON's functions feed\n"
            "  forge opt --profile.\n"
@@ -1572,17 +1604,10 @@ std::expected<std::pair<ULONG, std::string_view>, std::string> profileSourceFor(
     const auto listed = listedProfileSources(records);
     if (!listed) return std::unexpected(listed.error());
     if (const auto found = listedSourceOf(*listed, kind)) return *found;
-    std::vector<std::string_view> others;
+    std::vector<std::string_view> usable;
     for (const CounterKind& other : counterKinds)
-        if (listedSourceOf(*listed, other)) others.push_back(other.name);
-    std::string error = "this machine has no profile source for --counter " + std::string(kind.name);
-    if (others.empty()) return std::unexpected(error + ", nor for any other --counter");
-    error += "; use --counter ";
-    for (std::size_t i = 0; i < others.size(); ++i) {
-        if (i != 0) error += i + 1 == others.size() ? " or " : ", ";
-        error += others[i];
-    }
-    return std::unexpected(error);
+        if (listedSourceOf(*listed, other)) usable.push_back(other.name);
+    return std::unexpected("this machine has no profile source for --counter " + std::string(kind.name) + useInstead(usable));
 }
 
 // Virtualization-based security and memory integrity from info, the 16 bytes of
@@ -2083,6 +2108,20 @@ int cpuSelfTest(Sink err)
                text.find("TID 10") != std::string::npos &&
                text.find("callers:") != std::string::npos;
     });
+    test("on Linux llc-misses is refused on every processor but Intel's, naming the --counter names it has; the others "
+         "are taken on every processor",
+         [&] {
+             const CounterKind& llc = *std::ranges::find(counterKinds, "llc-misses", &CounterKind::name);
+             bool othersTaken = true;
+             for (const CounterKind& kind : counterKinds)
+                 for (const std::string_view vendor : { "GenuineIntel", "AuthenticAMD", "" })
+                     if (&kind != &llc) othersTaken = othersTaken && linuxCounterRefusal(kind, vendor).empty();
+             return othersTaken && linuxCounterRefusal(llc, "GenuineIntel").empty() &&
+                    linuxCounterRefusal(llc, "AuthenticAMD") ==
+                        "this AuthenticAMD machine has no perf event for --counter llc-misses: perf's cache-misses event counts them "
+                        "on GenuineIntel processors; use --counter branch-mispredictions, cycles or instructions" &&
+                    linuxCounterRefusal(llc, "").starts_with("this non-x86-64 machine has no perf event for --counter llc-misses: ");
+         });
 #ifdef _WIN32
     // Three committed pages stand in for a stack: the copy starts 100 bytes into the first page and
     // runs to the end of the region, so later writes to it must not show through.
@@ -4505,6 +4544,7 @@ int sampleCountersLinux(const SampleChildOptions& options, Sink out, Sink err)
 {
     const CounterKind& kind = counterKinds[*options.counter];
     const std::string target = resolveLinuxTarget(options);
+    if (const std::string refusal = linuxCounterRefusal(kind, cpuVendor()); !refusal.empty()) throw std::runtime_error(refusal);
     const CancelScope cancelScope;
     CounterRun run;
     run.target = target;

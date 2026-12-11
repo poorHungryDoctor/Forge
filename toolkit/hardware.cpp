@@ -1166,10 +1166,7 @@ void writeCpu(JsonWriter& json, const SmbiosReadResult& smbios, const CpuClocks&
     int info[4] = {};
     __cpuid(info, 0);
     unsigned int maxLeaf = static_cast<unsigned int>(info[0]);
-    char vendorText[13] = {};
-    std::memcpy(vendorText, &info[1], 4);
-    std::memcpy(vendorText + 4, &info[3], 4);
-    std::memcpy(vendorText + 8, &info[2], 4);
+    const std::string vendorText = cpuVendor();
     __cpuid(info, 0x80000000);
     unsigned int maxExtended = static_cast<unsigned int>(info[0]);
     std::string brand;
@@ -3264,6 +3261,11 @@ std::expected<MachineModel, std::string> measureMachine(bool, Sink)
 {
     return std::unexpected("only x86-64 is supported");
 }
+
+std::string cpuVendor()
+{
+    return "";
+}
 #else
 namespace {
 using MeasureClock = std::chrono::steady_clock;
@@ -3846,6 +3848,17 @@ std::expected<void, std::string> measureCoreToCore(const Timing& timing, Sink pr
     return {};
 }
 } // namespace
+
+std::string cpuVendor()
+{
+    // CPUID leaf 0 spells the vendor across EBX, EDX and ECX, in that order.
+    const CpuidRegisters leaf0 = cpuid(0, 0);
+    char text[13] = {};
+    std::memcpy(text, &leaf0.b, 4);
+    std::memcpy(text + 4, &leaf0.d, 4);
+    std::memcpy(text + 8, &leaf0.c, 4);
+    return text;
+}
 
 std::expected<MachineModel, std::string> measureMachine(bool quick, Sink progress)
 {

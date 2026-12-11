@@ -280,6 +280,16 @@ int runCpuTests()
         }
     }
 
+#ifdef __linux__
+    // 11. llc-misses is refused, before any perf event opens, on every processor but Intel's.
+    {
+        Result llc = runForge({ "cpu", "--sample-child", "--counter", "llc-misses", "--", selfExe, "--child", "cpu-busy", "1" });
+        const bool refused = llc.err.find("machine has no perf event for --counter llc-misses") != std::string::npos;
+        CHECK(refused == (cpuVendor() != "GenuineIntel"));
+        CHECK(!refused || (llc.code == 1 && llc.out.empty()));
+    }
+#endif
+
     removeAll(dir);
     std::fprintf(stderr, "cpu: %d checks, %d failures\n", checks - beforeChecks, failures - beforeFailures);
     return failures == beforeFailures ? 0 : 1;
