@@ -1,8 +1,8 @@
 // forge cache (toolkit/README.md, "forge cache"): simulated caches for a program compiled with
-// clang's load and store hooks. The simulation runs inside the program, in cacheRuntime.c, which
-// forge embeds and compiles with the pinned clang on first use. This file prints the flags, runs
-// the program, merges and symbolises the runtime's reports, and counts in a unit's IR what the
-// hooks cannot see.
+// AddressSanitizer's instrumentation in callback mode, the callbacks renamed to forge's. The
+// simulation runs inside the program, in cacheRuntime.c, which forge embeds and compiles with the
+// pinned clang on first use. This file prints the flags, runs the program, merges and symbolises
+// the runtime's reports, and counts in a unit's IR what the callbacks cannot see.
 #include "forge.h"
 
 #include <algorithm>
@@ -24,13 +24,51 @@
 
 namespace {
 
-// The clang options that make each load and store of 1, 2, 4, 8 or 16 bytes call the runtime's
-// `__sanitizer_cov_load<N>` or `__sanitizer_cov_store<N>` just before it. clang inserts no hook
-// unless a coverage kind is named, and func without a trace-pc option inserts nothing else (clang
-// 23.1.1's IR shows only the hook calls). An access of another size calls no hook (forge cache gaps
-// counts those); prefer-vector-width=128 keeps vectorised loops at 16-byte accesses, which do.
-constexpr std::array<std::string_view, 2> hookFlags{ "-fsanitize-coverage=func,trace-loads,trace-stores",
-                                                     "-mprefer-vector-width=128" };
+// The clang options that make every load and store, of any width, call the runtime just before it:
+// `__forge_cache_load<n>` or `__forge_cache_store<n>` for 1, 2, 4, 8 or 16 bytes,
+// `__forge_cache_loadN` or `__forge_cache_storeN` with the size for any other size or alignment;
+// memcpy, memmove and memset call `__forge_cache_memcpy` and the like in their place. This is
+// AddressSanitizer's instrumentation in callback mode, the callbacks renamed. The -mllvm options
+// turn off what would need AddressSanitizer's own runtime, and every exemption of an access:
+//   asan-constructor-kind=none  no module constructor (it calls `__asan_init`)
+//   asan-stack=0, asan-globals=0  no red zones around locals and globals, nor their registration
+//   asan-opt=0  also the accesses it proves safe without a check: a global's at a constant offset,
+//     a second one to an address in a block
+//   asan-use-stack-safety=0  also the locals a static analysis proves in bounds
+//   asan-skip-promotable-allocas=0  also locals mem2reg could promote, which code compiled without
+//     optimisation keeps in memory
+//   asan-max-ins-per-bb=2^31-1  no cap on the accesses instrumented in one block (default 10000)
+// -fno-sanitize-ignorelist instruments also the functions clang's own list exempts
+// (`asan_ignorelist.txt`: the Microsoft C++ library's `std::_Find_elem`). -fno-sanitize-link-runtime
+// keeps a Linux link step from linking AddressSanitizer's runtime; on Windows clang-cl and clang
+// link it whatever this says (clang 23.1.1), so a Windows build gives these to its compile step
+// only.
+// The two macros turn off the Microsoft C++ library's container annotations, which
+// -fsanitize=address turns on: each object would then record annotate_vector=1 and
+// annotate_string=1 for the linker to match against every other object (0 where compiled without
+// these flags) and link `stl_asan.lib`.
+constexpr std::array<std::string_view, 22> callbackFlags{ "-fsanitize=address",
+                                                          "-fsanitize-address-outline-instrumentation",
+                                                          "-fno-sanitize-ignorelist",
+                                                          "-fno-sanitize-link-runtime",
+                                                          "-mllvm",
+                                                          "-asan-memory-access-callback-prefix=__forge_cache_",
+                                                          "-mllvm",
+                                                          "-asan-constructor-kind=none",
+                                                          "-mllvm",
+                                                          "-asan-stack=0",
+                                                          "-mllvm",
+                                                          "-asan-globals=0",
+                                                          "-mllvm",
+                                                          "-asan-opt=0",
+                                                          "-mllvm",
+                                                          "-asan-use-stack-safety=0",
+                                                          "-mllvm",
+                                                          "-asan-skip-promotable-allocas=0",
+                                                          "-mllvm",
+                                                          "-asan-max-ins-per-bb=2147483647",
+                                                          "-D_DISABLE_VECTOR_ANNOTATION",
+                                                          "-D_DISABLE_STRING_ANNOTATION" };
 
 // The runtime's reuse-distance buckets: [0] distance 0; [b] 2^(b-1) <= d < 2^b for b = 1..18;
 // [19] a first access, or one after the line left the runtime's window of 2^18 lines.
@@ -38,6 +76,8 @@ constexpr std::size_t reuseBuckets = 20;
 // The numbers ahead of the reuse counts in each site of a report: pc, loads, stores, bytes, misses
 // at L1, L2 and the last level, fills, used bytes.
 constexpr std::size_t siteFields = 9;
+// The access sizes the runtime counts apart: 1, 2, 4, 8, 16, 32 and 64 bytes, then any other.
+constexpr std::size_t accessSizes = 8;
 
 std::string cacheHelp()
 {
@@ -49,12 +89,15 @@ std::string cacheHelp()
            "\n"
            "Simulate a program's caches: misses per level and per access site, reuse\n"
            "distances, how much of each fetched line is used, and memory lines that\n"
-           "threads write in turn (false sharing). Compile the program with clang's\n"
-           "load and store hooks and link forge's runtime into it:\n"
+           "threads write in turn (false sharing). Compile the program with\n"
+           "AddressSanitizer's instrumentation in callback mode and link forge's runtime\n"
+           "in place of AddressSanitizer's. On Windows give the compile flags to the\n"
+           "compile step only: a link step that sees -fsanitize=address links\n"
+           "AddressSanitizer's runtime.\n"
            "\n"
            "  flags    Print the compile and linker flags and the runtime object.\n"
            "  run      Run the program and report what the simulated caches saw.\n"
-           "  gaps     Count, per function, the memory operations the hooks miss.\n"
+           "  gaps     Count, per function, the memory operations the callbacks miss.\n"
            "\n"
            "  --geometry <spec>  Caches to simulate: L1=48K/12,L2=512K/8,L3=6M/12,line=64\n"
            "                     (bytes/ways; K, M and G are powers of 1024).\n"
@@ -238,7 +281,7 @@ int cacheFlags(std::span<const std::string_view> args, Sink out, Sink err)
     // Line tables let forge cache run name each site's file and line (Windows: through the PDB that
     // /DEBUG makes).
     std::vector<std::string> clCompile{ "/clang:-gline-tables-only" }, compile{ "-gline-tables-only" };
-    for (std::string_view flag : hookFlags) {
+    for (std::string_view flag : callbackFlags) {
         clCompile.push_back("/clang:" + std::string(flag));
         compile.emplace_back(flag);
     }
@@ -336,9 +379,9 @@ struct SiteCounts {
 };
 
 // Where code is: its module's path and its offset there (the module's load address subtracted on
-// Windows, its load bias on Linux). A hook's return address gives the offset of the instruction
-// after the hook call. The runtime's unattributed site has an empty module and offset 0; an address
-// in no module has an empty module and the address itself.
+// Windows, its load bias on Linux). A callback's return address gives the offset of the instruction
+// after the callback's call. The runtime's unattributed site has an empty module and offset 0; an
+// address in no module has an empty module and the address itself.
 using CodeKey = std::pair<std::string, std::uint64_t>;
 
 // A memory line written by more than one thread of one process.
@@ -366,8 +409,8 @@ struct RunReport {
     std::uint64_t lostAccesses = 0;
     std::uint64_t windowEvictions = 0;
     std::uint64_t sharingUntracked = 0;
-    std::array<std::uint64_t, 5> loadsBySize{}; // 1, 2, 4, 8, 16 bytes
-    std::array<std::uint64_t, 5> storesBySize{};
+    std::array<std::uint64_t, accessSizes> loadsBySize{}; // 1, 2, 4, 8, 16, 32, 64 bytes, any other
+    std::array<std::uint64_t, accessSizes> storesBySize{};
     std::map<CodeKey, SiteCounts> sites;
     std::vector<SharedLine> sharing;
     std::array<std::uint64_t, 5> limits{}; // threads, sites, reuseWindow, sharingLines, writersPerLine
@@ -413,7 +456,7 @@ std::expected<void, std::string> addReport(RunReport& report, std::string_view t
     for (auto [key, sizes] : { std::pair{ "loadsBySize", &report.loadsBySize }, std::pair{ "storesBySize", &report.storesBySize } }) {
         std::size_t k = 0;
         for (JsonRef count : root->get(key).items())
-            if (k < 5)
+            if (k < accessSizes)
                 (*sizes)[k++] += unsignedOf(count);
     }
     std::size_t limit = 0;
@@ -489,8 +532,8 @@ std::map<CodeKey, CodeLocation> locate(const std::set<CodeKey>& codes, std::vect
             byModule[code.first].push_back(code.second);
     std::map<CodeKey, CodeLocation> found;
     for (const auto& [module, offsets] : byModule) {
-        // An offset is a hook's return address; the byte before it belongs to the hook call, which
-        // carries the line of the load or store it reports.
+        // An offset is a callback's return address; the byte before it belongs to the call, which
+        // carries the line of the access it reports (or of the memcpy it stands in for).
         std::vector<std::uint64_t> calls;
         for (std::uint64_t offset : offsets)
             calls.push_back(offset - 1);
@@ -832,16 +875,15 @@ int cacheRun(std::span<const std::string_view> args, Sink out, Sink err)
 
 // --- gaps ---
 
-// What one function's IR shows: the loads and stores a hook reports, and the memory operations no
-// hook sees, by kind.
+// What one function's IR shows: the memory operations a callback reports, and those no callback
+// sees, by kind.
 struct GapCounts {
     std::uint64_t hooked = 0;
-    std::uint64_t wide = 0;   // loads and stores of more than 16 bytes
-    std::uint64_t masked = 0; // masked, gather and scatter intrinsics
-    std::uint64_t bulk = 0;   // memcpy, memmove and memset, as intrinsics or calls
-    std::uint64_t atomic = 0; // atomicrmw and cmpxchg
-    std::uint64_t other = 0;  // loads and stores of another size, or in a function the hooks skip
-    std::uint64_t unseen() const { return wide + masked + bulk + atomic + other; }
+    std::uint64_t intrinsic = 0; // calls to x86 intrinsics with a pointer operand: gathers, scatters, AVX masked loads and stores
+    std::uint64_t assembly = 0;  // inline assembly with a memory operand or a memory clobber
+    std::uint64_t bulk = 0;      // memcpy, memmove and memset no callback stands in for: C library calls by name
+    std::uint64_t other = 0;     // loads, stores, atomics and masked intrinsics without a callback
+    std::uint64_t unseen() const { return intrinsic + assembly + bulk + other; }
 };
 
 struct GapFunction {
@@ -852,97 +894,95 @@ struct GapFunction {
     GapCounts counts;
 };
 
-// The function a call or invoke names directly (`memcpy`), or empty for an indirect call, inline
-// assembly or any other instruction. op: the instruction from its opcode on. A direct callee is the
-// first global the instruction names, and a '(' follows it; an indirect call's first global, if
-// any, is an argument.
-std::string_view calleeOf(std::string_view op)
+// op without its tail-call marker when it is a call, invoke or callbr; empty for any other
+// instruction. op: the instruction from its opcode on.
+std::string_view callOf(std::string_view op)
 {
     for (std::string_view prefix : { "tail ", "musttail ", "notail " })
         if (op.starts_with(prefix))
             op.remove_prefix(prefix.size());
-    if (!op.starts_with("call ") && !op.starts_with("invoke "))
-        return {};
-    const std::size_t at = op.find('@');
+    return op.starts_with("call ") || op.starts_with("invoke ") || op.starts_with("callbr ") ? op : std::string_view();
+}
+
+// The function a call names directly (`memcpy`), or empty for an indirect call or inline assembly.
+// call: callOf's answer. A direct callee is the first global the instruction names, and a '('
+// follows it; an indirect call's first global, if any, is an argument.
+std::string_view calleeOf(std::string_view call)
+{
+    const std::size_t at = call.find('@');
     if (at == std::string_view::npos)
         return {};
-    auto [name, called] = irGlobalName(op, at);
+    auto [name, called] = irGlobalName(call, at);
     return called ? name : std::string_view();
 }
 
-// The type a load or store accesses: `<8 x float>` for `load atomic volatile <8 x float>, ptr %p`,
-// `i32` for `store i32 %v, ptr %p`. op: the instruction from its opcode on.
-std::string_view accessedType(std::string_view op)
+// Whether call (callOf's answer) runs inline assembly that may access memory: it has assembly text,
+// and an indirect (memory) operand or a memory clobber among its constraints. An empty asm with a
+// memory clobber is a compiler barrier and accesses nothing.
+bool asmAccessesMemory(std::string_view call)
 {
-    op.remove_prefix(op.find(' ') + 1);
-    for (std::string_view word : { "atomic ", "volatile " })
-        if (op.starts_with(word))
-            op.remove_prefix(word.size());
-    int depth = 0;
-    std::size_t end = 0;
-    for (; end < op.size(); ++end) {
-        const char c = op[end];
-        if (c == '<' || c == '[' || c == '{' || c == '(')
-            ++depth;
-        else if (c == '>' || c == ']' || c == '}' || c == ')')
-            --depth;
-        else if (depth == 0 && (c == ' ' || c == ','))
-            break;
-    }
-    return op.substr(0, end);
+    // `call <type> asm`, keywords such as `sideeffect`, then `"<text>", "<constraints>"(...)`; LLVM
+    // writes a quote inside either string as \22.
+    const std::size_t keyword = call.find(" asm "), text = call.find('"');
+    if (keyword == std::string_view::npos || text == std::string_view::npos || keyword > text)
+        return false;
+    const std::size_t textEnd = call.find('"', text + 1);
+    const std::size_t open = textEnd == std::string_view::npos ? textEnd : call.find('"', textEnd + 1);
+    const std::size_t close = open == std::string_view::npos ? open : call.find('"', open + 1);
+    if (close == std::string_view::npos)
+        return false;
+    const std::string_view constraints = call.substr(open + 1, close - open - 1);
+    return textEnd > text + 1 &&
+           (constraints.find('*') != std::string_view::npos || constraints.find("~{memory}") != std::string_view::npos);
 }
 
-// The bits of an IR scalar or fixed-length vector type (`i32`, `double`, `ptr`, `<8 x float>`), or
-// 0 for any other type (an aggregate, a scalable vector). A pointer has 64 bits, as on every target
-// forge builds for.
-std::uint64_t typeBits(std::string_view type)
-{
-    if (type.starts_with('<')) {
-        const std::size_t x = type.find(" x ");
-        if (!type.ends_with('>') || x == std::string_view::npos)
-            return 0;
-        auto count = parseUnsignedInt64(type.substr(1, x - 1));
-        return count ? *count * typeBits(type.substr(x + 3, type.size() - x - 4)) : 0;
-    }
-    if (type.size() > 1 && type[0] == 'i')
-        return parseUnsignedInt64(type.substr(1)).value_or(0);
-    constexpr std::array<std::pair<std::string_view, std::uint64_t>, 8> named{
-        { { "half", 16 }, { "bfloat", 16 }, { "float", 32 }, { "double", 64 }, { "x86_fp80", 80 }, { "fp128", 128 }, { "ppc_fp128", 128 }, { "ptr", 64 } }
-    };
-    for (const auto& [name, bits] : named)
-        if (type == name)
-            return bits;
-    return 0;
-}
-
-enum class Callee {
-    other,
-    hook,
-    bulk,
-    masked
+// What an instruction calls, as the instrumentation left it.
+enum class Call {
+    none,      // it is not a call
+    other,     // a call to anything else
+    callback,  // `__forge_cache_load<n>` and the like: reports the access after it
+    replaced,  // a callback in place of a memcpy, memmove or memset, or of an array cookie's load
+    cookie,    // `__asan_poison_cxx_array_cookie`: reports the array cookie's store just before it
+    bulk,      // a memcpy, memmove or memset no callback stands in for
+    masked,    // a generic masked, gather, scatter, expanding, compressing or vector-predicated access
+    intrinsic, // an x86 intrinsic with a pointer operand
 };
 
-Callee classifyCallee(std::string_view name)
+// op: the instruction from its opcode on.
+Call classifyCall(std::string_view op)
 {
-    if (name.starts_with("__sanitizer_cov_load") || name.starts_with("__sanitizer_cov_store"))
-        return Callee::hook;
-    // Copies and fills: the intrinsics in every overload and form (.inline, element-wise atomic)
-    // and the C library functions.
-    for (std::string_view prefix : { "llvm.memcpy", "llvm.memmove", "llvm.memset" })
+    const std::string_view call = callOf(op);
+    if (call.empty())
+        return Call::none;
+    const std::string_view name = calleeOf(call);
+    if (name.starts_with("__forge_cache_load") || name.starts_with("__forge_cache_store"))
+        return Call::callback;
+    if (name == "__forge_cache_memcpy" || name == "__forge_cache_memmove" || name == "__forge_cache_memset" ||
+        name == "__asan_load_cxx_array_cookie")
+        return Call::replaced;
+    if (name == "__asan_poison_cxx_array_cookie")
+        return Call::cookie;
+    // Copies and fills the instrumentation left: calls to the C library by name, and the intrinsics
+    // in a function it skips or in a form it does not replace (element-wise atomic,
+    // memset.pattern).
+    for (std::string_view prefix : { "llvm.memcpy", "llvm.memmove", "llvm.memset", "llvm.experimental.memset" })
         if (name.starts_with(prefix))
-            return Callee::bulk;
+            return Call::bulk;
     if (name == "memcpy" || name == "memmove" || name == "memset")
-        return Callee::bulk;
-    // Masked, gather and scatter accesses: the generic intrinsics, and x86's own.
+        return Call::bulk;
     for (std::string_view prefix : { "llvm.masked.", "llvm.vp.load", "llvm.vp.store", "llvm.vp.gather", "llvm.vp.scatter",
                                      "llvm.experimental.vp.strided." })
         if (name.starts_with(prefix))
-            return Callee::masked;
-    if (name.starts_with("llvm.x86."))
-        for (std::string_view part : { "maskload", "maskstore", "maskmov", "gather", "scatter" })
-            if (name.find(part) != std::string_view::npos)
-                return Callee::masked;
-    return Callee::other;
+            return Call::masked;
+    // x86's own intrinsics, which the instrumentation does not know: one with a pointer operand
+    // reads or writes memory there (gathers, scatters, AVX masked loads and stores, `lddqu`) or
+    // acts on its line (`clflush`).
+    if (name.starts_with("llvm.x86.")) {
+        const std::string_view arguments = call.substr(call.find('(', call.find('@')));
+        if (arguments.starts_with("(ptr ") || arguments.find(", ptr ") != std::string_view::npos)
+            return Call::intrinsic;
+    }
+    return Call::other;
 }
 
 // The function a define line begins: its names and, from its debug information when it has some,
@@ -975,9 +1015,11 @@ std::expected<GapFunction, std::string> describeFunction(std::string_view define
     return function;
 }
 
-// The functions an IR unit defines and what the hooks see in each. A load or store is hooked when
-// the instruction before it calls a hook: SanitizerCoverage puts each hook call just before the
-// access it reports, and no later pass moves instructions within a block.
+// The functions an IR unit defines and what the callbacks see in each. A load, store, atomic or
+// generic masked access is hooked when a callback was called since the function's previous memory
+// operation or call: the instrumentation puts each callback just before the access it reports (a
+// masked access's, one per lane, in blocks of their own just before it), and no later pass moves
+// instructions.
 std::expected<std::vector<GapFunction>, std::string> scanGaps(std::string_view ir, std::string_view root, const std::string& unitFile)
 {
     auto records = readMetadataRecords(ir);
@@ -985,7 +1027,8 @@ std::expected<std::vector<GapFunction>, std::string> scanGaps(std::string_view i
         return std::unexpected(records.error());
     std::vector<GapFunction> functions;
     bool inside = false;
-    Callee pending = Callee::other;
+    bool pending = false;    // a callback since the previous memory operation or call
+    bool otherStore = false; // the previous instruction is a store counted as other
     for (std::string_view raw : splitLines(ir)) {
         const std::string_view line = trim(raw);
         if (!inside) {
@@ -995,7 +1038,7 @@ std::expected<std::vector<GapFunction>, std::string> scanGaps(std::string_view i
                     return std::unexpected(unitFile + ": " + function.error());
                 functions.push_back(std::move(*function));
                 inside = true;
-                pending = Callee::other;
+                pending = otherStore = false;
             }
             continue;
         }
@@ -1010,24 +1053,48 @@ std::expected<std::vector<GapFunction>, std::string> scanGaps(std::string_view i
         if (op.starts_with('%'))
             if (const std::size_t equals = op.find(" = "); equals != std::string_view::npos)
                 op.remove_prefix(equals + 3);
-        const Callee previous = std::exchange(pending, Callee::other);
-        if (op.starts_with("load ") || op.starts_with("store ")) {
-            if (previous == Callee::hook)
+        const bool afterOtherStore = std::exchange(otherStore, false);
+        auto access = [&](bool store) {
+            if (std::exchange(pending, false)) {
                 ++counts.hooked;
-            else if (typeBits(accessedType(op)) > 128)
-                ++counts.wide;
-            else
+            } else {
                 ++counts.other;
-        } else if (op.starts_with("atomicrmw ") || op.starts_with("cmpxchg ")) {
-            ++counts.atomic;
-        } else {
-            const Callee callee = classifyCallee(calleeOf(op));
-            if (callee == Callee::hook)
-                pending = callee;
-            else if (callee == Callee::bulk)
-                ++counts.bulk;
-            else if (callee == Callee::masked)
-                ++counts.masked;
+                otherStore = store;
+            }
+        };
+        if (op.starts_with("load ")) {
+            // The instrumentation's own read of where shadow memory is (Windows), which the backend
+            // deletes as unused.
+            if (op.find("@__asan_shadow_memory_dynamic_address") == std::string_view::npos)
+                access(false);
+            continue;
+        }
+        if (op.starts_with("store ") || op.starts_with("atomicrmw ") || op.starts_with("cmpxchg ")) {
+            access(op.starts_with("store "));
+            continue;
+        }
+        const Call call = classifyCall(op);
+        if (call == Call::none || call == Call::callback) {
+            pending = pending || call == Call::callback;
+            continue;
+        }
+        if (call == Call::masked) {
+            access(false);
+            continue;
+        }
+        pending = false;
+        if (call == Call::replaced) {
+            ++counts.hooked;
+        } else if (call == Call::cookie) {
+            // The cookie's store, which the instrumentation left unchecked for this call to report.
+            counts.other -= afterOtherStore ? 1 : 0;
+            ++counts.hooked;
+        } else if (call == Call::bulk) {
+            ++counts.bulk;
+        } else if (call == Call::intrinsic) {
+            ++counts.intrinsic;
+        } else if (asmAccessesMemory(callOf(op))) {
+            ++counts.assembly;
         }
     }
     return functions;
@@ -1089,14 +1156,12 @@ std::string gapsJson(std::size_t units, const std::vector<GapFunction>& function
     json.beginObject().key("units").integer(units).key("functions").integer(functions.size()).key("hooked").integer(total.hooked);
     json.key("unseen")
         .beginObject()
-        .key("wide")
-        .integer(total.wide)
-        .key("masked")
-        .integer(total.masked)
+        .key("intrinsic")
+        .integer(total.intrinsic)
+        .key("asm")
+        .integer(total.assembly)
         .key("bulk")
         .integer(total.bulk)
-        .key("atomic")
-        .integer(total.atomic)
         .key("other")
         .integer(total.other)
         .endObject();
@@ -1104,8 +1169,8 @@ std::string gapsJson(std::size_t units, const std::vector<GapFunction>& function
     for (std::size_t k = 0; k < functions.size() && k < top; ++k) {
         const GapFunction& function = functions[k];
         json.beginObject().key("function").string(function.name).key("file").string(function.file).key("line").integer(function.line);
-        json.key("hooked").integer(function.counts.hooked).key("wide").integer(function.counts.wide).key("masked").integer(function.counts.masked);
-        json.key("bulk").integer(function.counts.bulk).key("atomic").integer(function.counts.atomic).key("other").integer(function.counts.other);
+        json.key("hooked").integer(function.counts.hooked).key("intrinsic").integer(function.counts.intrinsic);
+        json.key("asm").integer(function.counts.assembly).key("bulk").integer(function.counts.bulk).key("other").integer(function.counts.other);
         json.endObject();
     }
     json.endArray().endObject();
@@ -1115,18 +1180,18 @@ std::string gapsJson(std::size_t units, const std::vector<GapFunction>& function
 std::string gapsText(std::size_t units, const std::vector<GapFunction>& functions, const GapCounts& total, std::size_t top)
 {
     std::string text = "forge cache gaps: " + std::to_string(units) + (units == 1 ? " unit, " : " units, ") +
-                       std::to_string(functions.size()) + " functions; the hooks see " + std::to_string(total.hooked) + " of " +
+                       std::to_string(functions.size()) + " functions; the callbacks see " + std::to_string(total.hooked) + " of " +
                        std::to_string(total.hooked + total.unseen()) + " memory operations\n";
-    text += "unseen: " + std::to_string(total.wide) + " wide, " + std::to_string(total.masked) + " masked, " +
-            std::to_string(total.bulk) + " bulk, " + std::to_string(total.atomic) + " atomic, " + std::to_string(total.other) +
-            " other\n\n  unseen    wide  masked    bulk  atomic   other  hooked  function\n";
+    text += "unseen: " + std::to_string(total.intrinsic) + " intrinsic, " + std::to_string(total.assembly) + " asm, " +
+            std::to_string(total.bulk) + " bulk, " + std::to_string(total.other) +
+            " other\n\n  unseen  intrinsic     asm    bulk   other  hooked  function\n";
     for (std::size_t k = 0; k < functions.size() && k < top; ++k) {
         const GapCounts& c = functions[k].counts;
         char row[80];
-        std::snprintf(row, sizeof row, "%8llu%8llu%8llu%8llu%8llu%8llu%8llu  ", static_cast<unsigned long long>(c.unseen()),
-                      static_cast<unsigned long long>(c.wide), static_cast<unsigned long long>(c.masked),
-                      static_cast<unsigned long long>(c.bulk), static_cast<unsigned long long>(c.atomic),
-                      static_cast<unsigned long long>(c.other), static_cast<unsigned long long>(c.hooked));
+        std::snprintf(row, sizeof row, "%8llu%11llu%8llu%8llu%8llu%8llu  ", static_cast<unsigned long long>(c.unseen()),
+                      static_cast<unsigned long long>(c.intrinsic), static_cast<unsigned long long>(c.assembly),
+                      static_cast<unsigned long long>(c.bulk), static_cast<unsigned long long>(c.other),
+                      static_cast<unsigned long long>(c.hooked));
         const GapFunction& function = functions[k];
         text += row + function.name + (function.file.empty() ? "" : " (" + function.file + ":" + std::to_string(function.line) + ")") + "\n";
     }
@@ -1166,7 +1231,7 @@ int cacheGaps(std::span<const std::string_view> args, Sink out, Sink err)
     auto directory = createTempDirectory("forge-cache-gaps");
     if (!directory)
         return cacheFail(err, directory.error());
-    const std::vector<std::string> extra(hookFlags.begin(), hookFlags.end());
+    const std::vector<std::string> extra(callbackFlags.begin(), callbackFlags.end());
     std::vector<std::expected<std::vector<GapFunction>, std::string>> results(selected->size());
     std::mutex progressLock;
     std::size_t finished = 0;
@@ -1203,10 +1268,9 @@ int cacheGaps(std::span<const std::string_view> args, Sink out, Sink err)
             if (!seen.insert(function.key).second)
                 continue;
             total.hooked += function.counts.hooked;
-            total.wide += function.counts.wide;
-            total.masked += function.counts.masked;
+            total.intrinsic += function.counts.intrinsic;
+            total.assembly += function.counts.assembly;
             total.bulk += function.counts.bulk;
-            total.atomic += function.counts.atomic;
             total.other += function.counts.other;
             functions.push_back(std::move(function));
         }

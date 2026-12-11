@@ -15,12 +15,30 @@ constexpr std::string_view cacheFixtureSource = R"fixture(#include <stdlib.h>
 #include <unistd.h>
 #endif
 
-#define NO_HOOKS __attribute__((no_sanitize("coverage")))
+#define NO_HOOKS __attribute__((no_sanitize("address")))
 #define SCENARIO __attribute__((noinline))
 #define AT(offset) (*(volatile char*)&buffer[(offset)])
 
 /* 4 MiB and a page: the reuse window's 2^18 lines of 16 bytes, and more. */
 _Alignas(4096) static char buffer[(1 << 22) + 4096];
+
+/* 64 bytes, and 32 bytes at any alignment: one access each, whatever the vector width the target has. */
+typedef double Eight __attribute__((vector_size(64)));
+typedef double Four __attribute__((vector_size(32), aligned(1)));
+
+static SCENARIO void wide(void)
+{
+    const Eight eight = *(volatile Eight*)&buffer[0];
+    *(volatile Four*)&buffer[4096 + 8] = (Four){ eight[0], eight[1], eight[2], eight[3] };
+}
+
+/* A copy of 100 bytes from byte 8, a move of 64 bytes to 32 bytes below its source, a fill of 128. */
+static SCENARIO void bulk(void)
+{
+    memcpy(&buffer[8192], &buffer[8], 100);
+    memmove(&buffer[12288], &buffer[12288 + 32], 64);
+    memset(&buffer[16384], 1, 128);
+}
 
 static SCENARIO void stream(void)
 {
@@ -158,7 +176,19 @@ NO_HOOKS int main(int argc, char** argv)
         window(atoi(argv[2]));
     else if (!strcmp(name, "straddle"))
         straddle();
-    else if (!strcmp(name, "false") || !strcmp(name, "padded") || !strcmp(name, "true")) {
+    else if (!strcmp(name, "wide"))
+        wide();
+    else if (!strcmp(name, "bulk")) {
+        /* The callbacks that stand in for memcpy, memmove and memset still do their work. */
+        for (int i = 0; i < 128; ++i) {
+            buffer[8 + i] = (char)i;
+            buffer[12288 + i] = (char)(i + 1);
+        }
+        bulk();
+        for (int i = 0; i < 128; ++i)
+            if ((i < 100 && buffer[8192 + i] != (char)i) || (i < 64 && buffer[12288 + i] != (char)(i + 33)) || buffer[16384 + i] != 1)
+                return 4;
+    } else if (!strcmp(name, "false") || !strcmp(name, "padded") || !strcmp(name, "true")) {
         /* false: ints 0 and 2, and 1 and 3, of one line; padded: a line apart; true: the same. */
         int* first = !strcmp(name, "false") ? adjacent : !strcmp(name, "padded") ? padded : same;
         const int second = !strcmp(name, "false") ? 1 : !strcmp(name, "padded") ? 16 : 0;
@@ -175,6 +205,52 @@ NO_HOOKS int main(int argc, char** argv)
     } else
         return 2;
     return 0;
+}
+)fixture";
+
+// A C++ program whose code calls the runtime for more than loads, stores and bulk copies. An array
+// of a class with a destructor keeps its length in a cookie ahead of it; a throw and a longjmp are
+// calls that do not return; allocators and containers tell AddressSanitizer which memory is in use.
+// It exits 0 when each of those did its job.
+constexpr std::string_view cacheCxxFixtureSource = R"fixture(#include <csetjmp>
+#include <sanitizer/asan_interface.h>
+#include <sanitizer/common_interface_defs.h>
+
+#define NO_HOOKS __attribute__((no_sanitize("address")))
+
+static int destroyed;
+static NO_HOOKS __attribute__((noinline)) void count() { ++destroyed; }
+
+struct Tracked {
+    char value;
+    ~Tracked() { count(); }
+};
+
+/* The cookie: an 8-byte store, then an 8-byte load. */
+__attribute__((noinline)) Tracked* make(int n) { return new Tracked[n]; }
+__attribute__((noinline)) void destroy(Tracked* p) { delete[] p; }
+/* A 4-byte store: the value thrown. */
+__attribute__((noinline)) void fail(int code) { throw code; }
+__attribute__((noinline)) void leave(std::jmp_buf* to) { std::longjmp(*to, 1); }
+
+NO_HOOKS int main()
+{
+    static long region[8];
+    ASAN_POISON_MEMORY_REGION(region, sizeof region);
+    ASAN_UNPOISON_MEMORY_REGION(region, sizeof region);
+    __sanitizer_annotate_contiguous_container(region, region + 8, region + 8, region + 4);
+    __sanitizer_annotate_double_ended_contiguous_container(region, region + 8, region, region + 8, region + 2, region + 6);
+    destroy(make(3));
+    int caught = 0;
+    try {
+        fail(7);
+    } catch (int code) {
+        caught = code;
+    }
+    static std::jmp_buf to;
+    if (!setjmp(to))
+        leave(&to);
+    return destroyed == 3 && caught == 7 ? 0 : 1;
 }
 )fixture";
 
@@ -212,15 +288,17 @@ std::optional<JsonValue> cacheRunReport(const std::string& program, std::string_
     return report;
 }
 
-// Compiles source in dir into program with the pinned clang and links the forge cache runtime.
-// flags: forge cache flags' report. hooks: whether to compile with its compile flags. Returns
-// whether the program was built.
+// Compiles source (C, or C++ when it ends in .cpp) in dir into program with the pinned clang
+// (clang++ on Linux for C++) and links the forge cache runtime, as the README says to: on Windows
+// the compile flags go to a compile step of their own, on Linux to one step that compiles and
+// links. flags: forge cache flags' report. hooks: whether to compile with its compile flags.
+// Returns whether the program was built.
 bool buildCacheFixture(const JsonValue& flags, const std::string& clang, const std::string& dir, const std::string& source,
                        const std::string& program, bool hooks)
 {
 #ifdef _WIN32
     const JsonValue* driver = flags.get("clang-cl");
-    std::vector<std::string> args{ "--no-default-config", "/nologo", "/O2", "/MT" };
+    std::vector<std::string> args{ "--no-default-config", "/nologo", "/O2", "/MT", "/c" };
 #else
     const JsonValue* driver = flags.get("clang");
     std::vector<std::string> args{ "--no-default-config", "-O2" };
@@ -231,20 +309,29 @@ bool buildCacheFixture(const JsonValue& flags, const std::string& clang, const s
     if (hooks)
         for (const JsonValue& flag : driver->get("compile")->arrVal)
             args.push_back(flag.strVal);
+    auto run = [&] {
+        auto ran = runProcess(clang, args, "", dir);
+        CHECK(ran && ran->exitCode == 0);
+        if (ran && ran->exitCode != 0)
+            std::fprintf(stderr, "%s%s", ran->out.c_str(), ran->err.c_str());
+        return ran && ran->exitCode == 0;
+    };
+#ifdef _WIN32
+    if (source.ends_with(".cpp"))
+        args.emplace_back("/EHsc");
+    args.insert(args.end(), { source, "/Fo" + program + ".obj" });
+    if (!run())
+        return false;
+    args = { "--no-default-config", "/nologo", program + ".obj", std::string(flags.get("runtime")->strOr()), "/Fe" + program, "/clang:-fuse-ld=lld",
+             "/link" };
+#else
     args.push_back(source);
     args.emplace_back(flags.get("runtime")->strOr());
-#ifdef _WIN32
-    args.insert(args.end(), { "/Fe" + program, "/clang:-fuse-ld=lld", "/link" });
-#else
     args.insert(args.end(), { "-o", program, "-pthread" });
 #endif
     for (const JsonValue& flag : driver->get("linker")->arrVal)
         args.push_back(flag.strVal);
-    auto built = runProcess(clang, args, "", dir);
-    CHECK(built && built->exitCode == 0);
-    if (built && built->exitCode != 0)
-        std::fprintf(stderr, "%s%s", built->out.c_str(), built->err.c_str());
-    return built && built->exitCode == 0;
+    return run();
 }
 
 // Misses, reuse distances and line use against counts derived by hand from each scenario's
@@ -328,6 +415,41 @@ void cacheSimulationMatchesHandCountedAccesses(const std::string& program)
         CHECK(report->get("loads")->intOr() == 2 && cacheNumbers(report->get("misses")) == std::vector<std::int64_t>({ 2, 2, 2 }));
         CHECK(report->get("fills")->intOr() == 2 && report->get("usedBytes")->intOr() == 5);
         CHECK(cacheNumbers(report->get("reuse")) == cacheReuse({ { 0, 1 }, { 19, 2 } }));
+    }
+    // 16-byte lines. A 64-byte load of lines 0-3, and a 32-byte store at byte 8 of line 256 that
+    // ends at byte 7 of line 258: each access references and fills every line it touches (4 and 3,
+    // all of their 64 and 32 bytes used) and counts one miss per level. Sizes are counted as 1, 2,
+    // 4, 8, 16, 32, 64 and any other.
+    if (auto report = cacheRunReport(program, "L1=4K/4,L2=16K/4,L3=64K/8,line=16", { "wide" })) {
+        CHECK(report->get("loads")->intOr() == 1 && report->get("stores")->intOr() == 1 && report->get("bytes")->intOr() == 96);
+        CHECK(cacheNumbers(report->get("misses")) == std::vector<std::int64_t>({ 2, 2, 2 }));
+        CHECK(report->get("fills")->intOr() == 7 && report->get("usedBytes")->intOr() == 96);
+        CHECK(cacheNumbers(report->get("reuse")) == cacheReuse({ { 19, 7 } }));
+        CHECK(cacheNumbers(report->get("loadsBySize")) == std::vector<std::int64_t>({ 0, 0, 0, 0, 0, 0, 1, 0 }));
+        CHECK(cacheNumbers(report->get("storesBySize")) == std::vector<std::int64_t>({ 0, 0, 0, 0, 0, 1, 0, 0 }));
+    }
+    // memcpy, memmove and memset as a loop of line moves makes them: each piece of the source in
+    // one line is a load, then a store of the same bytes of the destination; each line a fill
+    // writes is a store. The copy reads 56 bytes of line 0 and 44 of line 1 into line 128 and,
+    // across its end, line 129: the second store finds line 128 in L1 at distance 1 (line 1) but
+    // misses line 129. The move reads 32 bytes each of lines 192 and 193 into line 192, which its
+    // first load brought in: its stores hit at distances 0 and 1. The fill writes lines 256 and
+    // 257. Every other reference is a first touch and misses every level. Each call is one site.
+    if (auto report = cacheRunReport(program, geometry, { "bulk" })) {
+        CHECK(report->get("exitCode")->intOr() == 0);
+        CHECK(report->get("loads")->intOr() == 4 && report->get("stores")->intOr() == 6 && report->get("bytes")->intOr() == 456);
+        CHECK(cacheNumbers(report->get("misses")) == std::vector<std::int64_t>({ 8, 8, 8 }));
+        CHECK(report->get("fills")->intOr() == 8 && report->get("usedBytes")->intOr() == 424);
+        CHECK(cacheNumbers(report->get("reuse")) == cacheReuse({ { 0, 1 }, { 1, 2 }, { 19, 8 } }));
+        CHECK(cacheNumbers(report->get("loadsBySize")) == std::vector<std::int64_t>({ 0, 0, 0, 0, 0, 2, 0, 2 }));
+        CHECK(cacheNumbers(report->get("storesBySize")) == std::vector<std::int64_t>({ 0, 0, 0, 0, 0, 2, 2, 2 }));
+        // Loads, stores and L1 misses at each site: the fill's, the move's, the copy's.
+        using Site = std::array<std::int64_t, 3>;
+        std::vector<Site> sites;
+        for (const JsonValue& site : report->get("sites")->arrVal)
+            sites.push_back({ site.get("loads")->intOr(), site.get("stores")->intOr(), cacheNumbers(site.get("misses")).at(0) });
+        std::ranges::sort(sites);
+        CHECK(report->get("siteCount")->intOr() == 3 && sites == std::vector<Site>({ { 0, 2, 2 }, { 2, 2, 2 }, { 2, 2, 4 } }));
     }
 }
 
@@ -415,6 +537,19 @@ void cacheRunsWithoutAReportAreNamedErrors(const std::string& program, const std
     }
 }
 
+// The C++ fixture links, runs to its end and reports only the array cookie's store and load and the
+// thrown value's store: in the Itanium C++ ABI (Linux) the cookie's accesses come through the
+// runtime's stand-ins for AddressSanitizer's cookie functions, which must return the length.
+void cacheRunsCxxCodeThatCallsTheRuntimeBeyondLoadsAndStores(const std::string& program)
+{
+    if (auto report = cacheRunReport(program, "L1=4K/4,L2=16K/4,L3=64K/8,line=64", {})) {
+        CHECK(report->get("exitCode")->intOr() == 0);
+        CHECK(report->get("loads")->intOr() == 1 && report->get("stores")->intOr() == 2 && report->get("bytes")->intOr() == 20);
+        CHECK(cacheNumbers(report->get("loadsBySize")) == std::vector<std::int64_t>({ 0, 0, 0, 1, 0, 0, 0, 0 }));
+        CHECK(cacheNumbers(report->get("storesBySize")) == std::vector<std::int64_t>({ 0, 0, 1, 1, 0, 0, 0, 0 }));
+    }
+}
+
 // A program named by a relative path with a directory part runs from the current directory: on
 // Windows also with NoDefaultCurrentDirectoryInExePath set, which makes CreateProcessW's search for
 // a name skip the current directory.
@@ -442,32 +577,54 @@ void cacheRunStartsAProgramByARelativePath(const std::string& program)
 // by hand from the source.
 void cacheGapsCountsWhatTheHooksCannotSee(const std::string& dir)
 {
-    constexpr std::string_view source = "typedef float Wide __attribute__((vector_size(32)));\n"
-                                        "typedef int WideMask __attribute__((vector_size(32)));\n"
+    constexpr std::string_view source = "#include <immintrin.h>\n"
+                                        "#include <string.h>\n"
+                                        "typedef float Wide __attribute__((vector_size(32)));\n"
                                         "typedef float Four __attribute__((vector_size(16)));\n"
                                         "void wide(Wide* to, const Wide* from) { *to = *from + *from; }\n"
                                         "void four(Four* to, const Four* from) { *to = *from; }\n"
-                                        "__attribute__((target(\"avx\"))) void masked(Wide* to, const Wide* from, const WideMask* mask)\n"
+                                        "__attribute__((target(\"avx2\"))) void gather(double* to, const double* base, const int* index)\n"
                                         "{\n"
-                                        "    *to = __builtin_ia32_maskloadps256(from, *mask);\n"
+                                        "    _mm256_storeu_pd(to, _mm256_i32gather_pd(base, _mm_loadu_si128((const __m128i*)index), 8));\n"
+                                        "}\n"
+                                        "__attribute__((target(\"avx512f\"))) void lanes(double* to, const double* from, __mmask8 m)\n"
+                                        "{\n"
+                                        "    _mm512_storeu_pd(to, _mm512_maskz_loadu_pd(m, from));\n"
                                         "}\n"
                                         "int scalar(const int* p, int* q) { q[1] = p[0] + p[2]; return q[0]; }\n"
                                         "void copy(char* to, const char* from, unsigned long n) { __builtin_memcpy(to, from, n); }\n"
+                                        "__attribute__((no_builtin(\"memcpy\"))) void call(char* to, const char* from, unsigned long n) { memcpy(to, from, n); }\n"
                                         "long count(long* counter) { return __atomic_fetch_add(counter, 1, __ATOMIC_SEQ_CST); }\n"
-                                        "__attribute__((no_sanitize(\"coverage\"))) int skipped(const int* p) { return p[0]; }\n"
-                                        "__attribute__((no_sanitize(\"coverage\"))) void skippedFour(Four* to, const Four* from) { *to = *from; }\n"
+                                        "int assembly(const int* p) { int v; __asm__(\"movl %1, %0\" : \"=r\"(v) : \"m\"(*p)); return v; }\n"
+                                        "__attribute__((no_sanitize(\"address\"))) int skipped(const int* p) { return p[0]; }\n"
+                                        "__attribute__((no_sanitize(\"address\"))) void skippedFour(Four* to, const Four* from) { *to = *from; }\n"
                                         "__attribute__((nodebug)) int unplaced(const int* p) { return p[1]; }\n";
     writeFixture(dir + "gaps.c", source);
     // Two C++ units that both compile a member function their header defines: it counts once, by
     // its qualified name. Line tables record the namespaces and classes in CodeView (Windows) only,
-    // so elsewhere the name is the bare `sum`.
+    // so elsewhere the name is the bare `sum`. An array of a class with a destructor keeps its
+    // length in a cookie ahead of it: a plain store and load in the Microsoft C++ ABI, and in the
+    // Itanium ABI (Linux) a store marked `nosanitize` that `__asan_poison_cxx_array_cookie` reports
+    // and a call to `__asan_load_cxx_array_cookie` in place of the load. clang's own ignorelist
+    // names the Microsoft C++ library's `std::_Find_elem`, here a template of that name.
     writeFixture(dir + "box.h", "namespace ns {\n"
                                 "struct Box {\n"
                                 "    int value;\n"
                                 "    __attribute__((noinline)) int sum() const { return value; }\n"
                                 "};\n"
                                 "}\n");
-    writeFixture(dir + "one.cpp", "#include \"box.h\"\nint one(const ns::Box* box) { return box->sum(); }\n");
+    writeFixture(dir + "one.cpp", "#include \"box.h\"\n"
+                                  "int one(const ns::Box* box) { return box->sum(); }\n"
+                                  "struct Tracked {\n"
+                                  "    int value;\n"
+                                  "    ~Tracked();\n"
+                                  "};\n"
+                                  "Tracked* make(int n) { return new Tracked[n]; }\n"
+                                  "void destroy(Tracked* p) { delete[] p; }\n"
+                                  "namespace std {\n"
+                                  "template <class T> __attribute__((noinline)) int _Find_elem(const T* p) { return p[0]; }\n"
+                                  "}\n"
+                                  "int find(const char* p) { return std::_Find_elem(p); }\n");
     writeFixture(dir + "two.cpp", "#include \"box.h\"\nint two(const ns::Box* box) { return box->sum(); }\n");
     // Warnings are errors, as in many real builds: a flag the IR compile leaves unused fails it.
     JsonWriter db;
@@ -489,48 +646,61 @@ void cacheGapsCountsWhatTheHooksCannotSee(const std::string& dir)
         if (result.code != 0)
             std::fprintf(stderr, "%s", result.err.c_str());
         auto report = parseJson(result.out);
-        CHECK(report && report->get("units") && report->get("units")->intOr() == 3 && report->get("functions")->intOr() == 12);
+        CHECK(report && report->get("units") && report->get("units")->intOr() == 3 && report->get("functions")->intOr() == 19);
         if (!report || !report->get("unseen") || !report->get("top"))
             return;
-        // wide: a 32-byte load and store. four: a 16-byte load and store, which have hooks. masked:
-        // the mask's 32-byte load, the masked load, the 32-byte store. scalar: three 4-byte loads
-        // and a store, all hooked. copy: one memcpy of unknown size. count: one atomicrmw.
-        // skipped: a 4-byte load in a function without hooks; skippedFour: a 16-byte load and store
-        // there, not wide. ns::Box::sum: one 4-byte load. unplaced: one 4-byte load, in a function
-        // without debug information, so with no file and line 0 rather than a guessed place.
+        // Each function's hooked operations, then its unseen ones: target intrinsics, inline
+        // assembly, bulk calls, other. wide: a 32-byte load and store. four: a 16-byte one. gather:
+        // the index's load and the 32-byte store are hooked, the gather intrinsic is not. lanes: a
+        // masked load, hooked lane by lane, and a 64-byte store. scalar: three 4-byte loads and a
+        // store. copy: one memcpy, through the runtime. call: a memcpy left a call to the C library
+        // (no_builtin). count: one atomic add. assembly: an asm statement with a memory operand.
+        // skipped: a 4-byte load in a function without callbacks; skippedFour: a 16-byte load and
+        // store there. ns::Box::sum: one 4-byte load. make, destroy: the array cookie's store and
+        // load. std::_Find_elem: one 1-byte load (find, which calls it, has none). unplaced: one
+        // 4-byte load, in a function without debug information, so with no file and line 0 rather
+        // than a guessed place.
         const JsonValue& unseen = *report->get("unseen");
-        CHECK(report->get("hooked")->intOr() == 8 && unseen.get("wide")->intOr() == 4 && unseen.get("masked")->intOr() == 1);
-        CHECK(unseen.get("bulk")->intOr() == 1 && unseen.get("atomic")->intOr() == 1 && unseen.get("other")->intOr() == 3);
+        CHECK(report->get("hooked")->intOr() == 19 && unseen.get("intrinsic")->intOr() == 1 && unseen.get("asm")->intOr() == 1);
+        CHECK(unseen.get("bulk")->intOr() == 1 && unseen.get("other")->intOr() == 3);
         using Place = std::pair<std::string, std::int64_t>; // file and line
         std::map<std::string, std::vector<std::int64_t>> counts;
         std::map<std::string, Place> places;
         for (const JsonValue& function : report->get("top")->arrVal) {
             const std::string name(function.get("function")->strOr());
-            for (std::string_view key : { "hooked", "wide", "masked", "bulk", "atomic", "other" })
+            for (std::string_view key : { "hooked", "intrinsic", "asm", "bulk", "other" })
                 counts[name].push_back(function.get(key)->intOr(-1));
             places[name] = { std::string(function.get("file")->strOr()), function.get("line")->intOr(-1) };
         }
-        CHECK(counts["wide"] == std::vector<std::int64_t>({ 0, 2, 0, 0, 0, 0 }));
-        CHECK(counts["four"] == std::vector<std::int64_t>({ 2, 0, 0, 0, 0, 0 }));
-        CHECK(counts["masked"] == std::vector<std::int64_t>({ 0, 2, 1, 0, 0, 0 }));
-        CHECK(counts["scalar"] == std::vector<std::int64_t>({ 4, 0, 0, 0, 0, 0 }));
-        CHECK(counts["copy"] == std::vector<std::int64_t>({ 0, 0, 0, 1, 0, 0 }));
-        CHECK(counts["count"] == std::vector<std::int64_t>({ 0, 0, 0, 0, 1, 0 }));
-        CHECK(counts["skipped"] == std::vector<std::int64_t>({ 0, 0, 0, 0, 0, 1 }));
-        CHECK(counts["skippedFour"] == std::vector<std::int64_t>({ 0, 0, 0, 0, 0, 2 }));
+        CHECK(counts["wide"] == std::vector<std::int64_t>({ 2, 0, 0, 0, 0 }));
+        CHECK(counts["four"] == std::vector<std::int64_t>({ 2, 0, 0, 0, 0 }));
+        CHECK(counts["gather"] == std::vector<std::int64_t>({ 2, 1, 0, 0, 0 }));
+        CHECK(counts["lanes"] == std::vector<std::int64_t>({ 2, 0, 0, 0, 0 }));
+        CHECK(counts["scalar"] == std::vector<std::int64_t>({ 4, 0, 0, 0, 0 }));
+        CHECK(counts["copy"] == std::vector<std::int64_t>({ 1, 0, 0, 0, 0 }));
+        CHECK(counts["call"] == std::vector<std::int64_t>({ 0, 0, 0, 1, 0 }));
+        CHECK(counts["count"] == std::vector<std::int64_t>({ 1, 0, 0, 0, 0 }));
+        CHECK(counts["assembly"] == std::vector<std::int64_t>({ 0, 0, 1, 0, 0 }));
+        CHECK(counts["skipped"] == std::vector<std::int64_t>({ 0, 0, 0, 0, 1 }));
+        CHECK(counts["skippedFour"] == std::vector<std::int64_t>({ 0, 0, 0, 0, 2 }));
 #ifdef _WIN32
         const std::string boxSum = "ns::Box::sum";
 #else
         const std::string boxSum = "sum";
 #endif
-        CHECK(counts[boxSum] == std::vector<std::int64_t>({ 1, 0, 0, 0, 0, 0 }));
-        CHECK(counts["unplaced"] == std::vector<std::int64_t>({ 1, 0, 0, 0, 0, 0 }));
-        CHECK(places["wide"] == Place("gaps.c", 4) && places["masked"] == Place("gaps.c", 6));
-        CHECK(places["skipped"] == Place("gaps.c", 13) && places[boxSum] == Place("box.h", 4));
+        CHECK(counts[boxSum] == std::vector<std::int64_t>({ 1, 0, 0, 0, 0 }));
+        CHECK(counts["make"] == std::vector<std::int64_t>({ 1, 0, 0, 0, 0 }));
+        CHECK(counts["destroy"] == std::vector<std::int64_t>({ 1, 0, 0, 0, 0 }));
+        // The template's name, with or without its namespace and arguments, varies by platform.
+        auto findElem = std::ranges::find_if(counts, [](const auto& entry) { return entry.first.find("_Find_elem") != std::string::npos; });
+        CHECK(findElem != counts.end() && findElem->second == std::vector<std::int64_t>({ 1, 0, 0, 0, 0 }));
+        CHECK(counts["unplaced"] == std::vector<std::int64_t>({ 1, 0, 0, 0, 0 }));
+        CHECK(places["wide"] == Place("gaps.c", 5) && places["gather"] == Place("gaps.c", 7));
+        CHECK(places["skipped"] == Place("gaps.c", 20) && places[boxSum] == Place("box.h", 4));
         CHECK(places["unplaced"] == Place("", 0));
         // --text gives a function a place only when its debug information does.
         Result text = runForge({ "cache", "gaps", "--all", "--text", "--compile-commands", "compile_commands.json" });
-        CHECK(text.out.find("  wide (gaps.c:4)\n") != std::string::npos && text.out.find("  unplaced\n") != std::string::npos);
+        CHECK(text.out.find("  wide (gaps.c:5)\n") != std::string::npos && text.out.find("  unplaced\n") != std::string::npos);
     });
 }
 
@@ -546,17 +716,20 @@ int runCacheTests()
 #endif
     command.file = "fixture.c";
     auto clang = findPinnedClang(command);
-    CHECK(clang.has_value());
+    command.file = "cxx.cpp";
+    auto clangCxx = findPinnedClang(command);
+    CHECK(clang.has_value() && clangCxx.has_value());
     Result flags = runForge({ "cache", "flags" });
     CHECK(flags.code == 0);
     auto flagsReport = parseJson(flags.out);
     CHECK(flagsReport.has_value());
-    if (clang && flagsReport) {
+    if (clang && clangCxx && flagsReport) {
         writeFixture(dir + "fixture.c", cacheFixtureSource);
+        writeFixture(dir + "cxx.cpp", cacheCxxFixtureSource);
 #ifdef _WIN32
-        const std::string program = dir + "fixture.exe", unhooked = dir + "unhooked.exe";
+        const std::string program = dir + "fixture.exe", unhooked = dir + "unhooked.exe", cxx = dir + "cxx.exe";
 #else
-        const std::string program = dir + "fixture", unhooked = dir + "unhooked";
+        const std::string program = dir + "fixture", unhooked = dir + "unhooked", cxx = dir + "cxx";
 #endif
         if (buildCacheFixture(*flagsReport, *clang, dir, dir + "fixture.c", program, true)) {
             cacheSimulationMatchesHandCountedAccesses(program);
@@ -565,6 +738,8 @@ int runCacheTests()
             if (buildCacheFixture(*flagsReport, *clang, dir, dir + "fixture.c", unhooked, false))
                 cacheRunsWithoutAReportAreNamedErrors(program, unhooked);
         }
+        if (buildCacheFixture(*flagsReport, *clangCxx, dir, dir + "cxx.cpp", cxx, true))
+            cacheRunsCxxCodeThatCallsTheRuntimeBeyondLoadsAndStores(cxx);
         cacheGapsCountsWhatTheHooksCannotSee(dir);
     }
     removeAll(dir);

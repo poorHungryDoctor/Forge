@@ -3765,32 +3765,52 @@ Rejection tests cover malformed IR, unsupported semantics, bad arguments and pos
 
 ```powershell
 forge cache flags --text
+$flags = forge cache flags | ConvertFrom-Json
 $clang = "$env:LOCALAPPDATA\toolchains\llvm-23.1.1\bin\clang-cl.exe"
-& $clang /O2 /MT /clang:-gline-tables-only /clang:-fsanitize-coverage=func,trace-loads,trace-stores `
-    /clang:-mprefer-vector-width=128 matmul.c <runtime> /Fe:matmul.exe /clang:-fuse-ld=lld /link /DEBUG
+& $clang /c /O2 /MT $flags.'clang-cl'.compile matmul.c
+& $clang /MT matmul.obj $flags.runtime /Fe:matmul.exe /clang:-fuse-ld=lld /link $flags.'clang-cl'.linker
 forge cache run --text -- .\matmul.exe ikj 256
 forge cache gaps --changed
 ```
 
 Simulated data caches for one run of a program, as valgrind's cachegrind gives them, plus the
 memory lines threads write in turn (false sharing), on Windows and Linux, with no valgrind, no
-admin rights and no new dependency. clang's SanitizerCoverage hooks
-(`-fsanitize-coverage=func,trace-loads,trace-stores`) make every load and store of 1, 2, 4, 8 or
-16 bytes call `__sanitizer_cov_load<N>(address)` or `__sanitizer_cov_store<N>(address)` just before
-it. forge embeds a C runtime, `cacheRuntime.c`, that defines those functions and simulates the
-caches inside the program; at exit it writes one JSON report, which forge merges with those of any
-other process of the run, symbolises and ranks.
+admin rights and no new dependency. clang's AddressSanitizer instrumentation, in callback mode
+with its callbacks renamed, makes every load and store, of any width, call
+`__forge_cache_load<n>(address)` or `__forge_cache_store<n>(address)` (n = 1, 2, 4, 8, 16), or
+`__forge_cache_loadN(address, size)` or `__forge_cache_storeN(address, size)` (any other size or
+alignment), just before it, and replaces each `memcpy`, `memmove` and `memset` with
+`__forge_cache_memcpy` and the like. forge embeds a C runtime, `cacheRuntime.c`, that defines
+those functions in place of AddressSanitizer's runtime and simulates the caches inside the
+program; at exit it writes one JSON report, which forge merges with those of any other process of
+the run, symbolises and ranks.
 
 - **`forge cache flags [--text]`** compiles the runtime with the pinned clang on first use, never
-  with the hooks (`/O2 /Zl /GS-`, C17; `-O2 -fPIC` on Linux), caches it as forge run caches
+  instrumented (`/O2 /Zl /GS-`, C17; `-O2 -fPIC` on Linux), caches it as forge run caches
   scripts (`%LOCALAPPDATA%\Forge\scripts\<key>.obj`, `$XDG_CACHE_HOME/forge/scripts/<key>.o`), and
   prints `{"runtime": <object>, "clang-cl": {"compile": [...], "linker": ["/DEBUG"]}, "clang":
   {"compile": [...], "linker": []}}`. Compile with `compile`, add the runtime object to the link,
   and link with `linker`: `/DEBUG` writes the PDB that file and line come from, and
-  `-gline-tables-only` gives lines without full debug information. `func` is in the flags because
-  clang 23.1.1 inserts no load or store hook without a coverage kind; without a `trace-pc` option
-  it inserts nothing else (checked in the IR). `-mprefer-vector-width=128` keeps vectorised loops at
-  16-byte accesses, which have hooks.
+  `-gline-tables-only` gives lines without full debug information. On Windows give `compile` to
+  the compile step only: a link step that sees `-fsanitize=address` links AddressSanitizer's
+  runtime, whose functions clash with forge's (clang-cl and clang both,
+  `-fno-sanitize-link-runtime` notwithstanding). On Linux `-fno-sanitize-link-runtime` keeps it
+  out, so the flags may also go to a step that compiles and links. The `-mllvm` options turn off
+  what needs AddressSanitizer's own runtime (module constructors; red zones around locals and
+  globals) and every exemption it makes of an access: a second access to an address in a block, a
+  global's at a constant offset, locals a static analysis proves in bounds, locals that code
+  compiled without optimisation keeps in memory, accesses past the 10,000th of a block.
+  `-fno-sanitize-ignorelist` instruments also the one function clang's own list exempts, the
+  Microsoft C++ library's `std::_Find_elem`. `-D_DISABLE_VECTOR_ANNOTATION
+  -D_DISABLE_STRING_ANNOTATION` turn off that library's container annotations, which
+  `-fsanitize=address` turns on: each object would then record `annotate_vector=1` and
+  `annotate_string=1` for the linker to match against objects compiled without the flags (`=0`),
+  and link `stl_asan.lib`. Besides the callbacks, the runtime defines what instrumented code calls
+  of AddressSanitizer's: `__asan_handle_no_return` (before a `throw` or `longjmp`); on Linux the
+  Itanium C++ ABI's array-cookie functions (`new[]` and `delete[]` of a class with a destructor
+  read and write the element count through them, and they count as an 8-byte store and load); and
+  the interface allocators and containers call (`ASAN_POISON_MEMORY_REGION`,
+  `__sanitizer_annotate_contiguous_container`), which does nothing.
 - **`forge cache run [--geometry <spec>] [--top N] [--text] -- <program> [args...]`** runs the
   program with `FORGE_CACHE_OUT` (a new temporary directory) and `FORGE_CACHE_GEOMETRY` set. Child
   processes inherit both, and each instrumented one writes its own report. The program's stdout and
@@ -3803,18 +3823,24 @@ other process of the run, symbolises and ranks.
   12-way L3 has 12288).
 - **`forge cache gaps [--changed|--base <rev>|--all|<path>...] [--compile-commands <p>] [-j N]
   [--top N] [--text]`** compiles each selected unit of `compile_commands.json` (selected as forge
-  opt selects them) to optimised textual IR with the flags above, and counts per function the loads
-  and stores a hook reports and the memory operations none can: `wide` (a load or store of more
-  than 16 bytes), `masked` (masked, gather and scatter intrinsics), `bulk` (`memcpy`, `memmove`,
-  `memset`, as calls or intrinsics), `atomic` (`atomicrmw`, `cmpxchg`) and `other` (any other
-  load or store without a hook: an odd size such as a 12-byte `<3 x float>`, or a function
-  SanitizerCoverage skips, such as one marked `no_sanitize("coverage")`). A load or store is
-  hooked when the instruction before it calls a hook: SanitizerCoverage puts each call just before
-  its access. Functions are listed by unseen operations, with file and line from their debug
-  information (a function without it has an empty `file` and `line` 0, and `--text` shows no place
-  for it); one a header defines counts once. It prints `{"units", "functions", "hooked",
-  "unseen": {"wide", "masked", "bulk", "atomic", "other"}, "top": [...]}`, each of `top` with
-  `function`, `file`, `line`, `hooked` and the five unseen counts (`--text`: a table).
+  opt selects them) to optimised textual IR with the flags above, and counts per function the
+  memory operations a callback reports (`hooked`) and those none can: `intrinsic` (a call to an
+  x86 intrinsic with a pointer operand: AVX2 and AVX-512 gathers and scatters, AVX masked loads and
+  stores, `lddqu`, `clflush`), `asm` (inline assembly with assembly text and a memory operand or a
+  `memory` clobber), `bulk` (`memcpy`, `memmove` or `memset` called by name, as under `no_builtin`
+  or `-fno-builtin`, or left as an intrinsic in a function the instrumentation skips) and `other`
+  (a load, store, atomic or generic masked access without a callback: in a function marked
+  `no_sanitize("address")`, marked `nosanitize` itself, or to another address space). A load,
+  store, atomic or masked access is hooked when a callback was called since the function's
+  previous memory operation or call: the instrumentation puts each callback just before the access
+  it reports (a masked access's, one per lane, in blocks of their own just before it). clang turns
+  AVX-512 masked loads and stores (`_mm512_maskz_loadu_pd`) into generic masked intrinsics, which
+  are hooked; AVX2 and AVX-512 gathers stay x86 intrinsics, which are not. Functions are listed by
+  unseen operations, with file and line from their debug information (a function without it has
+  an empty `file` and `line` 0, and `--text` shows no place for it); one a header defines counts
+  once. It prints `{"units", "functions", "hooked", "unseen": {"intrinsic", "asm", "bulk",
+  "other"}, "top": [...]}`, each of `top` with `function`, `file`, `line`, `hooked` and the four
+  unseen counts (`--text`: a table).
 
 Exit 0 with a report, 2 on invalid input or when there is none: the program does not link the
 runtime ("wrote no report"), ran no hooked load or store, or a process of the run ended without
@@ -3835,15 +3861,16 @@ is a named error on stderr.
 | `misses` | accesses that missed L1, L2 and the last level |
 | `fills`, `usedBytes` | L1 lines brought in by misses, and how many of their bytes were read or written before they left L1 (or the run ended): `usedBytes / (fills * lineBytes)` is the share of fetched bytes used |
 | `reuse` | 20 counts of reuse distance, the number of other lines the thread touched since it last touched this one: [0] distance 0; [b] 2^(b-1) <= distance < 2^b; [19] a first touch, or one after the line left the window (below) |
-| `loadsBySize`, `storesBySize` | hooked accesses of 1, 2, 4, 8 and 16 bytes |
+| `loadsBySize`, `storesBySize` | hooked accesses of 1, 2, 4, 8, 16, 32 and 64 bytes, then of any other size (a 12-byte `<3 x float>`, a 56-byte piece of a `memcpy`) |
 | `siteCount`, `sites` | access sites ranked by misses summed over the levels: `module`, `offset`, `function`, `file`, `line` and the counts above |
 | `sharingCount`, `sharing` | lines several threads of one process stored to, ranked by `transfers` (stores by a thread other than the line's last writer): `kind` (`true` when two writers stored to a common byte, `false` when their bytes are apart), `process`, `address`, `untracked`, and per writer `thread`, `mask` (the bytes it stored to, bit k for byte k, as a `0x` hexadecimal string) and its first store's site |
 | `overflow` | what did not fit the runtime's tables (below) |
 | `limits`, `unsymbolised` | those tables' sizes; modules whose symbols could not be read, and why |
 
-A site is the hook call's return address. On Windows dbghelp reads its function, file and line
-from the PDB beside the module; on Linux the ELF symbol table gives the function, and the line is
-`null` (`--text` says so).
+A site is the callback's return address: one per load or store in the code, and one per call of
+`memcpy`, `memmove` or `memset`. On Windows dbghelp reads its function, file and line from the
+PDB beside the module; on Linux the ELF symbol table gives the function, and the line is `null`
+(`--text` says so).
 
 ### The model, not the machine
 
@@ -3861,18 +3888,30 @@ Every count is the simulation's, and differs from the hardware in these ways:
   misses here; the `sharing` table reports it instead. Threads interleave as the host schedules
   them, so the last level's counts and `transfers` vary from run to run.
 - **Real addresses.** Sets are picked from the addresses the run used, so conflict misses move
-  with the memory layout, as on hardware: `matmul.exe ijk 256` gave L2 misses 1,266,729 in three
-  runs, and 1,285,108 once one more (empty) environment variable was set.
+  with the memory layout, as on hardware: `matmul.exe ijk 200` missed L2 20,932 times in four
+  runs, and 20,929 times in three with one more environment variable (300 bytes) set, its loads,
+  stores, bytes, L1 misses and fills unchanged.
 - **Plain set index.** Every level picks the set from the line address (modulo the set count); a
   real last level hashes addresses over its slices.
-- **Hooked accesses only.** Code compiled without the flags (the C runtime, libraries, system
-  DLLs), accesses the backend adds (register spills, stack arguments, saved registers) and what
-  `forge cache gaps` counts are invisible. Instruction fetches are not simulated.
-- **One line per access.** An access that straddles two lines references both: one miss per
-  level if either missed, but two reuse samples and two fills.
-- **Each copy of the runtime simulates alone.** An executable and a DLL or shared library that
-  each link the runtime have separate caches and separate reports, and a thread that runs code in
-  both counts in each.
+- **Instrumented accesses only.** Code compiled without the flags (the C runtime, libraries,
+  system DLLs), accesses the backend adds (register spills, stack arguments, saved registers) and
+  what `forge cache gaps` counts are invisible. Instruction fetches are not simulated. The flags
+  change the code a little: each callback is a call, around which the backend keeps values in
+  other registers or on the stack, and `-fsanitize=address` implies
+  `-fno-assume-sane-operator-new`, so the compiler no longer assumes that memory from
+  `operator new` is reached through no other pointer.
+- **Every line an access touches.** An access of any width references each line it touches, with
+  the bytes it touches there: one miss per level if any of them missed, but a reuse sample and a
+  fill per line. A masked load or store is one access per lane its mask enables. `memcpy` and
+  `memmove` are simulated as a loop of line moves: each piece of the source within one line is
+  read, then the same bytes of the destination written (they may span two lines); a `memmove`
+  whose ranges overlap as a forward copy. `memset` writes its range line by line. All of a call's
+  accesses count at its site.
+- **Copies of the runtime.** On Windows an executable and a DLL that each link the runtime
+  simulate apart: separate caches and reports, and a thread that runs code in both counts in each.
+  On Linux an executable linked against a shared library that links its own copy binds the
+  library's callbacks to the executable's copy (the first definition in lookup order wins), which
+  then simulates both; the library's copy writes a report with no accesses.
 - **Bounded tables** (below): overflow is counted, never dropped silently.
 
 ### Tables and overflow
@@ -3892,90 +3931,113 @@ first written later are not watched. The last level is one table in the process 
 
 ### Measurements
 
-Measured 2026-12-09 on an i5-1035G4 (4 cores, 8 threads; L1d 48 KiB 12-way, L2 512 KiB 8-way, L3
-6 MiB 12-way, as forge cache run read them from Windows 11), with builds of other checkouts
-running throughout (83% of the CPU busy at one sample); timings are `forge bench` pairs,
-interleaved, minimum (median). The programs are built by the pinned clang-cl with `/O2 /MT
-/clang:-gline-tables-only /clang:-mprefer-vector-width=128` and linked by lld with `/DEBUG`; the
-instrumented builds add `/clang:-fsanitize-coverage=func,trace-loads,trace-stores` and the
-runtime object, as in the example above.
+Measured 2026-12-10 on an i5-1035G4 (4 cores, 8 threads; L1d 48 KiB 12-way, L2 512 KiB 8-way, L3
+6 MiB 12-way, as forge cache run read them from Windows 11), with other work running throughout
+(32% to 57% of the CPU busy at eight samples); timings are `forge bench` pairs, interleaved,
+minimum (median). The plain programs are built by the pinned clang-cl with `/O2 /MT
+/clang:-gline-tables-only` and linked by lld with `/DEBUG`; the instrumented ones are compiled
+with `/O2 /MT` and the `compile` flags, and linked with the runtime object, as in the example
+above.
 
 `matmul.c` multiplies two n x n matrices of doubles: `ijk` keeps the inner loop on k, so it reads
 B down a column; `ikj` keeps it on j, so it reads B and writes C along rows (vectorised to 16-byte
-accesses). n = 512:
+accesses, the widest the default target has). n = 512:
 
 | | ijk | ikj |
 |---|---|---|
-| hooked accesses | 268,960,261 | 201,851,397 |
-| L1 misses | 134,871,556 (50.1%) | 16,908,804 (8.4%) |
-| L2 misses | 134,858,244 | 16,908,804 |
-| L3 misses | 98,308 | 98,309 |
+| hooked accesses | 269,221,893 | 202,113,029 |
+| L1 misses | 134,871,045 (50.1%) | 16,908,293 (8.4%) |
+| L2 misses | 134,857,733 | 16,908,293 |
+| L3 misses | 98,307 | 98,308 |
 | filled L1 bytes used, `usedBytes / (fills * 64)` | 12.8% | 100.0% |
-| native time, 8 pairs | 544 ms (686) | 159 ms (210) |
-| `forge cache run`, one run | 89.9 s | 19.8 s |
+| native time, 8 pairs | 236 ms (346) | 67 ms (123) |
+| `forge cache run`, one run | 42.1 s | 12.6 s |
 
 ijk walks B's column at a 4 KiB stride, so (by the geometry's arithmetic) its 512 lines fall into
 16 of L2's 1024 sets, 128 ways in all, and miss L2 as well as L1; one 8-byte double of each
 64-byte line is used. ikj misses L1 and L2 once per line and uses all of it. Both miss L3 only on
 the 98,304 lines of the three matrices and a few more. ijk's top two sites, both loads at
-`matmul.c:12` in `ijk`, miss L1 and L2 on each of their 67,108,864 accesses: together, B's 512^3
+`matmul.c:10` in `ijk`, miss L1 and L2 on each of their 67,108,864 accesses: together, B's 512^3
 reads.
 
 `counters.c` runs four threads that each add 1 to their own `long long` counter (a relaxed atomic
 load and store): `packed` puts the four in one 64-byte line, `padded` gives each a line. Natively,
-10^8 additions per thread, 8 pairs: packed 430 ms (709), padded 332 ms (386). Under
+10^8 additions per thread, 8 pairs: packed 379 ms (551), padded 271 ms (328). Under
 `forge cache run` with 10^6 additions per thread, packed reports one line, `kind` `false`,
-1,539,500 transfers in its 4,000,000 stores, and the four writers' masks `0xff`, `0xff00`,
-`0xff0000`, `0xff000000` at `counters.c:21` in `count`; padded reports no shared line. Misses are
-14 and 17 at L1: the model has no coherence, so false sharing shows in `sharing`, not in misses.
+1,539,751 transfers in its 4,000,000 stores, and the four writers' masks `0xff`, `0xff00`,
+`0xff0000`, `0xff000000` at `counters.c:23` in `count`; padded reports no shared line. Misses are
+15 and 17 at L1: the model has no coherence, so false sharing shows in `sharing`, not in misses.
 
-Cost, on `matmul.exe ijk 256`: 33,685,765 hooked accesses, none to the line the thread touched
+Cost, on `matmul.exe ijk 256`: 33,751,045 hooked accesses, none to the line the thread touched
 just before (reuse distance 0), so every one takes the simulation's full path. Per access is the
-time less the plain build's, over 33,685,765, from the minimums:
+time less the plain build's, over 33,751,045, from the minimums:
 
 | Run | Pairs | Time | Plain build in the same pairs | Per access |
 |---|---|---|---|---|
-| hooks compiled in, runtime off (no `FORGE_CACHE_OUT`) | 10 | 187 ms (233) | 64 ms (80) | 3.7 ns |
-| runtime on, run directly | 5 | 5,109 ms (5,228) | 78 ms (92) | 149 ns |
-| `forge cache run`, symbolising included | 5 | 5,269 ms (5,434) | 59 ms (67) | 155 ns, 89x the plain run |
+| callbacks compiled in, runtime off (no `FORGE_CACHE_OUT`) | 10 | 123 ms (157) | 53 ms (55) | 2.1 ns |
+| runtime on, run directly | 5 | 4,069 ms (4,805) | 54 ms (58) | 119 ns |
+| `forge cache run`, symbolising included | 5 | 5,028 ms (6,208) | 51 ms (62) | 147 ns, 99x the plain run |
+
+Against the SanitizerCoverage hooks forge cache used before, which see only 1- to 16-byte loads
+and stores: the same program built with `/clang:-fsanitize-coverage=func,trace-loads,trace-stores
+/clang:-mprefer-vector-width=128` and linked with that runtime makes the same accesses (equal
+loads, stores, bytes, L1 misses and fills; L2 misses 1,285,237 against 1,284,790). In the same
+pairs:
+
+| Runtime | Pairs | SanitizerCoverage hooks | Callbacks | Callbacks less hooks, per access, from the minimums (medians) |
+|---|---|---|---|---|
+| off | 10 | 172 ms (219) | 194 ms (258) | 0.6 ns (1.2) |
+| on, run directly | 6 | 4,217 ms (4,702) | 4,389 ms (5,165) | 5.1 ns (13.7) |
+
+The callbacks' runtime-off minimum is 123 ms in the first table and 194 ms in the second,
+measured minutes apart: compare within a table, not across.
 
 A CPU profile of the direct run (`forge cpu --sample-child`, runtime compiled with line tables,
-2,687 samples) puts 79% of them in `cacheLookup` itself, 83% with the renumbering of access times
+1,821 samples) puts 81% of them in `cacheLookup` itself, 85% with the renumbering of access times
 it calls. It reads the reuse-distance tree (2^19 counts of 4 bytes, 2 MiB) and the window's hash
 table (2^19 slots of 16 bytes, 8 MiB), both larger than this machine's L2, and the sets of each
 level. An access to the line the thread touched last skips all of it: the n = 512 runs above,
-run time over hooked accesses, cost 98 ns per access for ikj (66.5% such accesses) and 334 ns
+run time over hooked accesses, cost 62 ns per access for ikj (66.4% such accesses) and 156 ns
 for ijk (none), both under the load stated; without it, unmeasured.
 
 `forge cache gaps toolkit/cache.cpp toolkit/lines.cpp -j 1`, on two of forge's own units with
-their `compile_commands.json` commands (clang-cl `/O2 /WX`, C++23), took 26 s and 41 s in two
-runs and found 299 functions. The hooks see 12,067 of their 13,709 memory operations; the 1,642
-they miss are 1,599 bulk, 25 atomic, 11 wide, 7 other and no masked. The function with the most,
-`runText` in `cache.cpp`, has 198 bulk operations beside 1,146 hooked ones.
+their `compile_commands.json` commands (clang-cl `/O2 /WX`, C++23), took 14.2 s and 13.4 s in two
+runs and found 302 functions. The callbacks see all 13,719 of their memory operations; none is
+unseen (the fixture's units, below, hold one of each unseen kind, and each is counted).
 
 ### Tests
 
-`bash toolkit/build.sh --cache` compiles a fixture program with the pinned clang and the flags
-`forge cache flags` prints, runs its scenarios under `forge cache run --geometry ...`, and checks
-counts worked out by hand from each scenario's accesses: two passes over 1 MiB, one byte a line,
-miss all 32,768 accesses at every level, the second pass at reuse distance 16383; 32 lines that
-fit L1 miss only on their first touch; two lines alternating in a direct-mapped L1 miss every time
-there and twice in L2; a 3-set last level picks sets modulo 3, and a 2-way one keeps two
+`bash toolkit/build.sh --cache` builds a fixture program with the pinned clang and the flags
+`forge cache flags` prints, as above (on Windows a compile step with the flags, then a link step
+without them; on Linux one step), runs its scenarios under `forge cache run --geometry ...`, and
+checks counts worked out by hand from each scenario's accesses: two passes over 1 MiB, one byte a
+line, miss all 32,768 accesses at every level, the second pass at reuse distance 16383; 32 lines
+that fit L1 miss only on their first touch; two lines alternating in a direct-mapped L1 miss every
+time there and twice in L2; a 3-set last level picks sets modulo 3, and a 2-way one keeps two
 alternating lines that L1 and L2 cannot hold together; a hand-written line sequence gives
 distances 0, 1 and 3; 600,000 alternating accesses keep distance 1 across the runtime's
 renumbering of its access times; 2^18 + 8 lines of 16 bytes push 16 lines out of the reuse
-window; a load straddling two lines counts one miss per level and two fills; access sites rank by
-misses, and one site run by two threads counts both; two threads storing to disjoint bytes of one
-line are `false` sharing with their exact masks, to the same bytes `true`, to different lines not
-shared; a ninth writer's stores are counted as untracked; the top site's function, and on Windows
-its line, are the fixture's; the fixture named as `<dir>/fixture.exe` starts from the current
-directory, on Windows also with `NoDefaultCurrentDirectoryInExePath` set. Error cases: a program
-without the runtime, one that ran no hooked access, one that called `_exit`, and malformed or
-unsupported geometries. `forge cache gaps` is run on a C unit and two C++ units under `/WX`
-(`-Werror`), whose functions each hold one kind of operation (a 32-byte load and store, a 16-byte
-one, a masked load, scalar accesses, `memcpy`, an atomic add, a 4-byte and a 16-byte access in
-functions without hooks), and a header's member function both C++ units compile, which counts
-once as `ns::Box::sum`; it checks each function's counts, file and line.
+window; a load straddling two lines counts one miss per level and two fills; a 64-byte load and an
+unaligned 32-byte store reference the 4 and 3 lines they touch, each access one miss per level,
+and count as 64 and 32 bytes; a `memcpy`, a `memmove` and a `memset` count the loads, stores,
+misses and reuse distances of the loop of line moves above, each at its call's site, and still
+copy and fill; access sites rank by misses, and one site run by two threads counts both; two
+threads storing to disjoint bytes of one line are `false` sharing with their exact masks, to the
+same bytes `true`, to different lines not shared; a ninth writer's stores are counted as
+untracked; the top site's function, and on Windows its line, are the fixture's; the fixture named
+as `<dir>/fixture.exe` starts from the current directory, on Windows also with
+`NoDefaultCurrentDirectoryInExePath` set. A C++ program (clang++ on Linux) that makes and deletes
+an array of a class with a destructor, throws, calls `longjmp` and calls AddressSanitizer's
+poisoning and container interface runs to its end and reports only the array cookie's store and
+load and the thrown value's store. Error cases: a program without the runtime, one that ran no
+hooked access, one that called `_exit`, and malformed or unsupported geometries.
+`forge cache gaps` is run on a C unit and two C++ units under `/WX` (`-Werror`), whose functions
+each hold one kind of operation (a 32-byte load and store, a 16-byte one, an AVX2 gather, an
+AVX-512 masked load, scalar accesses, a `memcpy` through the runtime and one left a call to the C
+library, an atomic add, an `asm` statement with a memory operand, a 4-byte and a 16-byte access in
+functions without callbacks, an array cookie's store and load, a function named as the one clang's
+ignorelist exempts), and a header's member function both C++ units compile, which counts once as
+`ns::Box::sum`; it checks each function's counts, file and line.
 
 ## forge keys
 

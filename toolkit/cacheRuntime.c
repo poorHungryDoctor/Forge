@@ -1,12 +1,15 @@
 // The forge cache runtime (toolkit/README.md, "forge cache"). forge compiles it with the pinned
-// clang, without instrumentation; a program compiled with clang's SanitizerCoverage load and store
-// hooks (`forge cache flags`) links it. Every hooked load and store then runs through a simulation
-// of the machine's caches, attributed to its access site (the hook's return address): each thread
-// has a private L1 and L2, all threads share the last level. At exit one JSON file holds what was
-// seen. `forge cache run` sets the environment this reads:
+// clang, without instrumentation; a program compiled with AddressSanitizer's instrumentation in
+// callback mode, the callbacks renamed to forge's (`forge cache flags`), links it in place of
+// AddressSanitizer's runtime. Every load and store of any width, and every memcpy, memmove and
+// memset, then runs through a simulation of the machine's caches, attributed to its access site
+// (the callback's return address): each thread has a private L1 and L2, all threads share the last
+// level. At exit one JSON file holds what was seen. `forge cache run` sets the environment this
+// reads:
 //   FORGE_CACHE_OUT       a directory; the report is <pid>-<runtime address>.json in it
 //   FORGE_CACHE_GEOMETRY  line,l1Bytes,l1Ways,l2Bytes,l2Ways,l3Bytes,l3Ways (decimal)
-// Without FORGE_CACHE_OUT the hooks return at once and nothing is written.
+// Without FORGE_CACHE_OUT the callbacks do only the copies and fills the program asked for, and
+// nothing is written.
 //
 // Every table is bounded; what does not fit is counted in the report, never dropped silently. An
 // access to the line the thread referenced last takes no lock and calls no operating-system
@@ -14,6 +17,7 @@
 #ifndef _WIN32
 #define _GNU_SOURCE // dl_iterate_phdr
 #endif
+#include <sanitizer/asan_interface.h> // the declarations of AddressSanitizer's interface, from clang
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h> // atexit, from the C runtime the program links
@@ -63,6 +67,8 @@ enum {
     // one 64-byte line are all seen. Stores by others are counted as untracked.
     CACHE_WRITERS = 8,
     CACHE_LLC_STRIPES = 256,
+    // Access sizes counted apart: 1, 2, 4, 8, 16, 32 and 64 bytes, then any other.
+    CACHE_SIZES = 8,
 };
 
 // One L1 way. tag: line + 1, 0 when empty. stamp: when last used; the least in a set is the least
@@ -123,8 +129,8 @@ typedef struct {
 } CacheShared;
 
 typedef struct {
-    uint32_t id;           // 1, 2, ... in order of first access
-    uint64_t hooked[2][5]; // [store][size 1, 2, 4, 8, 16]
+    uint32_t id;                     // 1, 2, ... in order of first access
+    uint64_t hooked[2][CACHE_SIZES]; // [store][size class]
     uint64_t clock;
     uint64_t lastTag; // tag of the line referenced last, whose L1 way is lastWay
     CacheL1Way* lastWay;
@@ -904,12 +910,26 @@ static inline void cacheShare(CacheThread* t, uint64_t line, uint64_t mask, uint
     cacheShareSlow(t, tag, mask, siteIndex);
 }
 
-// --- The hooks ---
+// --- The callbacks ---
 
 static __attribute__((noinline)) void cacheLost(void)
 {
     if (__atomic_load_n(&cache.state, __ATOMIC_ACQUIRE) == CACHE_READY && !cache.stopped)
         __atomic_add_fetch(&cache.lostAccesses, 1, __ATOMIC_RELAXED);
+}
+
+// The calling thread, made at its first access; NULL, with the call counted as lost, when its
+// accesses are not simulated: the runtime is off or stopped, or the thread has no tables.
+static inline __attribute__((always_inline)) CacheThread* cacheEnter(void)
+{
+    CacheThread* t = cacheTls;
+    if (__builtin_expect(t == NULL, 0))
+        t = cacheThreadStart();
+    if (__builtin_expect(t->sites == NULL || cache.stopped, 0)) {
+        cacheLost();
+        return NULL;
+    }
+    return t;
 }
 
 // The bytes [offset, offset + n) of a line as a mask; offset + n is at most 64.
@@ -918,60 +938,179 @@ static inline uint64_t cacheBytes(uint32_t offset, uint32_t n)
     return (n >= 64 ? ~(uint64_t)0 : (((uint64_t)1 << n) - 1)) << offset;
 }
 
-// One hooked access of size bytes (sizeClass: its index in 1, 2, 4, 8, 16) at address, by the code
-// at pc. An access that straddles two lines references both, and counts as a miss at a level when
-// either line missed there.
-static inline __attribute__((always_inline)) void cacheAccess(void* address, uint32_t size, int sizeClass, int store, uint64_t pc)
+// The index of size among 1, 2, 4, 8, 16, 32 and 64 bytes, or CACHE_SIZES - 1 for any other. size
+// is at least 1.
+static inline int cacheSizeClass(uint64_t size)
 {
-    CacheThread* t = cacheTls;
-    if (__builtin_expect(t == NULL, 0))
-        t = cacheThreadStart();
-    if (__builtin_expect(t->sites == NULL || cache.stopped, 0)) {
-        cacheLost();
-        return;
-    }
-    ++t->hooked[store][sizeClass];
-    const uint32_t siteIndex = (uint32_t)cacheSiteOf(t, pc);
-    CacheSite* site = &t->sites[siteIndex];
+    return size <= 64 && !(size & (size - 1)) ? __builtin_ctzll(size) : CACHE_SIZES - 1;
+}
+
+// One access of size bytes (at least 1) at address by the code at site: it references every line of
+// [address, address + size) with the bytes it touches there, and counts as a miss at a level when
+// any of those lines missed there.
+static inline __attribute__((always_inline)) void cacheRange(CacheThread* t, CacheSite* site, uint32_t siteIndex, uint64_t address,
+                                                             uint64_t size, int store)
+{
+    ++t->hooked[store][cacheSizeClass(size)];
     if (store)
         ++site->stores;
     else
         ++site->loads;
     site->bytes += size;
-    const uint64_t a = (uint64_t)(uintptr_t)address;
-    const uint64_t first = a >> cache.lineShift, last = (a + size - 1) >> cache.lineShift;
-    const uint32_t offset = (uint32_t)(a & (cache.line - 1));
-    const uint32_t head = first == last ? size : (uint32_t)cache.line - offset;
-    int missed = cacheReference(t, site, siteIndex, first, cacheBytes(offset, head));
+    uint64_t line = address >> cache.lineShift;
+    const uint64_t last = (address + size - 1) >> cache.lineShift;
+    const uint32_t offset = (uint32_t)(address & (cache.line - 1));
+    const uint64_t head = line == last ? size : cache.line - offset;
+    int missed = cacheReference(t, site, siteIndex, line, cacheBytes(offset, (uint32_t)head));
     if (store)
-        cacheShare(t, first, cacheBytes(offset, head), siteIndex);
-    if (__builtin_expect(last != first, 0)) {
-        const int second = cacheReference(t, site, siteIndex, last, cacheBytes(0, size - head));
-        if (second > missed)
-            missed = second;
+        cacheShare(t, line, cacheBytes(offset, (uint32_t)head), siteIndex);
+    for (uint64_t left = size - head; line != last;) {
+        const uint32_t n = (uint32_t)(left < cache.line ? left : cache.line);
+        const int level = cacheReference(t, site, siteIndex, ++line, cacheBytes(0, n));
+        if (level > missed)
+            missed = level;
         if (store)
-            cacheShare(t, last, cacheBytes(0, size - head), siteIndex);
+            cacheShare(t, line, cacheBytes(0, n), siteIndex);
+        left -= n;
     }
     for (int level = 0; level < missed; ++level)
         ++site->misses[level];
 }
 
-#define CACHE_HOOKS(n, sizeClass)                                                                \
-    void __sanitizer_cov_load##n(void* address);                                                 \
-    void __sanitizer_cov_store##n(void* address);                                                \
-    void __sanitizer_cov_load##n(void* address)                                                  \
-    {                                                                                            \
-        cacheAccess(address, n, sizeClass, 0, (uint64_t)(uintptr_t)__builtin_return_address(0)); \
-    }                                                                                            \
-    void __sanitizer_cov_store##n(void* address)                                                 \
-    {                                                                                            \
-        cacheAccess(address, n, sizeClass, 1, (uint64_t)(uintptr_t)__builtin_return_address(0)); \
+// One load or store of size bytes (at least 1) at address, by the code at pc.
+static inline __attribute__((always_inline)) void cacheAccess(uintptr_t address, uint64_t size, int store, uint64_t pc)
+{
+    CacheThread* t = cacheEnter();
+    if (!t)
+        return;
+    const uint32_t siteIndex = (uint32_t)cacheSiteOf(t, pc);
+    cacheRange(t, &t->sites[siteIndex], siteIndex, address, size, store);
+}
+
+// n bytes written at destination by the code at pc, as a loop of line moves writes them: each piece
+// of source (destination itself, for a fill) within one line is one access. A copy (copy: 1) reads
+// the piece of source, then writes the same bytes of the destination, which may span two lines; a
+// fill writes the piece.
+static void cacheBulk(uintptr_t destination, uintptr_t source, uint64_t n, int copy, uint64_t pc)
+{
+    CacheThread* t = n ? cacheEnter() : NULL;
+    if (!t)
+        return;
+    const uint32_t siteIndex = (uint32_t)cacheSiteOf(t, pc);
+    CacheSite* site = &t->sites[siteIndex];
+    for (uint64_t done = 0; done < n;) {
+        const uint64_t at = source + done, room = cache.line - (at & (cache.line - 1));
+        const uint64_t piece = n - done < room ? n - done : room;
+        if (copy)
+            cacheRange(t, site, siteIndex, at, piece, 0);
+        cacheRange(t, site, siteIndex, destination + done, piece, 1);
+        done += piece;
     }
-CACHE_HOOKS(1, 0)
-CACHE_HOOKS(2, 1)
-CACHE_HOOKS(4, 2)
-CACHE_HOOKS(8, 3)
-CACHE_HOOKS(16, 4)
+}
+
+#define CACHE_RETURN_ADDRESS ((uint64_t)(uintptr_t)__builtin_return_address(0))
+
+// AddressSanitizer's callbacks, renamed: a load or store of 1, 2, 4, 8 or 16 bytes calls
+// `__forge_cache_load<n>` or `__forge_cache_store<n>`, one of another size or alignment
+// `__forge_cache_loadN` or `__forge_cache_storeN`, just before it.
+#define CACHE_CALLBACKS(n)                                                                              \
+    void __forge_cache_load##n(uintptr_t address);                                                      \
+    void __forge_cache_store##n(uintptr_t address);                                                     \
+    void __forge_cache_load##n(uintptr_t address) { cacheAccess(address, n, 0, CACHE_RETURN_ADDRESS); } \
+    void __forge_cache_store##n(uintptr_t address) { cacheAccess(address, n, 1, CACHE_RETURN_ADDRESS); }
+CACHE_CALLBACKS(1)
+CACHE_CALLBACKS(2)
+CACHE_CALLBACKS(4)
+CACHE_CALLBACKS(8)
+CACHE_CALLBACKS(16)
+
+void __forge_cache_loadN(uintptr_t address, uintptr_t size);
+void __forge_cache_storeN(uintptr_t address, uintptr_t size);
+void __forge_cache_loadN(uintptr_t address, uintptr_t size)
+{
+    if (size)
+        cacheAccess(address, size, 0, CACHE_RETURN_ADDRESS);
+}
+void __forge_cache_storeN(uintptr_t address, uintptr_t size)
+{
+    if (size)
+        cacheAccess(address, size, 1, CACHE_RETURN_ADDRESS);
+}
+
+// memcpy, memmove and memset, which the instrumentation replaces with these: each does what the
+// program asked, through the C library, and is simulated as a loop of line moves. A memmove whose
+// ranges overlap is simulated as a forward copy.
+void* __forge_cache_memcpy(void* destination, const void* source, size_t n);
+void* __forge_cache_memmove(void* destination, const void* source, size_t n);
+void* __forge_cache_memset(void* destination, int value, size_t n);
+void* __forge_cache_memcpy(void* destination, const void* source, size_t n)
+{
+    cacheBulk((uintptr_t)destination, (uintptr_t)source, n, 1, CACHE_RETURN_ADDRESS);
+    return __builtin_memcpy(destination, source, n);
+}
+void* __forge_cache_memmove(void* destination, const void* source, size_t n)
+{
+    cacheBulk((uintptr_t)destination, (uintptr_t)source, n, 1, CACHE_RETURN_ADDRESS);
+    return __builtin_memmove(destination, source, n);
+}
+void* __forge_cache_memset(void* destination, int value, size_t n)
+{
+    cacheBulk((uintptr_t)destination, (uintptr_t)destination, n, 0, CACHE_RETURN_ADDRESS);
+    return __builtin_memset(destination, value, n);
+}
+
+// The Itanium C++ ABI's array cookie, the element count ahead of an array of a class with a
+// destructor (Linux): the instrumentation leaves the cookie's store unchecked and calls the first
+// after it, and reads the cookie through the second. Each is the access it stands for.
+void __asan_poison_cxx_array_cookie(uintptr_t cookie);
+uintptr_t __asan_load_cxx_array_cookie(uintptr_t* cookie);
+void __asan_poison_cxx_array_cookie(uintptr_t cookie)
+{
+    cacheAccess(cookie, sizeof(uintptr_t), 1, CACHE_RETURN_ADDRESS);
+}
+uintptr_t __asan_load_cxx_array_cookie(uintptr_t* cookie)
+{
+    cacheAccess((uintptr_t)cookie, sizeof(uintptr_t), 0, CACHE_RETURN_ADDRESS);
+    return *cookie;
+}
+
+// Called before each call that does not return (a throw, longjmp, exit), where AddressSanitizer
+// clears the stack's poison; this runtime keeps none.
+void __asan_handle_no_return(void)
+{
+}
+
+// AddressSanitizer's interface for code that manages memory itself, which it calls when compiled
+// with -fsanitize=address: an allocator poisons the memory it holds (`ASAN_POISON_MEMORY_REGION`),
+// a container the capacity it has not filled (libc++'s vector and deque). This runtime checks no
+// access, so each does nothing.
+void __asan_poison_memory_region(void const volatile* address, size_t size)
+{
+    (void)address;
+    (void)size;
+}
+void __asan_unpoison_memory_region(void const volatile* address, size_t size)
+{
+    (void)address;
+    (void)size;
+}
+void __sanitizer_annotate_contiguous_container(const void* begin, const void* end, const void* oldMiddle, const void* newMiddle)
+{
+    (void)begin;
+    (void)end;
+    (void)oldMiddle;
+    (void)newMiddle;
+}
+void __sanitizer_annotate_double_ended_contiguous_container(const void* storageBegin, const void* storageEnd, const void* oldBegin,
+                                                            const void* oldEnd, const void* newBegin, const void* newEnd)
+{
+    (void)storageBegin;
+    (void)storageEnd;
+    (void)oldBegin;
+    (void)oldEnd;
+    (void)newBegin;
+    (void)newEnd;
+}
 
 // --- The report ---
 
@@ -1103,7 +1242,7 @@ static void cacheFinish(void)
     __atomic_store_n(&cache.stopped, 1, __ATOMIC_SEQ_CST);
     uint32_t threads = __atomic_load_n(&cache.nextThread, __ATOMIC_ACQUIRE);
     threads = threads < CACHE_THREADS ? threads : CACHE_THREADS;
-    uint64_t siteCount = 0, hooked[2][5] = { { 0 } }, windowEvictions = 0, sharingUntracked = 0, simulated = 0;
+    uint64_t siteCount = 0, hooked[2][CACHE_SIZES] = { { 0 } }, windowEvictions = 0, sharingUntracked = 0, simulated = 0;
     for (uint32_t id = 1; id <= threads; ++id) {
         CacheThread* t = cache.threads[id];
         if (!t)
@@ -1111,7 +1250,7 @@ static void cacheFinish(void)
         ++simulated;
         siteCount += t->siteCount;
         for (int store = 0; store < 2; ++store)
-            for (int k = 0; k < 5; ++k)
+            for (int k = 0; k < CACHE_SIZES; ++k)
                 hooked[store][k] += t->hooked[store][k];
         windowEvictions += t->windowEvictions;
         sharingUntracked += t->sharingUntracked;
@@ -1157,7 +1296,7 @@ static void cacheFinish(void)
     cacheField(out, ",\"sharingUntracked\":", sharingUntracked);
     for (int store = 0; store < 2; ++store) {
         cacheText(out, store ? "],\"storesBySize\":[" : ",\"loadsBySize\":[");
-        for (int k = 0; k < 5; ++k)
+        for (int k = 0; k < CACHE_SIZES; ++k)
             cacheField(out, k ? "," : "", hooked[store][k]);
     }
     cacheText(out, "],\"modules\":[");

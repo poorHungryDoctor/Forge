@@ -52,6 +52,7 @@ glibc
 hardlink
 Hinnant
 INITGUID
+Itanium
 libc
 libm
 makefile
@@ -88,6 +89,7 @@ WOF
 Wunused
 
 # Programming and numerical terms
+ABI
 accessor
 accessors
 alloc
@@ -107,6 +109,7 @@ conformant
 cpp
 CSR
 dedup
+deque
 DFS
 diffable
 diffeomorphism
