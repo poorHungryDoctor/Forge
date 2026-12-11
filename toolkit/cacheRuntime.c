@@ -10,12 +10,14 @@
 //   FORGE_CACHE_GEOMETRY  line,l1Bytes,l1Ways,l2Bytes,l2Ways,l3Bytes,l3Ways (decimal)
 //   FORGE_CACHE_REUSE     1 to measure reuse distances too; their tables are most of a thread's
 //                         memory, and keeping them most of an access's time
+//   FORGE_CACHE_COHERENCE 1 to model coherence: a store invalidates its line in every other
+//                         thread's L1 and L2, whose next access to it then misses both
 // Without FORGE_CACHE_OUT the callbacks do only the copies and fills the program asked for, and
 // nothing is written.
 //
-// Every table is bounded; what does not fit is counted in the report, never dropped silently. An
-// access to the line the thread referenced last takes no lock and calls no operating-system
-// function: it reads a thread-local pointer and updates that thread's tables.
+// Every table is bounded; what does not fit is counted in the report, never dropped silently.
+// Without coherence an access to the line the thread referenced last takes no lock and calls no
+// operating-system function: it reads a thread-local pointer and updates that thread's tables.
 #ifndef _WIN32
 #define _GNU_SOURCE // dl_iterate_phdr
 #endif
@@ -41,12 +43,12 @@
 enum {
     // Threads with their own caches and tables; a later thread's accesses are only counted. A
     // thread's tables (below) take 1.7 MB and 32 bytes an L1 line and 16 an L2 line (1.9 MB for 48
-    // KiB and 512 KiB), and 17.3 MB more with reuse distances; they are committed at its first
-    // access (Windows charges all of it to the commit limit then) and given memory page by page as
-    // they fill.
+    // KiB and 512 KiB); reuse distances add 17.3 MB, coherence 0.13 MB and 16 bytes an L1 and an L2
+    // line (0.27 MB). They are committed at its first access (Windows charges all of it to the
+    // commit limit then) and given memory page by page as they fill.
     CACHE_THREADS = 256,
-    // Access sites per thread (72 bytes each, and 160 more with reuse distances). Accesses at sites
-    // beyond these are counted at one unattributed site.
+    // Access sites per thread (72 bytes each, 160 more with reuse distances and 8 more with
+    // coherence). Accesses at sites beyond these are counted at one unattributed site.
     CACHE_SITES = 16384,
     CACHE_SITE_SLOTS = 2 * CACHE_SITES,
     // Distinct lines whose reuse distance is exact, per thread: 2^18 lines are 16 MiB of 64-byte
@@ -61,9 +63,10 @@ enum {
     // most CACHE_WINDOW - 1); [19] a first access, or one after the line left the window.
     CACHE_BUCKETS = 20,
     // Memory lines whose writers are recorded: stripes of entries, each stripe behind its own lock,
-    // 160 bytes an entry. An entry is never freed; a stripe takes no new line once three quarters
-    // full, so a lookup always ends at an empty entry. Up to 196,608 lines: 12 MiB of 64-byte
-    // lines.
+    // 160 bytes an entry and 8 more with coherence. An entry is never freed; a stripe takes no new
+    // line once three quarters full, so a lookup always ends at an empty entry. Up to 196,608
+    // lines: 12 MiB of 64-byte lines. With coherence a store invalidates only lines that have an
+    // entry: a line the table has no room for keeps every thread's copies valid.
     CACHE_SHARED_STRIPES = 1024,
     CACHE_SHARED_PER_STRIPE = 256,
     CACHE_SHARED_FULL = CACHE_SHARED_PER_STRIPE / 4 * 3,
@@ -73,6 +76,9 @@ enum {
     CACHE_LLC_STRIPES = 256,
     // Access sizes counted apart: 1, 2, 4, 8, 16, 32 and 64 bytes, then any other.
     CACHE_SIZES = 8,
+    // A lookup's result is the levels it missed, 0-3, with this flag when a copy missed because
+    // another thread's store made it stale.
+    CACHE_STALE = 4,
 };
 
 // One L1 way. tag: line + 1, 0 when empty. stamp: when last used; the least in a set is the least
@@ -94,7 +100,8 @@ typedef struct {
 
 // One access site's statistics. misses[k]: accesses that missed level k + 1. fills: L1 lines its
 // misses brought in; usedBytes: how many bytes of them were used before they left L1. Its reuse
-// counts are in the thread's reuse table, which only FORGE_CACHE_REUSE makes.
+// counts and coherence misses are in the thread's tables that FORGE_CACHE_REUSE and
+// FORGE_CACHE_COHERENCE make.
 typedef struct {
     uint64_t pc;
     uint64_t loads;
@@ -106,6 +113,16 @@ typedef struct {
 } CacheSite;
 
 typedef uint64_t CacheReuse[CACHE_BUCKETS]; // one site's count of accesses per reuse-distance bucket
+
+// With coherence, what one L1 or L2 way of a thread knows of its line's stores. counter: the line's
+// store count in cache.versions, or NULL when the line had no sharing entry yet; seen: that count
+// when the copy was last brought up to date, this thread's own stores included (with counter NULL,
+// the entry count of the line's stripe then). Kept apart from the ways, which stay as they are
+// without coherence.
+typedef struct {
+    uint64_t* counter;
+    uint64_t seen;
+} CacheSync;
 
 typedef struct {
     uint64_t pc;
@@ -159,6 +176,11 @@ typedef struct {
     int32_t* fenwick; // 1..CACHE_TIMES
     uint64_t* lineAt; // the line tag at each time
     CacheLineSlot* lineSlots;
+    // Coherence's tables, NULL without FORGE_CACHE_COHERENCE: each L1 and L2 way's CacheSync, and
+    // each site's coherence misses (CACHE_SITES + 1, as sites).
+    CacheSync* l1Sync;
+    CacheSync* l2Sync;
+    uint64_t* coherence;
 } CacheThread;
 
 enum { CACHE_UNTOUCHED,
@@ -170,7 +192,8 @@ enum { CACHE_UNTOUCHED,
 static struct {
     volatile int state;
     volatile int stopped;
-    int reuse; // FORGE_CACHE_REUSE is 1
+    int reuse;     // FORGE_CACHE_REUSE is 1
+    int coherence; // FORGE_CACHE_COHERENCE is 1
     uint64_t line;
     uint32_t lineShift;
     uint64_t bytes[3];
@@ -179,6 +202,9 @@ static struct {
     CacheWay* llc;
     uint64_t* llcClock;
     CacheShared* shared;
+    uint64_t* versions; // with coherence: each sharing entry's count of stores, in the entry's place
+    // Entries claimed per stripe: written under the stripe's lock after the entry's tag, read
+    // without it (coherence) before a lookup, so a count that has not changed means no new entry.
     uint32_t sharedFill[CACHE_SHARED_STRIPES];
     volatile int llcLocks[CACHE_LLC_STRIPES][16]; // one lock per 64-byte line
     volatile int sharedLocks[CACHE_SHARED_STRIPES][16];
@@ -448,9 +474,21 @@ static int cacheSetGeometry(const char* text)
     return 1;
 }
 
+// Whether the environment variable name is exactly "1".
+static int cacheSwitchOn(const char* name)
+{
+#ifdef _WIN32
+    char value[2];
+    return GetEnvironmentVariableA(name, value, sizeof value) == 1 && value[0] == '1';
+#else
+    const char* value = getenv(name);
+    return value && value[0] == '1' && value[1] == 0;
+#endif
+}
+
 // Reads the environment: false when FORGE_CACHE_OUT is unset (the runtime stays off); otherwise
-// cache.path is the report's path, cache.reuse whether to measure reuse distances, and cache.error
-// says what is wrong with the geometry, if anything.
+// cache.path is the report's path, cache.reuse and cache.coherence what to measure besides misses,
+// and cache.error says what is wrong with the geometry, if anything.
 static int cacheReadSettings(void)
 {
     char geometry[128];
@@ -462,8 +500,6 @@ static int cacheReadSettings(void)
         return 0;
     const DWORD geometryLength = GetEnvironmentVariableA("FORGE_CACHE_GEOMETRY", geometry, sizeof geometry);
     haveGeometry = geometryLength > 0 && geometryLength < sizeof geometry;
-    char reuse[2];
-    cache.reuse = GetEnvironmentVariableA("FORGE_CACHE_REUSE", reuse, sizeof reuse) == 1 && reuse[0] == '1';
     uint64_t n = 0;
     for (; n < length; ++n)
         cache.path[n] = directory[n];
@@ -483,8 +519,6 @@ static int cacheReadSettings(void)
         geometry[k] = 0;
         haveGeometry = geometryText[k] == 0;
     }
-    const char* reuse = getenv("FORGE_CACHE_REUSE");
-    cache.reuse = reuse && reuse[0] == '1' && reuse[1] == 0;
     for (uint64_t k = 0; k < n; ++k)
         cache.path[k] = directory[k];
     cache.path[n++] = '/';
@@ -515,6 +549,8 @@ static int cacheReadSettings(void)
     for (int k = 0; suffix[k]; ++k)
         cache.path[n++] = suffix[k];
     cache.path[n] = 0;
+    cache.reuse = cacheSwitchOn("FORGE_CACHE_REUSE");
+    cache.coherence = cacheSwitchOn("FORGE_CACHE_COHERENCE");
     if (!haveGeometry)
         cacheFail("FORGE_CACHE_GEOMETRY is not set");
     else
@@ -538,7 +574,9 @@ static void cacheStart(void)
             cache.llc = (CacheWay*)cacheAllocate(cache.sets[2] * cache.ways[2] * sizeof(CacheWay));
             cache.llcClock = (uint64_t*)cacheAllocate(cache.sets[2] * sizeof(uint64_t));
             cache.shared = (CacheShared*)cacheAllocate((uint64_t)CACHE_SHARED_STRIPES * CACHE_SHARED_PER_STRIPE * sizeof(CacheShared));
-            if (cache.llc && cache.llcClock && cache.shared)
+            if (cache.coherence)
+                cache.versions = (uint64_t*)cacheAllocate((uint64_t)CACHE_SHARED_STRIPES * CACHE_SHARED_PER_STRIPE * sizeof(uint64_t));
+            if (cache.llc && cache.llcClock && cache.shared && (cache.versions || !cache.coherence))
                 state = CACHE_READY;
             else
                 cacheFail("cannot allocate the last-level cache and the sharing table");
@@ -562,8 +600,9 @@ static __attribute__((noinline)) CacheThread* cacheThreadStart(void)
         return &cacheIdle;
     }
     const uint64_t l1Ways = cache.sets[0] * cache.ways[0], l2Ways = cache.sets[1] * cache.ways[1];
-    const uint64_t reuse = (uint64_t)cache.reuse; // the reuse tables' sizes are 0 without
-    const uint64_t sizes[9] = {
+    // The reuse and coherence tables' sizes are 0 without them.
+    const uint64_t reuse = (uint64_t)cache.reuse, coherence = (uint64_t)cache.coherence;
+    const uint64_t sizes[12] = {
         sizeof(CacheThread),
         l1Ways * sizeof(CacheL1Way),
         l2Ways * sizeof(CacheWay),
@@ -573,9 +612,12 @@ static __attribute__((noinline)) CacheThread* cacheThreadStart(void)
         reuse * (CACHE_TIMES + 1) * sizeof(int32_t),
         reuse * (CACHE_TIMES + 1) * sizeof(uint64_t),
         reuse * CACHE_LINE_SLOTS * sizeof(CacheLineSlot),
+        coherence * l1Ways * sizeof(CacheSync),
+        coherence * l2Ways * sizeof(CacheSync),
+        coherence * (CACHE_SITES + 1) * sizeof(uint64_t),
     };
-    uint64_t total = 0, offsets[9];
-    for (int k = 0; k < 9; ++k) {
+    uint64_t total = 0, offsets[12];
+    for (int k = 0; k < 12; ++k) {
         offsets[k] = total;
         total += (sizes[k] + 63) & ~(uint64_t)63;
     }
@@ -595,6 +637,11 @@ static __attribute__((noinline)) CacheThread* cacheThreadStart(void)
         thread->fenwick = (int32_t*)(block + offsets[6]);
         thread->lineAt = (uint64_t*)(block + offsets[7]);
         thread->lineSlots = (CacheLineSlot*)(block + offsets[8]);
+    }
+    if (cache.coherence) {
+        thread->l1Sync = (CacheSync*)(block + offsets[9]);
+        thread->l2Sync = (CacheSync*)(block + offsets[10]);
+        thread->coherence = (uint64_t*)(block + offsets[11]);
     }
     thread->lastSlot = -1;
     __atomic_store_n(&cache.threads[id], thread, __ATOMIC_RELEASE);
@@ -735,97 +782,6 @@ static void cacheReuse(CacheThread* t, uint32_t siteIndex, uint64_t tag)
     t->lineAt[now] = tag;
 }
 
-// --- Caches: set-associative; a miss, also a store's, replaces the least recently used way ---
-
-static int cacheL2(CacheThread* t, uint64_t line)
-{
-    CacheWay* set = t->l2 + (line & (cache.sets[1] - 1)) * cache.ways[1];
-    CacheWay* victim = set;
-    for (uint64_t w = 0; w < cache.ways[1]; ++w) {
-        if (set[w].tag == line + 1) {
-            set[w].stamp = ++t->clock;
-            return 1;
-        }
-        if (set[w].stamp < victim->stamp)
-            victim = &set[w];
-    }
-    victim->tag = line + 1;
-    victim->stamp = ++t->clock;
-    return 0;
-}
-
-static int cacheLastLevel(uint64_t line)
-{
-    const uint64_t index = cachePowerOfTwo(cache.sets[2]) ? line & (cache.sets[2] - 1) : line % cache.sets[2];
-    volatile int* lock = cache.llcLocks[index % CACHE_LLC_STRIPES];
-    cacheLock(lock);
-    CacheWay* set = cache.llc + index * cache.ways[2];
-    CacheWay* victim = set;
-    int hit = 0;
-    for (uint64_t w = 0; w < cache.ways[2]; ++w) {
-        if (set[w].tag == line + 1) {
-            set[w].stamp = ++cache.llcClock[index];
-            hit = 1;
-            break;
-        }
-        if (set[w].stamp < victim->stamp)
-            victim = &set[w];
-    }
-    if (!hit) {
-        victim->tag = line + 1;
-        victim->stamp = ++cache.llcClock[index];
-    }
-    cacheUnlock(lock);
-    return hit;
-}
-
-// One reference to line, other than to the line referenced last: its reuse distance (with
-// FORGE_CACHE_REUSE), then L1, L2 and the last level until one holds it. mask: the bytes
-// referenced. Returns the levels missed, 0-3.
-static __attribute__((noinline)) int cacheLookup(CacheThread* t, CacheSite* site, uint32_t siteIndex, uint64_t line, uint64_t mask)
-{
-    const uint64_t tag = line + 1;
-    t->lastTag = tag;
-    if (t->reuse)
-        cacheReuse(t, siteIndex, tag);
-    CacheL1Way* set = t->l1 + (line & (cache.sets[0] - 1)) * cache.ways[0];
-    CacheL1Way* victim = set;
-    for (uint64_t w = 0; w < cache.ways[0]; ++w) {
-        if (set[w].tag == tag) {
-            set[w].stamp = ++t->clock;
-            set[w].used |= mask;
-            t->lastWay = &set[w];
-            return 0;
-        }
-        if (set[w].stamp < victim->stamp)
-            victim = &set[w];
-    }
-    if (victim->tag)
-        t->sites[victim->site].usedBytes += (uint64_t)__builtin_popcountll(victim->used);
-    victim->tag = tag;
-    victim->stamp = ++t->clock;
-    victim->used = mask;
-    victim->site = siteIndex;
-    ++site->fills;
-    t->lastWay = victim;
-    if (cacheL2(t, line))
-        return 1;
-    return cacheLastLevel(line) ? 2 : 3;
-}
-
-// A reference to the line referenced last is an L1 hit at distance 0: that line is in L1 and the
-// most recently used of its set already.
-static inline int cacheReference(CacheThread* t, CacheSite* site, uint32_t siteIndex, uint64_t line, uint64_t mask)
-{
-    if (line + 1 == t->lastTag) {
-        t->lastWay->used |= mask;
-        if (t->reuse)
-            ++t->reuse[siteIndex][0];
-        return 0;
-    }
-    return cacheLookup(t, site, siteIndex, line, mask);
-}
-
 // --- Sharing: which threads write which bytes of each line ---
 
 static uint64_t cacheSharedHash(uint64_t tag)
@@ -869,7 +825,8 @@ static __attribute__((noinline)) void cacheShareSlow(CacheThread* t, uint64_t ta
     volatile int* lock = cache.sharedLocks[stripeIndex];
     cacheLock(lock);
     CacheShared* entry = cacheSharedFind(tag, hash);
-    if (!entry && cache.sharedFill[stripeIndex] < CACHE_SHARED_FULL) {
+    const uint32_t fill = __atomic_load_n(&cache.sharedFill[stripeIndex], __ATOMIC_RELAXED);
+    if (!entry && fill < CACHE_SHARED_FULL) {
         CacheShared* stripe = cache.shared + stripeIndex * CACHE_SHARED_PER_STRIPE;
         const uint64_t start = hash / CACHE_SHARED_STRIPES;
         for (uint64_t k = 0;; ++k) {
@@ -879,8 +836,9 @@ static __attribute__((noinline)) void cacheShareSlow(CacheThread* t, uint64_t ta
                 break;
             }
         }
-        ++cache.sharedFill[stripeIndex];
         __atomic_store_n(&entry->tag, tag, __ATOMIC_RELEASE);
+        // After the tag: a lookup that reads the new count first then finds the entry.
+        __atomic_store_n(&cache.sharedFill[stripeIndex], fill + 1, __ATOMIC_RELEASE);
     }
     t->lastStoreTag = tag;
     t->lastShared = entry;
@@ -931,6 +889,180 @@ static inline void cacheShare(CacheThread* t, uint64_t line, uint64_t mask, uint
     cacheShareSlow(t, tag, mask, siteIndex);
 }
 
+// --- Coherence: a store invalidates its line in every other thread's L1 and L2 ---
+//
+// Lazily: each line with a sharing entry counts its stores, and each way of a thread's L1 and L2
+// keeps the count it last saw (CacheSync). A copy is stale when the count moved on without it: a
+// store by another thread. The thread's own stores move what its L1 copy saw along, and that copy
+// hands it to the L2 copy when it leaves L1. Only the accessing thread compares counts, so a store
+// writes nothing in another thread's tables, and which accesses miss depends on how the threads'
+// accesses interleave, as in the program.
+
+// A line's store count as one access sees it. counter: the line's counter, NULL while the line has
+// no sharing entry; value: the count before the access (a store has added itself), or with counter
+// NULL the entry count of the line's stripe; store: whether the access stores, which moves its own
+// copies past its store; known: whether counter and value are set yet: a load learns them from the
+// first copy of the line it checks, or from the sharing table.
+typedef struct {
+    uint64_t* counter;
+    uint64_t value;
+    int store;
+    int known;
+} CacheVersion;
+
+// Completes version for the line tag from the sharing table. skip: a stripe count at which the line
+// had no entry: while the count is the same no entry was claimed since, and nothing is looked up.
+// The count is read first, so an entry claimed after the read raises the count a later access
+// compares.
+static void cacheVersionFind(CacheVersion* version, uint64_t tag, uint64_t skip)
+{
+    const uint64_t hash = cacheSharedHash(tag);
+    const uint64_t count = __atomic_load_n(&cache.sharedFill[hash % CACHE_SHARED_STRIPES], __ATOMIC_ACQUIRE);
+    CacheShared* entry = count == skip ? NULL : cacheSharedFind(tag, hash);
+    version->counter = entry ? &cache.versions[entry - cache.shared] : NULL;
+    version->value = entry ? __atomic_load_n(version->counter, __ATOMIC_RELAXED) : count;
+    version->known = 1;
+}
+
+// Sets sync, a copy just filled or brought up to date, to what the access with version leaves it.
+static void cacheSyncSet(CacheSync* sync, const CacheVersion* version)
+{
+    sync->counter = version->counter;
+    sync->seen = version->value + (uint64_t)(version->counter && version->store);
+}
+
+// Whether the copy of the line tag that sync describes is stale: another thread stored to the line
+// since the copy was last brought up to date. Brings it up to date, completing a load's version
+// from it first.
+static int cacheStale(CacheSync* sync, uint64_t tag, CacheVersion* version)
+{
+    if (!version->known) {
+        if (sync->counter) {
+            version->counter = sync->counter;
+            version->value = __atomic_load_n(sync->counter, __ATOMIC_RELAXED);
+            version->known = 1;
+        } else
+            cacheVersionFind(version, tag, sync->seen);
+    }
+    // A copy brought up to date while its line had no entry predates every store the count holds.
+    const int stale = version->counter && version->value != (sync->counter ? sync->seen : 0);
+    cacheSyncSet(sync, version);
+    return stale;
+}
+
+// A line leaving L1 hands what its copy saw to the thread's L2 copy of it, if any: the stores the
+// thread made through L1 are its own, and do not make the L2 copy stale.
+static void cacheL1Evict(CacheThread* t, const CacheL1Way* way)
+{
+    CacheWay* set = t->l2 + ((way->tag - 1) & (cache.sets[1] - 1)) * cache.ways[1];
+    for (uint64_t w = 0; w < cache.ways[1]; ++w)
+        if (set[w].tag == way->tag) {
+            t->l2Sync[&set[w] - t->l2] = t->l1Sync[way - t->l1];
+            return;
+        }
+}
+
+// --- Caches: set-associative; a miss, also a store's, replaces the least recently used way ---
+
+// Looks line up in the thread's L2, filling it on a miss. version: with coherence, the line's store
+// count as the access sees it, else NULL. Returns 1 on a hit, 0 on a miss, CACHE_STALE on a miss
+// because another thread's store made the copy stale; the copy is then refilled in place.
+static int cacheL2(CacheThread* t, uint64_t line, CacheVersion* version)
+{
+    const uint64_t tag = line + 1;
+    CacheWay* set = t->l2 + (line & (cache.sets[1] - 1)) * cache.ways[1];
+    CacheWay* victim = set;
+    for (uint64_t w = 0; w < cache.ways[1]; ++w) {
+        if (set[w].tag == tag) {
+            set[w].stamp = ++t->clock;
+            return version && cacheStale(&t->l2Sync[&set[w] - t->l2], tag, version) ? CACHE_STALE : 1;
+        }
+        if (set[w].stamp < victim->stamp)
+            victim = &set[w];
+    }
+    victim->tag = tag;
+    victim->stamp = ++t->clock;
+    if (version) {
+        if (!version->known)
+            cacheVersionFind(version, tag, UINT64_MAX);
+        cacheSyncSet(&t->l2Sync[victim - t->l2], version);
+    }
+    return 0;
+}
+
+static int cacheLastLevel(uint64_t line)
+{
+    const uint64_t index = cachePowerOfTwo(cache.sets[2]) ? line & (cache.sets[2] - 1) : line % cache.sets[2];
+    volatile int* lock = cache.llcLocks[index % CACHE_LLC_STRIPES];
+    cacheLock(lock);
+    CacheWay* set = cache.llc + index * cache.ways[2];
+    CacheWay* victim = set;
+    int hit = 0;
+    for (uint64_t w = 0; w < cache.ways[2]; ++w) {
+        if (set[w].tag == line + 1) {
+            set[w].stamp = ++cache.llcClock[index];
+            hit = 1;
+            break;
+        }
+        if (set[w].stamp < victim->stamp)
+            victim = &set[w];
+    }
+    if (!hit) {
+        victim->tag = line + 1;
+        victim->stamp = ++cache.llcClock[index];
+    }
+    cacheUnlock(lock);
+    return hit;
+}
+
+// One reference to line: its reuse distance (with FORGE_CACHE_REUSE), then L1, L2 and the last
+// level until one holds it. mask: the bytes referenced; version: with coherence, the line's store
+// count as the access sees it, else NULL. Returns the levels missed, 0-3, with CACHE_STALE when a
+// copy missed because another thread's store made it stale.
+static __attribute__((noinline)) int cacheLookup(CacheThread* t, CacheSite* site, uint32_t siteIndex, uint64_t line, uint64_t mask,
+                                                 CacheVersion* version)
+{
+    const uint64_t tag = line + 1;
+    t->lastTag = tag;
+    if (t->reuse)
+        cacheReuse(t, siteIndex, tag);
+    CacheL1Way* set = t->l1 + (line & (cache.sets[0] - 1)) * cache.ways[0];
+    CacheL1Way* victim = set;
+    int stale = 0;
+    for (uint64_t w = 0; w < cache.ways[0]; ++w) {
+        if (set[w].tag == tag) {
+            if (version && cacheStale(&t->l1Sync[&set[w] - t->l1], tag, version)) {
+                stale = CACHE_STALE; // a miss: the copy is refilled in place
+                victim = &set[w];
+                break;
+            }
+            set[w].stamp = ++t->clock;
+            set[w].used |= mask;
+            t->lastWay = &set[w];
+            return 0;
+        }
+        if (set[w].stamp < victim->stamp)
+            victim = &set[w];
+    }
+    if (victim->tag) {
+        t->sites[victim->site].usedBytes += (uint64_t)__builtin_popcountll(victim->used);
+        if (version && victim->tag != tag)
+            cacheL1Evict(t, victim);
+    }
+    victim->tag = tag;
+    victim->stamp = ++t->clock;
+    victim->used = mask;
+    victim->site = siteIndex;
+    ++site->fills;
+    t->lastWay = victim;
+    const int l2 = cacheL2(t, line, version); // completes a load's version
+    if (version)
+        cacheSyncSet(&t->l1Sync[victim - t->l1], version);
+    if (l2 == 1)
+        return 1 | stale;
+    return (cacheLastLevel(line) ? 2 : 3) | stale | l2;
+}
+
 // --- The callbacks ---
 
 static __attribute__((noinline)) void cacheLost(void)
@@ -966,9 +1098,38 @@ static inline int cacheSizeClass(uint64_t size)
     return size <= 64 && !(size & (size - 1)) ? __builtin_ctzll(size) : CACHE_SIZES - 1;
 }
 
+// One line of an access: a store's sharing record first, then the caches. mask: the bytes of the
+// line the access touches. Returns what cacheLookup returns.
+static inline __attribute__((always_inline)) int cacheLine(CacheThread* t, CacheSite* site, uint32_t siteIndex, uint64_t line, uint64_t mask,
+                                                           int store)
+{
+    if (store)
+        cacheShare(t, line, mask, siteIndex);
+    if (!cache.coherence) {
+        // A reference to the line referenced last is an L1 hit at distance 0: that line is in L1
+        // and the most recently used of its set already.
+        if (line + 1 == t->lastTag) {
+            t->lastWay->used |= mask;
+            if (t->reuse)
+                ++t->reuse[siteIndex][0];
+            return 0;
+        }
+        return cacheLookup(t, site, siteIndex, line, mask, NULL);
+    }
+    // With coherence even the line referenced last may have gone stale, so every reference looks.
+    CacheVersion version = { NULL, 0, store, 0 };
+    if (store && t->lastShared) {
+        // The store counts itself now; the copies it finds are compared with the count before it.
+        version.counter = &cache.versions[t->lastShared - cache.shared];
+        version.value = __atomic_fetch_add(version.counter, 1, __ATOMIC_RELAXED);
+        version.known = 1;
+    }
+    return cacheLookup(t, site, siteIndex, line, mask, &version);
+}
+
 // One access of size bytes (at least 1) at address by the code at site: it references every line of
 // [address, address + size) with the bytes it touches there, and counts as a miss at a level when
-// any of those lines missed there.
+// any of those lines missed there, and as a coherence miss when a copy of any was stale.
 static inline __attribute__((always_inline)) void cacheRange(CacheThread* t, CacheSite* site, uint32_t siteIndex, uint64_t address,
                                                              uint64_t size, int store)
 {
@@ -982,20 +1143,19 @@ static inline __attribute__((always_inline)) void cacheRange(CacheThread* t, Cac
     const uint64_t last = (address + size - 1) >> cache.lineShift;
     const uint32_t offset = (uint32_t)(address & (cache.line - 1));
     const uint64_t head = line == last ? size : cache.line - offset;
-    int missed = cacheReference(t, site, siteIndex, line, cacheBytes(offset, (uint32_t)head));
-    if (store)
-        cacheShare(t, line, cacheBytes(offset, (uint32_t)head), siteIndex);
+    int result = cacheLine(t, site, siteIndex, line, cacheBytes(offset, (uint32_t)head), store);
+    int missed = result & 3, stale = result & CACHE_STALE;
     for (uint64_t left = size - head; line != last;) {
         const uint32_t n = (uint32_t)(left < cache.line ? left : cache.line);
-        const int level = cacheReference(t, site, siteIndex, ++line, cacheBytes(0, n));
-        if (level > missed)
-            missed = level;
-        if (store)
-            cacheShare(t, line, cacheBytes(0, n), siteIndex);
+        result = cacheLine(t, site, siteIndex, ++line, cacheBytes(0, n), store);
+        missed = (result & 3) > missed ? result & 3 : missed;
+        stale |= result & CACHE_STALE;
         left -= n;
     }
     for (int level = 0; level < missed; ++level)
         ++site->misses[level];
+    if (stale)
+        ++t->coherence[siteIndex];
 }
 
 // One load or store of size bytes (at least 1) at address, by the code at pc.
@@ -1135,9 +1295,10 @@ void __sanitizer_annotate_double_ended_contiguous_container(const void* storageB
 
 // --- The report ---
 
-// One site of the report: its counts summed over threads, and its reuse counts.
+// One site of the report: its counts summed over threads, its coherence misses and reuse counts.
 typedef struct {
     CacheSite counts;
+    uint64_t coherence;
     CacheReuse reuse;
 } CacheSiteTotal;
 
@@ -1153,6 +1314,8 @@ static void cacheAddSite(CacheSiteTotal* total, const CacheThread* t, uint64_t s
         to->misses[level] += from->misses[level];
     to->fills += from->fills;
     to->usedBytes += from->usedBytes;
+    if (t->coherence)
+        total->coherence += t->coherence[s];
     for (int b = 0; t->reuse && b < CACHE_BUCKETS; ++b)
         total->reuse[b] += t->reuse[s][b];
 }
@@ -1333,8 +1496,8 @@ static void cacheFinish(void)
     cacheText(out, "],\"modules\":[");
     cacheModules(out, sites, slots);
     // Each site: pc, loads, stores, bytes, misses at L1, L2 and the last level, fills, used bytes,
-    // then, with FORGE_CACHE_REUSE, the CACHE_BUCKETS reuse counts. Accesses at no attributed site
-    // come last, with pc 0.
+    // then coherence misses with FORGE_CACHE_COHERENCE, then the CACHE_BUCKETS reuse counts with
+    // FORGE_CACHE_REUSE. Accesses at no attributed site come last, with pc 0.
     cacheText(out, "],\"sites\":[");
     int firstSite = 1;
     for (uint64_t s = 0; s <= slots; ++s) {
@@ -1351,6 +1514,8 @@ static void cacheFinish(void)
             cacheField(out, ",", site->misses[level]);
         cacheField(out, ",", site->fills);
         cacheField(out, ",", site->usedBytes);
+        if (cache.coherence)
+            cacheField(out, ",", total->coherence);
         for (int b = 0; cache.reuse && b < CACHE_BUCKETS; ++b)
             cacheField(out, ",", total->reuse[b]);
         cacheText(out, "]");
@@ -1359,7 +1524,7 @@ static void cacheFinish(void)
     cacheText(out, "],\"sharing\":[");
     int firstLine = 1;
     for (uint64_t stripe = 0; stripe < CACHE_SHARED_STRIPES; ++stripe) {
-        if (!cache.sharedFill[stripe])
+        if (!__atomic_load_n(&cache.sharedFill[stripe], __ATOMIC_RELAXED))
             continue; // never touched: its memory stays unread
         for (uint64_t e = 0; e < CACHE_SHARED_PER_STRIPE; ++e) {
             const CacheShared* entry = &cache.shared[stripe * CACHE_SHARED_PER_STRIPE + e];

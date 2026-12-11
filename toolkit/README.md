@@ -3811,9 +3811,10 @@ the run, symbolises and ranks.
   read and write the element count through them, and they count as an 8-byte store and load); and
   the interface allocators and containers call (`ASAN_POISON_MEMORY_REGION`,
   `__sanitizer_annotate_contiguous_container`), which does nothing.
-- **`forge cache run [--geometry <spec>] [--reuse] [--top N] [--text] -- <program> [args...]`**
-  runs the program with `FORGE_CACHE_OUT` (a new temporary directory), `FORGE_CACHE_GEOMETRY` and
-  `FORGE_CACHE_REUSE` (`1` with `--reuse`, else `0`) set. Child processes inherit them, and each
+- **`forge cache run [--geometry <spec>] [--reuse] [--coherence] [--top N] [--text] -- <program>
+  [args...]`** runs the program with `FORGE_CACHE_OUT` (a new temporary directory),
+  `FORGE_CACHE_GEOMETRY`, `FORGE_CACHE_REUSE` and `FORGE_CACHE_COHERENCE` (`1` with `--reuse` and
+  `--coherence`, else `0`) set. Child processes inherit them, and each
   instrumented one writes its own report. The program's stdout and
   stderr go to forge's stderr, so stdout holds only the report. The program's exit code is in the
   report (`exitCode`), not forge's. The caches simulated are this machine's, as the OS reports
@@ -3824,7 +3825,7 @@ the run, symbolises and ranks.
   12-way L3 has 12288). `--reuse` also measures reuse distances (`reuse`, below), whose tables are
   most of a thread's memory and whose upkeep most of an access's time (Tables and Measurements,
   below); without it the report leaves them out rather than giving zeros, and `--text` says they
-  were not measured.
+  were not measured. `--coherence` also counts coherence misses (below).
 - **`forge cache gaps [--changed|--base <rev>|--all|<path>...] [--compile-commands <p>] [-j N]
   [--top N] [--text]`** compiles each selected unit of `compile_commands.json` (selected as forge
   opt selects them) to optimised textual IR with the flags above, and counts per function the
@@ -3864,6 +3865,7 @@ is a named error on stderr.
 | `loads`, `stores`, `bytes` | hooked accesses and the bytes they moved |
 | `misses` | accesses that missed L1, L2 and the last level |
 | `fills`, `usedBytes` | L1 lines brought in by misses, and how many of their bytes were read or written before they left L1 (or the run ended): `usedBytes / (fills * lineBytes)` is the share of fetched bytes used |
+| `coherence` | with `--coherence`: accesses that missed because another thread's store invalidated the line since the thread last touched it, also counted in `misses` (below) |
 | `reuse` | with `--reuse`: 20 counts of reuse distance, the number of other lines the thread touched since it last touched this one: [0] distance 0; [b] 2^(b-1) <= distance < 2^b; [19] a first touch, or one after the line left the window (below) |
 | `loadsBySize`, `storesBySize` | hooked accesses of 1, 2, 4, 8, 16, 32 and 64 bytes, then of any other size (a 12-byte `<3 x float>`, a 56-byte piece of a `memcpy`) |
 | `siteCount`, `sites` | access sites ranked by misses summed over the levels: `module`, `offset`, `function`, `file`, `line` and the counts above |
@@ -3888,9 +3890,14 @@ Every count is the simulation's, and differs from the hardware in these ways:
 - **Non-inclusive, write-allocate, no write-backs.** A miss fills the line at every level that
   missed, a store's miss too; an L1 hit does not touch L2 or the last level; evictions write
   nothing back and evict nothing elsewhere.
-- **No coherence.** A store does not invalidate other threads' copies, so false sharing costs no
-  misses here; the `sharing` table reports it instead. Threads interleave as the host schedules
-  them, so the last level's counts and `transfers` vary from run to run.
+- **Coherence only under `--coherence`.** Without it a store does not invalidate other threads'
+  copies, so false sharing costs no misses; the `sharing` table reports it instead. With it a store
+  invalidates its line in every other thread's L1 and L2: that thread's next access to the line
+  misses both, is counted in `coherence` at its site, and is filled from the last level like any
+  miss. The invalidation is lazy: the sharing table counts each line's stores, and a copy is stale
+  once another thread's store has moved the count on since its thread last touched the line.
+  Threads interleave as the host schedules them, so the last level's counts, `transfers` and
+  coherence misses vary from run to run.
 - **Real addresses.** Sets are picked from the addresses the run used, so conflict misses move
   with the memory layout, as on hardware: `matmul.exe ijk 200` missed L2 20,932 times in four
   runs, and 20,930 times in three with one more environment variable (300 bytes) set, its loads,
@@ -3924,10 +3931,10 @@ Every count is the simulation's, and differs from the hardware in these ways:
 
 | Table | Size | When full |
 |---|---|---|
-| threads | 256, each with its own tables: 1.9 MB with this machine's L1 and L2, 17.3 MB more with `--reuse`, committed at the thread's first access (Windows charges all of it to the commit limit then), given memory page by page as they fill | a later thread's accesses, and those of a thread whose tables cannot be allocated, go to `overflow.lostThreads` / `lostAccesses` |
+| threads | 256, each with its own tables: 1.9 MB with this machine's L1 and L2, 17.3 MB more with `--reuse`, 0.27 MB more with `--coherence`, committed at the thread's first access (Windows charges all of it to the commit limit then), given memory page by page as they fill | a later thread's accesses, and those of a thread whose tables cannot be allocated, go to `overflow.lostThreads` / `lostAccesses` |
 | access sites per thread | 16384 | accesses at further sites count at one unattributed site (`overflow.unattributedAccesses`) |
 | reuse window per thread (`--reuse`) | 2^18 lines (16 MiB of 64-byte lines) | the line touched longest ago leaves the window (`overflow.reuseWindowEvictions`); its next touch counts as a first |
-| sharing table | 196,608 lines (1024 stripes of 256 entries, each stripe full at three quarters), 40 MiB | stores to further lines go to `overflow.sharingUntracked` |
+| sharing table | 196,608 lines (1024 stripes of 256 entries, each stripe full at three quarters), 40 MiB, and 2 MiB of store counts with `--coherence` | stores to further lines go to `overflow.sharingUntracked`, and under `--coherence` invalidate nothing |
 | writers per line | 8 (eight threads each storing to its own 8-byte slot of a 64-byte line) | further writers' stores count in the line's `untracked` |
 
 The sharing table records every line any thread stores to, so a program that stores to more than
@@ -3941,8 +3948,9 @@ Measured 2026-12-10 on an i5-1035G4 (4 cores, 8 threads; L1d 48 KiB 12-way, L2 5
 6 MiB 12-way, as forge cache run read them from Windows 11), with other work running throughout
 (32% to 57% of the CPU busy at eight samples); timings are `forge bench` pairs, interleaved,
 minimum (median). Every number that compares runs with and without `--reuse` was measured later
-the same day, with less other work running (5% to 40% of the CPU busy at twelve samples). The
-plain programs are built by the pinned clang-cl with `/O2 /MT
+the same day, with less other work running (5% to 40% of the CPU busy at twelve samples), and
+every one with and without `--coherence` later still (3% to 16% of the CPU busy at twelve
+samples). The plain programs are built by the pinned clang-cl with `/O2 /MT
 /clang:-gline-tables-only` and linked by lld with `/DEBUG`; the instrumented ones are compiled
 with `/O2 /MT` and the `compile` flags, and linked with the runtime object, as in the example
 above.
@@ -3973,9 +3981,14 @@ reads.
 load and store): `packed` puts the four in one 64-byte line, `padded` gives each a line. Natively,
 10^8 additions per thread, 8 pairs: packed 379 ms (551), padded 271 ms (328). Under
 `forge cache run` with 10^6 additions per thread, packed reports one line, `kind` `false`,
-1,539,751 transfers in its 4,000,000 stores, and the four writers' masks `0xff`, `0xff00`,
-`0xff0000`, `0xff000000` at `counters.c:23` in `count`; padded reports no shared line. Misses are
-15 and 17 at L1: the model has no coherence, so false sharing shows in `sharing`, not in misses.
+1,896,769 transfers in its 4,000,000 stores, and the four writers' masks `0xff`, `0xff00`,
+`0xff0000`, `0xff000000` at `counters.c:23` in `count`; padded reports no shared line. The two
+miss L1 13 and 17 times: without `--coherence` false sharing shows in `sharing`, not in misses.
+With it, in three runs, packed misses L1 and L2 3,792,171 to 4,369,280 times, all but 13 of them
+coherence misses, about one in two of its 8,000,018 accesses (and its transfers are 2,275,365 to
+2,596,162); padded has none, and misses L1 17 or 18 times. `forge cache run`, 8 pairs: packed
+254 ms (313) without `--coherence` and 654 ms (673) with it, 50 ns more an access; padded
+113 ms (123) and 136 ms (147), 3 ns more.
 
 Cost, on `matmul.exe ijk 256`: 33,751,045 hooked accesses, none to the line the thread touched
 just before (reuse distance 0), so every one takes the simulation's full path. Per access is the
@@ -4021,6 +4034,15 @@ line touched last. Memory, from a program whose N threads each make one store an
 reads its private bytes (all it has committed): 9 threads less 1, over 8, give 1.86 MB a thread
 without `--reuse` and 19.2 MB with it, the sizes of the runtime's tables.
 
+`forge cache run --coherence` against `forge cache run`, 5 pairs: on `matmul.exe ijk 256`
+1,854 ms (1,943) against 1,367 ms (1,513), 14 ns more for each of its 33,751,045 accesses; on
+`ikj 256`, whose accesses to the line touched last now take the full path too, 849 ms (942)
+against 531 ms (552), 13 ns more for each of its 25,362,437. Without the switch nothing is
+measurably slower: the runtime from before `--coherence` and this one took 1,426 ms (1,432) and
+1,407 ms (1,494) on `matmul.exe ijk 256`, 5 pairs. Memory, from the program used for `--reuse`:
+2.14 MB a thread with `--coherence` and 1.87 MB without, and with one thread 2.43 MB more, 2 MiB of
+it the store counts.
+
 `forge cache gaps toolkit/cache.cpp toolkit/lines.cpp -j 1`, on two of forge's own units with
 their `compile_commands.json` commands (clang-cl `/O2 /WX`, C++23), took 14.2 s and 13.4 s in two
 runs and found 302 functions. The callbacks see all 13,719 of their memory operations; none is
@@ -4048,7 +4070,14 @@ misses and reuse distances of the loop of line moves above, each at its call's s
 copy and fill; access sites rank by misses, and one site run by two threads counts both; two
 threads storing to disjoint bytes of one line are `false` sharing with their exact masks, to the
 same bytes `true`, to different lines not shared; a ninth writer's stores are counted as
-untracked; the top site's function, and on Windows its line, are the fixture's; the fixture named
+untracked; under `--coherence`, with threads that take turns for 100 rounds so every count is
+exact, four threads adding 1 to their own int of one line miss L1 and L2 on all 400 of their
+loads, 396 of them coherence misses (without the switch only the 4 first loads miss, and the
+report has no `coherence` field), and with the ints a line apart only the first loads miss; a
+thread loading a value another stores, the loading thread first, has 99 coherence misses in its
+100 loads, and so does one that pushes the line out of its L1 each round, its L2 copy stale too; a
+thread's own stores leave its copies valid; `--text` gives the count and its share of L1 misses;
+the top site's function, and on Windows its line, are the fixture's; the fixture named
 as `<dir>/fixture.exe` starts from the current directory, on Windows also with
 `NoDefaultCurrentDirectoryInExePath` set. A C++ program (clang++ on Linux) that makes and deletes
 an array of a class with a destructor, throws, calls `longjmp` and calls AddressSanitizer's

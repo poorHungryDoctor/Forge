@@ -12,6 +12,7 @@ constexpr std::string_view cacheFixtureSource = R"fixture(#include <stdlib.h>
 #include <windows.h>
 #else
 #include <pthread.h>
+#include <sched.h>
 #include <unistd.h>
 #endif
 
@@ -122,16 +123,69 @@ static SCENARIO void poke(void* byte)
         __atomic_store_n((char*)byte, (char)k, __ATOMIC_RELAXED);
 }
 
+static _Alignas(64) int packedCounters[4];
+static _Alignas(64) int paddedCounters[4 * 16];
+static _Alignas(64) int handoffValue;
+static _Alignas(64) int turn;
+
+/* Adds 1 to *counter: a load, then a store. */
+static SCENARIO void addOne(void* counter)
+{
+    __atomic_store_n((int*)counter, __atomic_load_n((int*)counter, __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED);
+}
+
+static SCENARIO void produce(void* value)
+{
+    __atomic_store_n((int*)value, 1, __ATOMIC_RELAXED);
+}
+
+static SCENARIO void consume(void* value)
+{
+    (void)__atomic_load_n((int*)value, __ATOMIC_RELAXED);
+}
+
+/* Loads the value at byte 0, then the lines 1 KiB apart that share its set in a 4-way L1 of 16 sets
+   but not in L2: they push it out of L1. */
+static SCENARIO void consumeEvicted(void* value)
+{
+    (void)__atomic_load_n((int*)value, __ATOMIC_RELAXED);
+#pragma clang loop unroll(disable)
+    for (int k = 1; k <= 4; ++k)
+        (void)AT(1024 * k);
+}
+
+/* Stores to line 0 twice, from two sites, pushes it out of L1 as consumeEvicted does, and loads it
+   again. */
+static SCENARIO void own(void)
+{
+    AT(0) = 1;
+    AT(1) = 2;
+    consumeEvicted(&buffer[4]);
+    (void)AT(0);
+}
+
 typedef struct {
     void (*work)(void*);
     void* argument;
 } Job;
+
+/* One of threads threads taking turns: its job once a round for 100 rounds, each after the thread
+   numbered me - 1 (modulo threads), so the counts the turns give are exact. */
+typedef struct {
+    Job job;
+    int me, threads;
+} Turn;
 
 #ifdef _WIN32
 static NO_HOOKS DWORD WINAPI runJob(void* job)
 {
     ((Job*)job)->work(((Job*)job)->argument);
     return 0;
+}
+
+static NO_HOOKS void yieldNow(void)
+{
+    SwitchToThread();
 }
 
 static NO_HOOKS void inThreads(int count, Job* jobs)
@@ -150,6 +204,11 @@ static NO_HOOKS void* runJob(void* job)
     return NULL;
 }
 
+static NO_HOOKS void yieldNow(void)
+{
+    sched_yield();
+}
+
 static NO_HOOKS void inThreads(int count, Job* jobs)
 {
     pthread_t threads[16];
@@ -160,10 +219,23 @@ static NO_HOOKS void inThreads(int count, Job* jobs)
 }
 #endif
 
+static NO_HOOKS void takeTurns(void* turnJob)
+{
+    const Turn* turnOf = turnJob;
+    for (int round = 0; round < 100; ++round) {
+        for (int spins = 0; __atomic_load_n(&turn, __ATOMIC_ACQUIRE) != turnOf->me; ++spins)
+            if (spins > 100)
+                yieldNow();
+        turnOf->job.work(turnOf->job.argument);
+        __atomic_store_n(&turn, (turnOf->me + 1) % turnOf->threads, __ATOMIC_RELEASE);
+    }
+}
+
 NO_HOOKS int main(int argc, char** argv)
 {
     const char* name = argc > 1 ? argv[1] : "";
     Job jobs[9];
+    Turn turns[4];
     if (!strcmp(name, "stream"))
         stream();
     else if (!strcmp(name, "fits"))
@@ -199,6 +271,31 @@ NO_HOOKS int main(int argc, char** argv)
         for (int t = 0; t < 9; ++t)
             jobs[t] = (Job){ poke, &crowd[t] };
         inThreads(9, jobs);
+    } else if (!strcmp(name, "turnsPacked") || !strcmp(name, "turnsPadded")) {
+        /* Four threads add 1 to their own int in turn: four ints of one line, or a line apart. */
+        for (int t = 0; t < 4; ++t) {
+            turns[t] = (Turn){ { addOne, !strcmp(name, "turnsPacked") ? &packedCounters[t] : &paddedCounters[16 * t] }, t, 4 };
+            jobs[t] = (Job){ takeTurns, &turns[t] };
+        }
+        inThreads(4, jobs);
+    } else if (!strcmp(name, "handoff")) {
+        /* One thread loads a value and another stores it, in turn, the loading thread first: its
+           copy predates the line's first store. */
+        turns[0] = (Turn){ { consume, &handoffValue }, 0, 2 };
+        turns[1] = (Turn){ { produce, &handoffValue }, 1, 2 };
+        for (int t = 0; t < 2; ++t)
+            jobs[t] = (Job){ takeTurns, &turns[t] };
+        inThreads(2, jobs);
+    } else if (!strcmp(name, "evicted")) {
+        /* One thread stores the value at byte 0 and another loads it and pushes it out of its L1,
+           in turn, the storing thread first. */
+        turns[0] = (Turn){ { produce, buffer }, 0, 2 };
+        turns[1] = (Turn){ { consumeEvicted, buffer }, 1, 2 };
+        for (int t = 0; t < 2; ++t)
+            jobs[t] = (Job){ takeTurns, &turns[t] };
+        inThreads(2, jobs);
+    } else if (!strcmp(name, "own")) {
+        own();
     } else if (!strcmp(name, "quit")) {
         quit();
         _exit(3);
@@ -536,6 +633,80 @@ void cacheSharingIsClassifiedByTheBytesEachThreadWrites(const std::string& progr
     }
 }
 
+// Under --coherence a store invalidates its line in every other thread's L1 and L2, so that
+// thread's next access to the line misses both, counts as a coherence miss at its site, and is
+// filled from the last level; without the switch nothing of it shows. The threads take turns, 100
+// rounds, so every count is exact: each thread's first access is a cold miss, and the last level
+// keeps the few lines.
+void cacheCoherenceMissesFollowOtherThreadsStores(const std::string& program)
+{
+    constexpr std::string_view geometry = "L1=4K/4,L2=16K/4,L3=64K/8,line=64";
+    // Each site's loads, stores, misses at L1, L2 and the last level, and coherence misses (-1 when
+    // the report has none), sorted.
+    using Site = std::array<std::int64_t, 6>;
+    auto sitesOf = [](const JsonValue& report) {
+        std::vector<Site> sites;
+        for (const JsonValue& site : report.get("sites")->arrVal) {
+            std::vector<std::int64_t> misses = cacheNumbers(site.get("misses"));
+            misses.resize(3, -2);
+            const JsonValue* coherence = site.get("coherence");
+            sites.push_back({ site.get("loads")->intOr(), site.get("stores")->intOr(), misses[0], misses[1], misses[2],
+                              coherence ? coherence->intOr() : -1 });
+        }
+        std::ranges::sort(sites);
+        return sites;
+    };
+    // Four threads add 1 to their own int of one line, a load and a store each round: from the
+    // second round on, three others stored to the line since a thread's last turn, so its load
+    // misses L1 and L2 (396 times in all) and its store hits. Only the first thread's first load
+    // misses the last level. Without the switch, only the four first loads miss L1 and L2.
+    if (auto report = cacheRunReport(program, geometry, { "turnsPacked" }, { "--coherence" })) {
+        CHECK(report->get("coherence") && report->get("coherence")->intOr() == 396);
+        CHECK(sitesOf(*report) == std::vector<Site>({ { 0, 400, 0, 0, 0, 0 }, { 400, 0, 400, 400, 1, 396 } }));
+    }
+    if (auto report = cacheRunReport(program, geometry, { "turnsPacked" })) {
+        CHECK(!report->get("coherence"));
+        CHECK(sitesOf(*report) == std::vector<Site>({ { 0, 400, 0, 0, 0, -1 }, { 400, 0, 4, 4, 1, -1 } }));
+    }
+    // The same with the ints a line apart: no thread stores to another's line.
+    if (auto report = cacheRunReport(program, geometry, { "turnsPadded" }, { "--coherence" })) {
+        CHECK(report->get("coherence") && report->get("coherence")->intOr() == 0);
+        CHECK(sitesOf(*report) == std::vector<Site>({ { 0, 400, 0, 0, 0, 0 }, { 400, 0, 4, 4, 4, 0 } }));
+    }
+    if (auto report = cacheRunReport(program, geometry, { "turnsPadded" }))
+        CHECK(sitesOf(*report) == std::vector<Site>({ { 0, 400, 0, 0, 0, -1 }, { 400, 0, 4, 4, 4, -1 } }));
+    // One thread loads a value and another stores to it, the loading thread first, so its first
+    // copies predate any store to the line: from the second round on the load misses L1 and L2 and
+    // hits the last level; a load invalidates nothing, so the store always hits after its first
+    // miss, which finds the line in the last level.
+    if (auto report = cacheRunReport(program, geometry, { "handoff" }, { "--coherence" })) {
+        CHECK(report->get("coherence") && report->get("coherence")->intOr() == 99);
+        CHECK(sitesOf(*report) == std::vector<Site>({ { 0, 100, 1, 1, 0, 0 }, { 100, 0, 100, 100, 1, 99 } }));
+    }
+    if (auto report = cacheRunReport(program, geometry, { "handoff" }))
+        CHECK(sitesOf(*report) == std::vector<Site>({ { 0, 100, 1, 1, 0, -1 }, { 100, 0, 1, 1, 1, -1 } }));
+    // A store first, then a load that pushes the value's line out of its L1 each round (5 lines in
+    // a 4-way set; the other 4 a 1 KiB stride apart, so in other sets of L2): its copy in L2 is
+    // invalidated too, so the load misses L2 and is a coherence miss though L1 no longer held it.
+    if (auto report = cacheRunReport(program, geometry, { "evicted" }, { "--coherence" })) {
+        CHECK(report->get("coherence") && report->get("coherence")->intOr() == 99);
+        CHECK(sitesOf(*report) == std::vector<Site>({ { 0, 100, 1, 1, 1, 0 }, { 100, 0, 100, 100, 0, 99 }, { 400, 0, 400, 4, 4, 0 } }));
+    }
+    // A thread's own stores never make its copies stale: two stores to a line (the second hits L1),
+    // a load that hits, four lines that push it out of L1 but not L2, then a load of it that hits
+    // L2, whose copy predates the second store.
+    if (auto report = cacheRunReport(program, geometry, { "own" }, { "--coherence" })) {
+        CHECK(report->get("coherence") && report->get("coherence")->intOr() == 0);
+        CHECK(sitesOf(*report) == std::vector<Site>({ { 0, 1, 0, 0, 0, 0 },
+                                                      { 0, 1, 1, 1, 1, 0 },
+                                                      { 1, 0, 0, 0, 0, 0 },
+                                                      { 1, 0, 1, 0, 0, 0 },
+                                                      { 4, 0, 4, 4, 4, 0 } }));
+    }
+    Result text = runForge({ "cache", "run", "--text", "--coherence", "--geometry", geometry, "--", program, "handoff" });
+    CHECK(text.code == 0 && text.out.find("\ncoherence misses: 99 (98.0% of L1 misses)\n") != std::string::npos);
+}
+
 // A run that cannot give a report says why and fails: a program without the runtime, one with the
 // runtime but no hooked code, one that ends without its exit handlers, and caches the runtime
 // cannot simulate.
@@ -763,6 +934,7 @@ int runCacheTests()
             cacheSimulationMatchesHandCountedAccesses(program);
             cacheReuseDistancesAreMeasuredOnlyWhenAsked(program);
             cacheSharingIsClassifiedByTheBytesEachThreadWrites(program);
+            cacheCoherenceMissesFollowOtherThreadsStores(program);
             cacheRunStartsAProgramByARelativePath(program);
             if (buildCacheFixture(*flagsReport, *clang, dir, dir + "fixture.c", unhooked, false))
                 cacheRunsWithoutAReportAreNamedErrors(program, unhooked);

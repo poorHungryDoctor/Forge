@@ -12,6 +12,7 @@
 #include <charconv>
 #include <cstdio>
 #include <filesystem>
+#include <format>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -73,8 +74,9 @@ constexpr std::array<std::string_view, 22> callbackFlags{ "-fsanitize=address",
 // The runtime's reuse-distance buckets: [0] distance 0; [b] 2^(b-1) <= d < 2^b for b = 1..18;
 // [19] a first access, or one after the line left the runtime's window of 2^18 lines.
 constexpr std::size_t reuseBuckets = 20;
-// The numbers ahead of the reuse counts in each site of a report: pc, loads, stores, bytes, misses
-// at L1, L2 and the last level, fills, used bytes.
+// The numbers each site of a report starts with: pc, loads, stores, bytes, misses at L1, L2 and the
+// last level, fills, used bytes. Coherence misses (--coherence), then reuse counts (--reuse),
+// follow.
 constexpr std::size_t siteFields = 9;
 // The access sizes the runtime counts apart: 1, 2, 4, 8, 16, 32 and 64 bytes, then any other.
 constexpr std::size_t accessSizes = 8;
@@ -84,14 +86,15 @@ constexpr std::array<std::string_view, 5> limitNames{ "threads", "sites", "reuse
 std::string cacheHelp()
 {
     return "usage: forge cache flags [--text]\n"
-           "       forge cache run [--geometry <spec>] [--reuse] [--top N] [--text]\n"
-           "                       -- <program> [args...]\n"
+           "       forge cache run [--geometry <spec>] [--reuse] [--coherence] [--top N]\n"
+           "                       [--text] -- <program> [args...]\n"
            "       forge cache gaps [--changed | --base <rev> | --all | <path>...]\n"
            "                        [--compile-commands <p>] [-j N] [--top N] [--text]\n"
            "\n"
            "Simulate a program's caches: misses per level and per access site, reuse\n"
-           "distances (--reuse), how much of each fetched line is used, and memory lines\n"
-           "that threads write in turn (false sharing). Compile the program with\n"
+           "distances (--reuse), how much of each fetched line is used, memory lines that\n"
+           "threads write in turn (false sharing), and the misses their stores cause in\n"
+           "other threads (--coherence). Compile the program with\n"
            "AddressSanitizer's instrumentation in callback mode and link forge's runtime\n"
            "in place of AddressSanitizer's. On Windows give the compile flags to the\n"
            "compile step only: a link step that sees -fsanitize=address links\n"
@@ -106,6 +109,8 @@ std::string cacheHelp()
            "                     Default: this machine's, as the OS reports them.\n"
            "  --reuse            Also measure reuse distances: 17 MB more memory per thread\n"
            "                     and, on the README's examples, 2 to 3 times the run time.\n"
+           "  --coherence        Also count coherence misses: a store invalidates its line\n"
+           "                     in every other thread's L1 and L2.\n"
            "  --top N            Sites, sharing lines or functions to list (default 20).\n"
            "  --text             Print a summary for people instead of JSON.\n"
            "  --changed | --base <rev> | --all | <path>... | --compile-commands <p>\n"
@@ -328,7 +333,8 @@ int cacheFlags(std::span<const std::string_view> args, Sink out, Sink err)
 
 struct RunOptions {
     std::optional<Geometry> geometry;
-    bool reuse = false; // measure reuse distances
+    bool reuse = false;     // measure reuse distances
+    bool coherence = false; // count coherence misses
     std::size_t top = 20;
     bool text = false;
     bool help = false;
@@ -358,6 +364,8 @@ std::expected<RunOptions, std::string> parseRunArgs(std::span<const std::string_
             options.geometry = std::move(*geometry);
         } else if (args[i] == "--reuse") {
             options.reuse = true;
+        } else if (args[i] == "--coherence") {
+            options.coherence = true;
         } else if (args[i] == "--text") {
             options.text = true;
         } else if (args[i].starts_with('-')) {
@@ -382,6 +390,7 @@ struct SiteCounts {
     std::array<std::uint64_t, 3> misses{};
     std::uint64_t fills = 0;     // L1 lines its misses brought in
     std::uint64_t usedBytes = 0; // the bytes of those lines used before they left L1
+    std::uint64_t coherence = 0; // accesses that missed because another thread stored to their line
     std::array<std::uint64_t, reuseBuckets> reuse{};
 };
 
@@ -487,10 +496,10 @@ std::expected<void, std::string> addReport(RunReport& report, std::string_view t
     };
 
     for (JsonRef site : root->get("sites").items()) {
-        const std::size_t fields = siteFields + (options.reuse ? reuseBuckets : 0);
+        const std::size_t reuseAt = siteFields + (options.coherence ? 1 : 0), fields = reuseAt + (options.reuse ? reuseBuckets : 0);
         if (site.size() != fields)
             return std::unexpected(name + " has a site with " + std::to_string(site.size()) + " numbers, not " + std::to_string(fields));
-        std::array<std::uint64_t, siteFields + reuseBuckets> values{};
+        std::array<std::uint64_t, siteFields + 1 + reuseBuckets> values{};
         std::size_t k = 0;
         for (JsonRef value : site.items())
             values[k++] = unsignedOf(value);
@@ -502,8 +511,10 @@ std::expected<void, std::string> addReport(RunReport& report, std::string_view t
             counts.misses[m] += values[4 + m];
         counts.fills += values[7];
         counts.usedBytes += values[8];
+        if (options.coherence)
+            counts.coherence += values[siteFields];
         for (std::size_t b = 0; b < reuseBuckets; ++b)
-            counts.reuse[b] += values[siteFields + b];
+            counts.reuse[b] += values[reuseAt + b];
     }
 
     for (JsonRef entry : root->get("sharing").items()) {
@@ -625,8 +636,8 @@ void writeCode(JsonWriter& json, const RunResult& result, const CodeKey& code)
     location && location->line != 0 ? json.integer(location->line) : json.null();
 }
 
-// counts as JSON fields; options: what the run measured (reuse counts are left out, not zeros, when
-// it did not measure them).
+// counts as JSON fields; options: what the run measured (coherence misses and reuse counts are left
+// out, not zeros, when it did not measure them).
 void writeCounts(JsonWriter& json, const SiteCounts& counts, const RunOptions& options)
 {
     json.key("loads").integer(counts.loads).key("stores").integer(counts.stores).key("bytes").integer(counts.bytes);
@@ -634,6 +645,8 @@ void writeCounts(JsonWriter& json, const SiteCounts& counts, const RunOptions& o
     for (std::uint64_t misses : counts.misses)
         json.integer(misses);
     json.endArray().key("fills").integer(counts.fills).key("usedBytes").integer(counts.usedBytes);
+    if (options.coherence)
+        json.key("coherence").integer(counts.coherence);
     if (!options.reuse)
         return;
     json.key("reuse").beginArray();
@@ -732,6 +745,8 @@ std::string runText(const RunResult& result)
     for (std::size_t level = 0; level < 3; ++level)
         text += " L" + std::to_string(level + 1) + " " + std::to_string(total.misses[level]) + " (" +
                 percentText(total.misses[level], accesses) + ")";
+    if (result.options->coherence)
+        text += "\ncoherence misses: " + std::to_string(total.coherence) + " (" + percentText(total.coherence, total.misses[0]) + " of L1 misses)";
     text += "\nline use: " + percentText(total.usedBytes, total.fills * result.geometry.lineBytes) +
             " of the bytes L1 fetched were used before eviction\n";
     if (result.options->reuse) {
@@ -751,15 +766,16 @@ std::string runText(const RunResult& result)
     } else {
         text += "reuse distances: not measured (forge cache run --reuse measures them)\n";
     }
-    text += "\ntop sites by misses (L1 + L2 + L3):\n         L1         L2         L3   accesses   use  location\n";
+    const bool coherence = result.options->coherence;
+    text += std::string("\ntop sites by misses (L1 + L2 + L3):\n         L1         L2         L3") + (coherence ? "  coherence" : "") +
+            "   accesses   use  location\n";
     for (std::size_t k = 0; k < result.sites.size() && k < result.options->top; ++k) {
         const SiteCounts& site = *result.sites[k].second;
-        char row[96];
-        std::snprintf(row, sizeof row, "%11llu%11llu%11llu%11llu %6s  ", static_cast<unsigned long long>(site.misses[0]),
-                      static_cast<unsigned long long>(site.misses[1]), static_cast<unsigned long long>(site.misses[2]),
-                      static_cast<unsigned long long>(site.loads + site.stores),
-                      percentText(site.usedBytes, site.fills * result.geometry.lineBytes).c_str());
-        text += row + locationText(result, result.sites[k].first) + "\n";
+        text += std::format("{:11}{:11}{:11}", site.misses[0], site.misses[1], site.misses[2]);
+        if (coherence)
+            text += std::format("{:11}", site.coherence);
+        text += std::format("{:11} {:>6}  ", site.loads + site.stores, percentText(site.usedBytes, site.fills * result.geometry.lineBytes)) +
+                locationText(result, result.sites[k].first) + "\n";
     }
     if (result.sharing.empty()) {
         text += "\nsharing: no memory line was written by more than one thread\n";
@@ -815,11 +831,12 @@ int cacheRun(std::span<const std::string_view> args, Sink out, Sink err)
     std::string geometryText = std::to_string(g.lineBytes);
     for (std::size_t level = 0; level < 3; ++level)
         geometryText += "," + std::to_string(g.bytes[level]) + "," + std::to_string(g.ways[level]);
-    // FORGE_CACHE_REUSE is set either way, so a value the caller's environment holds cannot decide.
+    // The switches are set either way, so a value the caller's environment holds cannot decide.
     using Variable = std::pair<std::string, std::string>;
-    const std::array<Variable, 3> environment{ Variable{ "FORGE_CACHE_OUT", pathToUtf8(directory->path) },
+    const std::array<Variable, 4> environment{ Variable{ "FORGE_CACHE_OUT", pathToUtf8(directory->path) },
                                                Variable{ "FORGE_CACHE_GEOMETRY", geometryText },
-                                               Variable{ "FORGE_CACHE_REUSE", options->reuse ? "1" : "0" } };
+                                               Variable{ "FORGE_CACHE_REUSE", options->reuse ? "1" : "0" },
+                                               Variable{ "FORGE_CACHE_COHERENCE", options->coherence ? "1" : "0" } };
     say(err, "forge cache: running " + options->program + "\n");
     // The program's output goes to stderr, so stdout carries only the report.
     auto exited = runProcessInherited(options->program, options->arguments, environment, true);
@@ -853,6 +870,7 @@ int cacheRun(std::span<const std::string_view> args, Sink out, Sink err)
             result.total.misses[level] += counts.misses[level];
         result.total.fills += counts.fills;
         result.total.usedBytes += counts.usedBytes;
+        result.total.coherence += counts.coherence;
         for (std::size_t b = 0; b < reuseBuckets; ++b)
             result.total.reuse[b] += counts.reuse[b];
         if (code != CodeKey{})
