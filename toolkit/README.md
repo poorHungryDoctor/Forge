@@ -2700,8 +2700,14 @@ A loop is a natural loop of the optimized IR: a back edge to a block that domina
 through `immediateDominators`. Its versions (vector body, remainder, unrolled copies) share its source
 position, the first location of its `!llvm.loop` node as LLVM's `Loop::getStartLoc` takes it. Each
 loop gives `file`, `line`, `column`, `versions`, `findings`, and `remarks`: those of `loop-vectorize`,
-`loop-unroll` and the register allocator's spill counts, on the innermost loop whose lines hold them.
-Each version gives:
+`loop-unroll` and the register allocator's spill counts. LLVM reports a remark about a whole loop at
+the loop's start, so a remark at a loop's line and column is on that loop; any other (at an
+instruction) is on the innermost loop, by nesting depth, whose lines hold it. The lines a loop's own
+code spans are no guide to nesting: in the ikj matrix product the outer loop's code reaches only a
+value hoisted from the k loop inside it, and the k loop's reaches the runtime checks of the j loop,
+so the outer span is the shorter (verified: when the shorter span decided, the k loop's spill
+remark went to the outer loop, and the stencil's vectorizer remark, on two spans of equal length,
+to its outer loop). Each version gives:
 
 - `function` (the linkage name), `qualifiedName`, `depth` (1 for an outermost loop), `blocks`,
   `instructions` (in its own blocks, inner loops excluded), `vectorWidth` (lanes of its widest vector

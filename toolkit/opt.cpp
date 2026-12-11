@@ -1305,10 +1305,16 @@ struct LoopReport {
 
 // Groups versions into source loops, ordered by file and line, and attaches to each the remarks of
 // the passes that report on loops (loop-vectorize, loop-unroll, and regalloc's
-// LoopSpillReloadCopies) whose function is one of its versions' and whose line falls in its span,
-// the innermost span when several do. A version without a location is a source loop of its own, at
-// line 0. module: where versions were found. remarks: the unit's, with files as reportPath gives
-// them. directory, root: for reportPath.
+// LoopSpillReloadCopies) whose function is one of its versions' and whose line falls in its span.
+// LLVM reports a remark about a whole loop at the loop's start (`Loop::getStartLoc`,
+// `MachineLoop::getStartLoc`), which is where its versions are, so a remark at a version's line and
+// column goes to that loop; any other (at an instruction) to the innermost loop, by nesting depth,
+// whose span holds it, the shorter span on a tie. A shorter span is no sign of an inner loop: in
+// the README's `ikj` matrix product the outer loop's own blocks hold only a value hoisted from the
+// loop inside it, and that loop's hold the runtime checks of the innermost one, so the outer span
+// is the shorter. A version without a location is a source loop of its own, at line 0. module:
+// where versions were found. remarks: the unit's, with files as reportPath gives them. directory,
+// root: for reportPath.
 std::vector<LoopReport> sourceLoops(const IrModule& module, std::vector<LoopVersion> versions, std::span<const OptRemark> remarks,
                                     std::string_view directory, std::string_view root)
 {
@@ -1340,13 +1346,26 @@ std::vector<LoopReport> sourceLoops(const IrModule& module, std::vector<LoopVers
     for (const OptRemark& remark : remarks) {
         if (remark.pass != "loop-vectorize" && remark.pass != "loop-unroll" && !(remark.pass == "regalloc" && remark.name == "LoopSpillReloadCopies"))
             continue;
+        // The best loop holding the remark: at its start first, then the deepest, then the
+        // shortest.
         LoopReport* best = nullptr;
+        std::tuple<bool, int, int> bestRank;
         for (LoopReport& loop : loops) {
             bool ours = std::ranges::any_of(loop.versions, [&](const LoopVersion& version) { return version.functionName == remark.function; });
             auto [first, last] = span(loop);
-            if (ours && loop.line > 0 && loop.file == remark.file && remark.line >= first && remark.line <= last &&
-                (best == nullptr || last - first < span(*best).second - span(*best).first))
+            if (!ours || loop.line <= 0 || loop.file != remark.file || remark.line < first || remark.line > last)
+                continue;
+            const bool start = std::ranges::any_of(loop.versions, [&](const LoopVersion& version) {
+                return version.location.line == remark.line && version.location.column == remark.column;
+            });
+            int depth = 0;
+            for (const LoopVersion& version : loop.versions)
+                depth = std::max(depth, version.loop.depth);
+            const std::tuple rank{ start, depth, first - last };
+            if (best == nullptr || rank > bestRank) {
                 best = &loop;
+                bestRank = rank;
+            }
         }
         if (best != nullptr)
             best->remarks.push_back(remark);
@@ -3504,6 +3523,100 @@ int runOptTests()
         resourceBound(storeBinds, model);
         OPT_CHECK(storeBinds.resource == 2 && storeBinds.resourceClass == "store" && storeBinds.unmeasured == std::set<std::string>{ "issue" });
         OPT_CHECK(storeBinds.predicted() == 4 && storeBinds.recurrenceBinds());
+    }
+
+    // 14. Remarks go to the loop they are about, whatever the loops' line spans. LLVM reports a
+    // remark about a whole loop at the loop's start, so each of these at a start belongs to that
+    // loop. In two (the stencil's shape), the outer loop's own block holds the inner loop's runtime
+    // check at 28:9 and the inner loop an instruction at 27:20, so both spans are 27 to 28 or wider
+    // and the outer one is shorter; the remark at 27:20 is at no start and goes to the innermost loop
+    // whose span holds it. In three (the `ikj` product's shape), the outer loop's own blocks reach only
+    // line 11 (a value hoisted from the middle loop) and the middle loop's reach 13 (the inner loop's
+    // runtime check), so the outer span is the shorter of the two that hold the middle loop's start.
+    {
+        constexpr std::string_view ir = "define void @two(i64 %n) !dbg !3 {\n"
+                                        "entry:\n"
+                                        "  br label %outer\n"
+                                        "outer:\n"
+                                        "  %i = phi i64 [ 0, %entry ], [ %i.next, %outer.latch ]\n"
+                                        "  %c = add i64 %i, 3, !dbg !22\n"
+                                        "  br label %inner\n"
+                                        "inner:\n"
+                                        "  %j = phi i64 [ 0, %outer ], [ %j.next, %inner ]\n"
+                                        "  %x = add i64 %j, %c, !dbg !23\n"
+                                        "  %y = add i64 %x, 5, !dbg !24\n"
+                                        "  %j.next = add i64 %j, 1, !dbg !22\n"
+                                        "  %jd = icmp eq i64 %j.next, %y\n"
+                                        "  br i1 %jd, label %outer.latch, label %inner, !llvm.loop !30\n"
+                                        "outer.latch:\n"
+                                        "  %i.next = add i64 %i, 1, !dbg !21\n"
+                                        "  %id = icmp eq i64 %i.next, %n\n"
+                                        "  br i1 %id, label %exit, label %outer, !llvm.loop !31\n"
+                                        "exit:\n"
+                                        "  ret void\n"
+                                        "}\n"
+                                        "define void @three(i64 %n) !dbg !4 {\n"
+                                        "entry:\n"
+                                        "  br label %outer\n"
+                                        "outer:\n"
+                                        "  %i = phi i64 [ 0, %entry ], [ %i.next, %outer.latch ]\n"
+                                        "  %h = add i64 %i, 7, !dbg !41\n"
+                                        "  br label %middle\n"
+                                        "middle:\n"
+                                        "  %k = phi i64 [ 0, %outer ], [ %k.next, %middle.latch ]\n"
+                                        "  %c = add i64 %k, %h, !dbg !43\n"
+                                        "  br label %inner\n"
+                                        "inner:\n"
+                                        "  %j = phi i64 [ 0, %middle ], [ %j.next, %inner ]\n"
+                                        "  %x = add i64 %j, %c, !dbg !43\n"
+                                        "  %j.next = add i64 %j, 1, !dbg !42\n"
+                                        "  %jd = icmp eq i64 %j.next, %x\n"
+                                        "  br i1 %jd, label %middle.latch, label %inner, !llvm.loop !50\n"
+                                        "middle.latch:\n"
+                                        "  %k.next = add i64 %k, 1, !dbg !41\n"
+                                        "  %kd = icmp eq i64 %k.next, %n\n"
+                                        "  br i1 %kd, label %outer.latch, label %middle, !llvm.loop !51\n"
+                                        "outer.latch:\n"
+                                        "  %i.next = add i64 %i, 1, !dbg !40\n"
+                                        "  %id = icmp eq i64 %i.next, %n\n"
+                                        "  br i1 %id, label %exit, label %outer, !llvm.loop !52\n"
+                                        "exit:\n"
+                                        "  ret void\n"
+                                        "}\n"
+                                        "!1 = !DIFile(filename: \"s.c\", directory: \"/src\")\n"
+                                        "!3 = distinct !DISubprogram(name: \"two\", scope: !1, file: !1, line: 25)\n"
+                                        "!4 = distinct !DISubprogram(name: \"three\", scope: !1, file: !1, line: 8)\n"
+                                        "!21 = !DILocation(line: 27, column: 5, scope: !3)\n"
+                                        "!22 = !DILocation(line: 28, column: 9, scope: !3)\n"
+                                        "!23 = !DILocation(line: 29, column: 13, scope: !3)\n"
+                                        "!24 = !DILocation(line: 27, column: 20, scope: !3)\n"
+                                        "!30 = distinct !{!30, !22}\n"
+                                        "!31 = distinct !{!31, !21}\n"
+                                        "!40 = !DILocation(line: 10, column: 5, scope: !4)\n"
+                                        "!41 = !DILocation(line: 11, column: 9, scope: !4)\n"
+                                        "!42 = !DILocation(line: 12, column: 13, scope: !4)\n"
+                                        "!43 = !DILocation(line: 13, column: 30, scope: !4)\n"
+                                        "!50 = distinct !{!50, !42}\n"
+                                        "!51 = distinct !{!51, !41}\n"
+                                        "!52 = distinct !{!52, !40}\n";
+        auto module = readIrModule(ir);
+        auto versions = module ? loopVersions(*module) : std::unexpected(module.error());
+        OPT_CHECK(versions && versions->size() == 5);
+        const std::string file = reportPath("/src/s.c", "/src", "/src");
+        auto remark = [&](std::string pass, std::string name, std::string function, int line, int column) {
+            return OptRemark{ "missed", std::move(pass), std::move(name), std::move(function), file, line, column, "", {}, {} };
+        };
+        const std::vector<OptRemark> remarks{ remark("loop-vectorize", "Vectorized", "two", 28, 9), remark("loop-vectorize", "CantVectorizeInstruction", "two", 27, 20),
+                                              remark("regalloc", "LoopSpillReloadCopies", "two", 27, 5), remark("regalloc", "LoopSpillReloadCopies", "three", 11, 9),
+                                              remark("regalloc", "LoopSpillReloadCopies", "three", 10, 5), remark("loop-unroll", "PartialUnrolled", "three", 12, 13) };
+        std::vector<LoopReport> loops = versions ? sourceLoops(*module, *versions, remarks, "/src", "/src") : std::vector<LoopReport>{};
+        // Each loop's remarks, as `line:column`, by its own line.
+        std::map<int, std::vector<std::string>> attached;
+        for (const LoopReport& loop : loops)
+            for (const OptRemark& r : loop.remarks)
+                attached[loop.line].push_back(std::format("{}:{}", r.line, r.column));
+        const std::map<int, std::vector<std::string>> expected{ { 10, { "10:5" } }, { 11, { "11:9" } }, { 12, { "12:13" } }, { 27, { "27:5" } }, { 28, { "28:9", "27:20" } } };
+        OPT_CHECK(loops.size() == 5 && attached == expected);
     }
 
 #undef OPT_CHECK
