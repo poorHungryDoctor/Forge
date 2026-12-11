@@ -280,6 +280,10 @@ void optAnalysesLoops()
         CHECK(reassociate && reassociate->get("vectorWidth")->intOr() == 4 && reassociate->get("changesResults")->boolVal);
         const JsonValue* multiple = changed(sum, "tripMultiple");
         CHECK(sum && sum->get("base")->get("versions")->intOr() == 2 && multiple && multiple->get("versions")->intOr() == 1);
+        // The sum as compiled copies its body 4 times per iteration on its 1 chain (`chosen`
+        // above): copies are `unrolled`, chains are accumulators, and the two counts differ here.
+        const JsonValue* unrolled = sum ? sum->get("base")->get("unrolled") : nullptr;
+        CHECK(unrolled && unrolled->intOr() == 4);
         auto copy = whatIf("k.c:10", 10);
         const JsonValue* noalias = changed(copy, "noalias");
         CHECK(noalias && noalias->get("vectorWidth")->intOr() == 4 && !noalias->get("changesResults")->boolVal);

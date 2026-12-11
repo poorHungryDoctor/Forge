@@ -2773,7 +2773,10 @@ iteration, and each cycle's `latency`:
   `slotsUnknown` says why a version has no slot count.
 - `accumulators`, for a reduction that binds: `needed` = ceil(latency x perCycle) of its class, the
   independent chains that keep that unit busy (Little's law), against `chosen`, the chains the
-  compiler made: the vectorizer's interleave count, each chain `vectorWidth` lanes wide.
+  version has: the reduction's phis, each `vectorWidth` lanes wide. The vectorizer makes one chain
+  per copy of the body it interleaves; `loop-unroll`'s copies extend the chains there are, so
+  the scalar dot product of the accuracy table below, unrolled 4 times, has 1 (`--what-if` counts
+  copies as `unrolled`).
 
 Issue slots come from the back end's assembly: with `--machine` the last stage writes assembly
 (`-S`; `/clang:-S` and `/Fa` with clang-cl) in place of an object, the same machine code. clang
@@ -2811,11 +2814,12 @@ front end's IR of the function that holds the loop at that line, and adds `whatI
 `changed` lists the promises that change its shape, each with its `spelling` in the source, its
 `promise`, `changesResults`, and the new shape; `base` is the shape without one; `unchanged` names
 the promises that leave it as it is; `notTried` says why a promise does not apply. A shape is the
-loop's `versions`, `vectorWidth`, `interleave` (the elements per iteration of the version with the
-most, over its vector width) and `instructionsPerElement` (that version's instructions over its
-elements per iteration). The edit goes in before the optimizer, where the source change would put
-it: every pass sees it. An edit of the optimized IR would come after the passes that decide
-vectorizing and unrolling.
+loop's `versions`, `vectorWidth`, `unrolled` (the copies of the body that the version with the
+most elements per iteration runs each iteration: its elements per iteration over its vector width,
+whether the vectorizer interleaved them or `loop-unroll` made them; its chains are `accumulators`
+above) and `instructionsPerElement` (that version's instructions over its elements per iteration).
+The edit goes in before the optimizer, where the source change would put it: every pass sees it. An
+edit of the optimized IR would come after the passes that decide vectorizing and unrolling.
 
 | Name | IR edit | Source change | Promise |
 | --- | --- | --- | --- |

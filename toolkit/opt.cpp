@@ -76,9 +76,10 @@ std::string optHelp()
                                              "                   Compile the loop at that line again with one promise\n"
                                              "                   each (__restrict, reassociation, alignment, a trip\n"
                                              "                   count multiple, [[gnu::const]] callees) and list those\n"
-                                             "                   that change its vector width, interleave count,\n"
-                                             "                   versions or instructions per element. Selects the\n"
-                                             "                   file's unit when no other is named. Implies --loops.\n"
+                                             "                   that change its vector width, its copies of the\n"
+                                             "                   body per iteration (unrolled), versions or\n"
+                                             "                   instructions per element. Selects the file's unit\n"
+                                             "                   when no other is named. Implies --loops.\n"
                                              "  --profile <file> Keep the loops of functions with samples in a profile\n"
                                              "                   from forge cpu --out, most sampled first, and list\n"
                                              "                   only those functions' remarks; summary.leftOut\n"
@@ -1269,17 +1270,16 @@ std::expected<StagedCompile, std::string> compileStaged(const std::string& drive
     return staged;
 }
 
-// A source loop: the IR loops (versions) whose locations share one file and line, with the remarks
-// of `loop-vectorize`, `loop-unroll` and `regalloc` about it. firstLine, lastLine: the span of its
-// versions' own instructions in its file, which a remark's line must fall in.
 // What the optimizer made of one source loop. versions: its IR loops. vectorWidth: the most lanes
 // among them. For the version that covers the most elements per iteration (the main body):
-// interleave, its elements per iteration over its lanes (copies of the body per iteration), and
+// unrolled, its elements per iteration over its lanes, the copies of the body one iteration runs,
+// whether the vectorizer interleaved them or `loop-unroll` made them (not its chains: unrolled
+// copies extend a reduction's chains, which its bounds count as `accumulators`), and
 // instructionsPerElement, its instructions over its elements per iteration.
 struct LoopShape {
     std::size_t versions = 0;
     int vectorWidth = 1;
-    long long interleave = 1;
+    long long unrolled = 1;
     double instructionsPerElement = 0;
     bool operator==(const LoopShape&) const = default;
 };
@@ -1307,8 +1307,11 @@ struct WhatIfReport {
     std::vector<std::pair<std::string, std::string>> notTried;
 };
 
-// findings: its versions' patterns, and spills. whatIf: its counterfactuals (--what-if). samples:
-// the profile's self samples in the functions its versions are in (--profile).
+// A source loop: the IR loops (versions) whose locations share one file and line, with the remarks
+// of `loop-vectorize`, `loop-unroll` and `regalloc` about it. firstLine, lastLine: the span of its
+// versions' own instructions in its file, which a remark's line must fall in. findings: its
+// versions' patterns, and spills. whatIf: its counterfactuals (--what-if). samples: the profile's
+// self samples in the functions its versions are in (--profile).
 struct LoopReport {
     std::string file;
     int line = 0;
@@ -2004,7 +2007,7 @@ LoopShape loopShape(const std::vector<LoopVersion>& versions, const std::functio
     }
     if (main != nullptr) {
         const long long step = std::max(1LL, main->step.value_or(1));
-        shape.interleave = std::max(1LL, step / main->vectorWidth);
+        shape.unrolled = std::max(1LL, step / main->vectorWidth);
         shape.instructionsPerElement = static_cast<double>(main->instructions) / static_cast<double>(step);
     }
     return shape;
@@ -2228,14 +2231,14 @@ std::expected<WhatIfReport, std::string> whatIfVariants(const std::string& drive
 
 void writeShape(JsonWriter& w, const LoopShape& shape)
 {
-    w.key("versions").integer(shape.versions).key("vectorWidth").integer(shape.vectorWidth).key("interleave").integer(shape.interleave);
+    w.key("versions").integer(shape.versions).key("vectorWidth").integer(shape.vectorWidth).key("unrolled").integer(shape.unrolled);
     w.key("instructionsPerElement").number(shape.instructionsPerElement, 3);
 }
 
 std::string shapeText(const LoopShape& shape)
 {
-    return std::format("{} version{}, vector width {}, interleave {}, {:.2f} instructions per element", shape.versions, shape.versions == 1 ? "" : "s",
-                       shape.vectorWidth, shape.interleave, shape.instructionsPerElement);
+    return std::format("{} version{}, vector width {}, unrolled {}, {:.2f} instructions per element", shape.versions, shape.versions == 1 ? "" : "s",
+                       shape.vectorWidth, shape.unrolled, shape.instructionsPerElement);
 }
 
 // --- Profiles (--profile) ---
