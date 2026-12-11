@@ -77,9 +77,10 @@ std::string optHelp()
                                              "                   each (__restrict, reassociation, alignment, a trip\n"
                                              "                   count multiple, -fno-math-errno for the math\n"
                                              "                   functions it calls, [[gnu::const]] on other\n"
-                                             "                   functions it calls) and list those that change its\n"
-                                             "                   vector width, its copies of the body per iteration\n"
-                                             "                   (unrolled), versions or instructions per element,\n"
+                                             "                   functions it calls) and list those that change the\n"
+                                             "                   machine code of the functions that hold it, with its\n"
+                                             "                   vector width, copies of the body per iteration\n"
+                                             "                   (unrolled), versions and instructions per element,\n"
                                              "                   the fewest predicted cycles per element first with\n"
                                              "                   --machine, else the fewest instructions per element.\n"
                                              "                   Selects the file's unit when no other is named.\n"
@@ -1317,13 +1318,15 @@ std::expected<StagedCompile, std::string> compileStaged(const std::string& drive
 // copies extend a reduction's chains, which its bounds count as `accumulators`),
 // instructionsPerElement, its instructions over its elements per iteration, and, with --machine,
 // cyclesPerElement, its predicted cycles per iteration over its elements per iteration.
+// machineInstructions: the instructions of the back end's code for the functions that hold the
+// versions, the loops around and outside the loop included (a runtime alias check counts there).
 struct LoopShape {
     std::size_t versions = 0;
     int vectorWidth = 1;
     long long unrolled = 1;
     double instructionsPerElement = 0;
     std::optional<double> cyclesPerElement;
-    bool operator==(const LoopShape&) const = default;
+    long long machineInstructions = 0;
 };
 
 // One counterfactual: a promise the source could make, added to the front end's IR. name: its key
@@ -1339,13 +1342,13 @@ struct WhatIf {
     LoopShape shape;
 };
 
-// The counterfactuals of one loop. base: its shape as compiled. changed: the variants whose shape
-// differs. unchanged: the names of those that compile to the same shape. notTried: a variant's name
-// and why it does not apply.
+// The counterfactuals of one loop. base: its shape as compiled. changed: the variants whose machine
+// code differs from the base's in a function that holds the loop. sameCode: the names of those
+// whose machine code is the same. notTried: a variant's name and why it does not apply.
 struct WhatIfReport {
     LoopShape base;
     std::vector<WhatIf> changed;
-    std::vector<std::string> unchanged;
+    std::vector<std::string> sameCode;
     std::vector<std::pair<std::string, std::string>> notTried;
 };
 
@@ -1488,11 +1491,39 @@ struct MachineLoop {
 // machine loops as the back end's loop analysis found them and printed them in each block's
 // comments: `# =>This Inner Loop Header: Depth=2` (or `This Loop Header`) on a header with
 // `#   Parent Loop BB0_1 Depth=1` for each loop around it, `#   in Loop: Header=BB0_4 Depth=2` on
-// any other block of a loop.
+// any other block of a loop. code: its instructions as written, one a line, comments and
+// directives left out and local labels without their numbers (withoutLabelNumbers): what two
+// compiles of the function share when its machine code is the same.
 struct MachineFunction {
     std::vector<MachineBlock> blocks;
     std::vector<MachineLoop> loops;
+    std::string code;
 };
+
+// line with the number taken out of each local label that LLVM numbers by function or across the
+// unit (`.LBB3_6` -> `.LBB_6`, `.LCPI3_0` -> `.LCPI_0`, `.LJTI3_0` -> `.LJTI_0`, `.Ltmp12` ->
+// `.Ltmp`), so that a function reads the same whatever other functions its unit compiled before it.
+std::string withoutLabelNumbers(std::string_view line)
+{
+    std::string out;
+    for (std::size_t i = 0; i < line.size();) {
+        if (line.substr(i, 2) != ".L") {
+            out += line[i++];
+            continue;
+        }
+        std::size_t letters = i + 2;
+        while (letters < line.size() && std::isalpha(static_cast<unsigned char>(line[letters])) != 0)
+            ++letters;
+        std::size_t digits = letters;
+        while (digits < line.size() && std::isdigit(static_cast<unsigned char>(line[digits])) != 0)
+            ++digits;
+        const std::string_view kind = line.substr(i + 2, letters - i - 2);
+        const bool byFunction = (kind == "BB" || kind == "CPI" || kind == "JTI") && digits < line.size() && line[digits] == '_';
+        out += line.substr(i, letters - i);
+        i = digits > letters && (byFunction || kind == "tmp") ? digits : letters;
+    }
+    return out;
+}
 
 // The functions of a unit's assembly by linkage name (readAssembly).
 using MachineCode = std::map<std::string, MachineFunction, std::less<>>;
@@ -1685,6 +1716,7 @@ MachineCode readAssembly(std::string_view text)
                 tableTargets.emplace_back(operand.substr(0, operand.find_first_of("-+@ \t")));
             continue;
         }
+        machine.code += withoutLabelNumbers(code) + "\n";
         const bool unconditional = mnemonic == "jmp" || mnemonic == "jmpq";
         const bool conditional = mnemonic.starts_with('j') && !unconditional;
         if (!(conditional && block.afterFusable))
@@ -2077,6 +2109,30 @@ LoopShape loopShape(const std::vector<LoopVersion>& versions, const std::functio
     return shape;
 }
 
+// The machine code of the functions that hold the versions matches picks, each function's name and
+// then its code (MachineFunction::code), and how many instructions that is, or a named error for a
+// function the assembly does not have: code that is not there is no evidence of the same code.
+// machineCode: the back end's assembly of the module versions are in.
+std::expected<std::pair<std::string, long long>, std::string> loopMachineCode(const std::vector<LoopVersion>& versions,
+                                                                              const std::function<bool(const IrLocation&)>& matches,
+                                                                              const MachineCode& machineCode)
+{
+    std::set<std::string_view> functions;
+    for (const LoopVersion& version : versions)
+        if (matches(version.location))
+            functions.insert(version.functionName);
+    std::string code;
+    long long instructions = 0;
+    for (std::string_view name : functions) {
+        auto found = machineCode.find(name);
+        if (found == machineCode.end())
+            return std::unexpected("the back end's assembly has no function `" + std::string(name) + "`");
+        code += std::string(name) + ":\n" + found->second.code;
+        instructions += std::ranges::count(found->second.code, '\n');
+    }
+    return std::pair{ std::move(code), instructions };
+}
+
 // What ranks counterfactuals, the lowest first: the main body's predicted cycles per element where
 // there is a prediction (--machine), then its instructions per element where there is not.
 std::pair<bool, double> shapeCost(const LoopShape& shape)
@@ -2140,14 +2196,15 @@ std::string withNoalias(std::string_view define, std::string_view name)
 
 // The counterfactuals of the loop whose location matches picks, in the unit compiled to staged and
 // optimized to the module optimized, of which versions are the loops. Each adds one promise to the
-// front end's IR and runs the same optimizer: noalias on the loop function's pointer parameters
+// front end's IR and runs the same optimizer and back end, whose machine code for the functions
+// that hold the loop it compares with the base's: noalias on the loop function's pointer parameters
 // (`__restrict`), reassoc on the loop's floating-point operations (`#pragma clang fp
 // reassociate(on)`), an alignment assumption for each pointer parameter
 // (`__builtin_assume_aligned`), an assumption that the parameter the trip count comes from is a
 // multiple of the main body's elements per iteration (`__builtin_assume`), calls that leave errno
 // alone to each function the loop calls that may set it (-fno-math-errno), and `memory(none)` on
 // each function the loop calls that the unit only declares and whose memory effects the optimizer
-// does not know (`[[gnu::const]]`). The variants that change the loop are ranked by shapeCost.
+// does not know (`[[gnu::const]]`). The variants that change the code are ranked by shapeCost.
 // driver, unit: the compiler and the unit's command. model: the machine to bound each variant's
 // loop on (--machine, whose bounds versions then carry), or null. directory: for the variants'
 // files.
@@ -2158,6 +2215,11 @@ std::expected<WhatIfReport, std::string> whatIfVariants(const std::string& drive
 {
     WhatIfReport report;
     report.base = loopShape(versions, matches);
+    auto baseMachine = loopMachineCode(versions, matches, readAssembly(staged.assembly));
+    if (!baseMachine)
+        return std::unexpected(baseMachine.error());
+    const std::string& baseCode = baseMachine->first;
+    report.base.machineInstructions = baseMachine->second;
     auto frontEnd = readIrModule(staged.frontEnd);
     if (!frontEnd)
         return std::unexpected("front-end IR: " + frontEnd.error());
@@ -2357,19 +2419,24 @@ std::expected<WhatIfReport, std::string> whatIfVariants(const std::string& drive
         auto variantVersions = loopVersions(*module);
         if (!variantVersions)
             return std::unexpected(variant.what.name + " variant: " + variantVersions.error());
-        if (model != nullptr) {
-            // The variant's own back end, for the issue slots of its machine loops.
-            const std::string assembly = pathToUtf8(directory / ("whatIf." + variant.what.name + ".s"));
-            if (auto ran = runClang(driver, irStageArguments(staged.flags, staged.clStyle, true, remarkFlags(pathToUtf8(directory / "whatIf.backend.yaml")), output, assembly), unit); !ran)
-                return std::unexpected(variant.what.name + " variant: back end: " + ran.error());
-            auto assemblyText = readFile(assembly);
-            if (!assemblyText)
-                return std::unexpected(assemblyText.error());
-            boundVersions(*variantVersions, *module, readAssembly(*assemblyText), *model);
-        }
+        // The variant's own back end, with the base's flags: its machine code, and the issue slots
+        // of its machine loops.
+        const std::string assembly = pathToUtf8(directory / ("whatIf." + variant.what.name + ".s"));
+        if (auto ran = runClang(driver, irStageArguments(staged.flags, staged.clStyle, true, remarkFlags(pathToUtf8(directory / "whatIf.backend.yaml")), output, assembly), unit); !ran)
+            return std::unexpected(variant.what.name + " variant: back end: " + ran.error());
+        auto assemblyText = readFile(assembly);
+        if (!assemblyText)
+            return std::unexpected(assemblyText.error());
+        const MachineCode machineCode = readAssembly(*assemblyText);
+        if (model != nullptr)
+            boundVersions(*variantVersions, *module, machineCode, *model);
         variant.what.shape = loopShape(*variantVersions, matches);
-        if (variant.what.shape == report.base)
-            report.unchanged.push_back(variant.what.name);
+        auto machine = loopMachineCode(*variantVersions, matches, machineCode);
+        if (!machine)
+            return std::unexpected(variant.what.name + " variant: " + machine.error());
+        variant.what.shape.machineInstructions = machine->second;
+        if (machine->first == baseCode)
+            report.sameCode.push_back(variant.what.name);
         else
             report.changed.push_back(std::move(variant.what));
     }
@@ -2383,13 +2450,14 @@ void writeShape(JsonWriter& w, const LoopShape& shape)
     w.key("instructionsPerElement").number(shape.instructionsPerElement, 3);
     if (shape.cyclesPerElement)
         w.key("cyclesPerElement").number(*shape.cyclesPerElement, 3);
+    w.key("machineInstructions").integer(shape.machineInstructions);
 }
 
 std::string shapeText(const LoopShape& shape)
 {
     return (shape.cyclesPerElement ? std::format("{:.2f} cycles per element, ", *shape.cyclesPerElement) : std::string()) +
-           std::format("{} version{}, vector width {}, unrolled {}, {:.2f} instructions per element", shape.versions, shape.versions == 1 ? "" : "s",
-                       shape.vectorWidth, shape.unrolled, shape.instructionsPerElement);
+           std::format("{} version{}, vector width {}, unrolled {}, {:.2f} instructions per element, {} machine instructions", shape.versions,
+                       shape.versions == 1 ? "" : "s", shape.vectorWidth, shape.unrolled, shape.instructionsPerElement, shape.machineInstructions);
 }
 
 // --- Profiles (--profile) ---
@@ -2552,8 +2620,8 @@ void writeLoopReports(JsonWriter& w, const std::vector<LoopReport>& loops)
                 writeShape(w, variant.shape);
                 w.endObject();
             }
-            w.endArray().key("unchanged").beginArray();
-            for (const std::string& name : whatIf->unchanged)
+            w.endArray().key("sameCode").beginArray();
+            for (const std::string& name : whatIf->sameCode)
                 w.string(name);
             w.endArray().key("notTried").beginArray();
             for (const auto& [name, reason] : whatIf->notTried)
@@ -2622,9 +2690,9 @@ std::string formatLoopText(const std::vector<LoopReport>& loops)
             for (const WhatIf& variant : whatIf->changed)
                 out += "    " + variant.name + ": " + shapeText(variant.shape) + "\n      change: " + variant.spelling + "\n      promise: " + variant.promise +
                        (variant.changesResults ? " (changes results)\n" : "\n");
-            if (!whatIf->unchanged.empty()) {
+            if (!whatIf->sameCode.empty()) {
                 out += "    same code:";
-                for (const std::string& name : whatIf->unchanged)
+                for (const std::string& name : whatIf->sameCode)
                     out += " " + name;
                 out += "\n";
             }
@@ -3653,6 +3721,17 @@ int runOptTests()
             OPT_CHECK(!both && both.error().starts_with("2 machine loops"));
             auto dispatch = slots("labels", "dispatch", { "dispatch", "op" });
             OPT_CHECK(dispatch && *dispatch == 3);
+            // A function's code: its instructions, without directives, comments, or the numbers in
+            // the labels they name, which count the functions and labels of the unit before it.
+            OPT_CHECK(functions.find("?f@@YAXXZ")->second.code ==
+                          "testl\t%ecx, %ecx\njle\t.LBB_5\naddl\t$1, %eax\ntestb\t$1, %al\nje\t.LBB_3\nimull\t%eax, %edx\nimull\t%eax, %edx\n"
+                          "imull\t%eax, %edx\njmp\t.LBB_4\naddl\t$2, %edx\ndecl\t%ecx\njne\t.LBB_1\nretq\n" &&
+                      functions.find("labels")->second.code == "lea\trax, [rip + .Ltmp]\njmp\trax\nadd\tecx, 1\njmp\t.LBB_1\n");
+            // A loop in a function the assembly does not have: an error, not code that matches.
+            LoopVersion absent;
+            absent.functionName = "absent";
+            auto missing = loopMachineCode({ absent }, [](const IrLocation&) { return true; }, functions);
+            OPT_CHECK(!missing && missing.error() == "the back end's assembly has no function `absent`");
         }
     }
 

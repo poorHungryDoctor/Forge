@@ -201,6 +201,10 @@ void optAnalysesLoops()
     source += "void accumulate(double *s, const double *x, int n)\n{\n    for (int i = 0; i < n; ++i)\n";
     const int accumulateLine = static_cast<int>(std::ranges::count(source, '\n'));
     source += "        *s += x[i];\n}\n";
+    // A loop that vectorizes behind a runtime check that x and y do not overlap.
+    source += "void saxpy(float a, const float *x, float *y, int n)\n{\n    for (int i = 0; i < n; ++i)\n";
+    const int saxpyLine = static_cast<int>(std::ranges::count(source, '\n'));
+    source += "        y[i] = a * x[i] + y[i];\n}\n";
     writeFixture(dir + "k.c", source);
     // -fno-strict-aliasing, clang's default for Windows targets, everywhere: with type-based alias
     // analysis (the default elsewhere) a float store cannot change the float* r[0], so rows' copy
@@ -333,6 +337,19 @@ void optAnalysesLoops()
         auto through = whatIf("k.c:" + std::to_string(accumulateLine), accumulateLine, 1);
         const JsonValue* reordered = changed(through, "reassociate");
         CHECK(reordered && reordered->get("vectorWidth")->intOr() == 2);
+        // `__restrict` takes saxpy's runtime check away: the loop keeps its shape and its function
+        // loses instructions, so noalias changes the code, where reassociation, with no sum across
+        // iterations to reorder, leaves it the same.
+        auto saxpy = whatIf("k.c:" + std::to_string(saxpyLine), saxpyLine, 4);
+        const JsonValue* unchecked = changed(saxpy, "noalias");
+        const JsonValue* saxpyBase = saxpy ? saxpy->get("base") : nullptr;
+        CHECK(unchecked && saxpyBase && unchecked->get("versions")->intOr() == saxpyBase->get("versions")->intOr() &&
+              unchecked->get("vectorWidth")->intOr() == saxpyBase->get("vectorWidth")->intOr() &&
+              unchecked->get("unrolled")->intOr() == saxpyBase->get("unrolled")->intOr() &&
+              unchecked->get("instructionsPerElement")->numVal == saxpyBase->get("instructionsPerElement")->numVal &&
+              unchecked->get("machineInstructions")->intOr() < saxpyBase->get("machineInstructions")->intOr());
+        const JsonValue* sameCode = saxpy ? saxpy->get("sameCode") : nullptr;
+        CHECK(sameCode && std::ranges::any_of(sameCode->arrVal, [](const JsonValue& name) { return name.strOr() == "reassociate"; }));
         auto missing = runForge({ "opt", "--what-if", "k.c:3" });
         CHECK(missing.code == 2 && missing.err.find("no loop") != std::string::npos);
 
