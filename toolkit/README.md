@@ -2822,15 +2822,23 @@ overlap of one run of a short loop with the next.
 
 `--what-if <file>:<line>` compiles the unit again once for each promise below, added alone to the
 front end's IR of the function that holds the loop at that line, and adds `whatIf` to that loop.
-`changed` lists the promises that change its shape, each with its `spelling` in the source, its
-`promise`, `changesResults`, and the new shape; `base` is the shape without one; `unchanged` names
-the promises that leave it as it is; `notTried` says why a promise does not apply. A shape is the
-loop's `versions`, `vectorWidth`, `unrolled` (the copies of the body that the version with the
-most elements per iteration runs each iteration: its elements per iteration over its vector width,
-whether the vectorizer interleaved them or `loop-unroll` made them; its chains are `accumulators`
-above) and `instructionsPerElement` (that version's instructions over its elements per iteration).
-The edit goes in before the optimizer, where the source change would put it: every pass sees it. An
-edit of the optimized IR would come after the passes that decide vectorizing and unrolling.
+`changed` lists the promises that change its shape, the cheapest first, each with its `spelling` in
+the source, its `promise`, `changesResults`, and the new shape; `base` is the shape without one;
+`unchanged` names the promises that leave it as it is; `notTried` says why a promise does not
+apply. A shape is the loop's `versions`, `vectorWidth`, `unrolled` (the copies of the body that the
+version with the most elements per iteration, its main version, runs each iteration: its elements
+per iteration over its vector width, whether the vectorizer interleaved them or `loop-unroll` made
+them; its chains are `accumulators` above), `instructionsPerElement` (the main version's
+instructions over its elements per iteration) and, with `--machine`, `cyclesPerElement`: the main
+version's predicted cycles per element, the `bounds.cyclesPerElement` that `--loops` gives it. The
+cheapest shape has the fewest cycles per element, or without `--machine` the fewest instructions
+per element. With `--machine` each variant's back end runs too, for its machine loops' issue
+slots, which took `--what-if` on the loop of `compareVersion` in `toolkit/sort.cpp` from 10.1 s to
+11.2 s, and on two loops of a C file of small kernels from 1.7 s to 2.1 and 2.3 s (minimum of 3 and
+5 interleaved runs each, `forge bench`, on an i5-1035G4 laptop whose other work spread the runs by
+up to 40%). The edit goes in before the optimizer, where the source change would put it: every
+pass sees it. An edit of the optimized IR would come after the passes that decide vectorizing and
+unrolling.
 
 | Name | IR edit | Source change | Promise |
 | --- | --- | --- | --- |

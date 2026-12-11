@@ -79,7 +79,9 @@ std::string optHelp()
                                              "                   functions it calls, [[gnu::const]] on other\n"
                                              "                   functions it calls) and list those that change its\n"
                                              "                   vector width, its copies of the body per iteration\n"
-                                             "                   (unrolled), versions or instructions per element.\n"
+                                             "                   (unrolled), versions or instructions per element,\n"
+                                             "                   the fewest predicted cycles per element first with\n"
+                                             "                   --machine, else the fewest instructions per element.\n"
                                              "                   Selects the file's unit when no other is named.\n"
                                              "                   Implies --loops.\n"
                                              "  --profile <file> Keep the loops of functions with samples in a profile\n"
@@ -808,6 +810,11 @@ struct VersionBounds {
     bool recurrenceBinds() const { return cycle >= 0 && recurrence >= resource; }
     // The bound: the larger of the recurrence and the busiest resource.
     double predicted() const { return std::max(recurrence, resource); }
+    // The bound per element for a version of step elements per iteration; none without a step.
+    std::optional<double> perElement(std::optional<long long> step) const
+    {
+        return step && *step > 0 ? std::optional(predicted() / static_cast<double>(*step)) : std::nullopt;
+    }
 };
 
 // A pattern the optimizer leaves in a loop, with the source change that removes it. pattern:
@@ -1242,9 +1249,20 @@ struct StagedCompile {
     std::string optimized;
     std::string assembly;
     std::vector<OptRemark> remarks;
-    std::vector<std::string> flags; // stagedFlags', for further optimizer runs
+    std::vector<std::string> flags; // stagedFlags', for further optimizer and back-end runs
     bool clStyle = false;
 };
+
+// The optimizer stage's flags besides the unit's: its optimization record, written to yaml, and the
+// order of each value's list of uses kept in the IR it writes. IR text keeps that order only when
+// asked to, and the back end's choices depend on it: without it the back end gave other machine
+// code than a whole compile for the README's two matrix products and stencil (303 lines of diff
+// over 542 instructions); with it, for none of its kernels.
+std::array<std::string, 4> optimizerFlags(std::string_view yaml)
+{
+    auto [recordFlag, recordFile] = remarkFlags(yaml);
+    return { std::move(recordFlag), std::move(recordFile), "-Xclang", "-emit-llvm-uselists" };
+}
 
 std::expected<StagedCompile, std::string> compileStaged(const std::string& driver, const CompileCommand& command, const std::filesystem::path& directory)
 {
@@ -1269,13 +1287,7 @@ std::expected<StagedCompile, std::string> compileStaged(const std::string& drive
         return std::unexpected(arguments.error());
     if (auto ran = runClang(driver, *arguments, command); !ran)
         return std::unexpected(ran.error());
-    // IR text keeps the order of each value's list of uses only when asked to, and the back end's
-    // choices depend on it: without it the back end gave other machine code than a whole compile
-    // for the README's two matrix products and stencil (303 lines of diff over 542 instructions);
-    // with it, for none of its kernels.
-    const auto [recordFlag, recordFile] = remarkFlags(optimizerYaml);
-    const std::array<std::string, 4> optimizerFlags{ recordFlag, recordFile, "-Xclang", "-emit-llvm-uselists" };
-    if (auto ran = runClang(driver, irStageArguments(*flags, cl, false, optimizerFlags, frontEnd, optimized), command); !ran)
+    if (auto ran = runClang(driver, irStageArguments(*flags, cl, false, optimizerFlags(optimizerYaml), frontEnd, optimized), command); !ran)
         return std::unexpected("optimizer: " + ran.error());
     if (auto ran = runClang(driver, irStageArguments(*flags, cl, true, remarkFlags(backEndYaml), optimized, assembly), command); !ran)
         return std::unexpected("back end: " + ran.error());
@@ -1302,13 +1314,15 @@ std::expected<StagedCompile, std::string> compileStaged(const std::string& drive
 // among them. For the version that covers the most elements per iteration (the main body):
 // unrolled, its elements per iteration over its lanes, the copies of the body one iteration runs,
 // whether the vectorizer interleaved them or `loop-unroll` made them (not its chains: unrolled
-// copies extend a reduction's chains, which its bounds count as `accumulators`), and
-// instructionsPerElement, its instructions over its elements per iteration.
+// copies extend a reduction's chains, which its bounds count as `accumulators`),
+// instructionsPerElement, its instructions over its elements per iteration, and, with --machine,
+// cyclesPerElement, its predicted cycles per iteration over its elements per iteration.
 struct LoopShape {
     std::size_t versions = 0;
     int vectorWidth = 1;
     long long unrolled = 1;
     double instructionsPerElement = 0;
+    std::optional<double> cyclesPerElement;
     bool operator==(const LoopShape&) const = default;
 };
 
@@ -1480,6 +1494,9 @@ struct MachineFunction {
     std::vector<MachineLoop> loops;
 };
 
+// The functions of a unit's assembly by linkage name (readAssembly).
+using MachineCode = std::map<std::string, MachineFunction, std::less<>>;
+
 // Whether mnemonic sets flags that a following conditional jump fuses with: cmp, test, add, sub,
 // and, inc, dec, in Intel syntax or with an AT&T size suffix.
 bool fusesWithJump(std::string_view mnemonic)
@@ -1507,9 +1524,9 @@ long machineBlockNumber(std::string_view text)
 // before the block's own: the targets of a computed `goto`), the only blocks LLVM's indirect jumps
 // reach. Listing them all for every such jump can only shorten the lightest iteration, and no loop
 // holds a tail call's block.
-std::map<std::string, MachineFunction, std::less<>> readAssembly(std::string_view text)
+MachineCode readAssembly(std::string_view text)
 {
-    std::map<std::string, MachineFunction, std::less<>> functions;
+    MachineCode functions;
     // A block being read: its label and number, the jumps out of it with the slots taken up to
     // each, its slots so far, and the loop comments on it: whether it heads a loop, the header of
     // its innermost loop when it does not, and the header of the loop around it when it does.
@@ -1993,6 +2010,22 @@ VersionBounds versionBounds(const LoopVersion& version, const IrDefinition& func
     return bounds;
 }
 
+// Bounds each of versions, loops of module, on model, with the issue slots of its machine loop in
+// machineCode, the back end's assembly of module.
+void boundVersions(std::vector<LoopVersion>& versions, const IrModule& module, const MachineCode& machineCode, const MachineModel& model)
+{
+    for (LoopVersion& version : versions) {
+        const IrDefinition& function = module.functions[version.function];
+        std::vector<std::string> own;
+        for (std::size_t b : version.own)
+            own.push_back(function.blocks[b].label);
+        auto code = machineCode.find(function.name);
+        const auto slots = code == machineCode.end() ? std::expected<int, std::string>(std::unexpected("the back end's assembly has no function " + function.name))
+                                                     : iterationSlots(code->second, function.blocks[version.loop.header].label, own);
+        version.bounds = versionBounds(version, function, model, slots);
+    }
+}
+
 // The bounds of a version as JSON members of the open object; step: elements per iteration.
 void writeBounds(JsonWriter& w, const VersionBounds& bounds, std::optional<long long> step)
 {
@@ -2000,8 +2033,8 @@ void writeBounds(JsonWriter& w, const VersionBounds& bounds, std::optional<long 
     w.key("resourceClass").string(bounds.resourceClass).key("predicted").number(bounds.predicted(), 3);
     w.key("binds").string(bounds.recurrenceBinds() ? "recurrence" : "resource");
     w.key("cyclesPerElement");
-    if (step && *step > 0)
-        w.number(bounds.predicted() / static_cast<double>(*step), 3);
+    if (auto perElement = bounds.perElement(step))
+        w.number(*perElement, 3);
     else
         w.null();
     w.key("unmeasured").beginArray();
@@ -2038,8 +2071,17 @@ LoopShape loopShape(const std::vector<LoopVersion>& versions, const std::functio
         const long long step = std::max(1LL, main->step.value_or(1));
         shape.unrolled = std::max(1LL, step / main->vectorWidth);
         shape.instructionsPerElement = static_cast<double>(main->instructions) / static_cast<double>(step);
+        if (main->bounds)
+            shape.cyclesPerElement = main->bounds->perElement(main->step);
     }
     return shape;
+}
+
+// What ranks counterfactuals, the lowest first: the main body's predicted cycles per element where
+// there is a prediction (--machine), then its instructions per element where there is not.
+std::pair<bool, double> shapeCost(const LoopShape& shape)
+{
+    return { !shape.cyclesPerElement, shape.cyclesPerElement.value_or(shape.instructionsPerElement) };
 }
 
 // "`a`, `b` and `c`" for names.
@@ -2105,11 +2147,14 @@ std::string withNoalias(std::string_view define, std::string_view name)
 // multiple of the main body's elements per iteration (`__builtin_assume`), calls that leave errno
 // alone to each function the loop calls that may set it (-fno-math-errno), and `memory(none)` on
 // each function the loop calls that the unit only declares and whose memory effects the optimizer
-// does not know (`[[gnu::const]]`). driver, unit: the compiler and the unit's command. directory:
-// for the variants' files.
+// does not know (`[[gnu::const]]`). The variants that change the loop are ranked by shapeCost.
+// driver, unit: the compiler and the unit's command. model: the machine to bound each variant's
+// loop on (--machine, whose bounds versions then carry), or null. directory: for the variants'
+// files.
 std::expected<WhatIfReport, std::string> whatIfVariants(const std::string& driver, const CompileCommand& unit, const StagedCompile& staged,
                                                         const IrModule& optimized, const std::vector<LoopVersion>& versions,
-                                                        const std::function<bool(const IrLocation&)>& matches, const std::filesystem::path& directory)
+                                                        const std::function<bool(const IrLocation&)>& matches, const MachineModel* model,
+                                                        const std::filesystem::path& directory)
 {
     WhatIfReport report;
     report.base = loopShape(versions, matches);
@@ -2301,23 +2346,34 @@ std::expected<WhatIfReport, std::string> whatIfVariants(const std::string& drive
             text += line + "\n";
         if (auto written = writeFileAtomically(input, text); !written)
             return std::unexpected(written.error());
-        if (auto ran = runClang(driver, irStageArguments(staged.flags, staged.clStyle, false, remarkFlags(pathToUtf8(directory / "whatIf.yaml")), input, output), unit); !ran)
+        if (auto ran = runClang(driver, irStageArguments(staged.flags, staged.clStyle, false, optimizerFlags(pathToUtf8(directory / "whatIf.yaml")), input, output), unit); !ran)
             return std::unexpected(variant.what.name + " variant: " + ran.error());
-        auto optimized = readFile(output);
-        if (!optimized)
-            return std::unexpected(optimized.error());
-        auto module = readIrModule(*optimized);
+        auto optimizedText = readFile(output);
+        if (!optimizedText)
+            return std::unexpected(optimizedText.error());
+        auto module = readIrModule(*optimizedText);
         if (!module)
             return std::unexpected(variant.what.name + " variant: " + module.error());
         auto variantVersions = loopVersions(*module);
         if (!variantVersions)
             return std::unexpected(variant.what.name + " variant: " + variantVersions.error());
+        if (model != nullptr) {
+            // The variant's own back end, for the issue slots of its machine loops.
+            const std::string assembly = pathToUtf8(directory / ("whatIf." + variant.what.name + ".s"));
+            if (auto ran = runClang(driver, irStageArguments(staged.flags, staged.clStyle, true, remarkFlags(pathToUtf8(directory / "whatIf.backend.yaml")), output, assembly), unit); !ran)
+                return std::unexpected(variant.what.name + " variant: back end: " + ran.error());
+            auto assemblyText = readFile(assembly);
+            if (!assemblyText)
+                return std::unexpected(assemblyText.error());
+            boundVersions(*variantVersions, *module, readAssembly(*assemblyText), *model);
+        }
         variant.what.shape = loopShape(*variantVersions, matches);
         if (variant.what.shape == report.base)
             report.unchanged.push_back(variant.what.name);
         else
             report.changed.push_back(std::move(variant.what));
     }
+    std::ranges::stable_sort(report.changed, {}, [](const WhatIf& variant) { return shapeCost(variant.shape); });
     return report;
 }
 
@@ -2325,11 +2381,14 @@ void writeShape(JsonWriter& w, const LoopShape& shape)
 {
     w.key("versions").integer(shape.versions).key("vectorWidth").integer(shape.vectorWidth).key("unrolled").integer(shape.unrolled);
     w.key("instructionsPerElement").number(shape.instructionsPerElement, 3);
+    if (shape.cyclesPerElement)
+        w.key("cyclesPerElement").number(*shape.cyclesPerElement, 3);
 }
 
 std::string shapeText(const LoopShape& shape)
 {
-    return std::format("{} version{}, vector width {}, unrolled {}, {:.2f} instructions per element", shape.versions, shape.versions == 1 ? "" : "s",
+    return (shape.cyclesPerElement ? std::format("{:.2f} cycles per element, ", *shape.cyclesPerElement) : std::string()) +
+           std::format("{} version{}, vector width {}, unrolled {}, {:.2f} instructions per element", shape.versions, shape.versions == 1 ? "" : "s",
                        shape.vectorWidth, shape.unrolled, shape.instructionsPerElement);
 }
 
@@ -2786,21 +2845,8 @@ int optCommand(std::span<const std::string_view> args, Sink out, Sink err)
                 auto versions = loopVersions(*module);
                 if (!versions)
                     return fail(unit.file + ": " + versions.error());
-                if (machine) {
-                    // Each version's issue slots come from its machine loop in the back end's
-                    // assembly.
-                    const auto machineCode = readAssembly(staged->assembly);
-                    for (LoopVersion& version : *versions) {
-                        const IrDefinition& function = module->functions[version.function];
-                        std::vector<std::string> own;
-                        for (std::size_t b : version.own)
-                            own.push_back(function.blocks[b].label);
-                        auto code = machineCode.find(function.name);
-                        const auto slots = code == machineCode.end() ? std::expected<int, std::string>(std::unexpected("the back end's assembly has no function " + function.name))
-                                                                     : iterationSlots(code->second, function.blocks[version.loop.header].label, own);
-                        version.bounds = versionBounds(version, function, *machine, slots);
-                    }
-                }
+                if (machine)
+                    boundVersions(*versions, *module, readAssembly(staged->assembly), *machine);
                 // Each function's self samples in the profile, and the names of those with some.
                 std::vector<long long> samples(module->functions.size(), 0);
                 std::set<std::string, std::less<>> sampled;
@@ -2829,7 +2875,7 @@ int optCommand(std::span<const std::string_view> args, Sink out, Sink err)
                             return location.line == opts->whatIf->second && !location.file.empty() &&
                                    reportPath(location.file, unit.command.directory, root) == whatIfFile;
                         };
-                        auto variants = whatIfVariants(*driver, unit.command, *staged, *module, loop.versions, matches, tempDir->path);
+                        auto variants = whatIfVariants(*driver, unit.command, *staged, *module, loop.versions, matches, machine ? &*machine : nullptr, tempDir->path);
                         if (!variants)
                             return fail(unit.file + ": what if at line " + std::to_string(loop.line) + ": " + variants.error());
                         loop.whatIf = std::move(*variants);

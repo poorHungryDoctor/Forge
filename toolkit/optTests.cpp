@@ -264,13 +264,16 @@ void optAnalysesLoops()
 
         // Counterfactuals: reassociation vectorizes the sum, a trip count that is a multiple of the
         // unrolled 4 leaves no remainder loop, and `__restrict` vectorizes the copy through r[0].
-        auto whatIf = [&](std::string_view where, int line) -> std::optional<JsonValue> {
-            auto result = runForge({ "opt", "--what-if", where });
+        auto whatIf = [&](std::string_view where, int line, int baseWidth, bool machine = false) -> std::optional<JsonValue> {
+            std::vector<std::string_view> arguments{ "opt", "--what-if", where };
+            if (machine)
+                arguments.insert(arguments.end(), { "--machine", "machine.json" });
+            auto result = runForge(arguments);
             CHECK(result.code == 0);
             auto parsed = parseJson(result.out);
             const JsonValue* loop = loopAt(parsed, line);
             const JsonValue* found = loop != nullptr ? loop->get("whatIf") : nullptr;
-            CHECK(found && found->get("base") && found->get("base")->get("vectorWidth")->intOr() == 1);
+            CHECK(found && found->get("base") && found->get("base")->get("vectorWidth")->intOr() == baseWidth);
             return found != nullptr ? std::optional<JsonValue>(*found) : std::nullopt;
         };
         auto changed = [](const std::optional<JsonValue>& found, std::string_view name) -> const JsonValue* {
@@ -280,7 +283,7 @@ void optAnalysesLoops()
                         return &entry;
             return nullptr;
         };
-        auto sum = whatIf("k.c:4", 4);
+        auto sum = whatIf("k.c:4", 4, 1);
         const JsonValue* reassociate = changed(sum, "reassociate");
         CHECK(reassociate && reassociate->get("vectorWidth")->intOr() == 4 && reassociate->get("changesResults")->boolVal);
         const JsonValue* multiple = changed(sum, "tripMultiple");
@@ -289,14 +292,14 @@ void optAnalysesLoops()
         // above): copies are `unrolled`, chains are accumulators, and the two counts differ here.
         const JsonValue* unrolled = sum ? sum->get("base")->get("unrolled") : nullptr;
         CHECK(unrolled && unrolled->intOr() == 4);
-        auto copy = whatIf("k.c:10", 10);
+        auto copy = whatIf("k.c:10", 10, 1);
         const JsonValue* noalias = changed(copy, "noalias");
         CHECK(noalias && noalias->get("vectorWidth")->intOr() == 4 && !noalias->get("changesResults")->boolVal);
         // Under -fmath-errno `sqrtf` may set errno, so it stays a scalar call. --loops gives the
         // fix -fno-math-errno, and --what-if tries that fix, which lets the square roots run 4 to a
         // vector; it does not offer `[[gnu::const]]` on `sqrtf`, whose promise (no memory written)
         // is false while `sqrtf` writes errno.
-        auto roots = whatIf("k.c:16", 16);
+        auto roots = whatIf("k.c:16", 16, 1, true);
         const JsonValue* noMathErrno = changed(roots, "noMathErrno");
         CHECK(noMathErrno && noMathErrno->get("vectorWidth")->intOr() == 4 && !noMathErrno->get("changesResults")->boolVal);
         const JsonValue* errnoFindings = loopAt(doc, 16) != nullptr ? loopAt(doc, 16)->get("findings") : nullptr;
@@ -306,10 +309,28 @@ void optAnalysesLoops()
         CHECK(roots && !changed(roots, "const") && rootsNotTried && std::ranges::any_of(rootsNotTried->arrVal, [](const JsonValue& entry) {
                   return entry.get("name")->strOr() == "const";
               }));
+        // With --machine the base has the cycles per element --loops predicts for its main version,
+        // each variant that changes the shape has its own, and the cheapest comes first: the
+        // widened roots before tripMultiple, which only drops the remainder and is tried first.
+        const JsonValue* rootsMain = nullptr;
+        if (const JsonValue* rootsVersions = loopAt(doc, 16) != nullptr ? loopAt(doc, 16)->get("versions") : nullptr)
+            for (const JsonValue& version : rootsVersions->arrVal)
+                if (rootsMain == nullptr || version.get("elementsPerIteration")->intOr() > rootsMain->get("elementsPerIteration")->intOr())
+                    rootsMain = &version;
+        const JsonValue* baseCycles = roots ? roots->get("base")->get("cyclesPerElement") : nullptr;
+        CHECK(rootsMain && baseCycles && baseCycles->numVal == rootsMain->get("bounds")->get("cyclesPerElement")->numVal);
+        std::vector<std::pair<double, std::string>> costs;
+        if (const JsonValue* list = roots ? roots->get("changed") : nullptr)
+            for (const JsonValue& entry : list->arrVal)
+                costs.emplace_back(entry.get("cyclesPerElement") ? entry.get("cyclesPerElement")->numVal : -1, entry.get("name")->strOr());
+        auto rank = [&](std::string_view name) { return std::ranges::find(costs, name, &std::pair<double, std::string>::second) - costs.begin(); };
+        CHECK(std::ranges::none_of(costs, [](const std::pair<double, std::string>& cost) { return cost.first < 0; }) &&
+              std::ranges::is_sorted(costs, {}, &std::pair<double, std::string>::first) && rank("noMathErrno") < rank("tripMultiple") &&
+              rank("tripMultiple") < std::ssize(costs));
         // Reassociated, the sum through a pointer runs 2 to a vector. That vector body keeps no
         // location in its `!llvm.loop`, and its preheader's branch is at the `x[i]` on the line
         // after the `for`; its test is at the `for`, so it is still a version of this loop.
-        auto through = whatIf("k.c:" + std::to_string(accumulateLine), accumulateLine);
+        auto through = whatIf("k.c:" + std::to_string(accumulateLine), accumulateLine, 1);
         const JsonValue* reordered = changed(through, "reassociate");
         CHECK(reordered && reordered->get("vectorWidth")->intOr() == 2);
         auto missing = runForge({ "opt", "--what-if", "k.c:3" });
