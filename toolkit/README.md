@@ -2739,7 +2739,7 @@ divisor by the value the source divides by (`d`), the vector body's broadcast of
 | Pattern | Fires on | Fix |
 | --- | --- | --- |
 | `invariantDivision` | `fdiv` by a value the loop does not change, without `arcp` | multiply by the reciprocal, or `-freciprocal-math`; results can differ in the last bit |
-| `errnoCall` | a call that may write errno (`memory(errnomem: write)`: math functions under `-fmath-errno`) | `-fno-math-errno` |
+| `errnoCall` | a call that may write errno (`memory(errnomem: write)`, which the optimizer infers for math library functions under `-fmath-errno`) | `-fno-math-errno`, which `--what-if` tries as `noMathErrno` |
 | `indirectCall` | a call through a pointer | make the target known so it can be inlined |
 | `invoke` | a call that may throw, so it keeps a landing pad | `noexcept`, or no exceptions |
 | `spills` | the register allocator's `LoopSpillReloadCopies` remark | keep fewer values live across the body |
@@ -2827,7 +2827,18 @@ edit of the optimized IR would come after the passes that decide vectorizing and
 | `reassociate` | `reassoc` on the loop's `fadd`, `fsub`, `fmul`, `fdiv`, `fmuladd` and `fma` | `#pragma clang fp reassociate(on)` | the operations may run in any order; results change |
 | `aligned` | an `llvm.assume` with an `align` bundle for each pointer parameter | `__builtin_assume_aligned(p, 64)` | each pointer is 64-byte aligned |
 | `tripMultiple` | an `llvm.assume` that the trip count's parameter is a multiple of the main body's elements per iteration | `__builtin_assume(n % k == 0)` | no remainder is left |
-| `const` | `memory(none) nounwind willreturn` on each callee the unit only declares | `[[gnu::const]]` | the callee reads and writes no memory and always returns |
+| `noMathErrno` | `memory(readwrite, errnomem: none)` on each call, in the function, to a function the loop calls that may set errno (`errnoCall`) | `-fno-math-errno` | no code reads errno to learn whether a math function failed; results change only with a vector math library (`-fveclib=`) |
+| `const` | `memory(none) nounwind willreturn` on each callee the unit only declares and whose memory effects the optimizer does not know | `[[gnu::const]]` | the callee reads and writes no memory, always returns and never throws |
+
+`noMathErrno` is `-fno-math-errno` for the one function. The optimizer infers `memory(errnomem:
+write)` for a math library function's declaration (the front end's has no `memory`), the call's
+attribute meets it in `memory(none)`, and the vectorizer may then widen the call as the function's
+intrinsic. For loops calling `sqrt`, `exp` and `sinf`, compiled with the pinned clang for x86-64,
+the variant's machine code was the same as a whole compile's with `-fno-math-errno` (verified).
+`--loops` names the same fix for the same calls (`errnoCall`). `const` leaves out a function whose
+memory effects the optimizer knows, as it knows a library function's: `[[gnu::const]]` on `sqrt`
+would promise that it writes no memory, which is false while it may set errno, and `notTried` says
+so.
 
 ### Profiles (--profile)
 

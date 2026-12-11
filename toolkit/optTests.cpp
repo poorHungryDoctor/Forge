@@ -177,11 +177,11 @@ void optAnalysesLoops()
                          "    for (int i = 0; i < n; ++i)\n"
                          "        r[0][i] = x[i] * 2.0f;\n"
                          "}\n"
-                         "float sinf(float);\n"
-                         "void sines(float *x, int n)\n"
+                         "float sqrtf(float);\n"
+                         "void roots(float *x, int n)\n"
                          "{\n"
                          "    for (int i = 0; i < n; ++i)\n"
-                         "        x[i] = sinf(x[i]);\n"
+                         "        x[i] = sqrtf(x[i]);\n"
                          "}\n"
                          "double spill(const double *x, const double *y, int n)\n"
                          "{\n";
@@ -209,7 +209,7 @@ void optAnalysesLoops()
                                        R"("caches":[{"level":1,"kind":"data","latencyCycles":5,"readBytesPerCycle":64,"writeBytesPerCycle":32}]})");
     JsonWriter profile;
     profile.beginObject().key("schemaVersion").integer(3).key("functions").beginArray();
-    for (auto [name, hits, line] : { std::tuple{ "k.exe!sines", 30, 14 }, std::tuple{ "k.exe!dot", 70, 1 }, std::tuple{ "k.exe!rows", 0, 8 } })
+    for (auto [name, hits, line] : { std::tuple{ "k.exe!roots", 30, 14 }, std::tuple{ "k.exe!dot", 70, 1 }, std::tuple{ "k.exe!rows", 0, 8 } })
         profile.beginObject().key("name").string(name).key("selfHits").integer(hits).key("sourcePath").string(dir + "k.c").key("sourceLine").integer(line).endObject();
     profile.endArray().endObject();
     writeFixture(dir + "profile.json", profile.text());
@@ -287,6 +287,20 @@ void optAnalysesLoops()
         auto copy = whatIf("k.c:10", 10);
         const JsonValue* noalias = changed(copy, "noalias");
         CHECK(noalias && noalias->get("vectorWidth")->intOr() == 4 && !noalias->get("changesResults")->boolVal);
+        // Under -fmath-errno `sqrtf` may set errno, so it stays a scalar call. --loops gives the
+        // fix -fno-math-errno, and --what-if tries that fix, which lets the square roots run 4 to a
+        // vector; it does not offer `[[gnu::const]]` on `sqrtf`, whose promise (no memory written)
+        // is false while `sqrtf` writes errno.
+        auto roots = whatIf("k.c:16", 16);
+        const JsonValue* noMathErrno = changed(roots, "noMathErrno");
+        CHECK(noMathErrno && noMathErrno->get("vectorWidth")->intOr() == 4 && !noMathErrno->get("changesResults")->boolVal);
+        const JsonValue* errnoFindings = loopAt(doc, 16) != nullptr ? loopAt(doc, 16)->get("findings") : nullptr;
+        CHECK(noMathErrno && errnoFindings && errnoFindings->arrVal.size() == 1 &&
+              errnoFindings->arrVal[0].get("fix")->strOr().starts_with(noMathErrno->get("spelling")->strOr()));
+        const JsonValue* rootsNotTried = roots ? roots->get("notTried") : nullptr;
+        CHECK(roots && !changed(roots, "const") && rootsNotTried && std::ranges::any_of(rootsNotTried->arrVal, [](const JsonValue& entry) {
+                  return entry.get("name")->strOr() == "const";
+              }));
         auto missing = runForge({ "opt", "--what-if", "k.c:3" });
         CHECK(missing.code == 2 && missing.err.find("no loop") != std::string::npos);
 
@@ -302,7 +316,7 @@ void optAnalysesLoops()
         const JsonValue* listed = rankedDoc ? rankedDoc->get("remarks") : nullptr;
         const JsonValue* leftOut = rankedDoc && rankedDoc->get("summary") ? rankedDoc->get("summary")->get("leftOut") : nullptr;
         CHECK(listed && !listed->arrVal.empty() && std::ranges::all_of(listed->arrVal, [](const JsonValue& remark) {
-                  return remark.get("function") && (remark.get("function")->strOr() == "dot" || remark.get("function")->strOr() == "sines");
+                  return remark.get("function") && (remark.get("function")->strOr() == "dot" || remark.get("function")->strOr() == "roots");
               }));
         CHECK(leftOut && leftOut->intOr() >= 2);
     });

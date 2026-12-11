@@ -75,11 +75,13 @@ std::string optHelp()
                                              "  --what-if <file>:<line>\n"
                                              "                   Compile the loop at that line again with one promise\n"
                                              "                   each (__restrict, reassociation, alignment, a trip\n"
-                                             "                   count multiple, [[gnu::const]] callees) and list those\n"
-                                             "                   that change its vector width, its copies of the\n"
-                                             "                   body per iteration (unrolled), versions or\n"
-                                             "                   instructions per element. Selects the file's unit\n"
-                                             "                   when no other is named. Implies --loops.\n"
+                                             "                   count multiple, -fno-math-errno for the math\n"
+                                             "                   functions it calls, [[gnu::const]] on other\n"
+                                             "                   functions it calls) and list those that change its\n"
+                                             "                   vector width, its copies of the body per iteration\n"
+                                             "                   (unrolled), versions or instructions per element.\n"
+                                             "                   Selects the file's unit when no other is named.\n"
+                                             "                   Implies --loops.\n"
                                              "  --profile <file> Keep the loops of functions with samples in a profile\n"
                                              "                   from forge cpu --out, most sampled first, and list\n"
                                              "                   only those functions' remarks; summary.leftOut\n"
@@ -819,8 +821,9 @@ struct LoopFinding {
     bool operator==(const LoopFinding&) const = default;
 };
 
-// Whether attributes let a function write errno (`memory(..., errnomem: write)`), as clang marks
-// the math functions that may set it under -fmath-errno.
+// Whether attributes let a function write errno (`memory(..., errnomem: write)`), as the optimizer
+// marks the math library functions that may set it under -fmath-errno (the front end's declaration
+// of `sqrt` has no `memory`; the optimized one has `memory(errnomem: write)`).
 bool writesErrno(std::string_view attributes)
 {
     return attributes.find("errnomem: write") != std::string_view::npos || attributes.find("errnomem: readwrite") != std::string_view::npos;
@@ -834,6 +837,21 @@ std::string sourceName(std::string_view name)
     if (name.size() >= 2 && name.starts_with('"') && name.ends_with('"'))
         name = name.substr(1, name.size() - 2);
     return std::string(name);
+}
+
+// The source change that lets math functions leave errno alone: errnoCall's fix and the noMathErrno
+// counterfactual's spelling, one text so that --loops and --what-if give one fix.
+constexpr std::string_view noMathErrnoSpelling = "compile with -fno-math-errno";
+
+// The name of the function instruction calls when that function may set errno: module's declaration
+// of it, or the call itself, lets it write errno (writesErrno). Empty otherwise.
+std::string errnoCallee(const IrModule& module, const IrInstruction& instruction)
+{
+    if ((instruction.opcode != "call" && instruction.opcode != "invoke") || !instruction.callee.starts_with('@'))
+        return {};
+    std::string name = sourceName(instruction.callee);
+    auto declared = module.declarations.find(name);
+    return (declared != module.declarations.end() && writesErrno(declared->second)) || writesErrno(instruction.attributes) ? name : std::string();
 }
 
 // One IR loop: a version of a source loop (a vector body, a scalar remainder, an unrolled copy).
@@ -950,13 +968,10 @@ std::expected<std::vector<LoopVersion>, std::string> loopVersions(const IrModule
                         version.findings.push_back({ "invariantDivision", line, "divides by `" + sourceName(broadcastOf(instruction.operands[1].value)) + "`, which the loop does not change",
                                                      "multiply by its reciprocal, computed once before the loop, or allow that with -freciprocal-math "
                                                      "(`arcp`); x/d and x*(1/d) can differ in the last bit" });
-                    if (call && instruction.callee.starts_with('@')) {
-                        auto declared = module.declarations.find(sourceName(instruction.callee));
-                        if ((declared != module.declarations.end() && writesErrno(declared->second)) || writesErrno(instruction.attributes))
-                            version.findings.push_back({ "errnoCall", line, "`" + sourceName(instruction.callee) + "` may set errno, so it stays a scalar call",
-                                                         "compile with -fno-math-errno: math functions then leave errno alone and become intrinsics the "
-                                                         "vectorizer can widen" });
-                    }
+                    if (std::string callee = errnoCallee(module, instruction); !callee.empty())
+                        version.findings.push_back({ "errnoCall", line, "`" + callee + "` may set errno, so it stays a scalar call",
+                                                     std::string(noMathErrnoSpelling) + ": math functions then leave errno alone and become intrinsics the "
+                                                                                        "vectorizer can widen" });
                     if (call && instruction.callee.starts_with('%'))
                         version.findings.push_back({ "indirectCall", line, "calls through " + instruction.callee + ", a target the compiler does not know",
                                                      "make the target known (a direct call, a final class, a template parameter) so the call can be "
@@ -1285,10 +1300,10 @@ struct LoopShape {
 };
 
 // One counterfactual: a promise the source could make, added to the front end's IR. name: its key
-// (noalias, reassociate, aligned, tripMultiple, const). spelling: the source change. promise: what
-// the change asserts, which the program must then keep. changesResults: whether the program may
-// compute different values (reassociation changes rounding). shape: the loop's shape when the
-// optimizer has the promise.
+// (noalias, reassociate, aligned, tripMultiple, noMathErrno, const). spelling: the source change.
+// promise: what the change asserts, which the program must then keep. changesResults: whether the
+// program may compute different values (reassociation changes rounding). shape: the loop's shape
+// when the optimizer has the promise.
 struct WhatIf {
     std::string name;
     std::string spelling;
@@ -2024,6 +2039,28 @@ std::string nameList(const std::vector<std::string>& names)
     return out;
 }
 
+// The items of the bracketed list that opens at text[open], split at its top-level commas, as
+// [begin, end) offsets into text; the last ends at the closing bracket. Empty when the list does
+// not close.
+std::vector<std::pair<std::size_t, std::size_t>> listItems(std::string_view text, std::size_t open)
+{
+    std::vector<std::pair<std::size_t, std::size_t>> items;
+    int depth = 0;
+    for (std::size_t i = open, start = open + 1; i < text.size(); ++i) {
+        const char c = text[i];
+        if (c == '(' || c == '[' || c == '{' || c == '<')
+            ++depth;
+        else if ((c == ')' || c == ']' || c == '}' || c == '>') && --depth == 0) {
+            items.emplace_back(start, i);
+            return items;
+        } else if (c == ',' && depth == 1) {
+            items.emplace_back(start, i);
+            start = i + 1;
+        }
+    }
+    return {};
+}
+
 // define, the `define` line of function name, with `noalias` on each `ptr` parameter without it.
 std::string withNoalias(std::string_view define, std::string_view name)
 {
@@ -2032,21 +2069,7 @@ std::string withNoalias(std::string_view define, std::string_view name)
         open = define.find("@\"" + std::string(name) + "\"(");
     if (open == std::string_view::npos)
         return std::string(define);
-    open = define.find('(', open);
-    std::vector<std::pair<std::size_t, std::size_t>> parameters;
-    int depth = 0;
-    for (std::size_t i = open, start = open + 1; i < define.size(); ++i) {
-        const char c = define[i];
-        if (c == '(' || c == '[' || c == '{' || c == '<')
-            ++depth;
-        else if ((c == ')' || c == ']' || c == '}' || c == '>') && --depth == 0) {
-            parameters.emplace_back(start, i);
-            break;
-        } else if (c == ',' && depth == 1) {
-            parameters.emplace_back(start, i);
-            start = i + 1;
-        }
-    }
+    const auto parameters = listItems(define, define.find('(', open));
     std::string out(define);
     for (auto parameter = parameters.rbegin(); parameter != parameters.rend(); ++parameter) {
         std::size_t begin = parameter->first;
@@ -2060,16 +2083,19 @@ std::string withNoalias(std::string_view define, std::string_view name)
 }
 
 // The counterfactuals of the loop whose location matches picks, in the unit compiled to staged and
-// optimized to versions. Each adds one promise to the front end's IR and runs the same optimizer:
-// noalias on the loop function's pointer parameters (`__restrict`), reassoc on the loop's
-// floating-point operations (`#pragma clang fp reassociate(on)`), an alignment assumption for each
-// pointer parameter (`__builtin_assume_aligned`), an assumption that the parameter the trip count
-// comes from is a multiple of the main body's elements per iteration (`__builtin_assume`), and
-// `memory(none)` on each function the loop calls that the unit only declares (`[[gnu::const]]`).
-// driver, unit: the compiler and the unit's command. directory: for the variants' files.
+// optimized to the module optimized, of which versions are the loops. Each adds one promise to the
+// front end's IR and runs the same optimizer: noalias on the loop function's pointer parameters
+// (`__restrict`), reassoc on the loop's floating-point operations (`#pragma clang fp
+// reassociate(on)`), an alignment assumption for each pointer parameter
+// (`__builtin_assume_aligned`), an assumption that the parameter the trip count comes from is a
+// multiple of the main body's elements per iteration (`__builtin_assume`), calls that leave errno
+// alone to each function the loop calls that may set it (-fno-math-errno), and `memory(none)` on
+// each function the loop calls that the unit only declares and whose memory effects the optimizer
+// does not know (`[[gnu::const]]`). driver, unit: the compiler and the unit's command. directory:
+// for the variants' files.
 std::expected<WhatIfReport, std::string> whatIfVariants(const std::string& driver, const CompileCommand& unit, const StagedCompile& staged,
-                                                        const std::vector<LoopVersion>& versions, const std::function<bool(const IrLocation&)>& matches,
-                                                        const std::filesystem::path& directory)
+                                                        const IrModule& optimized, const std::vector<LoopVersion>& versions,
+                                                        const std::function<bool(const IrLocation&)>& matches, const std::filesystem::path& directory)
 {
     WhatIfReport report;
     report.base = loopShape(versions, matches);
@@ -2178,25 +2204,77 @@ std::expected<WhatIfReport, std::string> whatIfVariants(const std::string& drive
     }
 
     {
+        // -fno-math-errno for the functions the loop calls that may set errno (errnoCall's), as the
+        // IR has it: each call to one of them in the loop's function leaves errno alone. The
+        // optimizer infers `memory(errnomem: write)` for the library function, the call's
+        // `memory(readwrite, errnomem: none)` meets it in `memory(none)`, and the vectorizer may
+        // then widen the call as the function's intrinsic. For loops calling `sqrt`, `exp` and
+        // `sinf` the machine code was the same as a whole compile's with -fno-math-errno (verified,
+        // the pinned clang, x86-64). Unlike the flag, the edit leaves the unit's other functions as
+        // they were.
+        std::set<std::string> callees;
+        for (const LoopVersion& version : versions)
+            if (matches(version.location))
+                for (std::size_t b : version.own)
+                    for (const IrInstruction& instruction : optimized.functions[version.function].blocks[b].instructions)
+                        if (std::string callee = errnoCallee(optimized, instruction); !callee.empty())
+                            callees.insert(std::move(callee));
         std::vector<std::string> edited = lines;
-        std::vector<std::string> callees;
+        for (const IrBlock& block : function.blocks)
+            for (const IrInstruction& instruction : block.instructions) {
+                if ((instruction.opcode != "call" && instruction.opcode != "invoke") || !callees.contains(sourceName(instruction.callee)))
+                    continue;
+                std::string& line = edited[instruction.irLine];
+                const std::size_t at = line.find(instruction.callee + "(");
+                const auto arguments = at == std::string::npos ? std::vector<std::pair<std::size_t, std::size_t>>{} : listItems(line, at + instruction.callee.size());
+                if (!arguments.empty())
+                    line.insert(arguments.back().second + 1, " memory(readwrite, errnomem: none)");
+            }
+        // Without a vector math library (-fveclib=) a widened call is the scalar one's instruction
+        // or library call in each lane, the same values; a vector library's routines may round
+        // otherwise (reasoned: not measured).
+        const bool vectorLibrary = std::ranges::any_of(staged.flags, [](const std::string& flag) {
+            const std::size_t at = flag.find("-fveclib=");
+            return at != std::string::npos && flag.substr(at + 9) != "none";
+        });
+        const std::vector<std::string> names(callees.begin(), callees.end());
+        if (!callees.empty())
+            variants.push_back({ { "noMathErrno", std::string(noMathErrnoSpelling), "no code reads errno to learn whether " + nameList(names) + ", or another math function the unit calls, failed", vectorLibrary, {} },
+                                 std::move(edited) });
+        else
+            report.notTried.emplace_back("noMathErrno", "the loop calls no function that may set errno");
+    }
+
+    {
+        // A function whose memory effects the optimizer knows, a library function's (`sqrt`'s
+        // `memory(errnomem: write)` under -fmath-errno), needs no promise, and `memory(none)` would
+        // contradict what it knows.
+        std::vector<std::string> edited = lines;
+        std::vector<std::string> callees, known;
         for (std::size_t b : source->loop.blocks)
             for (const IrInstruction& instruction : function.blocks[b].instructions) {
+                const std::string name = sourceName(instruction.callee);
                 if ((instruction.opcode != "call" && instruction.opcode != "invoke") || !instruction.callee.starts_with('@') ||
-                    instruction.callee.starts_with("@llvm.") || !frontEnd->declarations.contains(sourceName(instruction.callee)) ||
-                    std::ranges::count(callees, sourceName(instruction.callee)) > 0)
+                    instruction.callee.starts_with("@llvm.") || !frontEnd->declarations.contains(name) || std::ranges::count(callees, name) > 0 ||
+                    std::ranges::count(known, name) > 0)
                     continue;
+                if (auto effects = optimized.declarations.find(name); effects != optimized.declarations.end() && effects->second.find("memory(") != std::string::npos) {
+                    known.push_back(name);
+                    continue;
+                }
                 for (std::string& line : edited)
                     if (line.starts_with("declare ") && line.find(instruction.callee + "(") != std::string::npos) {
                         line += " memory(none) nounwind willreturn";
-                        callees.push_back(sourceName(instruction.callee));
+                        callees.push_back(name);
                         break;
                     }
             }
         const bool one = callees.size() == 1;
         if (!callees.empty())
-            variants.push_back({ { "const", "`[[gnu::const]]` on the declaration of " + nameList(callees), nameList(callees) + (one ? " reads and writes no memory, always returns, and depends only on its arguments" : " read and write no memory, always return, and depend only on their arguments"), false, {} },
+            variants.push_back({ { "const", "`[[gnu::const]]` on the declaration of " + nameList(callees), nameList(callees) + (one ? " reads and writes no memory, always returns, never throws, and depends only on its arguments" : " read and write no memory, always return, never throw, and depend only on their arguments"), false, {} },
                                  std::move(edited) });
+        else if (!known.empty())
+            report.notTried.emplace_back("const", "the compiler knows what " + nameList(known) + (known.size() == 1 ? " reads and writes" : " read and write"));
         else
             report.notTried.emplace_back("const", "the loop calls no function the unit only declares");
     }
@@ -2737,7 +2815,7 @@ int optCommand(std::span<const std::string_view> args, Sink out, Sink err)
                             return location.line == opts->whatIf->second && !location.file.empty() &&
                                    reportPath(location.file, unit.command.directory, root) == whatIfFile;
                         };
-                        auto variants = whatIfVariants(*driver, unit.command, *staged, loop.versions, matches, tempDir->path);
+                        auto variants = whatIfVariants(*driver, unit.command, *staged, *module, loop.versions, matches, tempDir->path);
                         if (!variants)
                             return fail(unit.file + ": what if at line " + std::to_string(loop.line) + ": " + variants.error());
                         loop.whatIf = std::move(*variants);
