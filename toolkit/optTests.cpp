@@ -196,6 +196,11 @@ void optAnalysesLoops()
     for (int k = 0; k < 24; ++k)
         source += "        s" + std::to_string(k) + " += x[i + " + std::to_string(k) + "] * y[i * " + std::to_string(k + 1) + " % 97];\n";
     source += "    }\n" + sum + ";\n}\n";
+    // A sum through a pointer, which reassociation vectorizes behind a runtime check that s and x
+    // do not overlap.
+    source += "void accumulate(double *s, const double *x, int n)\n{\n    for (int i = 0; i < n; ++i)\n";
+    const int accumulateLine = static_cast<int>(std::ranges::count(source, '\n'));
+    source += "        *s += x[i];\n}\n";
     writeFixture(dir + "k.c", source);
     // -fno-strict-aliasing, clang's default for Windows targets, everywhere: with type-based alias
     // analysis (the default elsewhere) a float store cannot change the float* r[0], so rows' copy
@@ -301,6 +306,12 @@ void optAnalysesLoops()
         CHECK(roots && !changed(roots, "const") && rootsNotTried && std::ranges::any_of(rootsNotTried->arrVal, [](const JsonValue& entry) {
                   return entry.get("name")->strOr() == "const";
               }));
+        // Reassociated, the sum through a pointer runs 2 to a vector. That vector body keeps no
+        // location in its `!llvm.loop`, and its preheader's branch is at the `x[i]` on the line
+        // after the `for`; its test is at the `for`, so it is still a version of this loop.
+        auto through = whatIf("k.c:" + std::to_string(accumulateLine), accumulateLine);
+        const JsonValue* reordered = changed(through, "reassociate");
+        CHECK(reordered && reordered->get("vectorWidth")->intOr() == 2);
         auto missing = runForge({ "opt", "--what-if", "k.c:3" });
         CHECK(missing.code == 2 && missing.err.find("no loop") != std::string::npos);
 

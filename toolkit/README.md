@@ -2698,11 +2698,22 @@ adds passes the IR does not record (`-fsanitize`, profile use, `-flto`) is an er
 
 A loop is a natural loop of the optimized IR: a back edge to a block that dominates its source, found
 through `immediateDominators`. Its versions (vector body, remainder, unrolled copies) share its source
-position, the first location of its `!llvm.loop` node as LLVM's `Loop::getStartLoc` takes it. Each
-loop gives `file`, `line`, `column`, `versions`, `findings`, and `remarks`: those of `loop-vectorize`,
-`loop-unroll` and the register allocator's spill counts. LLVM reports a remark about a whole loop at
-the loop's start, so a remark at a loop's line and column is on that loop; any other (at an
-instruction) is on the innermost loop, by nesting depth, whose lines hold it. The lines a loop's own
+position: a version's is the first location of its `!llvm.loop` node, as LLVM's `Loop::getStartLoc`
+takes it, else the location of its latch's branch, the loop's test. The loops the optimizer makes
+keep no location in their `!llvm.loop` (pinned clang 23.1.1), and `Loop::getStartLoc` then takes
+the preheader's branch, which can be a line of the body: a sum `*s += x[i]` vectorized behind a
+runtime alias check had its vector preheader at the `x[i]`, so its vector body was a loop of its
+own on the line after the `for`, and `--what-if` read reassociation, which vectorizes that sum, as
+leaving it scalar. In 18 such loops of C kernels the latch's branch was at the `for`; over the 73
+loops of `toolkit/sort.cpp` that keep a location (clang-cl, `-O2`), it is on that location's line
+for 64, the preheader's branch for 21 of the 30 with a preheader, and the header's for 14 of the
+other 43 (verified).
+
+Each loop gives `file`, `line`, `column`, `versions`, `findings`, and `remarks`: those of
+`loop-vectorize`, `loop-unroll` and the register allocator's spill counts. LLVM reports a remark
+about a whole loop at the loop's start, so a remark at a loop's line and column is on that loop;
+any other (at an instruction, or at the preheader of a loop the optimizer made) is on the innermost
+loop, by nesting depth, whose lines hold it. The lines a loop's own
 code spans are no guide to nesting: in the ikj matrix product the outer loop's code reaches only a
 value hoisted from the k loop inside it, and the k loop's reaches the runtime checks of the j loop,
 so the outer span is the shorter (verified: when the shorter span decided, the k loop's spill

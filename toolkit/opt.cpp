@@ -855,12 +855,14 @@ std::string errnoCallee(const IrModule& module, const IrInstruction& instruction
 }
 
 // One IR loop: a version of a source loop (a vector body, a scalar remainder, an unrolled copy).
-// location: as LLVM's Loop::getStartLoc finds it: the first DILocation of its `!llvm.loop` node,
-// else the terminator of the preheader (the only predecessor outside the loop, when it branches to
-// nothing else), else the header's terminator. own: the blocks of no inner loop. instructions: own
-// instructions. vectorWidth: the most lanes of any own instruction's type. step: elements per
-// iteration, the literal step of the induction the exit test compares. functionName: the function's
-// linkage name; qualifiedName: its name from debug information (definedNames), empty without it.
+// location: the first DILocation of its `!llvm.loop` node, else its latch's branch (the loop's
+// test), else the terminator of the preheader (the only predecessor outside the loop, when it
+// branches to nothing else), else the header's terminator: LLVM's Loop::getStartLoc, but for the
+// latch, which keeps the optimizer's loops at their `for`. own: the blocks of no inner loop.
+// instructions: own instructions. vectorWidth: the most lanes of any own instruction's type. step:
+// elements per iteration, the literal step of the induction the exit test compares. functionName:
+// the function's linkage name; qualifiedName: its name from debug information (definedNames), empty
+// without it.
 struct LoopVersion {
     std::size_t function = 0;
     std::string functionName;
@@ -981,7 +983,7 @@ std::expected<std::vector<LoopVersion>, std::string> loopVersions(const IrModule
                                                      "declare it noexcept, or compile without exceptions" });
                 }
 
-            // Location (LLVM's Loop::getStartLoc).
+            // Location (LLVM's Loop::getStartLoc, but for the latch).
             const IrInstruction& headerExit = function.blocks[loop.header].instructions.back();
             for (std::size_t latch : loop.latches) {
                 const IrInstruction& back = function.blocks[latch].instructions.back();
@@ -991,6 +993,17 @@ std::expected<std::vector<LoopVersion>, std::string> loopVersions(const IrModule
                         version.location = metadata->second.start;
                 }
             }
+            // The loops the optimizer makes (vector bodies, unrolled remainders) keep no location
+            // in their `!llvm.loop` (the pinned clang 23.1.1), and Loop::getStartLoc's next choice,
+            // the preheader's branch, can hold a line of the body: a sum `*s += x[i]` vectorized
+            // behind a runtime alias check had it at the `x[i]`, a loop of its own on the line
+            // after its `for`. The latch's branch is the loop's test: on the `for` in each of 18
+            // such loops in C kernels, and on the line of the `!llvm.loop` location for 64 of the
+            // 73 loops of toolkit/sort.cpp that keep one, where the preheader's branch is for 21 of
+            // the 30 with a preheader and the header's for 14 of the other 43.
+            for (std::size_t latch : loop.latches)
+                if (const IrLocation& test = function.blocks[latch].instructions.back().location; version.location.line == 0 && test.line > 0)
+                    version.location = test;
             if (version.location.line == 0) {
                 std::vector<std::size_t> outside;
                 for (std::size_t b = 0; b < function.blocks.size(); ++b)
@@ -1344,14 +1357,15 @@ struct LoopReport {
 // the passes that report on loops (loop-vectorize, loop-unroll, and regalloc's
 // LoopSpillReloadCopies) whose function is one of its versions' and whose line falls in its span.
 // LLVM reports a remark about a whole loop at the loop's start (`Loop::getStartLoc`,
-// `MachineLoop::getStartLoc`), which is where its versions are, so a remark at a version's line and
-// column goes to that loop; any other (at an instruction) to the innermost loop, by nesting depth,
-// whose span holds it, the shorter span on a tie. A shorter span is no sign of an inner loop: in
-// the README's `ikj` matrix product the outer loop's own blocks hold only a value hoisted from the
-// loop inside it, and that loop's hold the runtime checks of the innermost one, so the outer span
-// is the shorter. A version without a location is a source loop of its own, at line 0. module:
-// where versions were found. remarks: the unit's, with files as reportPath gives them. directory,
-// root: for reportPath.
+// `MachineLoop::getStartLoc`), which is where its versions are (all but a loop the optimizer made,
+// which is at its test: LoopVersion), so a remark at a version's line and column goes to that
+// loop; any other (at an instruction, or at a made loop's preheader) to the innermost loop, by
+// nesting depth, whose span holds it, the shorter span on a tie. A shorter span is no sign of an
+// inner loop: in the README's `ikj` matrix product the outer loop's own blocks hold only a value
+// hoisted from the loop inside it, and that loop's hold the runtime checks of the innermost one, so
+// the outer span is the shorter. A version without a location is a source loop of its own, at line
+// 0. module: where versions were found. remarks: the unit's, with files as reportPath gives them.
+// directory, root: for reportPath.
 std::vector<LoopReport> sourceLoops(const IrModule& module, std::vector<LoopVersion> versions, std::span<const OptRemark> remarks,
                                     std::string_view directory, std::string_view root)
 {
