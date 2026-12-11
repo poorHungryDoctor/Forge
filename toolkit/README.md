@@ -3811,16 +3811,20 @@ the run, symbolises and ranks.
   read and write the element count through them, and they count as an 8-byte store and load); and
   the interface allocators and containers call (`ASAN_POISON_MEMORY_REGION`,
   `__sanitizer_annotate_contiguous_container`), which does nothing.
-- **`forge cache run [--geometry <spec>] [--top N] [--text] -- <program> [args...]`** runs the
-  program with `FORGE_CACHE_OUT` (a new temporary directory) and `FORGE_CACHE_GEOMETRY` set. Child
-  processes inherit both, and each instrumented one writes its own report. The program's stdout and
+- **`forge cache run [--geometry <spec>] [--reuse] [--top N] [--text] -- <program> [args...]`**
+  runs the program with `FORGE_CACHE_OUT` (a new temporary directory), `FORGE_CACHE_GEOMETRY` and
+  `FORGE_CACHE_REUSE` (`1` with `--reuse`, else `0`) set. Child processes inherit them, and each
+  instrumented one writes its own report. The program's stdout and
   stderr go to forge's stderr, so stdout holds only the report. The program's exit code is in the
   report (`exitCode`), not forge's. The caches simulated are this machine's, as the OS reports
   them (`geometry.source` `os`), unless `--geometry L1=48K/12,L2=512K/8,L3=6M/12,line=64` gives
   each level's bytes and ways (`option`; K, M and G are powers of 1024). Lines of 16, 32 or 64
   bytes (the runtime keeps a line's used bytes in 64 bits); every level a whole number of sets of
   its ways; L1 and L2 a power-of-two number of sets (the last level takes any number: a 9 MiB
-  12-way L3 has 12288).
+  12-way L3 has 12288). `--reuse` also measures reuse distances (`reuse`, below), whose tables are
+  most of a thread's memory and whose upkeep most of an access's time (Tables and Measurements,
+  below); without it the report leaves them out rather than giving zeros, and `--text` says they
+  were not measured.
 - **`forge cache gaps [--changed|--base <rev>|--all|<path>...] [--compile-commands <p>] [-j N]
   [--top N] [--text]`** compiles each selected unit of `compile_commands.json` (selected as forge
   opt selects them) to optimised textual IR with the flags above, and counts per function the
@@ -3860,7 +3864,7 @@ is a named error on stderr.
 | `loads`, `stores`, `bytes` | hooked accesses and the bytes they moved |
 | `misses` | accesses that missed L1, L2 and the last level |
 | `fills`, `usedBytes` | L1 lines brought in by misses, and how many of their bytes were read or written before they left L1 (or the run ended): `usedBytes / (fills * lineBytes)` is the share of fetched bytes used |
-| `reuse` | 20 counts of reuse distance, the number of other lines the thread touched since it last touched this one: [0] distance 0; [b] 2^(b-1) <= distance < 2^b; [19] a first touch, or one after the line left the window (below) |
+| `reuse` | with `--reuse`: 20 counts of reuse distance, the number of other lines the thread touched since it last touched this one: [0] distance 0; [b] 2^(b-1) <= distance < 2^b; [19] a first touch, or one after the line left the window (below) |
 | `loadsBySize`, `storesBySize` | hooked accesses of 1, 2, 4, 8, 16, 32 and 64 bytes, then of any other size (a 12-byte `<3 x float>`, a 56-byte piece of a `memcpy`) |
 | `siteCount`, `sites` | access sites ranked by misses summed over the levels: `module`, `offset`, `function`, `file`, `line` and the counts above |
 | `sharingCount`, `sharing` | lines several threads of one process stored to, ranked by `transfers` (stores by a thread other than the line's last writer): `kind` (`true` when two writers stored to a common byte, `false` when their bytes are apart), `process`, `address`, `untracked`, and per writer `thread`, `mask` (the bytes it stored to, bit k for byte k, as a `0x` hexadecimal string) and its first store's site |
@@ -3889,8 +3893,10 @@ Every count is the simulation's, and differs from the hardware in these ways:
   them, so the last level's counts and `transfers` vary from run to run.
 - **Real addresses.** Sets are picked from the addresses the run used, so conflict misses move
   with the memory layout, as on hardware: `matmul.exe ijk 200` missed L2 20,932 times in four
-  runs, and 20,929 times in three with one more environment variable (300 bytes) set, its loads,
-  stores, bytes, L1 misses and fills unchanged.
+  runs, and 20,930 times in three with one more environment variable (300 bytes) set, its loads,
+  stores, bytes, L1 misses and fills unchanged. The layout can also change from one run of a
+  command to the next: in six runs of `matmul.exe ijk 512`, three with `--reuse`, L3 missed 98,308
+  or 98,309 times, and L2 134,857,733 times in five and 134,858,757 in one.
 - **Plain set index.** Every level picks the set from the line address (modulo the set count); a
   real last level hashes addresses over its slices.
 - **Instrumented accesses only.** Code compiled without the flags (the C runtime, libraries,
@@ -3918,9 +3924,9 @@ Every count is the simulation's, and differs from the hardware in these ways:
 
 | Table | Size | When full |
 |---|---|---|
-| threads | 256, each with its own tables: about 19 MB, committed at the thread's first access (Windows charges all of it to the commit limit then), given memory page by page as they fill | a later thread's accesses, and those of a thread whose tables cannot be allocated, go to `overflow.lostThreads` / `lostAccesses` |
+| threads | 256, each with its own tables: 1.9 MB with this machine's L1 and L2, 17.3 MB more with `--reuse`, committed at the thread's first access (Windows charges all of it to the commit limit then), given memory page by page as they fill | a later thread's accesses, and those of a thread whose tables cannot be allocated, go to `overflow.lostThreads` / `lostAccesses` |
 | access sites per thread | 16384 | accesses at further sites count at one unattributed site (`overflow.unattributedAccesses`) |
-| reuse window per thread | 2^18 lines (16 MiB of 64-byte lines) | the line touched longest ago leaves the window (`overflow.reuseWindowEvictions`); its next touch counts as a first |
+| reuse window per thread (`--reuse`) | 2^18 lines (16 MiB of 64-byte lines) | the line touched longest ago leaves the window (`overflow.reuseWindowEvictions`); its next touch counts as a first |
 | sharing table | 196,608 lines (1024 stripes of 256 entries, each stripe full at three quarters), 40 MiB | stores to further lines go to `overflow.sharingUntracked` |
 | writers per line | 8 (eight threads each storing to its own 8-byte slot of a 64-byte line) | further writers' stores count in the line's `untracked` |
 
@@ -3934,7 +3940,9 @@ first written later are not watched. The last level is one table in the process 
 Measured 2026-12-10 on an i5-1035G4 (4 cores, 8 threads; L1d 48 KiB 12-way, L2 512 KiB 8-way, L3
 6 MiB 12-way, as forge cache run read them from Windows 11), with other work running throughout
 (32% to 57% of the CPU busy at eight samples); timings are `forge bench` pairs, interleaved,
-minimum (median). The plain programs are built by the pinned clang-cl with `/O2 /MT
+minimum (median). Every number that compares runs with and without `--reuse` was measured later
+the same day, with less other work running (5% to 40% of the CPU busy at twelve samples). The
+plain programs are built by the pinned clang-cl with `/O2 /MT
 /clang:-gline-tables-only` and linked by lld with `/DEBUG`; the instrumented ones are compiled
 with `/O2 /MT` and the `compile` flags, and linked with the runtime object, as in the example
 above.
@@ -3948,10 +3956,11 @@ accesses, the widest the default target has). n = 512:
 | hooked accesses | 269,221,893 | 202,113,029 |
 | L1 misses | 134,871,045 (50.1%) | 16,908,293 (8.4%) |
 | L2 misses | 134,857,733 | 16,908,293 |
-| L3 misses | 98,307 | 98,308 |
+| L3 misses | 98,308 | 98,309 |
 | filled L1 bytes used, `usedBytes / (fills * 64)` | 12.8% | 100.0% |
 | native time, 8 pairs | 236 ms (346) | 67 ms (123) |
-| `forge cache run`, one run | 42.1 s | 12.6 s |
+| `forge cache run`, one run | 14.2 s | 3.8 s |
+| `forge cache run --reuse`, one run | 33.5 s | 10.7 s |
 
 ijk walks B's column at a 4 KiB stride, so (by the geometry's arithmetic) its 512 lines fall into
 16 of L2's 1024 sets, 128 ways in all, and miss L2 as well as L1; one 8-byte double of each
@@ -3975,8 +3984,12 @@ time less the plain build's, over 33,751,045, from the minimums:
 | Run | Pairs | Time | Plain build in the same pairs | Per access |
 |---|---|---|---|---|
 | callbacks compiled in, runtime off (no `FORGE_CACHE_OUT`) | 10 | 123 ms (157) | 53 ms (55) | 2.1 ns |
-| runtime on, run directly | 5 | 4,069 ms (4,805) | 54 ms (58) | 119 ns |
-| `forge cache run`, symbolising included | 5 | 5,028 ms (6,208) | 51 ms (62) | 147 ns, 99x the plain run |
+| runtime on, run directly, reuse distances measured | 5 | 4,069 ms (4,805) | 54 ms (58) | 119 ns |
+| `forge cache run`, symbolising included | 5 | 1,338 ms (1,378) | 52 ms (58) | 38 ns, 26x the plain run |
+| `forge cache run --reuse`, symbolising included | 5 | 3,548 ms (3,692) | 48 ms (51) | 104 ns, 74x the plain run |
+
+The first two rows were measured before reuse distances became optional: the second measured them,
+as every run did then.
 
 Against the SanitizerCoverage hooks forge cache used before, which see only 1- to 16-byte loads
 and stores: the same program built with `/clang:-fsanitize-coverage=func,trace-loads,trace-stores
@@ -3987,18 +4000,26 @@ pairs:
 | Runtime | Pairs | SanitizerCoverage hooks | Callbacks | Callbacks less hooks, per access, from the minimums (medians) |
 |---|---|---|---|---|
 | off | 10 | 172 ms (219) | 194 ms (258) | 0.6 ns (1.2) |
-| on, run directly | 6 | 4,217 ms (4,702) | 4,389 ms (5,165) | 5.1 ns (13.7) |
+| on, run directly, reuse distances measured | 6 | 4,217 ms (4,702) | 4,389 ms (5,165) | 5.1 ns (13.7) |
 
 The callbacks' runtime-off minimum is 123 ms in the first table and 194 ms in the second,
 measured minutes apart: compare within a table, not across.
 
-A CPU profile of the direct run (`forge cpu --sample-child`, runtime compiled with line tables,
-1,821 samples) puts 81% of them in `cacheLookup` itself, 85% with the renumbering of access times
-it calls. It reads the reuse-distance tree (2^19 counts of 4 bytes, 2 MiB) and the window's hash
-table (2^19 slots of 16 bytes, 8 MiB), both larger than this machine's L2, and the sets of each
-level. An access to the line the thread touched last skips all of it: the n = 512 runs above,
-run time over hooked accesses, cost 62 ns per access for ikj (66.4% such accesses) and 156 ns
-for ijk (none), both under the load stated; without it, unmeasured.
+A CPU profile of the direct run, reuse distances measured (`forge cpu --sample-child`, runtime
+compiled with line tables, 1,821 samples), puts 81% of them in `cacheLookup` itself, 85% with the
+renumbering of access times it calls. It reads the reuse-distance tree (2^19 counts of 4 bytes,
+2 MiB) and the window's hash table (2^19 slots of 16 bytes, 8 MiB), both larger than this
+machine's L2, and the sets of each level; without `--reuse`, only the sets. An access to the line
+the thread touched last skips all of it: the n = 512 runs above, run time over hooked accesses,
+cost 19 ns per access for ikj (66.4% such accesses) and 53 ns for ijk (none) without `--reuse`,
+53 ns and 124 ns with it, under the lighter load stated above; on an idle machine, unmeasured.
+
+`forge cache run --reuse` against `forge cache run`, on `matmul.exe` n = 256, 5 pairs: ijk
+3,561 ms (3,609) against 1,405 ms (1,434), 64 ns more for each of its 33,751,045 accesses; ikj
+1,147 ms (1,204) against 520 ms (564), 25 ns more for each of its 25,362,437, 66% of them to the
+line touched last. Memory, from a program whose N threads each make one store and which then
+reads its private bytes (all it has committed): 9 threads less 1, over 8, give 1.86 MB a thread
+without `--reuse` and 19.2 MB with it, the sizes of the runtime's tables.
 
 `forge cache gaps toolkit/cache.cpp toolkit/lines.cpp -j 1`, on two of forge's own units with
 their `compile_commands.json` commands (clang-cl `/O2 /WX`, C++23), took 14.2 s and 13.4 s in two
@@ -4017,7 +4038,10 @@ time there and twice in L2; a 3-set last level picks sets modulo 3, and a 2-way 
 alternating lines that L1 and L2 cannot hold together; a hand-written line sequence gives
 distances 0, 1 and 3; 600,000 alternating accesses keep distance 1 across the runtime's
 renumbering of its access times; 2^18 + 8 lines of 16 bytes push 16 lines out of the reuse
-window; a load straddling two lines counts one miss per level and two fills; a 64-byte load and an
+window (these run with `--reuse`; without it the report has no reuse counts in the totals or at
+any site, no `overflow.reuseWindowEvictions` and no `limits.reuseWindow`, `--text` says they were
+not measured, and the misses are the same); a load straddling two lines counts one miss per level
+and two fills; a 64-byte load and an
 unaligned 32-byte store reference the 4 and 3 lines they touch, each access one miss per level,
 and count as 64 and 32 bytes; a `memcpy`, a `memmove` and a `memset` count the loads, stores,
 misses and reuse distances of the loop of line moves above, each at its call's site, and still

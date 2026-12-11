@@ -8,6 +8,8 @@
 // reads:
 //   FORGE_CACHE_OUT       a directory; the report is <pid>-<runtime address>.json in it
 //   FORGE_CACHE_GEOMETRY  line,l1Bytes,l1Ways,l2Bytes,l2Ways,l3Bytes,l3Ways (decimal)
+//   FORGE_CACHE_REUSE     1 to measure reuse distances too; their tables are most of a thread's
+//                         memory, and keeping them most of an access's time
 // Without FORGE_CACHE_OUT the callbacks do only the copies and fills the program asked for, and
 // nothing is written.
 //
@@ -38,11 +40,13 @@
 
 enum {
     // Threads with their own caches and tables; a later thread's accesses are only counted. A
-    // thread's tables (below) take about 19 MB, committed at its first access (Windows charges all
-    // of it to the commit limit then) and given memory page by page as they fill.
+    // thread's tables (below) take 1.7 MB and 32 bytes an L1 line and 16 an L2 line (1.9 MB for 48
+    // KiB and 512 KiB), and 17.3 MB more with reuse distances; they are committed at its first
+    // access (Windows charges all of it to the commit limit then) and given memory page by page as
+    // they fill.
     CACHE_THREADS = 256,
-    // Access sites per thread (232 bytes each). Accesses at sites beyond these are counted at one
-    // unattributed site.
+    // Access sites per thread (72 bytes each, and 160 more with reuse distances). Accesses at sites
+    // beyond these are counted at one unattributed site.
     CACHE_SITES = 16384,
     CACHE_SITE_SLOTS = 2 * CACHE_SITES,
     // Distinct lines whose reuse distance is exact, per thread: 2^18 lines are 16 MiB of 64-byte
@@ -89,7 +93,8 @@ typedef struct {
 } CacheWay;
 
 // One access site's statistics. misses[k]: accesses that missed level k + 1. fills: L1 lines its
-// misses brought in; usedBytes: how many bytes of them were used before they left L1.
+// misses brought in; usedBytes: how many bytes of them were used before they left L1. Its reuse
+// counts are in the thread's reuse table, which only FORGE_CACHE_REUSE makes.
 typedef struct {
     uint64_t pc;
     uint64_t loads;
@@ -98,8 +103,9 @@ typedef struct {
     uint64_t misses[3];
     uint64_t fills;
     uint64_t usedBytes;
-    uint64_t reuse[CACHE_BUCKETS];
 } CacheSite;
+
+typedef uint64_t CacheReuse[CACHE_BUCKETS]; // one site's count of accesses per reuse-distance bucket
 
 typedef struct {
     uint64_t pc;
@@ -147,6 +153,9 @@ typedef struct {
     CacheWay* l2;
     CacheSite* sites; // CACHE_SITES + 1: the last is the unattributed site
     CacheSiteSlot* siteSlots;
+    // Reuse distances' tables, NULL without FORGE_CACHE_REUSE: each site's counts (CACHE_SITES + 1,
+    // as sites), and the window.
+    CacheReuse* reuse;
     int32_t* fenwick; // 1..CACHE_TIMES
     uint64_t* lineAt; // the line tag at each time
     CacheLineSlot* lineSlots;
@@ -161,6 +170,7 @@ enum { CACHE_UNTOUCHED,
 static struct {
     volatile int state;
     volatile int stopped;
+    int reuse; // FORGE_CACHE_REUSE is 1
     uint64_t line;
     uint32_t lineShift;
     uint64_t bytes[3];
@@ -439,8 +449,8 @@ static int cacheSetGeometry(const char* text)
 }
 
 // Reads the environment: false when FORGE_CACHE_OUT is unset (the runtime stays off); otherwise
-// cache.path is the report's path, and cache.error says what is wrong with the geometry, if
-// anything.
+// cache.path is the report's path, cache.reuse whether to measure reuse distances, and cache.error
+// says what is wrong with the geometry, if anything.
 static int cacheReadSettings(void)
 {
     char geometry[128];
@@ -452,6 +462,8 @@ static int cacheReadSettings(void)
         return 0;
     const DWORD geometryLength = GetEnvironmentVariableA("FORGE_CACHE_GEOMETRY", geometry, sizeof geometry);
     haveGeometry = geometryLength > 0 && geometryLength < sizeof geometry;
+    char reuse[2];
+    cache.reuse = GetEnvironmentVariableA("FORGE_CACHE_REUSE", reuse, sizeof reuse) == 1 && reuse[0] == '1';
     uint64_t n = 0;
     for (; n < length; ++n)
         cache.path[n] = directory[n];
@@ -471,6 +483,8 @@ static int cacheReadSettings(void)
         geometry[k] = 0;
         haveGeometry = geometryText[k] == 0;
     }
+    const char* reuse = getenv("FORGE_CACHE_REUSE");
+    cache.reuse = reuse && reuse[0] == '1' && reuse[1] == 0;
     for (uint64_t k = 0; k < n; ++k)
         cache.path[k] = directory[k];
     cache.path[n++] = '/';
@@ -548,18 +562,20 @@ static __attribute__((noinline)) CacheThread* cacheThreadStart(void)
         return &cacheIdle;
     }
     const uint64_t l1Ways = cache.sets[0] * cache.ways[0], l2Ways = cache.sets[1] * cache.ways[1];
-    const uint64_t sizes[8] = {
+    const uint64_t reuse = (uint64_t)cache.reuse; // the reuse tables' sizes are 0 without
+    const uint64_t sizes[9] = {
         sizeof(CacheThread),
         l1Ways * sizeof(CacheL1Way),
         l2Ways * sizeof(CacheWay),
         (CACHE_SITES + 1) * (uint64_t)sizeof(CacheSite),
         CACHE_SITE_SLOTS * (uint64_t)sizeof(CacheSiteSlot),
-        (CACHE_TIMES + 1) * (uint64_t)sizeof(int32_t),
-        (CACHE_TIMES + 1) * (uint64_t)sizeof(uint64_t),
-        CACHE_LINE_SLOTS * (uint64_t)sizeof(CacheLineSlot),
+        reuse * (CACHE_SITES + 1) * sizeof(CacheReuse),
+        reuse * (CACHE_TIMES + 1) * sizeof(int32_t),
+        reuse * (CACHE_TIMES + 1) * sizeof(uint64_t),
+        reuse * CACHE_LINE_SLOTS * sizeof(CacheLineSlot),
     };
-    uint64_t total = 0, offsets[8];
-    for (int k = 0; k < 8; ++k) {
+    uint64_t total = 0, offsets[9];
+    for (int k = 0; k < 9; ++k) {
         offsets[k] = total;
         total += (sizes[k] + 63) & ~(uint64_t)63;
     }
@@ -574,9 +590,12 @@ static __attribute__((noinline)) CacheThread* cacheThreadStart(void)
     thread->l2 = (CacheWay*)(block + offsets[2]);
     thread->sites = (CacheSite*)(block + offsets[3]);
     thread->siteSlots = (CacheSiteSlot*)(block + offsets[4]);
-    thread->fenwick = (int32_t*)(block + offsets[5]);
-    thread->lineAt = (uint64_t*)(block + offsets[6]);
-    thread->lineSlots = (CacheLineSlot*)(block + offsets[7]);
+    if (cache.reuse) {
+        thread->reuse = (CacheReuse*)(block + offsets[5]);
+        thread->fenwick = (int32_t*)(block + offsets[6]);
+        thread->lineAt = (uint64_t*)(block + offsets[7]);
+        thread->lineSlots = (CacheLineSlot*)(block + offsets[8]);
+    }
     thread->lastSlot = -1;
     __atomic_store_n(&cache.threads[id], thread, __ATOMIC_RELEASE);
     cacheTls = thread;
@@ -686,8 +705,8 @@ static __attribute__((noinline)) void cacheCompact(CacheThread* t)
     t->now = live;
 }
 
-// Counts the reuse distance of an access to tag at site, and moves tag's mark to now.
-static void cacheReuse(CacheThread* t, CacheSite* site, uint64_t tag)
+// Counts the reuse distance of an access to tag at the site siteIndex, and moves tag's mark to now.
+static void cacheReuse(CacheThread* t, uint32_t siteIndex, uint64_t tag)
 {
     if (t->now == CACHE_TIMES)
         cacheCompact(t);
@@ -695,11 +714,11 @@ static void cacheReuse(CacheThread* t, CacheSite* site, uint64_t tag)
     CacheLineSlot* slot = cacheLineFind(t, tag);
     if (slot->tag == tag) {
         const uint64_t distance = t->live - cacheFenwickPrefix(t, slot->time);
-        ++site->reuse[distance == 0 ? 0 : 64 - __builtin_clzll(distance)];
+        ++t->reuse[siteIndex][distance == 0 ? 0 : 64 - __builtin_clzll(distance)];
         cacheFenwickAdd(t, slot->time, -1);
         slot->time = now;
     } else {
-        ++site->reuse[CACHE_BUCKETS - 1];
+        ++t->reuse[siteIndex][CACHE_BUCKETS - 1];
         if (t->live == CACHE_WINDOW) {
             const uint64_t oldest = cacheFenwickFirst(t);
             cacheLineErase(t, cacheLineFind(t, t->lineAt[oldest]));
@@ -760,14 +779,15 @@ static int cacheLastLevel(uint64_t line)
     return hit;
 }
 
-// One reference to line, other than to the line referenced last: its reuse distance, then L1, L2
-// and the last level until one holds it. mask: the bytes referenced. Returns the levels missed,
-// 0-3.
+// One reference to line, other than to the line referenced last: its reuse distance (with
+// FORGE_CACHE_REUSE), then L1, L2 and the last level until one holds it. mask: the bytes
+// referenced. Returns the levels missed, 0-3.
 static __attribute__((noinline)) int cacheLookup(CacheThread* t, CacheSite* site, uint32_t siteIndex, uint64_t line, uint64_t mask)
 {
     const uint64_t tag = line + 1;
     t->lastTag = tag;
-    cacheReuse(t, site, tag);
+    if (t->reuse)
+        cacheReuse(t, siteIndex, tag);
     CacheL1Way* set = t->l1 + (line & (cache.sets[0] - 1)) * cache.ways[0];
     CacheL1Way* victim = set;
     for (uint64_t w = 0; w < cache.ways[0]; ++w) {
@@ -799,7 +819,8 @@ static inline int cacheReference(CacheThread* t, CacheSite* site, uint32_t siteI
 {
     if (line + 1 == t->lastTag) {
         t->lastWay->used |= mask;
-        ++site->reuse[0];
+        if (t->reuse)
+            ++t->reuse[siteIndex][0];
         return 0;
     }
     return cacheLookup(t, site, siteIndex, line, mask);
@@ -1114,9 +1135,17 @@ void __sanitizer_annotate_double_ended_contiguous_container(const void* storageB
 
 // --- The report ---
 
-// Adds from's counts to to's.
-static void cacheAddSite(CacheSite* to, const CacheSite* from)
+// One site of the report: its counts summed over threads, and its reuse counts.
+typedef struct {
+    CacheSite counts;
+    CacheReuse reuse;
+} CacheSiteTotal;
+
+// Adds thread t's site s (CACHE_SITES: its unattributed site) to total.
+static void cacheAddSite(CacheSiteTotal* total, const CacheThread* t, uint64_t s)
 {
+    CacheSite* to = &total->counts;
+    const CacheSite* from = &t->sites[s];
     to->loads += from->loads;
     to->stores += from->stores;
     to->bytes += from->bytes;
@@ -1124,13 +1153,13 @@ static void cacheAddSite(CacheSite* to, const CacheSite* from)
         to->misses[level] += from->misses[level];
     to->fills += from->fills;
     to->usedBytes += from->usedBytes;
-    for (int b = 0; b < CACHE_BUCKETS; ++b)
-        to->reuse[b] += from->reuse[b];
+    for (int b = 0; t->reuse && b < CACHE_BUCKETS; ++b)
+        total->reuse[b] += t->reuse[s][b];
 }
 
 // Every thread's sites summed by address into table, slots entries (a power of two, at least twice
 // the sites) that start empty (pc 0); every thread's unattributed site into *unattributed.
-static void cacheMergeSites(CacheSite* table, uint64_t slots, CacheSite* unattributed, uint32_t threads)
+static void cacheMergeSites(CacheSiteTotal* table, uint64_t slots, CacheSiteTotal* unattributed, uint32_t threads)
 {
     const int shift = 64 - __builtin_ctzll(slots);
     for (uint32_t id = 1; id <= threads; ++id) {
@@ -1138,14 +1167,14 @@ static void cacheMergeSites(CacheSite* table, uint64_t slots, CacheSite* unattri
         if (!t)
             continue;
         for (uint64_t s = 0; s < t->siteCount; ++s) {
-            const CacheSite* from = &t->sites[s];
-            uint64_t slot = (from->pc * 0x9E3779B97F4A7C15ull) >> shift;
-            while (table[slot].pc != 0 && table[slot].pc != from->pc)
+            const uint64_t pc = t->sites[s].pc;
+            uint64_t slot = (pc * 0x9E3779B97F4A7C15ull) >> shift;
+            while (table[slot].counts.pc != 0 && table[slot].counts.pc != pc)
                 slot = (slot + 1) & (slots - 1);
-            table[slot].pc = from->pc;
-            cacheAddSite(&table[slot], from);
+            table[slot].counts.pc = pc;
+            cacheAddSite(&table[slot], t, s);
         }
-        cacheAddSite(unattributed, &t->sites[CACHE_SITES]);
+        cacheAddSite(unattributed, t, CACHE_SITES);
     }
 }
 
@@ -1162,7 +1191,7 @@ static void cacheModule(CacheOut* out, int* first, const char* path, size_t n, u
 
 #ifdef _WIN32
 // The module holding each site, once: its path, load address and the addresses its image spans.
-static void cacheModules(CacheOut* out, const CacheSite* sites, uint64_t slots)
+static void cacheModules(CacheOut* out, const CacheSiteTotal* sites, uint64_t slots)
 {
     enum { MODULES = 1024 };
     static uint64_t starts[MODULES], ends[MODULES];
@@ -1170,7 +1199,7 @@ static void cacheModules(CacheOut* out, const CacheSite* sites, uint64_t slots)
     static char narrow[3 * 32768];
     int count = 0, first = 1;
     for (uint64_t s = 0; s < slots; ++s) {
-        const uint64_t pc = sites[s].pc;
+        const uint64_t pc = sites[s].counts.pc;
         int known = pc == 0;
         for (int m = 0; m < count && !known; ++m)
             known = pc >= starts[m] && pc < ends[m];
@@ -1222,7 +1251,7 @@ static int cacheModuleOfObject(struct dl_phdr_info* info, size_t size, void* con
 }
 
 // Every loaded object: its path, load bias and the addresses its segments span.
-static void cacheModules(CacheOut* out, const CacheSite* sites, uint64_t slots)
+static void cacheModules(CacheOut* out, const CacheSiteTotal* sites, uint64_t slots)
 {
     (void)sites;
     (void)slots;
@@ -1262,8 +1291,8 @@ static void cacheFinish(void)
     uint64_t slots = 2;
     while (slots < 2 * siteCount)
         slots *= 2;
-    CacheSite* sites = (CacheSite*)cacheAllocate(slots * sizeof(CacheSite));
-    static CacheSite unattributed;
+    CacheSiteTotal* sites = (CacheSiteTotal*)cacheAllocate(slots * sizeof(CacheSiteTotal));
+    static CacheSiteTotal unattributed;
     if (!sites)
         return; // the start file stays: the report says the run did not complete
     cacheMergeSites(sites, slots, &unattributed, threads);
@@ -1286,13 +1315,15 @@ static void cacheFinish(void)
     }
     cacheField(out, "]},\"limits\":{\"threads\":", CACHE_THREADS);
     cacheField(out, ",\"sites\":", CACHE_SITES);
-    cacheField(out, ",\"reuseWindow\":", CACHE_WINDOW);
+    if (cache.reuse)
+        cacheField(out, ",\"reuseWindow\":", CACHE_WINDOW);
     cacheField(out, ",\"sharingLines\":", (uint64_t)CACHE_SHARED_STRIPES * CACHE_SHARED_FULL);
     cacheField(out, ",\"writersPerLine\":", CACHE_WRITERS);
     cacheField(out, "},\"threads\":", simulated);
     cacheField(out, ",\"lostThreads\":", cache.lostThreads);
     cacheField(out, ",\"lostAccesses\":", cache.lostAccesses);
-    cacheField(out, ",\"windowEvictions\":", windowEvictions);
+    if (cache.reuse)
+        cacheField(out, ",\"windowEvictions\":", windowEvictions);
     cacheField(out, ",\"sharingUntracked\":", sharingUntracked);
     for (int store = 0; store < 2; ++store) {
         cacheText(out, store ? "],\"storesBySize\":[" : ",\"loadsBySize\":[");
@@ -1302,11 +1333,13 @@ static void cacheFinish(void)
     cacheText(out, "],\"modules\":[");
     cacheModules(out, sites, slots);
     // Each site: pc, loads, stores, bytes, misses at L1, L2 and the last level, fills, used bytes,
-    // then the CACHE_BUCKETS reuse counts. Accesses at no attributed site come last, with pc 0.
+    // then, with FORGE_CACHE_REUSE, the CACHE_BUCKETS reuse counts. Accesses at no attributed site
+    // come last, with pc 0.
     cacheText(out, "],\"sites\":[");
     int firstSite = 1;
     for (uint64_t s = 0; s <= slots; ++s) {
-        const CacheSite* site = s < slots ? &sites[s] : &unattributed;
+        const CacheSiteTotal* total = s < slots ? &sites[s] : &unattributed;
+        const CacheSite* site = &total->counts;
         if (s < slots ? site->pc == 0 : site->loads + site->stores == 0)
             continue;
         cacheField(out, firstSite ? "[" : ",[", site->pc);
@@ -1318,8 +1351,8 @@ static void cacheFinish(void)
             cacheField(out, ",", site->misses[level]);
         cacheField(out, ",", site->fills);
         cacheField(out, ",", site->usedBytes);
-        for (int b = 0; b < CACHE_BUCKETS; ++b)
-            cacheField(out, ",", site->reuse[b]);
+        for (int b = 0; cache.reuse && b < CACHE_BUCKETS; ++b)
+            cacheField(out, ",", total->reuse[b]);
         cacheText(out, "]");
     }
     // Lines written by more than one thread, or by more threads than are recorded.

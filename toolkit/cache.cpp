@@ -78,18 +78,20 @@ constexpr std::size_t reuseBuckets = 20;
 constexpr std::size_t siteFields = 9;
 // The access sizes the runtime counts apart: 1, 2, 4, 8, 16, 32 and 64 bytes, then any other.
 constexpr std::size_t accessSizes = 8;
+// The runtime's table sizes, in its report's order; reuseWindow only with --reuse.
+constexpr std::array<std::string_view, 5> limitNames{ "threads", "sites", "reuseWindow", "sharingLines", "writersPerLine" };
 
 std::string cacheHelp()
 {
     return "usage: forge cache flags [--text]\n"
-           "       forge cache run [--geometry <spec>] [--top N] [--text]\n"
+           "       forge cache run [--geometry <spec>] [--reuse] [--top N] [--text]\n"
            "                       -- <program> [args...]\n"
            "       forge cache gaps [--changed | --base <rev> | --all | <path>...]\n"
            "                        [--compile-commands <p>] [-j N] [--top N] [--text]\n"
            "\n"
            "Simulate a program's caches: misses per level and per access site, reuse\n"
-           "distances, how much of each fetched line is used, and memory lines that\n"
-           "threads write in turn (false sharing). Compile the program with\n"
+           "distances (--reuse), how much of each fetched line is used, and memory lines\n"
+           "that threads write in turn (false sharing). Compile the program with\n"
            "AddressSanitizer's instrumentation in callback mode and link forge's runtime\n"
            "in place of AddressSanitizer's. On Windows give the compile flags to the\n"
            "compile step only: a link step that sees -fsanitize=address links\n"
@@ -102,6 +104,8 @@ std::string cacheHelp()
            "  --geometry <spec>  Caches to simulate: L1=48K/12,L2=512K/8,L3=6M/12,line=64\n"
            "                     (bytes/ways; K, M and G are powers of 1024).\n"
            "                     Default: this machine's, as the OS reports them.\n"
+           "  --reuse            Also measure reuse distances: 17 MB more memory per thread\n"
+           "                     and, on the README's examples, 2 to 3 times the run time.\n"
            "  --top N            Sites, sharing lines or functions to list (default 20).\n"
            "  --text             Print a summary for people instead of JSON.\n"
            "  --changed | --base <rev> | --all | <path>... | --compile-commands <p>\n"
@@ -324,6 +328,7 @@ int cacheFlags(std::span<const std::string_view> args, Sink out, Sink err)
 
 struct RunOptions {
     std::optional<Geometry> geometry;
+    bool reuse = false; // measure reuse distances
     std::size_t top = 20;
     bool text = false;
     bool help = false;
@@ -351,6 +356,8 @@ std::expected<RunOptions, std::string> parseRunArgs(std::span<const std::string_
             if (!geometry)
                 return std::unexpected(geometry.error());
             options.geometry = std::move(*geometry);
+        } else if (args[i] == "--reuse") {
+            options.reuse = true;
         } else if (args[i] == "--text") {
             options.text = true;
         } else if (args[i].starts_with('-')) {
@@ -413,7 +420,7 @@ struct RunReport {
     std::array<std::uint64_t, accessSizes> storesBySize{};
     std::map<CodeKey, SiteCounts> sites;
     std::vector<SharedLine> sharing;
-    std::array<std::uint64_t, 5> limits{}; // threads, sites, reuseWindow, sharingLines, writersPerLine
+    std::array<std::uint64_t, limitNames.size()> limits{};
 };
 
 std::uint64_t unsignedOf(JsonRef value)
@@ -422,8 +429,9 @@ std::uint64_t unsignedOf(JsonRef value)
 }
 
 // Adds one report file of the runtime to report. text: the file's contents; name: its path, for
-// messages; geometry: what forge asked the runtime to simulate.
-std::expected<void, std::string> addReport(RunReport& report, std::string_view text, const std::string& name, const Geometry& geometry)
+// messages; geometry and options: what forge asked the runtime to simulate and measure.
+std::expected<void, std::string> addReport(RunReport& report, std::string_view text, const std::string& name, const Geometry& geometry,
+                                           const RunOptions& options)
 {
     JsonDocument document;
     auto root = document.parse(text);
@@ -459,9 +467,8 @@ std::expected<void, std::string> addReport(RunReport& report, std::string_view t
             if (k < accessSizes)
                 (*sizes)[k++] += unsignedOf(count);
     }
-    std::size_t limit = 0;
-    for (std::string_view key : { "threads", "sites", "reuseWindow", "sharingLines", "writersPerLine" })
-        report.limits[limit++] = unsignedOf(root->get("limits").get(key));
+    for (std::size_t k = 0; k < limitNames.size(); ++k)
+        report.limits[k] = unsignedOf(root->get("limits").get(limitNames[k]));
 
     struct Module {
         std::string path;
@@ -480,13 +487,13 @@ std::expected<void, std::string> addReport(RunReport& report, std::string_view t
     };
 
     for (JsonRef site : root->get("sites").items()) {
+        const std::size_t fields = siteFields + (options.reuse ? reuseBuckets : 0);
+        if (site.size() != fields)
+            return std::unexpected(name + " has a site with " + std::to_string(site.size()) + " numbers, not " + std::to_string(fields));
         std::array<std::uint64_t, siteFields + reuseBuckets> values{};
         std::size_t k = 0;
         for (JsonRef value : site.items())
-            if (k < values.size())
-                values[k++] = unsignedOf(value);
-        if (k != values.size() || site.size() != values.size())
-            return std::unexpected(name + " has a site with " + std::to_string(site.size()) + " numbers, not " + std::to_string(values.size()));
+            values[k++] = unsignedOf(value);
         SiteCounts& counts = report.sites[codeOf(values[0])];
         counts.loads += values[1];
         counts.stores += values[2];
@@ -618,13 +625,18 @@ void writeCode(JsonWriter& json, const RunResult& result, const CodeKey& code)
     location && location->line != 0 ? json.integer(location->line) : json.null();
 }
 
-void writeCounts(JsonWriter& json, const SiteCounts& counts)
+// counts as JSON fields; options: what the run measured (reuse counts are left out, not zeros, when
+// it did not measure them).
+void writeCounts(JsonWriter& json, const SiteCounts& counts, const RunOptions& options)
 {
     json.key("loads").integer(counts.loads).key("stores").integer(counts.stores).key("bytes").integer(counts.bytes);
     json.key("misses").beginArray();
     for (std::uint64_t misses : counts.misses)
         json.integer(misses);
-    json.endArray().key("fills").integer(counts.fills).key("usedBytes").integer(counts.usedBytes).key("reuse").beginArray();
+    json.endArray().key("fills").integer(counts.fills).key("usedBytes").integer(counts.usedBytes);
+    if (!options.reuse)
+        return;
+    json.key("reuse").beginArray();
     for (std::uint64_t count : counts.reuse)
         json.integer(count);
     json.endArray();
@@ -650,7 +662,7 @@ std::string runJson(const RunResult& result)
             .endObject();
     json.endArray().endObject();
     json.key("processes").integer(report.processes.size()).key("threads").integer(report.threads);
-    writeCounts(json, result.total);
+    writeCounts(json, result.total, *result.options);
     json.key("loadsBySize").beginArray();
     for (std::uint64_t count : report.loadsBySize)
         json.integer(count);
@@ -662,7 +674,7 @@ std::string runJson(const RunResult& result)
     for (std::size_t k = 0; k < result.sites.size() && k < result.options->top; ++k) {
         json.beginObject();
         writeCode(json, result, result.sites[k].first);
-        writeCounts(json, *result.sites[k].second);
+        writeCounts(json, *result.sites[k].second, *result.options);
         json.endObject();
     }
     json.endArray();
@@ -688,16 +700,14 @@ std::string runJson(const RunResult& result)
         .key("lostAccesses")
         .integer(report.lostAccesses)
         .key("unattributedAccesses")
-        .integer(unattributed == report.sites.end() ? 0 : unattributed->second.loads + unattributed->second.stores)
-        .key("reuseWindowEvictions")
-        .integer(report.windowEvictions)
-        .key("sharingUntracked")
-        .integer(report.sharingUntracked)
-        .endObject();
+        .integer(unattributed == report.sites.end() ? 0 : unattributed->second.loads + unattributed->second.stores);
+    if (result.options->reuse)
+        json.key("reuseWindowEvictions").integer(report.windowEvictions);
+    json.key("sharingUntracked").integer(report.sharingUntracked).endObject();
     json.key("limits").beginObject();
-    std::size_t limit = 0;
-    for (std::string_view key : { "threads", "sites", "reuseWindow", "sharingLines", "writersPerLine" })
-        json.key(key).integer(report.limits[limit++]);
+    for (std::size_t k = 0; k < limitNames.size(); ++k)
+        if (limitNames[k] != "reuseWindow" || result.options->reuse)
+            json.key(limitNames[k]).integer(report.limits[k]);
     json.endObject().key("unsymbolised").beginArray();
     for (const auto& [module, why] : result.unsymbolised)
         json.beginObject().key("module").string(module).key("error").string(why).endObject();
@@ -724,19 +734,24 @@ std::string runText(const RunResult& result)
                 percentText(total.misses[level], accesses) + ")";
     text += "\nline use: " + percentText(total.usedBytes, total.fills * result.geometry.lineBytes) +
             " of the bytes L1 fetched were used before eviction\n";
-    text += "reuse distance in lines:";
-    std::uint64_t references = 0;
-    for (std::uint64_t count : total.reuse)
-        references += count;
-    for (std::size_t b = 0; b < reuseBuckets; ++b) {
-        if (total.reuse[b] == 0)
-            continue;
-        const std::string range = b == 0                  ? "0"
-                                  : b == reuseBuckets - 1 ? "first"
-                                                          : std::to_string(1ull << (b - 1)) + "-" + std::to_string((1ull << b) - 1);
-        text += " " + range + " " + percentText(total.reuse[b], references);
+    if (result.options->reuse) {
+        text += "reuse distance in lines:";
+        std::uint64_t references = 0;
+        for (std::uint64_t count : total.reuse)
+            references += count;
+        for (std::size_t b = 0; b < reuseBuckets; ++b) {
+            if (total.reuse[b] == 0)
+                continue;
+            const std::string range = b == 0                  ? "0"
+                                      : b == reuseBuckets - 1 ? "first"
+                                                              : std::to_string(1ull << (b - 1)) + "-" + std::to_string((1ull << b) - 1);
+            text += " " + range + " " + percentText(total.reuse[b], references);
+        }
+        text += "\n";
+    } else {
+        text += "reuse distances: not measured (forge cache run --reuse measures them)\n";
     }
-    text += "\n\ntop sites by misses (L1 + L2 + L3):\n         L1         L2         L3   accesses   use  location\n";
+    text += "\ntop sites by misses (L1 + L2 + L3):\n         L1         L2         L3   accesses   use  location\n";
     for (std::size_t k = 0; k < result.sites.size() && k < result.options->top; ++k) {
         const SiteCounts& site = *result.sites[k].second;
         char row[96];
@@ -768,7 +783,8 @@ std::string runText(const RunResult& result)
         text += "no symbols for " + module + ": " + why + "\n";
     if (report.lostThreads + report.lostAccesses + report.windowEvictions + report.sharingUntracked != 0)
         text += "overflow: " + std::to_string(report.lostThreads) + " threads and " + std::to_string(report.lostAccesses) +
-                " accesses not simulated; " + std::to_string(report.windowEvictions) + " lines left the reuse window; " +
+                " accesses not simulated; " +
+                (result.options->reuse ? std::to_string(report.windowEvictions) + " lines left the reuse window; " : std::string()) +
                 std::to_string(report.sharingUntracked) + " stores to lines the sharing table had no room for\n";
     return text;
 }
@@ -799,8 +815,11 @@ int cacheRun(std::span<const std::string_view> args, Sink out, Sink err)
     std::string geometryText = std::to_string(g.lineBytes);
     for (std::size_t level = 0; level < 3; ++level)
         geometryText += "," + std::to_string(g.bytes[level]) + "," + std::to_string(g.ways[level]);
-    const std::array<std::pair<std::string, std::string>, 2> environment{ std::pair<std::string, std::string>{ "FORGE_CACHE_OUT", pathToUtf8(directory->path) },
-                                                                          std::pair<std::string, std::string>{ "FORGE_CACHE_GEOMETRY", geometryText } };
+    // FORGE_CACHE_REUSE is set either way, so a value the caller's environment holds cannot decide.
+    using Variable = std::pair<std::string, std::string>;
+    const std::array<Variable, 3> environment{ Variable{ "FORGE_CACHE_OUT", pathToUtf8(directory->path) },
+                                               Variable{ "FORGE_CACHE_GEOMETRY", geometryText },
+                                               Variable{ "FORGE_CACHE_REUSE", options->reuse ? "1" : "0" } };
     say(err, "forge cache: running " + options->program + "\n");
     // The program's output goes to stderr, so stdout carries only the report.
     auto exited = runProcessInherited(options->program, options->arguments, environment, true);
@@ -820,7 +839,7 @@ int cacheRun(std::span<const std::string_view> args, Sink out, Sink err)
         auto text = readFile(pathToUtf8(file));
         if (!text)
             return cacheFail(err, text.error());
-        if (auto added = addReport(result.report, *text, pathToUtf8(file), result.geometry); !added)
+        if (auto added = addReport(result.report, *text, pathToUtf8(file), result.geometry, *options); !added)
             return cacheFail(err, added.error());
     }
     if (result.report.processes.empty())

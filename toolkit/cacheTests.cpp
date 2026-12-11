@@ -273,11 +273,15 @@ std::vector<std::int64_t> cacheReuse(std::initializer_list<std::pair<std::size_t
     return reuse;
 }
 
-// forge cache run's report for program (with arguments) on the caches geometry describes, or
-// nullopt after a failed check.
-std::optional<JsonValue> cacheRunReport(const std::string& program, std::string_view geometry, std::vector<std::string_view> arguments)
+// forge cache run's report for program (with arguments) on the caches geometry describes, with
+// forge's further options (--reuse), or nullopt after a failed check.
+std::optional<JsonValue> cacheRunReport(const std::string& program, std::string_view geometry, std::vector<std::string_view> arguments,
+                                        std::vector<std::string_view> options = {})
 {
-    std::vector<std::string_view> args{ "cache", "run", "--geometry", geometry, "--", program };
+    std::vector<std::string_view> args{ "cache", "run", "--geometry", geometry };
+    args.insert(args.end(), options.begin(), options.end());
+    args.push_back("--");
+    args.push_back(program);
     args.insert(args.end(), arguments.begin(), arguments.end());
     Result result = runForge(args);
     CHECK(result.code == 0);
@@ -343,7 +347,7 @@ void cacheSimulationMatchesHandCountedAccesses(const std::string& program)
     // Two passes over 1 MiB, one byte of every line: 16384 lines, more than any level holds, so
     // every access misses everywhere. The second pass reuses each line after the 16383 others:
     // distance 16383, bucket 14 (2^13 <= d < 2^14). Each fill has one byte used.
-    if (auto report = cacheRunReport(program, geometry, { "stream" })) {
+    if (auto report = cacheRunReport(program, geometry, { "stream" }, { "--reuse" })) {
         CHECK(report->get("loads") && report->get("loads")->intOr() == 32768 && report->get("stores")->intOr() == 0);
         CHECK(cacheNumbers(report->get("misses")) == std::vector<std::int64_t>({ 32768, 32768, 32768 }));
         CHECK(cacheNumbers(report->get("reuse")) == cacheReuse({ { 14, 16384 }, { 19, 16384 } }));
@@ -367,14 +371,14 @@ void cacheSimulationMatchesHandCountedAccesses(const std::string& program)
     }
     // 32 lines read 100 times: they fit L1 (2 lines in each of 16 sets of 4 ways), so only the
     // first round misses. Later rounds reuse each line after the 31 others: bucket 5.
-    if (auto report = cacheRunReport(program, geometry, { "fits" })) {
+    if (auto report = cacheRunReport(program, geometry, { "fits" }, { "--reuse" })) {
         CHECK(cacheNumbers(report->get("misses")) == std::vector<std::int64_t>({ 32, 32, 32 }));
         CHECK(cacheNumbers(report->get("reuse")) == cacheReuse({ { 5, 99 * 32 }, { 19, 32 } }));
     }
     // Two lines 4 KiB apart, alternately, 1000 times each, in a direct-mapped 4 KiB L1: one set, so
     // each evicts the other and every access misses L1. L2's 4 ways hold both: 2 misses. After the
     // first two, each access reuses its line after one other: bucket 1.
-    if (auto report = cacheRunReport(program, "L1=4K/1,L2=16K/4,L3=64K/8,line=64", { "conflict", "4096", "1000" })) {
+    if (auto report = cacheRunReport(program, "L1=4K/1,L2=16K/4,L3=64K/8,line=64", { "conflict", "4096", "1000" }, { "--reuse" })) {
         CHECK(cacheNumbers(report->get("misses")) == std::vector<std::int64_t>({ 2000, 2, 2 }));
         CHECK(cacheNumbers(report->get("reuse")) == cacheReuse({ { 1, 1998 }, { 19, 2 } }));
     }
@@ -388,13 +392,13 @@ void cacheSimulationMatchesHandCountedAccesses(const std::string& program)
         CHECK(cacheNumbers(report->get("misses")) == std::vector<std::int64_t>({ 2000, 2000, 2 }));
     // Two neighbouring lines alternately, 300000 times each: past the 2^19 access times the runtime
     // numbers before it renumbers the live ones, after which every distance must still be 1.
-    if (auto report = cacheRunReport(program, geometry, { "conflict", "64", "300000" })) {
+    if (auto report = cacheRunReport(program, geometry, { "conflict", "64", "300000" }, { "--reuse" })) {
         CHECK(cacheNumbers(report->get("reuse")) == cacheReuse({ { 1, 599998 }, { 19, 2 } }));
         CHECK(cacheNumbers(report->get("misses")) == std::vector<std::int64_t>({ 2, 2, 2 }));
     }
     // Lines A B A C D E A A: distances first, first, 1 (B), first, first, first, 3 (C D E), 0. The
     // five loads that missed (in L1, L2 and L3) rank above the three that hit.
-    if (auto report = cacheRunReport(program, geometry, { "reuse" })) {
+    if (auto report = cacheRunReport(program, geometry, { "reuse" }, { "--reuse" })) {
         CHECK(cacheNumbers(report->get("reuse")) == cacheReuse({ { 0, 1 }, { 1, 1 }, { 2, 1 }, { 19, 5 } }));
         CHECK(cacheNumbers(report->get("misses")) == std::vector<std::int64_t>({ 5, 5, 5 }));
         const JsonValue* sites = report->get("sites");
@@ -404,14 +408,14 @@ void cacheSimulationMatchesHandCountedAccesses(const std::string& program)
     }
     // 2^18 + 8 lines of 16 bytes, then the first 8 again: the window holds 2^18 lines, so the first
     // 8 leave it and come back as first accesses, each pushing out the oldest: 16 out.
-    if (auto report = cacheRunReport(program, "L1=4K/4,L2=16K/4,L3=64K/8,line=16", { "window", "16" })) {
+    if (auto report = cacheRunReport(program, "L1=4K/4,L2=16K/4,L3=64K/8,line=16", { "window", "16" }, { "--reuse" })) {
         CHECK(cacheNumbers(report->get("reuse")) == cacheReuse({ { 19, (1 << 18) + 16 } }));
         CHECK(report->get("overflow") && report->get("overflow")->get("reuseWindowEvictions")->intOr() == 16);
     }
     // A load of byte 0, then a 4-byte load at byte 62: it finds line 0 in L1 and misses line 1 at
     // every level, so it counts one miss per level. The fills are lines 0 and 1, with bytes 0, 62
     // and 63, and 0 and 1, used.
-    if (auto report = cacheRunReport(program, geometry, { "straddle" })) {
+    if (auto report = cacheRunReport(program, geometry, { "straddle" }, { "--reuse" })) {
         CHECK(report->get("loads")->intOr() == 2 && cacheNumbers(report->get("misses")) == std::vector<std::int64_t>({ 2, 2, 2 }));
         CHECK(report->get("fills")->intOr() == 2 && report->get("usedBytes")->intOr() == 5);
         CHECK(cacheNumbers(report->get("reuse")) == cacheReuse({ { 0, 1 }, { 19, 2 } }));
@@ -420,7 +424,7 @@ void cacheSimulationMatchesHandCountedAccesses(const std::string& program)
     // ends at byte 7 of line 258: each access references and fills every line it touches (4 and 3,
     // all of their 64 and 32 bytes used) and counts one miss per level. Sizes are counted as 1, 2,
     // 4, 8, 16, 32, 64 and any other.
-    if (auto report = cacheRunReport(program, "L1=4K/4,L2=16K/4,L3=64K/8,line=16", { "wide" })) {
+    if (auto report = cacheRunReport(program, "L1=4K/4,L2=16K/4,L3=64K/8,line=16", { "wide" }, { "--reuse" })) {
         CHECK(report->get("loads")->intOr() == 1 && report->get("stores")->intOr() == 1 && report->get("bytes")->intOr() == 96);
         CHECK(cacheNumbers(report->get("misses")) == std::vector<std::int64_t>({ 2, 2, 2 }));
         CHECK(report->get("fills")->intOr() == 7 && report->get("usedBytes")->intOr() == 96);
@@ -435,7 +439,7 @@ void cacheSimulationMatchesHandCountedAccesses(const std::string& program)
     // misses line 129. The move reads 32 bytes each of lines 192 and 193 into line 192, which its
     // first load brought in: its stores hit at distances 0 and 1. The fill writes lines 256 and
     // 257. Every other reference is a first touch and misses every level. Each call is one site.
-    if (auto report = cacheRunReport(program, geometry, { "bulk" })) {
+    if (auto report = cacheRunReport(program, geometry, { "bulk" }, { "--reuse" })) {
         CHECK(report->get("exitCode")->intOr() == 0);
         CHECK(report->get("loads")->intOr() == 4 && report->get("stores")->intOr() == 6 && report->get("bytes")->intOr() == 456);
         CHECK(cacheNumbers(report->get("misses")) == std::vector<std::int64_t>({ 8, 8, 8 }));
@@ -451,6 +455,30 @@ void cacheSimulationMatchesHandCountedAccesses(const std::string& program)
         std::ranges::sort(sites);
         CHECK(report->get("siteCount")->intOr() == 3 && sites == std::vector<Site>({ { 0, 2, 2 }, { 2, 2, 2 }, { 2, 2, 4 } }));
     }
+}
+
+// Reuse distances are measured only under --reuse: without it the report leaves out every reuse
+// count, the window's evictions and its size, rather than giving zeros, --text says how to measure
+// them, and the caches count the same.
+void cacheReuseDistancesAreMeasuredOnlyWhenAsked(const std::string& program)
+{
+    constexpr std::string_view geometry = "L1=4K/4,L2=16K/4,L3=64K/8,line=64";
+    auto without = cacheRunReport(program, geometry, { "reuse" });
+    auto with = cacheRunReport(program, geometry, { "reuse" }, { "--reuse" });
+    if (!without || !with)
+        return;
+    CHECK(!without->get("reuse") && with->get("reuse"));
+    CHECK(!without->get("overflow")->get("reuseWindowEvictions") && with->get("overflow")->get("reuseWindowEvictions"));
+    CHECK(!without->get("limits")->get("reuseWindow") && with->get("limits")->get("reuseWindow"));
+    CHECK(!without->get("sites")->arrVal.empty() && !with->get("sites")->arrVal.empty());
+    for (const JsonValue& site : without->get("sites")->arrVal)
+        CHECK(!site.get("reuse"));
+    for (const JsonValue& site : with->get("sites")->arrVal)
+        CHECK(site.get("reuse"));
+    CHECK(cacheNumbers(without->get("misses")) == std::vector<std::int64_t>({ 5, 5, 5 }));
+    CHECK(cacheNumbers(with->get("misses")) == std::vector<std::int64_t>({ 5, 5, 5 }));
+    Result text = runForge({ "cache", "run", "--text", "--geometry", geometry, "--", program, "reuse" });
+    CHECK(text.code == 0 && text.out.find("\nreuse distances: not measured (forge cache run --reuse measures them)\n") != std::string::npos);
 }
 
 // Threads storing to one line: false sharing when their bytes are apart, true sharing when they
@@ -733,6 +761,7 @@ int runCacheTests()
 #endif
         if (buildCacheFixture(*flagsReport, *clang, dir, dir + "fixture.c", program, true)) {
             cacheSimulationMatchesHandCountedAccesses(program);
+            cacheReuseDistancesAreMeasuredOnlyWhenAsked(program);
             cacheSharingIsClassifiedByTheBytesEachThreadWrites(program);
             cacheRunStartsAProgramByARelativePath(program);
             if (buildCacheFixture(*flagsReport, *clang, dir, dir + "fixture.c", unhooked, false))
