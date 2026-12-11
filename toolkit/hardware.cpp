@@ -2908,6 +2908,17 @@ int hardwareReportNative(std::uint32_t sections, Sink out, Sink err)
 }
 #endif
 
+std::optional<double> nominalClockHz()
+{
+#ifdef _WIN32
+    ULONG mhz = 0;
+    for (const LocalProcessorPowerInfo& processor : readCpuClocks(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)).processors)
+        mhz = std::max(mhz, processor.maxMhz);
+    if (mhz != 0) return mhz * 1e6;
+#endif
+    return std::nullopt;
+}
+
 std::optional<std::uint64_t> parseSysfsCacheSize(std::string_view text)
 {
     while (!text.empty() && (text.back() == '\n' || text.back() == ' '))

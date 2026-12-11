@@ -1323,7 +1323,7 @@ without elevation, and gives the samples to functions and source lines:
 
 | `--counter` | Counts | Windows profile source | Linux `perf` event |
 |---|---|---|---|
-| `llc-misses` | last-level cache misses | `LLCMisses` | `cache-misses` |
+| `llc-misses` | last-level cache misses | `LLCMisses` (Intel; none on AMD, below) | `cache-misses` |
 | `branch-mispredictions` | mispredicted branches | `BranchMispredictions` | `branch-misses` |
 | `cycles` | core clock cycles | `UnhaltedCoreCycles`, else `TotalCycles` | `cycles` |
 | `instructions` | instructions retired | `InstructionRetired` | `instructions` |
@@ -1347,6 +1347,55 @@ modules with samples and why their symbols could not be read, `functions` (`name
 sample landed in, so code inlined into it counts as its own, as in stack sampling; a
 line names the inlined function. `forge opt --profile` reads the functions as it reads
 a stack profile's.
+
+A counter the machine has no source for is refused before the child starts, naming the
+`--counter` and those the machine has: `this machine has no profile source for --counter
+llc-misses; use --counter branch-mispredictions, cycles or instructions`. The table maps
+only sources seen to deliver samples, so a listed one that gave none (the AMD's
+`CacheMisses`, below) is never taken.
+
+**No samples.** A run without samples states its facts beside the counter, interval and
+elapsed time above: the target's user CPU time (JSON `userCpuMs`, from its process times;
+on Linux from `wait4`, which also counts children the target reaped: reasoned); on Windows
+the clock tick those times count in (`userCpuTickMs`); for `cycles`, the samples that time
+expects at the nominal clock (`expectedSamples`, at `nominalClockHz`: the largest `MaxMhz`
+`CallNtPowerInformation` gives a processor, the `maxMhz` of `forge hardware`; Linux runs
+do not read one); and on Windows whether virtualization-based security runs, and memory
+integrity with it (`virtualizationBasedSecurity`, `memoryIntegrity`; null where unknown).
+The JSON has these for every run. The report names a cause only where the facts show it:
+the source delivered none when even a tick less user CPU time at a tenth of the nominal
+clock expects at least 10 samples, and then the run fails (exit 1) saying so. Otherwise
+it says the run does not show whether the target made fewer events than one interval or
+the source delivered none. It never shows too few events: only `cycles` is bounded by
+time, and one tick of user CPU time is 357 samples at 1.498 GHz. The constants:
+
+- **A tick less.** Windows charges a thread a whole clock tick at each clock interrupt
+  that finds it running. Verified on the machine below: every process time read was a
+  whole number of 15.625 ms ticks (`GetSystemTimeAdjustment`'s interval), at the default
+  timer resolution and with it raised to 1 ms, and children spinning 10 ms read 0 ms of
+  user time in 2 of 3 runs while `QueryProcessCycleTime` gave them 30 to 40 ms of CPU. So
+  a thread that runs once without pause reads at most a tick high (reasoned).
+- **A tenth of the nominal clock.** `cycles` samples per sample expected at Windows'
+  nominal clock (`MaxMhz`): 0.435 to 1.645 in 9 runs sampling `forge spell --all` on the
+  i5-1035G4 (1.498 GHz) while other builds ran. On the AMD (3.0 GHz) the clock ran 0.64
+  to 1.70 of nominal (1.917 GHz under GPU load, 5.106 GHz idle) and sampling cost 21% of
+  the events (below), so about 0.51 to 1.34 (reasoned): half the nominal clock would sit
+  at the edge there. A tenth is far below both and costs nothing at 15.625 ms ticks: two
+  ticks still expect 36 samples at 1.5 GHz, so runs are judged from two ticks, as they
+  would be at half.
+- **10 samples.** A working source gives none of 10 with probability at most e^-10,
+  4.5e-5 (reasoned: c cycles run on one processor meet an overflow of its counter with
+  probability min(1, c / interval), whatever else runs there setting the counter's phase,
+  so none in all the target's runs has probability at most e^-(their cycles / interval)).
+
+Virtualization-based security is read unelevated from `NtQuerySystemInformation`'s
+`SystemIsolatedUserModeInformation`: bit 0 of its first byte is `SecureKernelRunning`, bit
+1 `HvciEnabled` (the layout System Informer's headers give; Windows' do not declare it).
+Verified on the machine below with memory integrity on: a first byte of 0x37, which
+`Win32_DeviceGuard` there agreed with (`VirtualizationBasedSecurityStatus` 2, running;
+`SecurityServicesRunning` 2, memory integrity). A machine with it off has not been read.
+It is a fact beside the result, not a cause: the machine below has it on and its sources
+deliver.
 
 Cycles and instructions are not exact. On the machine below, a chain of 3 billion
 dependent adds, one cycle and one instruction each (1.002 instructions an add with the
@@ -1395,9 +1444,8 @@ event per processor on itself before starting the child, which inherits them and
 from its `exec`, at the same 65,536 interval. Addresses are exact; functions come from
 the ELF symbols, which have no lines. A processor or virtual machine without the
 counter, or a kernel setting that refuses it, is a named error. Unverified: it has not
-run on Linux, nor compiled in full: a check here against glibc 2.31 and Linux 5.4
-headers, without a C++23 standard library, found no error in its system calls, and
-CI's Linux build is its first full compile.
+run on Linux; CI's Linux build compiles it. The `wait4` user CPU time was compiled
+against glibc 2.31 headers and run only under WSL1, whose times are Windows' ticks.
 
 Checks (verified: i5-1035G4, 4 cores and 8 threads, Windows 11 26300, memory integrity
 on; other agents' builds kept the machine at 50 to 100% CPU):
@@ -1448,6 +1496,11 @@ on; other agents' builds kept the machine at 50 to 100% CPU):
   chains overlap). The accuracy table times the same kernels in cycles another way; these
   cycles are 0.96 to 1.27 times its `busy` column, the 5th percentile with the other
   hyperthread busy, as it mostly was here.
+- **No samples.** `cmd.exe /c exit`: `branch-mispredictions` gave 0 samples, and the
+  report gave its facts (user CPU time 0 ms, virtualization-based security running with
+  memory integrity) and exit 0; `cycles` gave 348 to 388 samples in 3 runs, each with one
+  tick of user CPU time, which expects 357. Every source here delivered, so the error for
+  a source that delivers none was seen only in the self-tests.
 
 **An AMD Ryzen AI MAX+ PRO 395** (16 cores, 32 threads, Windows 11 Pro 26300, memory
 integrity on, unelevated; verified there). It lists these profile sources: Timer,
@@ -1469,8 +1522,8 @@ DCAccess: no `UnhaltedCoreCycles` and no `LLCMisses`.
   17,000 cycles (3.3 us at 5.1 GHz, 8.7 to 8.9 us at 1.92 GHz), so at one per 65,536 cycles
   the events fell about 21% short of the sampled run time times the clock. The bias note
   above is Intel's and has not been measured on this machine.
-- **`llc-misses` is refused there, by name** (`this machine has no LLCMisses profile
-  source`). It is not mapped to `CacheMisses` or `DcacheMisses`, the two sources it lists
+- **`llc-misses` is refused there, by name**, the error naming the counters it has
+  (above). It is not mapped to `CacheMisses` or `DcacheMisses`, the two sources it lists
   for data-cache misses: both create and start with `STATUS_SUCCESS` but gave zero
   samples in three runs over a workload that makes about 20M last-level misses, so a
   mapping would give a silent 0.

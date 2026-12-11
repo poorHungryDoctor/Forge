@@ -242,6 +242,44 @@ int runCpuTests()
     }
 #endif
 
+    // 10. A counter run reports the machine's own facts beside its samples: the target's user CPU
+    // time from its process times and, on Windows, the clock tick they count in, the nominal clock
+    // and virtualization-based security. A machine without the counter refuses it by name, and one
+    // whose source delivers no samples fails saying so: CI's virtual machines may do either. The
+    // child spins 300 ms; children spinning 30 to 150 ms read 0.65 to 1.56 of that as user CPU
+    // time on an i5-1035G4 running 4-job builds, so a third is a floor its kernel time (0 to 3
+    // ticks, 47 ms) does not reach.
+    {
+        Result counted = runForge({ "cpu", "--sample-child", "--counter", "cycles", "--", selfExe, "--child", "cpu-busy", "300" });
+        if (counted.code == 1 && (counted.err.find("no profile source for --counter cycles") != std::string::npos ||
+                                  counted.err.find("perf_event_open refused") != std::string::npos)) {
+            std::fprintf(stderr, "cpu: --counter cycles refused here, as documented: %s", counted.err.c_str());
+        } else {
+            auto j = parseJson(counted.out);
+            CHECK(j.has_value());
+            auto value = [&](std::string_view key) -> const JsonValue* { return j ? j->get(key) : nullptr; };
+            auto number = [&](std::string_view key) { return value(key) && value(key)->isNumber() ? value(key)->numVal : -1.0; };
+            const bool sampled = counted.code == 0 && number("samples") > 0;
+            const bool silent = counted.code == 1 && number("samples") == 0 &&
+                                counted.err.find("source delivered no samples") != std::string::npos;
+            CHECK(sampled || silent);
+            if (!sampled && !silent) std::fprintf(stderr, "cpu: --counter cycles exit %d: %s", counted.code, counted.err.c_str());
+            const double userCpuMs = number("userCpuMs"), tickMs = number("userCpuTickMs");
+            CHECK(userCpuMs >= 100);
+#ifdef _WIN32
+            // A whole number of ticks, to the JSON's 0.0001 ms.
+            CHECK(tickMs > 0 && std::abs(userCpuMs - std::round(userCpuMs / tickMs) * tickMs) < 1e-4);
+            CHECK(number("nominalClockHz") > 1e8);
+            CHECK(value("virtualizationBasedSecurity") && value("virtualizationBasedSecurity")->isBool() && value("memoryIntegrity") &&
+                  value("memoryIntegrity")->isBool());
+#else
+            CHECK(tickMs == 0 && value("nominalClockHz") && value("nominalClockHz")->isNull());
+#endif
+            std::fprintf(stderr, "cpu: --counter cycles %s, %.0f samples, user CPU %.3f ms\n", sampled ? "sampled" : "silent",
+                         number("samples"), userCpuMs);
+        }
+    }
+
     removeAll(dir);
     std::fprintf(stderr, "cpu: %d checks, %d failures\n", checks - beforeChecks, failures - beforeFailures);
     return failures == beforeFailures ? 0 : 1;

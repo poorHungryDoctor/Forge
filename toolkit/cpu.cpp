@@ -48,6 +48,7 @@ std::mutex& forgeDbgHelpMutex();
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/ptrace.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -465,8 +466,10 @@ struct RawStackSample {
 };
 
 // The hardware counters `--counter` samples: the option's name, the Windows profile source that
-// counts it (by the name TraceQueryInformation lists), and the Linux PERF_TYPE_HARDWARE event, by
-// the perf tool's name and its PERF_COUNT_HW_* number (checked against linux/perf_event.h there).
+// counts it (by the name TraceQueryInformation lists; only sources seen to deliver samples, so an
+// AMD `Ryzen AI MAX+ PRO 395`, whose CacheMisses and DcacheMisses gave none, has no source for
+// llc-misses), and the Linux PERF_TYPE_HARDWARE event, by the perf tool's name and its
+// PERF_COUNT_HW_* number (checked against linux/perf_event.h there).
 // windowsBias: the report's note on how far Windows counts of the kind read from the code's own
 // events on an i5-1035G4 (README "Hardware counters"); empty for rare events, whose samples come
 // too seldom for their handling to add much (reasoned; mispredictions read within 0.4%).
@@ -1077,6 +1080,14 @@ std::map<std::string, std::map<std::uint64_t, std::uint64_t>> samplesByFile(cons
     return files;
 }
 
+// Whether virtualization-based security runs, and memory integrity (hypervisor-enforced code
+// integrity, HVCI) with it, as Windows tells an unelevated process. Both none off Windows, and when
+// Windows does not say, error then saying why.
+struct VirtualizationState {
+    std::optional<bool> running, memoryIntegrity;
+    std::string error;
+};
+
 // A counter run as the report gives it.
 struct CounterRun {
     std::string target; // UTF-8
@@ -1094,10 +1105,77 @@ struct CounterRun {
     std::uint64_t outside = 0;  // of samples, those in no profiled module
     std::uint64_t lost = 0;     // samples the kernel dropped
     std::string bias;           // how far the counts may be from the target's own events; empty if no gap is known
+    std::optional<double> userCpuMs; // the target's user-mode CPU time, from its process times; none if not read
+    double userCpuTickMs = 0;        // the unit Windows' process times count in, its clock tick; 0 on Linux
+    std::optional<double> clockHz;   // the processor's nominal clock as the OS reports it; none where it gives none
+    VirtualizationState virtualization;
     std::vector<ModuleSamples> modules;
     CounterTables tables;
     std::string failure;
 };
+
+// The samples counterKinds[run.kind] should give from userCpuMs of the target's user CPU time at
+// clockShare of the nominal clock: for `cycles` alone, the one count time bounds (cycles are time
+// times clock); none for the others, and without a clock.
+std::optional<double> samplesFor(const CounterRun& run, double userCpuMs, double clockShare)
+{
+    if (counterKinds[run.kind].name != "cycles" || !run.clockHz || run.interval == 0) return std::nullopt;
+    return userCpuMs / 1000 * *run.clockHz * clockShare / static_cast<double>(run.interval);
+}
+
+// The fewest samples a run's facts allow, none where samplesFor has none: from a tick less user CPU
+// time (Windows charges a thread a whole tick at each clock interrupt that finds it running, so a
+// thread that runs once without pause reads at most a tick high: reasoned), at a tenth of the
+// nominal clock. `cycles` samples per sample expected at the nominal clock were 0.435 to 1.645 in 9
+// runs on an i5-1035G4 sampling `forge spell --all` while other builds ran; an AMD `Ryzen AI MAX+
+// PRO 395` ran at 0.64 to 1.70 of its nominal clock and lost 21% of its events to sampling, so
+// about 0.51 to 1.34 there (reasoned; README "Hardware counters"). A tenth costs nothing at
+// Windows' 15.625 ms ticks: two ticks still expect 36 samples at 1.5 GHz, so runs are judged from
+// two ticks, as at half.
+std::optional<double> fewestSamples(const CounterRun& run)
+{
+    if (!run.userCpuMs) return std::nullopt;
+    return samplesFor(run, std::max(0.0, *run.userCpuMs - run.userCpuTickMs), 0.1);
+}
+
+// events as people read them: 167.7M, 98.3K, 512.
+std::string eventsText(std::uint64_t events)
+{
+    const double value = static_cast<double>(events);
+    char text[32];
+    if (value >= 1e9)
+        std::snprintf(text, sizeof text, "%.2fG", value / 1e9);
+    else if (value >= 1e6)
+        std::snprintf(text, sizeof text, "%.1fM", value / 1e6);
+    else if (value >= 1e3)
+        std::snprintf(text, sizeof text, "%.1fK", value / 1e3);
+    else
+        std::snprintf(text, sizeof text, "%llu", static_cast<unsigned long long>(events));
+    return text;
+}
+
+// A count of samples expected, as eventsText writes counts, with a tenth below 10: 0.4, 357, 9.2K.
+std::string samplesText(double samples)
+{
+    if (samples >= 10) return eventsText(static_cast<std::uint64_t>(std::llround(samples)));
+    char text[16];
+    std::snprintf(text, sizeof text, "%.1f", samples);
+    return text;
+}
+
+// The error of a run without samples whose facts show its source delivered none: they allow at
+// least 10, and a working source gives none of 10 with probability at most e^-10, 4.5e-5 (reasoned:
+// a stretch of c cycles on one processor meets an overflow of its counter with probability
+// c/interval, and surely from c = interval up, whatever else runs there setting the counter's
+// phase; so the target's stretches, C cycles in all, all miss with probability at most
+// e^-(C/interval)). Empty otherwise. No run shows too few events: only `cycles` counts what time
+// bounds, and one 15.625 ms tick of user CPU time is 357 samples at 1.498 GHz.
+std::string noSampleFailure(const CounterRun& run)
+{
+    const auto fewest = fewestSamples(run);
+    if (run.samples != 0 || !fewest || *fewest < 10) return "";
+    return "the " + run.source + " source delivered no samples, where the target's user CPU time expects at least " + samplesText(*fewest);
+}
 
 // The counter profile document, one line. Its function rows carry the stack sampler's names
 // (selfHits, sourcePath, sourceLine at the function's first line) for `forge opt --profile`.
@@ -1127,7 +1205,31 @@ std::string counterReportJson(const CounterRun& run)
     json.key("stopReason").string(run.reason).key("elapsedMs").number(run.elapsedMs, 1);
     json.key("samples").integer(run.samples).key("estimatedEvents").integer(run.samples * run.interval).key("bias");
     text(run.bias);
-    json.key("outsideModules").integer(run.outside).key("lost").integer(run.lost).key("error");
+    json.key("outsideModules").integer(run.outside).key("lost").integer(run.lost);
+    auto number = [&](std::optional<double> value, int decimals) {
+        if (value)
+            json.number(*value, decimals);
+        else
+            json.null();
+    };
+    auto boolean = [&](std::optional<bool> value) {
+        if (value)
+            json.boolean(*value);
+        else
+            json.null();
+    };
+    // Windows' process times count 100 ns units, four decimals of a millisecond.
+    json.key("userCpuMs");
+    number(run.userCpuMs, 4);
+    json.key("userCpuTickMs").number(run.userCpuTickMs, 4).key("nominalClockHz");
+    number(run.clockHz, 0);
+    json.key("expectedSamples");
+    number(run.userCpuMs ? samplesFor(run, *run.userCpuMs, 1) : std::nullopt, 1);
+    json.key("virtualizationBasedSecurity");
+    boolean(run.virtualization.running);
+    json.key("memoryIntegrity");
+    boolean(run.virtualization.memoryIntegrity);
+    json.key("error");
     text(run.failure.substr(0, 4096));
     json.key("modules").beginArray();
     for (const ModuleSamples& module : run.modules) {
@@ -1163,22 +1265,6 @@ std::string counterReportJson(const CounterRun& run)
     return json.text() + "\n";
 }
 
-// events as people read them: 167.7M, 98.3K, 512.
-std::string eventsText(std::uint64_t events)
-{
-    const double value = static_cast<double>(events);
-    char text[32];
-    if (value >= 1e9)
-        std::snprintf(text, sizeof text, "%.2fG", value / 1e9);
-    else if (value >= 1e6)
-        std::snprintf(text, sizeof text, "%.1fM", value / 1e6);
-    else if (value >= 1e3)
-        std::snprintf(text, sizeof text, "%.1fK", value / 1e3);
-    else
-        std::snprintf(text, sizeof text, "%llu", static_cast<unsigned long long>(events));
-    return text;
-}
-
 // The counter profile for people: the run, then the top functions and lines.
 std::string counterText(const CounterRun& run, std::size_t top)
 {
@@ -1195,7 +1281,43 @@ std::string counterText(const CounterRun& run, std::size_t top)
         << run.elapsedMs << " ms\n";
     if (!run.failure.empty()) out << "Error: " << run.failure << "\n";
     if (run.samples == 0) {
-        out << "No samples: the target ran fewer than about " << run.interval << " " << kind.name << " events in user mode.\n";
+        // The run's facts, and the cause only where they show it (noSampleFailure).
+        if (noSampleFailure(run).empty())
+            out << "No samples, and this run does not show why: the target may have made fewer than " << run.interval << " " << kind.name
+                << " events in user mode, or the " << run.source << " source delivered none:\n";
+        else
+            out << "No samples:\n";
+        char cells[160];
+        if (run.userCpuMs) {
+            std::snprintf(cells, sizeof cells, "  user CPU time %.3f ms", *run.userCpuMs);
+            out << cells;
+            if (run.userCpuTickMs > 0) {
+                std::snprintf(cells, sizeof cells, ", from Windows' process times, which count whole %.3f ms clock ticks", run.userCpuTickMs);
+                out << cells;
+            }
+            out << "\n";
+        } else {
+            out << "  user CPU time not read\n";
+        }
+        if (const auto expected = run.userCpuMs ? samplesFor(run, *run.userCpuMs, 1) : std::nullopt) {
+            const double fewest = fewestSamples(run).value_or(0);
+            std::snprintf(cells, sizeof cells, " samples at the %.2f GHz nominal clock; ", *run.clockHz / 1e9);
+            out << "  expected about " << samplesText(*expected) << cells << (fewest > 0 ? "at least " + samplesText(fewest) : "none")
+                << " with " << (run.userCpuTickMs > 0 ? "a tick less user CPU time at " : "") << "a tenth of that clock\n";
+        } else if (kind.name != "cycles") {
+            out << "  expected samples not known: " << kind.name << " events are not bounded by run time\n";
+        } else if (!run.userCpuMs) {
+            out << "  expected samples not known: the user CPU time was not read\n";
+        } else {
+            out << "  expected samples not known: no nominal clock was read\n";
+        }
+        const VirtualizationState& vbs = run.virtualization;
+        if (vbs.running)
+            out << "  virtualization-based security "
+                << (*vbs.running ? std::string("running, memory integrity (HVCI) ") + (vbs.memoryIntegrity.value_or(false) ? "on" : "off") : "off")
+                << "\n";
+        else if (!vbs.error.empty())
+            out << "  virtualization-based security not known: " << vbs.error << "\n";
         return out.str();
     }
     auto table = [&](std::string_view title, const std::vector<CounterRow>& rows, bool lines) {
@@ -1266,13 +1388,20 @@ const char* cpuUsage()
            "--sample-child --counter NAME (Windows & Linux, unelevated):\n"
            "  Samples one hardware counter of the child: llc-misses,\n"
            "  branch-mispredictions, cycles or instructions. One counter per run, and\n"
-           "  not with --interval-ms, --max-depth, --wall or --symbols. Every 65536\n"
-           "  events, the user-mode instruction running is sampled (kernel profile\n"
-           "  objects on Windows, perf_event_open on Linux), so events are about\n"
-           "  samples x 65536, including some the sampling causes (see the README).\n"
+           "  not with --interval-ms, --max-depth, --wall or --symbols. A counter this\n"
+           "  machine has no source for is refused, naming those it has (an AMD Ryzen\n"
+           "  has none for llc-misses). Every 65536 events, the user-mode instruction\n"
+           "  running is sampled (kernel profile objects on Windows, perf_event_open on\n"
+           "  Linux), so events are about samples x 65536, including some the sampling\n"
+           "  causes (see the README).\n"
            "  Reports samples per function and per source line: on Windows to a 16-byte\n"
            "  bucket of code; on Linux functions only. The JSON's functions feed\n"
            "  forge opt --profile.\n"
+           "  With no samples it gives the target's user CPU time, for cycles the\n"
+           "  samples that time expects at the nominal clock, and on Windows whether\n"
+           "  virtualization-based security runs; it says the source delivered none,\n"
+           "  and fails, only when even a tick less time at a tenth of that clock\n"
+           "  expects 10.\n"
            "\n"
            "--capture (Windows WPR/xperf system ETW capture):\n"
            "  Windows CPU sampling through installed WPR and Windows Performance Toolkit\n"
@@ -1393,48 +1522,80 @@ BOOL CALLBACK readWalkMemory(HANDLE, DWORD64 address, PVOID buffer, DWORD size, 
     return ok;
 }
 
-// The id of the profile source named name in sources, the PROFILE_SOURCE_INFO records
-// TraceQueryInformation(TraceProfileSourceListInfo) wrote; or a named error listing their names.
-std::expected<ULONG, std::string> profileSourceId(std::span<const unsigned char> sources, std::string_view name)
+// The profile sources a machine lists, each by id and name in listed order, from the
+// PROFILE_SOURCE_INFO records TraceQueryInformation(TraceProfileSourceListInfo) wrote; or a named
+// error for a malformed list.
+std::expected<std::vector<std::pair<ULONG, std::string>>, std::string> listedProfileSources(std::span<const unsigned char> records)
 {
     constexpr std::size_t descriptionAt = offsetof(PROFILE_SOURCE_INFO, Description);
-    std::string names;
-    for (std::size_t at = 0; at < sources.size();) {
-        if (sources.size() - at < descriptionAt) return std::unexpected("the profile source list ends inside a record");
+    std::vector<std::pair<ULONG, std::string>> listed;
+    for (std::size_t at = 0; at < records.size();) {
+        if (records.size() - at < descriptionAt) return std::unexpected("the profile source list ends inside a record");
         PROFILE_SOURCE_INFO info{};
-        std::memcpy(&info, sources.data() + at, descriptionAt);
-        if (info.NextEntryOffset != 0 && (info.NextEntryOffset < descriptionAt || info.NextEntryOffset > sources.size() - at))
+        std::memcpy(&info, records.data() + at, descriptionAt);
+        if (info.NextEntryOffset != 0 && (info.NextEntryOffset < descriptionAt || info.NextEntryOffset > records.size() - at))
             return std::unexpected("the profile source list has a record that points outside it");
-        const std::size_t end = info.NextEntryOffset != 0 ? at + info.NextEntryOffset : sources.size();
+        const std::size_t end = info.NextEntryOffset != 0 ? at + info.NextEntryOffset : records.size();
         std::wstring description;
         for (std::size_t c = at + descriptionAt; c + sizeof(wchar_t) <= end; c += sizeof(wchar_t)) {
             wchar_t character = 0;
-            std::memcpy(&character, sources.data() + c, sizeof(wchar_t));
+            std::memcpy(&character, records.data() + c, sizeof(wchar_t));
             if (character == 0) break;
             description += character;
         }
-        const std::string utf8 = utf16ToUtf8(description);
-        if (utf8 == name) return info.Source;
-        names += (names.empty() ? "" : ", ") + utf8;
+        listed.emplace_back(info.Source, utf16ToUtf8(description));
         if (info.NextEntryOffset == 0) break;
         at += info.NextEntryOffset;
     }
-    return std::unexpected("this machine has no " + std::string(name) + " profile source; it has " +
-                           (names.empty() ? std::string("none") : names));
+    return listed;
 }
 
-// The profile source `kind` counts on this machine, with its listed name: windowsSource, else
-// windowsFallback when there is one. A machine with neither is refused naming windowsSource and the
-// sources it has. `cycles` falls back to TotalCycles on an AMD `Ryzen AI MAX+ PRO 395`, which has
-// no UnhaltedCoreCycles (README "Hardware counters").
-std::expected<std::pair<ULONG, std::string_view>, std::string> profileSourceFor(std::span<const unsigned char> sources,
+// The source kind counts among those listed, by id and name: its windowsSource, else its
+// windowsFallback (`cycles` takes TotalCycles on the AMD, which lists no UnhaltedCoreCycles); none
+// when neither is listed.
+std::optional<std::pair<ULONG, std::string_view>> listedSourceOf(const std::vector<std::pair<ULONG, std::string>>& listed,
+                                                                 const CounterKind& kind)
+{
+    for (const std::string_view name : { kind.windowsSource, kind.windowsFallback })
+        for (const auto& [id, listedName] : listed)
+            if (!name.empty() && listedName == name) return std::pair{ id, name };
+    return std::nullopt;
+}
+
+// The profile source --counter kind samples on a machine whose source list is records, by id and
+// name; or a named error: the list's own, or one naming the --counter and the --counter names this
+// machine has a source for, never a source's own name, which nobody types (README "Hardware
+// counters").
+std::expected<std::pair<ULONG, std::string_view>, std::string> profileSourceFor(std::span<const unsigned char> records,
                                                                                 const CounterKind& kind)
 {
-    const auto primary = profileSourceId(sources, kind.windowsSource);
-    if (primary) return std::pair{ *primary, kind.windowsSource };
-    if (!kind.windowsFallback.empty())
-        if (const auto fallback = profileSourceId(sources, kind.windowsFallback)) return std::pair{ *fallback, kind.windowsFallback };
-    return std::unexpected(primary.error());
+    const auto listed = listedProfileSources(records);
+    if (!listed) return std::unexpected(listed.error());
+    if (const auto found = listedSourceOf(*listed, kind)) return *found;
+    std::vector<std::string_view> others;
+    for (const CounterKind& other : counterKinds)
+        if (listedSourceOf(*listed, other)) others.push_back(other.name);
+    std::string error = "this machine has no profile source for --counter " + std::string(kind.name);
+    if (others.empty()) return std::unexpected(error + ", nor for any other --counter");
+    error += "; use --counter ";
+    for (std::size_t i = 0; i < others.size(); ++i) {
+        if (i != 0) error += i + 1 == others.size() ? " or " : ", ";
+        error += others[i];
+    }
+    return std::unexpected(error);
+}
+
+// Virtualization-based security and memory integrity from info, the 16 bytes of
+// NtQuerySystemInformation's SystemIsolatedUserModeInformation: bit 0 of the first byte is
+// SecureKernelRunning (the secure kernel, which virtualization-based security is, runs), bit 1
+// HvciEnabled, as System Informer's `phnt` headers declare the structure; Windows' own headers do
+// not.
+VirtualizationState virtualizationFrom(const std::array<unsigned char, 16>& info)
+{
+    VirtualizationState state;
+    state.running = (info[0] & 1) != 0;
+    state.memoryIntegrity = (info[0] & 2) != 0;
+    return state;
 }
 #elif defined(__linux__)
 // The target's exit code when `status`, which waitpid returned for `waited`, is the exit of the
@@ -1452,6 +1613,35 @@ std::optional<std::uint64_t> linuxTargetExit(pid_t waited, int status, pid_t chi
     return std::nullopt;
 }
 #endif
+
+void writeOutFile(const std::string& path, std::string_view bytes)
+{
+    std::ofstream file(pathFromUtf8(path), std::ios::binary | std::ios::trunc);
+    if (!file) throw std::runtime_error("cannot open --out file for writing: " + path);
+    file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    file.flush();
+    if (!file) throw std::runtime_error("failed writing --out file: " + path);
+}
+
+// Writes a sampler's report (JSON) to --out when asked, and to out as text with --text or else as
+// it is; then failure, if any, to err. Returns the exit code: 0 when complete and nothing failed.
+int emitReport(const SampleChildOptions& options, const std::string& report, const std::function<std::string()>& text,
+               std::string_view failure, bool complete, Sink out, Sink err)
+{
+    if (report.size() > reportLimit) throw std::runtime_error("normalized CPU report exceeds 16 MiB");
+    if (options.outPath) writeOutFile(*options.outPath, report);
+    say(out, options.text ? text() : report);
+    if (!failure.empty()) say(err, "forge cpu: " + std::string(failure) + "\n");
+    return complete && failure.empty() ? 0 : 1;
+}
+
+// Writes a counter run's report as emitReport does, failing a run nothing else failed where its
+// facts show the source delivered no samples (noSampleFailure). Returns the exit code.
+int emitCounterReport(const SampleChildOptions& options, CounterRun run, Sink out, Sink err)
+{
+    if (run.failure.empty()) run.failure = noSampleFailure(run);
+    return emitReport(options, counterReportJson(run), [&] { return counterText(run, options.top); }, run.failure, run.failure.empty(), out, err);
+}
 
 int cpuSelfTest(Sink err)
 {
@@ -1668,6 +1858,118 @@ int cpuSelfTest(Sink err)
                field(line, "function").strVal == "app.exe!main" && field(line, "sourceLine").intVal == 20 &&
                field(line, "hits").intVal == 8;
     });
+    // A run without samples as a sampler fills it: TotalCycles for `cycles`, its target's user CPU
+    // time in Windows' 15.625 ms ticks.
+    auto zeroRun = [](std::string_view counter, std::string_view source, double userCpuMs, double clockHz) {
+        CounterRun run;
+        run.target = "C:\\app\\app.exe";
+        run.pid = 77;
+        run.complete = true;
+        run.reason = "exited";
+        run.elapsedMs = 2114;
+        run.kind = static_cast<std::size_t>(std::ranges::find(counterKinds, counter, &CounterKind::name) - counterKinds.begin());
+        run.source = source;
+        run.interval = 65536;
+        run.userCpuMs = userCpuMs;
+        run.userCpuTickMs = 15.625;
+        run.clockHz = clockHz;
+        return run;
+    };
+    // A counter run's report as the samplers emit it: its exit code, and what it wrote to out (text
+    // with --text, else the JSON) and to err.
+    struct CounterReport {
+        int code = 0;
+        std::string out, err;
+    };
+    auto report = [](const CounterRun& run, bool text) {
+        SampleChildOptions options;
+        options.text = text;
+        CounterReport written;
+        auto append = [](void* context, std::string_view part) { static_cast<std::string*>(context)->append(part); };
+        written.code = emitCounterReport(options, run, Sink{ &written.out, append }, Sink{ &written.err, append });
+        return written;
+    };
+    test("no samples where even a tick less user CPU time at a tenth of the nominal clock expects 10: the source delivered none, "
+         "the run fails saying so, and its facts show virtualization-based security on",
+         [&] {
+             CounterRun run = zeroRun("cycles", "TotalCycles", 2031.25, 3e9);
+             run.virtualization.running = true;
+             run.virtualization.memoryIntegrity = true;
+             const std::string failure = "the TotalCycles source delivered no samples, where the target's user CPU time expects at least 9.2K";
+             const CounterReport text = report(run, true), json = report(run, false);
+             const auto parsed = parseJson(json.out);
+             const JsonValue none;
+             auto field = [&](std::string_view key) -> const JsonValue& {
+                 const JsonValue* value = parsed ? parsed->get(key) : nullptr;
+                 return value != nullptr ? *value : none;
+             };
+             // 2031.25 ms at 3 GHz: 92983.25 samples; a tick less at 0.3 GHz: 9226.8.
+             return text.code == 1 && text.err == "forge cpu: " + failure + "\n" &&
+                    text.out.find("Error: " + failure + "\nNo samples:\n  user CPU time 2031.250 ms, from Windows' process times, which count "
+                                                        "whole 15.625 ms clock ticks\n  expected about 93.0K samples at the 3.00 GHz nominal "
+                                                        "clock; at least 9.2K with a tick less user CPU time at a tenth of that clock\n  "
+                                                        "virtualization-based security running, memory integrity (HVCI) on\n") !=
+                        std::string::npos &&
+                    text.out.find("fewer than") == std::string::npos && json.code == 1 && field("error").strVal == failure &&
+                    field("userCpuMs").numVal == 2031.25 && field("userCpuTickMs").numVal == 15.625 &&
+                    field("nominalClockHz").numVal == 3e9 && std::abs(field("expectedSamples").numVal - 92983.2) < 0.01 &&
+                    field("virtualizationBasedSecurity").isBool() && field("virtualizationBasedSecurity").boolVal &&
+                    field("memoryIntegrity").isBool() && field("memoryIntegrity").boolVal;
+         });
+    test("no samples from one tick of user CPU time: the run shows neither cause and fails nothing, and its facts show "
+         "virtualization-based security off",
+         [&] {
+             CounterRun run = zeroRun("cycles", "TotalCycles", 15.625, 1.498e9);
+             run.virtualization.running = false;
+             run.virtualization.memoryIntegrity = false;
+             const CounterReport text = report(run, true);
+             const auto json = parseJson(report(run, false).out);
+             const JsonValue* vbs = json ? json->get("virtualizationBasedSecurity") : nullptr;
+             return text.code == 0 && text.err.empty() &&
+                    text.out.ends_with(
+                        "No samples, and this run does not show why: the target may have made fewer than 65536 cycles events in user mode, "
+                        "or the TotalCycles source delivered none:\n  user CPU time 15.625 ms, from Windows' process times, which count "
+                        "whole 15.625 ms clock ticks\n  expected about 357 samples at the 1.50 GHz nominal clock; none with a tick less "
+                        "user CPU time at a tenth of that clock\n  virtualization-based security off\n") &&
+                    vbs != nullptr && vbs->isBool() && !vbs->boolVal;
+         });
+    test("no samples of a counter run time does not bound: no samples are expected and nothing fails; a virtualization state "
+         "Windows did not give says why",
+         [&] {
+             CounterRun run = zeroRun("llc-misses", "LLCMisses", 2031.25, 1.498e9);
+             run.virtualization.error = "NtQuerySystemInformation(SystemIsolatedUserModeInformation) returned NTSTATUS 0xc0000003";
+             const CounterReport text = report(run, true);
+             const auto json = parseJson(report(run, false).out);
+             const JsonValue* expected = json ? json->get("expectedSamples") : nullptr;
+             const JsonValue* vbs = json ? json->get("virtualizationBasedSecurity") : nullptr;
+             return text.code == 0 && text.err.empty() &&
+                    text.out.ends_with(
+                        "No samples, and this run does not show why: the target may have made fewer than 65536 llc-misses events in user "
+                        "mode, or the LLCMisses source delivered none:\n  user CPU time 2031.250 ms, from Windows' process times, which "
+                        "count whole 15.625 ms clock ticks\n  expected samples not known: llc-misses events are not bounded by run time\n  "
+                        "virtualization-based security not known: NtQuerySystemInformation(SystemIsolatedUserModeInformation) returned "
+                        "NTSTATUS 0xc0000003\n") &&
+                    expected != nullptr && expected->isNull() && vbs != nullptr && vbs->isNull();
+         });
+    // Exact times (Linux's are not counted in ticks): at 1.5 GHz, 4 ms is 91.6 samples, 9.2 at a
+    // tenth of the clock, and 4.5 ms 10.3 at a tenth.
+    test("a source is judged to have delivered none from 10 samples, not 9; without a clock or a user CPU time, never", [&] {
+        auto exact = [&](double userCpuMs, std::optional<double> clockHz) {
+            CounterRun run = zeroRun("cycles", "cycles", userCpuMs, clockHz.value_or(0));
+            run.userCpuTickMs = 0;
+            run.clockHz = clockHz;
+            return run;
+        };
+        CounterRun unread = exact(2000, 1.5e9);
+        unread.userCpuMs.reset();
+        const std::string noClock = counterText(exact(2000, std::nullopt), 10), noTime = counterText(unread, 10);
+        return counterText(exact(4, 1.5e9), 10).find("\n  expected about 92 samples at the 1.50 GHz nominal clock; at least 9.2 with a "
+                                                     "tenth of that clock\n") != std::string::npos &&
+               noSampleFailure(exact(4, 1.5e9)).empty() && !noSampleFailure(exact(4.5, 1.5e9)).empty() &&
+               noSampleFailure(exact(2000, std::nullopt)).empty() && noSampleFailure(unread).empty() &&
+               noClock.find("\n  user CPU time 2000.000 ms\n  expected samples not known: no nominal clock was read\n") != std::string::npos &&
+               noTime.find("\n  user CPU time not read\n  expected samples not known: the user CPU time was not read\n") != std::string::npos;
+    });
     test("perf ring records are read across the ring's end, and one past the data written is refused", [&] {
         std::vector<unsigned char> stream;
         auto put = [&](auto value) {
@@ -1843,34 +2145,85 @@ int cpuSelfTest(Sink err)
         }
         return list;
     };
-    // Source ids and names as the AMD `Ryzen AI MAX+ PRO 395` lists them (TotalCycles is 19), and
-    // UnhaltedCoreCycles as an i5-1035G4 lists it (25).
-    test("`cycles` counts UnhaltedCoreCycles where listed, else TotalCycles, else the machine is refused", [&] {
-        const auto cycles = std::ranges::find(counterKinds, "cycles", &CounterKind::name);
-        const auto llc = std::ranges::find(counterKinds, "llc-misses", &CounterKind::name);
-        const auto amd = sourceList({ { 0, L"Timer" }, { 10, L"CacheMisses" }, { 19, L"TotalCycles" } });
-        const auto both = sourceList({ { 0, L"Timer" }, { 19, L"TotalCycles" }, { 25, L"UnhaltedCoreCycles" } });
-        const auto neither = sourceList({ { 0, L"Timer" }, { 10, L"CacheMisses" } });
-        const auto fromAmd = profileSourceFor(amd, *cycles), fromBoth = profileSourceFor(both, *cycles);
-        const auto fromNeither = profileSourceFor(neither, *cycles), llcOnAmd = profileSourceFor(amd, *llc);
-        return fromAmd && fromAmd->first == 19u && fromAmd->second == "TotalCycles" && fromBoth && fromBoth->first == 25u &&
-               fromBoth->second == "UnhaltedCoreCycles" && !fromNeither &&
-               fromNeither.error().ends_with("this machine has no UnhaltedCoreCycles profile source; it has Timer, CacheMisses") &&
-               !llcOnAmd && llcOnAmd.error().starts_with("this machine has no LLCMisses profile source");
-    });
-    test("a profile source is found by its listed name; a missing one is refused naming those listed", [&] {
+    // This i5-1035G4's list as TraceQueryInformation gave it. The AMD `Ryzen AI MAX+ PRO 395`'s
+    // names in its order; of its ids only TotalCycles 19, CacheMisses 10 and InstructionRetired 25
+    // were recorded there. Its other generic sources take the KPROFILE_SOURCE values the i5's list
+    // and those two agree with (reasoned), and its own sources stand-in ids from 100.
+    const auto intel = sourceList({ { 0, L"Timer" },
+                                    { 2, L"TotalIssues" },
+                                    { 6, L"BranchInstructions" },
+                                    { 10, L"CacheMisses" },
+                                    { 11, L"BranchMispredictions" },
+                                    { 19, L"TotalCycles" },
+                                    { 25, L"UnhaltedCoreCycles" },
+                                    { 26, L"InstructionRetired" },
+                                    { 27, L"UnhaltedReferenceCycles" },
+                                    { 28, L"LLCReference" },
+                                    { 29, L"LLCMisses" },
+                                    { 30, L"BranchInstructionRetired" },
+                                    { 31, L"BranchMispredictsRetired" },
+                                    { 32, L"LbrInserts" },
+                                    { 33, L"InstructionsRetiredFixed" },
+                                    { 34, L"UnhaltedCoreCyclesFixed" },
+                                    { 35, L"UnhaltedReferenceCyclesFixed" },
+                                    { 36, L"TimerFixed" } });
+    const auto amd = sourceList({ { 0, L"Timer" },
+                                  { 2, L"TotalIssues" },
+                                  { 6, L"BranchInstructions" },
+                                  { 8, L"DcacheMisses" },
+                                  { 9, L"IcacheMisses" },
+                                  { 11, L"BranchMispredictions" },
+                                  { 20, L"IcacheIssues" },
+                                  { 21, L"DcacheAccesses" },
+                                  { 19, L"TotalCycles" },
+                                  { 10, L"CacheMisses" },
+                                  { 25, L"InstructionRetired" },
+                                  { 100, L"ICFetch" },
+                                  { 101, L"ICMiss" },
+                                  { 102, L"FRRetiredx86Instructions" },
+                                  { 103, L"FRRetiredBranches" },
+                                  { 104, L"FRRetiredBranchesMispredicted" },
+                                  { 105, L"DCAccess" } });
+    test("each --counter takes its source on the i5's and the AMD's lists; a --counter without one is refused naming those the "
+         "machine has",
+         [&] {
+             auto source = [&](const std::vector<unsigned char>& list, std::string_view counter) {
+                 return profileSourceFor(list, *std::ranges::find(counterKinds, counter, &CounterKind::name));
+             };
+             auto is = [](const auto& found, ULONG id, std::string_view name) { return found && found->first == id && found->second == name; };
+             const auto llcOnAmd = source(amd, "llc-misses");
+             const auto timerOnly = source(sourceList({ { 0, L"Timer" } }), "cycles");
+             return is(source(intel, "llc-misses"), 29, "LLCMisses") && is(source(intel, "branch-mispredictions"), 11, "BranchMispredictions") &&
+                    is(source(intel, "cycles"), 25, "UnhaltedCoreCycles") && is(source(intel, "instructions"), 26, "InstructionRetired") &&
+                    is(source(amd, "branch-mispredictions"), 11, "BranchMispredictions") && is(source(amd, "cycles"), 19, "TotalCycles") &&
+                    is(source(amd, "instructions"), 25, "InstructionRetired") && !llcOnAmd &&
+                    llcOnAmd.error() == "this machine has no profile source for --counter llc-misses; use --counter branch-mispredictions, cycles or instructions" &&
+                    !timerOnly && timerOnly.error() == "this machine has no profile source for --counter cycles, nor for any other --counter";
+         });
+    test("a profile source list is read record by record, and a malformed one is refused by name", [&] {
         const auto list = sourceList({ { 0, L"Timer" }, { 11, L"BranchMispredictions" } });
-        auto refused = [](const std::expected<ULONG, std::string>& found, std::string_view reason) {
-            return !found && found.error().ends_with(reason);
-        };
         std::vector<unsigned char> overrun = list;
         overrun[0] = 0xff; // the first record's NextEntryOffset, past the list's end
         const std::vector<unsigned char> truncated(list.begin(), list.begin() + 50);
-        return profileSourceId(list, "BranchMispredictions") == 11u && profileSourceId(list, "Timer") == 0u &&
-               refused(profileSourceId(list, "LLCMisses"), "it has Timer, BranchMispredictions") &&
-               refused(profileSourceId(overrun, "BranchMispredictions"), "points outside it") &&
-               refused(profileSourceId(truncated, "BranchMispredictions"), "ends inside a record");
+        const auto read = listedProfileSources(list), outside = listedProfileSources(overrun);
+        const auto cycles = profileSourceFor(truncated, *std::ranges::find(counterKinds, "cycles", &CounterKind::name));
+        return read && *read == std::vector<std::pair<ULONG, std::string>>{ { 0, "Timer" }, { 11, "BranchMispredictions" } } &&
+               !outside && outside.error() == "the profile source list has a record that points outside it" && !cycles &&
+               cycles.error() == "the profile source list ends inside a record";
     });
+    // SystemIsolatedUserModeInformation as this i5-1035G4 with memory integrity on gave it (37 10
+    // 01, then zeros); a first byte of 0x03 or 0x01 has virtualization-based security running with
+    // and without memory integrity.
+    test("virtualization-based security runs at bit 0 of the isolated user mode information's first byte and memory "
+         "integrity at bit 1",
+         [&] {
+             auto is = [](std::array<unsigned char, 16> info, bool running, bool memoryIntegrity) {
+                 const VirtualizationState state = virtualizationFrom(info);
+                 return state.running == running && state.memoryIntegrity == memoryIntegrity && state.error.empty();
+             };
+             return is({ 0x37, 0x10, 0x01 }, true, true) && is({ 0x03 }, true, true) && is({ 0x01 }, true, false) &&
+                    is({ 0x00, 0x10, 0x01 }, false, false);
+         });
 #elif defined(__linux__)
     // Wait statuses as glibc encodes them: exit code << 8, the signal number, or 0x7f | signal << 8
     // for a stop.
@@ -1882,27 +2235,6 @@ int cpuSelfTest(Sink err)
 #endif
     say(err, std::to_string(passed) + " CPU checks passed, " + std::to_string(failed) + " failed\n");
     return failed == 0 ? 0 : 1;
-}
-
-void writeOutFile(const std::string& path, std::string_view bytes)
-{
-    std::ofstream file(pathFromUtf8(path), std::ios::binary | std::ios::trunc);
-    if (!file) throw std::runtime_error("cannot open --out file for writing: " + path);
-    file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-    file.flush();
-    if (!file) throw std::runtime_error("failed writing --out file: " + path);
-}
-
-// Writes a sampler's report (JSON) to --out when asked, and to out as text with --text or else as
-// it is; then failure, if any, to err. Returns the exit code: 0 when complete and nothing failed.
-int emitReport(const SampleChildOptions& options, const std::string& report, const std::function<std::string()>& text,
-               std::string_view failure, bool complete, Sink out, Sink err)
-{
-    if (report.size() > reportLimit) throw std::runtime_error("normalized CPU report exceeds 16 MiB");
-    if (options.outPath) writeOutFile(*options.outPath, report);
-    say(out, options.text ? text() : report);
-    if (!failure.empty()) say(err, "forge cpu: " + std::string(failure) + "\n");
-    return complete && failure.empty() ? 0 : 1;
 }
 
 #ifdef _WIN32
@@ -3231,6 +3563,41 @@ std::vector<unsigned char> profileSources()
     throw std::runtime_error("cannot list this machine's hardware profile sources: the list kept growing");
 }
 
+// Virtualization-based security and memory integrity as NtQuerySystemInformation's
+// SystemIsolatedUserModeInformation (class 165) gives them, unelevated. On an i5-1035G4 with memory
+// integrity on it gave 0x37, as Win32_DeviceGuard there said (VirtualizationBasedSecurityStatus 2,
+// running; SecurityServicesRunning 2, memory integrity).
+VirtualizationState virtualizationState()
+{
+    std::array<unsigned char, 16> info{}; // SYSTEM_ISOLATED_USER_MODE_INFORMATION
+    ULONG returned = 0;
+    const LONG status = NtQuerySystemInformation(static_cast<SYSTEM_INFORMATION_CLASS>(165), info.data(), static_cast<ULONG>(info.size()), &returned);
+    if (status >= 0) return virtualizationFrom(info);
+    VirtualizationState unknown;
+    unknown.error = "NtQuerySystemInformation(SystemIsolatedUserModeInformation) returned NTSTATUS " + ntStatusText(status);
+    return unknown;
+}
+
+// The unit Windows' process times count in, in ms: the clock interval GetSystemTimeAdjustment
+// gives. A thread is charged a whole interval at each clock interrupt that finds it running: on an
+// i5-1035G4 every process time read was a whole number of 15.625 ms intervals, with the timer
+// resolution at 15.625 ms and at 1 ms, and children spinning 10 ms read 0 ms user time in 2 of 3.
+double processTimeTickMs()
+{
+    DWORD adjustment = 0, increment = 0;
+    BOOL disabled = FALSE;
+    if (!GetSystemTimeAdjustment(&adjustment, &increment, &disabled) || increment == 0) throw winError("read the clock interval");
+    return increment / 1e4; // 100 ns units
+}
+
+// The user-mode CPU time of process, in ms, from its process times.
+double processUserMs(HANDLE process)
+{
+    FILETIME creation{}, exit{}, kernel{}, user{};
+    if (!GetProcessTimes(process, &creation, &exit, &kernel, &user)) throw winError("read the target's process times");
+    return static_cast<double>((static_cast<std::uint64_t>(user.dwHighDateTime) << 32) | user.dwLowDateTime) / 1e4;
+}
+
 // Every active logical processor, as one GROUP_AFFINITY per processor group: a profile counts only
 // on the processors it names.
 std::vector<GROUP_AFFINITY> activeProcessors()
@@ -3344,6 +3711,9 @@ int sampleCountersWindows(const SampleChildOptions& options, Sink out, Sink err)
     run.interval = interval;
     run.bucketBytes = 1u << moduleBucketShift;
     run.bias = std::string(kind.windowsBias);
+    run.userCpuTickMs = processTimeTickMs();
+    run.clockHz = nominalClockHz();
+    run.virtualization = virtualizationState();
     std::optional<Child> child;
     bool resumed = false, settled = false;
     // A module's profile, or why the kernel refused one.
@@ -3402,6 +3772,7 @@ int sampleCountersWindows(const SampleChildOptions& options, Sink out, Sink err)
         for (ModuleProfile& entry : profiles)
             if (entry.profile) entry.profile->stop();
         everything->stop();
+        run.userCpuMs = processUserMs(child->process.value);
         run.runningAtStop = stillRunning(child->process.value, options.keepRunning, ERROR_TIMEOUT);
         settled = true;
         if (!run.runningAtStop) {
@@ -3436,8 +3807,7 @@ int sampleCountersWindows(const SampleChildOptions& options, Sink out, Sink err)
             run.runningAtStop = stillRunning(child->process.value, options.keepRunning, ERROR_CANCELLED);
         }
     }
-    auto text = [&] { return counterText(run, options.top); };
-    return emitReport(options, counterReportJson(run), text, run.failure, run.failure.empty(), out, err);
+    return emitCounterReport(options, std::move(run), out, err);
 }
 #elif defined(__linux__)
 volatile std::sig_atomic_t linuxInterrupted = 0;
@@ -3574,19 +3944,27 @@ pid_t forkLinuxChild(const std::string& target, const SampleChildOptions& option
 }
 
 // Ends the child pid, still running: SIGTERM, then SIGKILL if it has not exited within 200 ms; and
-// reaps it.
-void stopLinuxChild(pid_t pid)
+// reaps it. Returns what wait4 gives of its resource use, its user CPU time among it.
+rusage stopLinuxChild(pid_t pid)
 {
     kill(pid, SIGTERM);
     int status = 0;
+    rusage usage{};
     for (int i = 0; i < 20; ++i) {
-        if (waitpid(pid, &status, WNOHANG) == pid) return;
+        if (wait4(pid, &status, WNOHANG, &usage) == pid) return usage;
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    if (waitpid(pid, &status, WNOHANG) == 0) {
+    if (wait4(pid, &status, WNOHANG, &usage) == 0) {
         kill(pid, SIGKILL);
-        waitpid(pid, &status, 0);
+        wait4(pid, &status, 0, &usage);
     }
+    return usage;
+}
+
+// A rusage time in ms.
+double linuxMs(const timeval& time)
+{
+    return static_cast<double>(time.tv_sec) * 1e3 + static_cast<double>(time.tv_usec) / 1e3;
 }
 
 struct LinuxProcMap {
@@ -4144,12 +4522,14 @@ int sampleCountersLinux(const SampleChildOptions& options, Sink out, Sink err)
         const auto startedAt = std::chrono::steady_clock::now();
         PerfRecords records;
         int status = 0;
+        rusage usage{};
         for (;;) {
             drainPerfRings(rings, records);
-            if (const auto code = linuxTargetExit(waitpid(child, &status, WNOHANG), status, child)) {
+            if (const auto code = linuxTargetExit(wait4(child, &status, WNOHANG, &usage), status, child)) {
                 run.complete = true;
                 run.exitCode = *code;
                 run.reason = "exited";
+                run.userCpuMs = linuxMs(usage.ru_utime);
                 break;
             }
             if (linuxCancelled(options.cancelStdin)) {
@@ -4168,7 +4548,7 @@ int sampleCountersLinux(const SampleChildOptions& options, Sink out, Sink err)
         drainPerfRings(rings, records);
         if (!run.complete) {
             run.runningAtStop = true;
-            if (!options.keepRunning) stopLinuxChild(child);
+            if (!options.keepRunning) run.userCpuMs = linuxMs(stopLinuxChild(child).ru_utime);
         }
         settled = true;
         // Samples count per file offset, then per ELF virtual address, which locateCode reads.
@@ -4201,8 +4581,7 @@ int sampleCountersLinux(const SampleChildOptions& options, Sink out, Sink err)
             if (!options.keepRunning) stopLinuxChild(child);
         }
     }
-    auto text = [&] { return counterText(run, options.top); };
-    return emitReport(options, counterReportJson(run), text, run.failure, run.failure.empty(), out, err);
+    return emitCounterReport(options, std::move(run), out, err);
 }
 #endif
 }

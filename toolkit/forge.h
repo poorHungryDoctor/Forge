@@ -232,6 +232,10 @@ struct MachineCache {
 // GetLogicalProcessorInformationEx; Linux: /sys/devices/system/cpu/cpu0/cache). Sorted by level,
 // then kind. Returns a named error when none is found.
 std::expected<std::vector<MachineCache>, std::string> hardwareCaches();
+// The processor's nominal clock in Hz as the OS reports it: on Windows the largest MaxMhz
+// CallNtPowerInformation gives a processor (1,498 MHz on an i5-1035G4 whose bursts ran at 3.0 to
+// 3.3 GHz); none where it gives none, and on Linux, where it is not read.
+std::optional<double> nominalClockHz();
 // A cache size in bytes: digits with an optional K, M or G (powers of 1024), as sysfs writes it
 // ("48K", "6144K", "32M") and `forge cache run --geometry` takes it; nullopt for anything else,
 // including a size that does not fit 64 bits.
