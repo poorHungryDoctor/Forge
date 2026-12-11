@@ -1209,10 +1209,13 @@ Window is intrusive: heap ETW and stacks cover a startup prefix, synchronous STO
 it, and a debugger remains attached through target exit. Duration is 10..1,000 ms, interval
 10..10,000 ms (default 50), and window target deadline 60 seconds. Monitor timeout is
 100..3,600,000 ms (default 60,000). Detailed capture is bounded at 500,000 heap/stack records and
-fails on event loss or accounting gaps. Window needs the target's matching adjacent local PDB;
-Forge's own PDB is only for development fixture verification, not monitor/window runtime. Heap ETW
-needs Performance Log Users membership or an elevated Administrators token; without either, forge
-stops with `StartTraceW: Windows error 5 (access denied)` and names them.
+fails on event loss or accounting gaps. The heap logs a reallocation that moves its block as three
+events: an Alloc of the new block, a Free of the old one and the ReAlloc naming both. Forge folds
+the Alloc and Free into the ReAlloc, so `counts.alloc` and `counts.free` leave them out and
+`counts.movedRealloc` counts the folded reallocations. Window needs the target's matching adjacent
+local PDB; Forge's own PDB is only for development fixture verification, not monitor/window
+runtime. Heap ETW needs Performance Log Users membership or an elevated Administrators token;
+without either, forge stops with `StartTraceW: Windows error 5 (access denied)` and names them.
 These are process counters and observed allocation stacks, not CPU function times, whole-process
 heap coverage or leak proof. Linux memory runtime is unsupported.
 

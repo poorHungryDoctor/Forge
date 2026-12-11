@@ -242,6 +242,7 @@ struct Replay
     std::uint64_t heapCreates = 0, heapDestroys = 0;
     std::uint64_t initialCreateAfterAllocation = 0;
     std::uint64_t destroyReleasedBytes = 0, destroyReleasedAllocations = 0;
+    std::uint64_t movedReallocs = 0;
     std::string error;
 
     bool complete() const
@@ -356,6 +357,37 @@ struct Replay
             bytes += event.size;
             peak = std::max(peak, bytes);
         }
+    }
+
+    // Applies events, in timestamp order. The NT heap logs a HeapReAlloc that moves a block as
+    // three events on the calling thread: an Alloc of the new block, a Free of the old one, then
+    // the ReAlloc naming both (all 6 moves of a probe of the process heap's back-end,
+    // low-fragmentation and large-block paths, a private heap and the CRT's realloc, x64 and x86,
+    // and apphelp.dll's on a first launch; Windows 11 26300, 2026-12-10). Replayed as logged, the
+    // Free leaves the ReAlloc's old block unmatched, an accounting gap. The Alloc and Free are the
+    // reallocation's own, so they are skipped and the ReAlloc is replayed alone, as an in-place one
+    // is; movedReallocs counts these.
+    void applyAll(const std::vector<HeapEvent>& events)
+    {
+        std::vector<bool> own(events.size());
+        // Each thread's last two alloc, realloc or free events, the earlier first; SIZE_MAX for
+        // none.
+        std::map<DWORD, std::pair<std::size_t, std::size_t>> recent;
+        for (std::size_t index = 0; index < events.size(); ++index) {
+            const auto& event = events[index];
+            if (event.opcode != 33 && event.opcode != 34 && event.opcode != 36) continue;
+            auto& [earlier, last] = recent.try_emplace(event.tid, SIZE_MAX, SIZE_MAX).first->second;
+            if (event.opcode == 34 && event.address != event.oldAddress && earlier != SIZE_MAX &&
+                events[earlier].opcode == 33 && events[earlier].address == event.address &&
+                events[last].opcode == 36 && events[last].address == event.oldAddress) {
+                own[earlier] = own[last] = true;
+                ++movedReallocs;
+            }
+            earlier = last;
+            last = index;
+        }
+        for (std::size_t index = 0; index < events.size(); ++index)
+            if (!own[index]) apply(events[index]);
     }
 };
 
@@ -692,6 +724,38 @@ int selfTest()
         replay.apply(testEvent(99, 0, 0));
         return !replay.complete() && replay.unmatchedFree == 1 && replay.unmatchedRealloc == 1 &&
                replay.missingStack == 2 && replay.unsupported == 1 && replay.bytes == 30 && replay.traffic == 50;
+    });
+    test("a moved reallocation's own alloc and free fold into it", [&] {
+        // How the NT heap logs a HeapReAlloc that moves a block: an Alloc of the new block and a
+        // Free of the old one on the calling thread, then the ReAlloc naming both. They replay as
+        // the ReAlloc alone does, with another thread's events between them.
+        auto stacked = [](HeapEvent event, std::uint64_t pc) { event.stack = {pc}; return event; };
+        const auto alloc = stacked(testEvent(33, 100, 10), 0xaa);
+        const auto moved = stacked(testEvent(34, 200, 20, 100, 10), 0xbb);
+        const auto own = stacked(testEvent(33, 200, 20), 0xcc);
+        const auto other = stacked(testEvent(33, 300, 30, 0, 0, 22), 0xdd);
+        Replay logged, alone;
+        logged.applyAll({ alloc, own, other, testEvent(36, 100, 0), moved });
+        alone.applyAll({ alloc, other, moved });
+        if (!logged.complete() || logged.movedReallocs != 1 || !alone.complete() || alone.movedReallocs != 0 ||
+            logged.bytes != alone.bytes || logged.peak != alone.peak || logged.traffic != alone.traffic ||
+            logged.allocations != alone.allocations || logged.frees != alone.frees || logged.reallocations != 1 ||
+            logged.groups.size() != alone.groups.size() || logged.groups.at({ 0xbb }).live != 20)
+            return false;
+        // Not the reallocation's own, so replayed, and the accounting shows the inconsistency: the
+        // Free is another thread's; the Alloc is of another block; the Free is of another block;
+        // the ReAlloc does not move its block.
+        for (const auto& events : std::vector<std::vector<HeapEvent>>{
+                 { alloc, own, testEvent(36, 100, 0, 0, 0, 22), moved },
+                 { alloc, stacked(testEvent(33, 300, 20), 0xcc), testEvent(36, 100, 0), moved },
+                 { alloc, stacked(testEvent(33, 400, 40), 0xdd), own, testEvent(36, 400, 0), moved },
+                 { alloc, stacked(testEvent(33, 100, 20), 0xcc), testEvent(36, 100, 0),
+                   stacked(testEvent(34, 100, 20, 100, 10), 0xbb) } }) {
+            Replay replay;
+            replay.applyAll(events);
+            if (replay.complete() || replay.movedReallocs != 0) return false;
+        }
+        return true;
     });
     test("heap metadata never changes requested accounting or needs stacks", [&] {
         Replay replay;
@@ -3546,8 +3610,8 @@ void replayLaunch(Capture& capture, const DebugTarget& target, LaunchAnalysis& a
             if (event.opcode == 33 && resolved) ++analysis.resolvedAllocationStacks;
             analysis.frames.emplace(event.groupStack.empty() ? event.stack : event.groupStack, std::move(frames));
         }
-        analysis.replay.apply(event);
     }
+    analysis.replay.applyAll(capture.data.events);
     for (const auto& [opcode, count] : capture.data.unsupported)
     {
         static_cast<void>(opcode);
@@ -3621,7 +3685,8 @@ std::string launchJson(const Capture& capture, const DebugTarget& target, const 
     json.key("targetLog").string(utf8(target.targetLog)).key("heapEvents").integer(capture.data.events.size());
     json.key("eventsLost").integer(capture.data.eventsLost).key("logBuffersLost").integer(capture.data.buffersLost);
     json.key("counts").beginObject().key("alloc").integer(replay.allocations).key("realloc").integer(replay.reallocations);
-    json.key("free").integer(replay.frees).key("crossThreadFree").integer(replay.crossThreadFrees).endObject();
+    json.key("free").integer(replay.frees).key("crossThreadFree").integer(replay.crossThreadFrees);
+    json.key("movedRealloc").integer(replay.movedReallocs).endObject();
     json.key("peakObservedLiveBytes").integer(replay.peak).key(liveField).integer(replay.bytes);
     json.key("cumulativeAllocatedBytes").integer(replay.traffic);
     json.key("byteScope").string(window ? "startup window prefix only: observed requested heap bytes through trace STOP/flush; window-end live, peak and alloc/realloc traffic are not whole-process totals or process commit/working set; inconsistent/unmatched operations are skipped" : "observed requested heap bytes, not process commit/working set or full process total; traffic includes alloc/realloc requests, live replay skips inconsistent or unmatched operations");

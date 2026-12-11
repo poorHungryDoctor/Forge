@@ -201,6 +201,20 @@ int runChildMode(const std::vector<std::string>& args)
     std::string mode = args.size() > 1 ? args[1] : std::string();
 #ifdef _WIN32
     if (mode == "loader-spin") return 0; // the work is in forgeCpuTestTlsCallback
+    if (mode == "realloc-move") {
+        // Grows a 64-byte block to 4096 bytes while the block allocated after it is live, so the
+        // heap must move it; exits 1 if it did not. The Windows heap calls, unlike malloc and free,
+        // are never elided by the optimizer.
+        HANDLE heap = GetProcessHeap();
+        void* block = HeapAlloc(heap, 0, 64);
+        void* neighbour = HeapAlloc(heap, 0, 64);
+        const auto original = reinterpret_cast<std::uintptr_t>(block);
+        void* grown = block ? HeapReAlloc(heap, 0, block, 4096) : nullptr;
+        const bool moved = grown && reinterpret_cast<std::uintptr_t>(grown) != original;
+        HeapFree(heap, 0, grown ? grown : block);
+        HeapFree(heap, 0, neighbour);
+        return moved ? 0 : 1;
+    }
     if (mode == "gpu-alloc" && args.size() == 3) {
         // Allocates a 256 MiB buffer on the default hardware GPU (Direct3D 11, loaded at run time)
         // and fills it from host memory so the video memory manager makes it resident (clearing a
@@ -970,6 +984,7 @@ int runAllTests()
 #ifdef _WIN32
     nativeMemoryDispatchAndLiteralUnicodeTarget();
     windowLooksUpNoHeapSchemaAfterTheTargetExits();
+    windowFoldsTheMovedReallocationsOfAFirstLaunch();
 #endif
     argumentsArriveExactly();
     stdinComesBackIntact();

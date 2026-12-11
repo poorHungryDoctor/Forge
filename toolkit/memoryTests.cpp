@@ -173,4 +173,32 @@ void windowLooksUpNoHeapSchemaAfterTheTargetExits()
     }
     removeAll(dir);
 }
+
+// A first launch from a directory Windows has not seen: apphelp.dll's work for it moves a block it
+// reallocates, as the `realloc-move` child then does, and the heap logs each such move as an Alloc
+// of the new block, a Free of the old one and the ReAlloc naming both. The window folds the first
+// two into the ReAlloc (counts.movedRealloc), so its accounting stays complete.
+void windowFoldsTheMovedReallocationsOfAFirstLaunch()
+{
+    const std::string executable = testExecutablePath();
+    const std::string dir = makeTempDir();
+    const std::string target = dir + "tests.exe";
+    std::error_code ec;
+    CHECK(std::filesystem::copy_file(pathFromUtf8(executable), pathFromUtf8(target), ec));
+    CHECK(std::filesystem::copy_file(pathFromUtf8(executable.substr(0, executable.size() - 4) + ".pdb"),
+                                     pathFromUtf8(dir + "tests.pdb"), ec));
+#if __has_feature(address_sanitizer)
+    const auto runtime = pathFromUtf8(executable).parent_path() / "clang_rt.asan_dynamic-x86_64.dll";
+    CHECK(std::filesystem::copy_file(runtime, pathFromUtf8(dir) / runtime.filename(), ec));
+#endif
+    const auto result = windowCapture({ "memory", "--window", dir + "window.etl", "--duration-ms", "1000", "--", target,
+                                        "--child", "realloc-move" });
+    if (result) {
+        const auto report = parseJson(result->out);
+        const JsonValue* counts = report ? report->get("counts") : nullptr;
+        const JsonValue* moved = counts ? counts->get("movedRealloc") : nullptr;
+        CHECK(moved && moved->intOr(0) > 0);
+    }
+    removeAll(dir);
+}
 #endif
