@@ -1,0 +1,4 @@
+subtitles:
+- Here is the problem: find the vector x that the matrix A maps onto b.
+- A is n by n, where n is the number of unknowns. Each row of A is one equation, and each column says how one unknown enters all of them.
+- Elimination writes A as L times U, two triangular matrices, so the solve becomes two easy sweeps: forward through L, then back through U.
