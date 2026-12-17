@@ -62,6 +62,7 @@ run-to-run spread) are measured and recorded in that repository.
 ## Performance
 
 - Profile before optimising; fix the largest, coarsest bottleneck first.
+- No heap allocation inside a hot loop. A string constructed, assigned or grown per iteration is a heap allocation; never excuse it with the small-string optimization. Use a view into a buffer that outlives the loop, or a scratch buffer reused across iterations. Never zero-fill a buffer about to be overwritten, and make one pass where one suffices.
 - Write for the hardware: cache-aware layout, no false sharing, no host/device synchronisation inside a compute step.
 - Fix data locality before widening vectors or adding threads; a loop waiting on memory gains nothing from wider instructions. Choose the sizes you control to fit the vector width.
 - Parallel results do not depend on thread count or scheduling. Giving that up is stated and justified by a measured gain.
