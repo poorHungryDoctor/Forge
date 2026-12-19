@@ -674,11 +674,9 @@ struct Decl {
     std::uint32_t offset = 0;
     std::uint32_t id = 0;
     std::uint32_t unit = 0;
-    std::uint32_t readings = 0; // how many units read it
-    std::uint32_t token = 0;    // the index of its name's token in the unit that read it last
+    std::uint32_t token = 0; // the index of its name's token in the unit
     Decl* parent = nullptr;
     Decl* previous = nullptr;
-    Decl* samePlace = nullptr; // another reading of the same place that came to a different declaration
     Decl* target = nullptr; // a using-declaration's entity; a specialization's template; a friend-only function's class
     const Type* type = nullptr;
     std::span<Decl* const> templateParameters;
@@ -699,7 +697,6 @@ struct Unread {
 // also in each scope its name is found in without a qualifier: an enumerator of an enum without
 // `class` in the enum's scope, a member of an inline namespace or an anonymous union in the scope
 // around it.
-// byPlace: (file, offset) to the first declaration read at that place.
 class Index
 {
 public:
@@ -713,7 +710,6 @@ public:
         decls.clear();
         entries.clear();
         byScope.clear();
-        byPlace.clear();
         global = make(DeclKind::namespace_, 0, nullptr, 0, 0);
         global->flags |= declDefinition;
     }
@@ -771,7 +767,6 @@ public:
     std::vector<Decl*> decls;
     std::vector<Entry> entries;
     KeyTable byScope;
-    KeyTable byPlace;
     Decl* global = nullptr;
 };
 
@@ -2285,36 +2280,16 @@ private:
 
     // --- Declarations made ---
 
-    // A declaration read at the token `at`: the one an earlier unit read at the same place when it
-    // is the same, else a new one, entered in its scope.
+    // A declaration read at the token `at`, entered in its scope: always a new one, as each unit is
+    // read with an index of its own (README "Each unit read alone") and no earlier unit's
+    // declaration is there to be read again.
     Decl* declare(DeclKind kind, std::uint32_t name, Decl* parent, std::size_t token, bool enter = true)
     {
         const auto [placeFile, placeOffset] = placeOf(token);
-        const std::uint64_t key = (std::uint64_t{ placeFile } << 32) | placeOffset;
-        const std::uint32_t first = index.byPlace.find(key);
-        Decl* last = nullptr;
-        for (Decl* decl = first == none32 ? nullptr : index.decls[first]; decl != nullptr; decl = decl->samePlace) {
-            ++work; // a declaration at the place passed: a chain that grows with the units reaches the limit
-            last = decl;
-            const bool parentKnownLater = kind == DeclKind::parameter || kind == DeclKind::templateParameter;
-            if (decl->kind == kind && decl->name == name && (owner(decl->parent) == owner(parent) || parentKnownLater) && decl->unit != unitNumber) {
-                see(decl);
-                decl->token = t[token].index;
-                ++decl->readings;
-                ++totals.readings;
-                declared->push_back(decl);
-                return decl;
-            }
-        }
         Decl* decl = index.make(kind, name, parent, placeFile, placeOffset);
         see(decl);
         decl->token = t[token].index;
-        decl->readings = 1;
         ++totals.readings;
-        if (last != nullptr)
-            last->samePlace = decl;
-        else
-            index.byPlace.put(key, decl->id);
         if (enter && parent != nullptr && name != 0)
             enterName(decl, parent);
         declared->push_back(decl);
@@ -3266,7 +3241,7 @@ private:
         if (!named && is(Punctuator::semicolon)) {
             // An anonymous union or struct: its members are found in the scope around.
             for (Decl* member : *declared)
-                if (member->parent == decl && member->name != 0 && member->readings == 1) // entered once, as a namespace
+                if (member->parent == decl && member->name != 0)
                     enterName(member, context());
         }
         return true;
@@ -3395,7 +3370,7 @@ private:
             if (!isIdentifier())
                 return false;
             Decl* enumerator = declare(DeclKind::enumerator, peek().spelling, entity, at);
-            if (!scoped && enumerator->readings == 1)
+            if (!scoped)
                 enterName(enumerator, decl->parent);
             ++at;
             skipAttributes();
@@ -4329,16 +4304,13 @@ private:
                 }
                 return true;
             });
-            // Entered on its first reading only: a later unit reading the same namespace gets the
-            // same declaration back from declare, and entering it again in each made a lookup of
-            // its name walk one entry per unit (folly: 937 for `folly`).
-            if (entity != nullptr && entity != decl && decl->previous == nullptr)
+            // Entered by its first declaration only: a later one links to it, so a lookup of its
+            // name finds one entry however often the namespace is reopened.
+            if (entity != nullptr)
                 decl->previous = entity;
-            else if (entity == nullptr && decl->readings == 1)
+            else
                 enterName(decl, parent);
             entity = entityOf(decl);
-            if (entity->unit != unitNumber)
-                see(entity);
             decl->flags |= declDefinition;
             if (inlineHere) {
                 decl->flags |= declInlineNamespace;
@@ -5090,6 +5062,8 @@ private:
             }
         }
         // The parameters of a K&R definition, which its declarations replace: the arena's array.
+        // One not replaced yet is the identifier list's, made outside the index, so its id is 0,
+        // which in the index is the global namespace's.
         const std::span<Decl*> list(const_cast<Decl**>(parameters.data()), parameters.size());
         if (isC && (decl->flags & declKnR) && !is(Punctuator::leftBrace) && !is(Punctuator::semicolon) && !is(Punctuator::comma)) {
             // The declarations of a K&R definition's parameters, before its body.
@@ -5106,7 +5080,7 @@ private:
                     if (type == nullptr || name.kind != DeclaratorName::Kind::identifier)
                         return -1;
                     for (Decl*& parameter : list)
-                        if (parameter->name == name.name && parameter->readings == 0) { // not declared yet
+                        if (parameter->name == name.name && parameter->id == 0) {
                             parameter = declare(DeclKind::parameter, name.name, decl, name.token, false);
                             parameter->type = type;
                         }
@@ -5119,7 +5093,7 @@ private:
         }
         if (isC && (decl->flags & declKnR)) {
             for (std::size_t i = 0; i < list.size() && i < knrNames.size(); ++i)
-                if (list[i]->readings == 0) {
+                if (list[i]->id == 0) {
                     list[i] = declare(DeclKind::parameter, list[i]->name, decl, knrNames[i], false);
                     list[i]->type = builtinType(Builtin::i32);
                 }

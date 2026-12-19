@@ -107,7 +107,8 @@ void anUnreadDeclarationIsNamedAndTheFileGoesOn()
 }
 
 // C: a tag and a typedef of one name are two declarations, a K&R definition's parameters are
-// declared by the declarations after the identifier list, a typedef of an unnamed struct names it.
+// declared by the declarations after the identifier list (a parameter declared twice keeps the
+// first, as clang does), a typedef of an unnamed struct names it.
 void cTagsKnRDefinitionsAndTypedefStructs()
 {
     const Result run = factsOfText("c.c",
@@ -118,6 +119,8 @@ void cTagsKnRDefinitionsAndTypedefStructs()
     CHECK(sameFacts(run, { "1:8\tdecl\tstruct\tS", "1:17\tdecl\tfield\tS::n", "1:17\ttype\tlong", "2:18\tdecl\ttypedef\tS", "3:23\tdecl\tfield\tT::c", "3:23\ttype\tchar",
                            "3:28\tdecl\ttypedef\tT", "4:5\tdecl\tfunction\tadd", "4:19\tdecl\tparameter\ta", "4:19\ttype\ti32", "4:28\tdecl\tparameter\tb", "4:28\ttype\tchar*",
                            "5:3\tdecl\tvariable\tt", "5:3\ttype\tT" }));
+    const Result twice = factsOfText("twice.c", "int add(a) int a; long a; { return a; }\n", "-std=c17");
+    CHECK(sameFacts(twice, { "1:5\tdecl\tfunction\tadd", "1:16\tdecl\tparameter\ta", "1:16\ttype\ti32", "1:24\tref\t?", "1:36\tref\t1:16" }));
 }
 
 // Declarators in full: pointers with qualifiers at each level, references, arrays, function
