@@ -2986,6 +2986,9 @@ template <class T>
 int measure(T t) { return t.size() + ns::twice(1); }
 struct Doubler { int operator()(int v) const; };
 int functor(Doubler twiceOf) { return twiceOf(2); }
+struct Base { virtual int f() const; int g() const; };
+struct Derived : Base { using Super = Base; int f() const override; };
+int qualified(const Derived& d, const Derived* p) { return p->Base::f() + d.Base::g() + p->Derived::f() + p->Super::g(); }
 -- clang 0
 1:6	decl	function	logLine
 1:26	decl	parameter	text
@@ -3223,6 +3226,53 @@ int functor(Doubler twiceOf) { return twiceOf(2); }
 37:32	span	return	37:48
 37:39	ref	37:21
 37:39	span	call	37:48
+38:8	decl	struct	Base
+38:27	decl	method	Base::f
+38:42	decl	method	Base::g
+39:8	decl	struct	Derived
+39:18	ref	38:8
+39:31	decl	alias	Derived::Super
+39:39	ref	38:8
+39:49	decl	method	Derived::f
+40:5	decl	function	qualified
+40:21	ref	39:8
+40:30	decl	parameter	d
+40:30	type	const Derived&
+40:39	ref	39:8
+40:48	decl	parameter	p
+40:48	type	const Derived*
+40:51	span	compound	40:122
+40:53	span	return	40:119
+40:60	ref	40:48
+40:60	span	add	40:119
+40:60	span	add	40:103
+40:60	span	add	40:85
+40:60	span	call	40:71
+40:60	span	arrow	40:69
+40:63	ref	38:8
+40:69	ref	38:27
+40:69	call	member	38:27	qualified	-
+40:73	op	add
+40:75	ref	40:30
+40:75	span	call	40:85
+40:75	span	member	40:83
+40:77	ref	38:8
+40:83	ref	38:42
+40:83	call	member	38:42	qualified	-
+40:87	op	add
+40:89	ref	40:48
+40:89	span	call	40:103
+40:89	span	arrow	40:101
+40:92	ref	39:8
+40:101	ref	39:49
+40:101	call	member	39:49	qualified	-
+40:105	op	add
+40:107	ref	40:48
+40:107	span	call	40:119
+40:107	span	arrow	40:117
+40:110	ref	39:31
+40:117	ref	38:42
+40:117	call	member	38:42	qualified	-
 -- forge 0
 == callsInC -std=c17
 -- file main.c

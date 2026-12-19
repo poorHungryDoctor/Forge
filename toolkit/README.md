@@ -4786,7 +4786,8 @@ is `<line>:<column>`. The rows:
   `ns::f(x)`, `o.f(x)`, `p->f(x)`, `fp(x)`), or at the callee expression's first token when that is
   no name (`(*fp)(x)`, `get()(x)`, `table[i](x)`). kind: `direct` for a function named (qualified
   or not, found by argument-dependent lookup, a static member), `member` for a non-static member
-  function through an object, `.`, `->` or `this` (a virtual one by its static target), `pointer`
+  function through an object, `.`, `->` or `this` (a virtual one by its static target; `p->B::f()`
+  by `B`'s `f`, the qualifier looked up in the object's class first), `pointer`
   for anything else (a variable, parameter or field of function pointer type, `*fp`, a call's
   result, a subscript). callee: as a `ref` row names the name the call goes through (for `pointer`
   the variable, parameter or field, where clang's `getCalleeDecl` looks: through `*`, `&` and to

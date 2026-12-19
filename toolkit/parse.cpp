@@ -1330,8 +1330,9 @@ struct Function {
 
 // How a call reaches what it calls: direct, a function named (qualified or not, found by
 // argument-dependent lookup, a static member); member, a non-static member function through an
-// object, `.`, `->` or `this` (a virtual one by its static target); pointer, through anything that
-// is not a function (a variable, parameter or field, `*fp`, a call's result, a subscript).
+// object, `.`, `->` or `this` (a virtual one by its static target, `p->B::f()` by `B::f`); pointer,
+// through anything that is not a function (a variable, parameter or field, `*fp`, a call's result,
+// a subscript).
 enum class CallKind : std::uint8_t { direct,
                                      member,
                                      pointer };
@@ -2520,8 +2521,11 @@ private:
     // followed by `<` there opens template arguments even when the index does not know it (in
     // decl-specifiers and qualifiers, where `<` cannot be less-than). Stops before a `~` or
     // `operator` that follows a qualifier, for a declarator. Returns false where it started when no
-    // name stands here.
-    bool qualifiedName(NameRead& read, bool typePosition, bool tag = false)
+    // name stands here. objectClass: for a member's name after `.` or `->` (`p->B::f`), the class
+    // of the object, in which the qualifier's first name is looked up before the scopes around
+    // ([basic.lookup.qual.general], a member-qualified name); null elsewhere or when the tables do
+    // not give it.
+    bool qualifiedName(NameRead& read, bool typePosition, bool tag = false, const Decl* objectClass = nullptr)
     {
         const Mark start = mark();
         read = NameRead();
@@ -2557,7 +2561,11 @@ private:
             read.last = at;
             ++at;
             Found found;
-            if (read.dependent || read.unknown)
+            if (objectClass != nullptr && read.last == read.first && (objectClass->flags & declComplete))
+                inClass(objectClass, name, false, found);
+            if (found.decl != nullptr && !found.uncertain) {
+                // a member of the object's class
+            } else if (read.dependent || read.unknown)
                 found = Found{};
             else if (scope != nullptr)
                 found = lookupIn(scope, name, tag && !is(Punctuator::colonColon));
@@ -7241,8 +7249,19 @@ private:
                         return nullptr;
                     referToMember(name.token, cls, name.name);
                     nameToken = name.token;
+                } else if (!destructor && isIdentifier() && is(Punctuator::colonColon, 1)) {
+                    // `p->B::f`: the qualifier's first name in the object's class, then around;
+                    // the member in the class it names. A call so is direct dispatch, a virtual
+                    // member's too.
+                    NameRead read;
+                    if (!qualifiedName(read, false, false, cls) || is(Punctuator::tilde) || isWord(Word::operator_))
+                        return nullptr; // `p->B::~B()`, `p->B::operator=(x)`: not read
+                    nameToken = read.last;
+                    if (is(Punctuator::less) && memberTemplateAhead()) {
+                        std::span<const TemplateArgument> ignored;
+                        templateArguments(ignored);
+                    }
                 } else {
-                    const bool qualified = isIdentifier() && is(Punctuator::colonColon, 1);
                     while (isIdentifier() && is(Punctuator::colonColon, 1))
                         at += 2;
                     if (!isIdentifier())
@@ -7256,7 +7275,7 @@ private:
                         } else {
                             refer(at, lookupName(peek().spelling));
                         }
-                    } else if (!qualified) {
+                    } else {
                         referToMember(at, cls, peek().spelling);
                     }
                     nameToken = at;
