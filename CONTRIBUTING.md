@@ -54,7 +54,9 @@ table in `toolkit/forge.cpp`, which is the only copy of that list.
 
 - Harness Python is one `uv` project at `harness/` (`pyproject.toml`), holding
   only tests (`harness/tests/`: setup and CLI help); `requires-python >= 3.12`, no runtime dependencies. Every tool is a
-  native `forge` subcommand in `toolkit/`.
+  native `forge` subcommand in `toolkit/`, except a skill's script that drives a Python
+  library (`tutorial-video/video.py` drives Manim): it pins its dependencies inline
+  (PEP 723), runs with `uv run --script`, and its checks are tested in `harness/tests/`.
 - Keep `toolkit/README.md` and each native command's `--help` aligned with
   behavior and platform support. Update the root `README.md` capability
   overview when adding, removing, or materially changing a user-facing command
