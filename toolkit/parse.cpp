@@ -8033,13 +8033,13 @@ struct Reading {
         parser.renew();
     }
 
-    // Reads a unit, bodies and calls included. number: from 1, a new one for each unit.
+    // Reads a unit, bodies included. number: from 1, a new one for each unit. Its calls are read
+    // only where they are printed (`--facts`, Reader::readCalls), until another command uses them.
     void read(const SourceUnit& unit, std::uint32_t number)
     {
         declared.clear();
         functions.clear();
         parser.read(unit, number, unit.mode, declared, Reader::Pass::both, &notes, &functions);
-        parser.readCalls(calls);
     }
 };
 
@@ -8754,6 +8754,8 @@ int resolvedOfAll(const Arguments& arguments, Units& units, Sink out, Sink err)
         indexBytes = std::max(indexBytes, index.arena.bytes());
         if (!rowsOfEach)
             records.add(index, number + 1);
+        if (arguments.facts)
+            state.parser.readCalls(state.calls);
         if (parser.workLimited()) {
             ++totals.truncated;
             problems += "forge tokens: " + std::string(units.shown(path)) + ": truncated at the parser's work limit\n";
@@ -8885,6 +8887,8 @@ int resolvedOfFile(const Arguments& arguments, Units& units, Sink out, Sink err)
     const Totals& totals = state.totals;
     const Reader& parser = state.parser;
     state.read(units.unit, 1);
+    if (arguments.facts)
+        state.parser.readCalls(state.calls);
     UnitRows rows(names, &units.session);
     Printer& printer = rows.printer;
     printer.mainFile = *read;
@@ -9320,6 +9324,7 @@ bool FactReader::read(const SourceUnit& unit, std::uint32_t file, std::uint32_t 
     Reading& reading = state->reading;
     reading.renewKeepingTotals();
     reading.read(unit, number);
+    reading.parser.readCalls(reading.calls);
     UnitRows& rows = state->rows;
     rows.printer.mainFile = file;
     rows.printer.c = unit.mode.c;
