@@ -7373,8 +7373,6 @@ private:
                         templateArguments(ignored);
                     }
                 } else {
-                    while (isIdentifier() && is(Punctuator::colonColon, 1))
-                        at += 2;
                     if (!isIdentifier())
                         return nullptr;
                     if (destructor) {
