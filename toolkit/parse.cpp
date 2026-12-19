@@ -1658,11 +1658,15 @@ public:
     // of an object of class type (its `operator()`), constructors and functional casts,
     // destructors, conversions. unread: the program places (file, offset) of the statements and
     // expressions of those trees the parser did not read (`NodeKind::fallback`), each of which may
-    // hide calls, emptied first and its memory kept.
-    void readCalls(std::vector<Call>& calls, std::vector<std::pair<std::uint32_t, std::uint32_t>>& unread)
+    // hide calls, emptied first and its memory kept. ambiguous: likewise, the places of the
+    // statements left ambiguous between a declaration and an expression (`NodeKind::ambiguous`:
+    // `helper(t);` with `helper` unknown), which hide a call when the expression is the reading.
+    void readCalls(std::vector<Call>& calls, std::vector<std::pair<std::uint32_t, std::uint32_t>>& unread,
+                   std::vector<std::pair<std::uint32_t, std::uint32_t>>& ambiguous)
     {
         calls.clear();
         unread.clear();
+        ambiguous.clear();
         callStack.clear();
         if (notes == nullptr || sourceUnit == nullptr)
             return;
@@ -1683,6 +1687,8 @@ public:
                 addCall(node, caller, calls);
             else if (node->kind == NodeKind::fallback)
                 unread.push_back(programPlace(*sourceUnit, source[node->token]));
+            else if (node->kind == NodeKind::ambiguous)
+                ambiguous.push_back(programPlace(*sourceUnit, source[node->token]));
         }
     }
 
@@ -8123,8 +8129,8 @@ private:
 
 // What reads a session's units one after another, kept from one unit to the next: the index and the
 // parser (renewed for each unit, it holds what the largest needed). declared, notes, functions: the
-// last unit's, as Reader::read gives them; calls, unread: its calls and statements not read, as
-// Reader::readCalls gives them.
+// last unit's, as Reader::read gives them; calls, unread, ambiguous: its calls and statements not
+// read and left ambiguous, as Reader::readCalls gives them.
 struct Reading {
     Index index;
     Words words;
@@ -8134,7 +8140,8 @@ struct Reading {
     std::vector<Note> notes;
     std::vector<Function> functions;
     std::vector<Call> calls;
-    std::vector<std::pair<std::uint32_t, std::uint32_t>> unread; // the last unit's statements not read, as Reader::readCalls gives them
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> unread;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> ambiguous;
 
     // session: the units' (Reader::bodiesOutside skips its bodies outside the repository unless
     // FORGE_ALL_BODIES is set, for comparison).
@@ -8349,16 +8356,19 @@ void callFacts(UnitRows& rows, std::span<Decl* const> declared, std::span<const 
 
 // The call accounting of a run (README "forge tokens --resolved"): the calls of the units' own
 // files (those the call rows of `--all --facts` give) by what the parser makes of them
-// (CallResolution), and the statements and expressions not read there, which may hide calls. A
-// header is counted as a unit of its own, not in each unit that includes it. Counts only, in fixed
-// arrays: nothing is made per call.
+// (CallResolution), and the statements and expressions not read there and the statements left
+// ambiguous between a declaration and an expression, which may hide calls. A header is counted as a
+// unit of its own, not in each unit that includes it. Counts only, in fixed arrays: nothing is made
+// per call.
 struct CallAccounting {
     std::size_t calls[static_cast<std::size_t>(CallResolution::count)] = {};
     std::size_t unreadStatements = 0;
+    std::size_t ambiguousStatements = 0;
 
-    // Adds a unit's calls and the places of its statements not read (Reader::readCalls). file: the
-    // unit's own.
-    void add(std::span<const Call> unitCalls, std::span<const std::pair<std::uint32_t, std::uint32_t>> unread, std::uint32_t file)
+    // Adds a unit's calls and the places of its statements not read and left ambiguous
+    // (Reader::readCalls). file: the unit's own.
+    void add(std::span<const Call> unitCalls, std::span<const std::pair<std::uint32_t, std::uint32_t>> unread,
+             std::span<const std::pair<std::uint32_t, std::uint32_t>> ambiguous, std::uint32_t file)
     {
         for (const Call& call : unitCalls)
             if (call.file == file)
@@ -8366,11 +8376,14 @@ struct CallAccounting {
         for (const auto& [unreadFile, offset] : unread)
             if (unreadFile == file)
                 ++unreadStatements;
+        for (const auto& [ambiguousFile, offset] : ambiguous)
+            if (ambiguousFile == file)
+                ++ambiguousStatements;
     }
 
     // Appends its two lines: the calls, resolved, through a pointer and unresolved by kind, which
-    // sum to the calls; then the statements not read and the kinds the design names that a unit
-    // alone cannot give, as not counted (a 0 would read as checked).
+    // sum to the calls; then the statements not read and those left ambiguous, and the kinds the
+    // design names that a unit alone cannot give, as not counted (a 0 would read as checked).
     void append(std::string& text) const
     {
         const auto count = [&](CallResolution resolution) { return calls[static_cast<std::size_t>(resolution)]; };
@@ -8394,6 +8407,8 @@ struct CallAccounting {
         }
         text += ")\nunreadStatement ";
         Printer::appendInteger(text, unreadStatements);
+        text += ", ambiguousStatement ";
+        Printer::appendInteger(text, ambiguousStatements);
         text += "; not counted yet: castPointer and emptyPointerSet (need pointer flow), multipleDefinitions (needs the units merged)\n";
     }
 };
@@ -8637,8 +8652,8 @@ constexpr std::string_view resolvedHelp =
     "forge could not read (by construct, with the first --top places), the headers\n"
     "that read differently under two units, the seconds of each phase, and the\n"
     "calls of the units' own files: resolved, through a pointer, or unresolved\n"
-    "by kind, and the statements not read there (--all --facts prints these two\n"
-    "lines on stderr; README \"forge tokens --resolved\").\n"
+    "by kind, and the statements not read or left ambiguous there (--all --facts\n"
+    "prints these two lines on stderr; README \"forge tokens --resolved\").\n"
     "\n"
     "Exit 0 when the files were read; 1 when a unit reached a limit of the\n"
     "preprocessor (it is named); 2 for an argument or a file that cannot be read.\n";
@@ -8941,8 +8956,8 @@ int resolvedOfAll(const Arguments& arguments, Units& units, Sink out, Sink err)
         if (!rowsOfEach)
             records.add(index, number + 1);
         if (accounted) {
-            state.parser.readCalls(state.calls, state.unread);
-            accounting.add(state.calls, state.unread, *read);
+            state.parser.readCalls(state.calls, state.unread, state.ambiguous);
+            accounting.add(state.calls, state.unread, state.ambiguous, *read);
         }
         if (parser.workLimited()) {
             ++totals.truncated;
@@ -9082,7 +9097,7 @@ int resolvedOfFile(const Arguments& arguments, Units& units, Sink out, Sink err)
     const Reader& parser = state.parser;
     state.read(units.unit, 1);
     if (arguments.facts)
-        state.parser.readCalls(state.calls, state.unread);
+        state.parser.readCalls(state.calls, state.unread, state.ambiguous);
     UnitRows rows(names, &units.session);
     Printer& printer = rows.printer;
     printer.mainFile = *read;
@@ -9518,7 +9533,7 @@ bool FactReader::read(const SourceUnit& unit, std::uint32_t file, std::uint32_t 
     Reading& reading = state->reading;
     reading.renewKeepingTotals();
     reading.read(unit, number);
-    reading.parser.readCalls(reading.calls, reading.unread);
+    reading.parser.readCalls(reading.calls, reading.unread, reading.ambiguous);
     UnitRows& rows = state->rows;
     rows.printer.mainFile = file;
     rows.printer.c = unit.mode.c;

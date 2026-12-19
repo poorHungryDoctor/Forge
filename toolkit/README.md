@@ -4825,7 +4825,7 @@ and `--all --facts` prints the same two lines on stderr (`forge tokens <file> --
 
 ```
 calls 9 in the units' own files: resolved 3, pointer 1 (awaiting pointer flow), unresolved 5 (unknownName 1, overloadSet 1, memberOfUnknownClass 1, deducedType 1, dependent 1)
-unreadStatement 1; not counted yet: castPointer and emptyPointerSet (need pointer flow), multipleDefinitions (needs the units merged)
+unreadStatement 1, ambiguousStatement 1; not counted yet: castPointer and emptyPointerSet (need pointer flow), multipleDefinitions (needs the units merged)
 ```
 
 Each call is in one count, so they sum to the calls. `resolved`: one function, with or without a
@@ -4843,8 +4843,10 @@ unit or a base is one the index does not have, `unknownName` if it and its bases
 when the class is not known, `deducedType` for an object whose type is `auto` or the like (through
 a pointer after `->`), `memberOfUnknownClass` for any other; `unknownName` for any other name not
 found. `unreadStatement` counts the statements and expressions not read (fallback) in the units'
-own files: sites, not calls, each of which may hide calls. The kinds a unit alone cannot give are
-named as not counted, never as 0.
+own files, and `ambiguousStatement` the statements there left ambiguous between a declaration and
+an expression (`helper(t);` with `helper` a name the index does not have: a call if an expression,
+a variable `t` of type `helper` if a declaration, so no call row): sites, not calls, each of which
+may hide calls. The kinds a unit alone cannot give are named as not counted, never as 0.
 
 ### Each unit read alone
 

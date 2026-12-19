@@ -570,7 +570,7 @@ Result factsOfTree(std::initializer_list<std::pair<std::string_view, std::string
 
 // The lines of text that are the call accounting `--all --facts` prints on stderr and `--all
 // --resolved` in its summary (README "forge tokens --resolved"), its `calls` line and its
-// `unreadStatement` line.
+// `unreadStatement` and `ambiguousStatement` line.
 std::string callAccountingLines(std::string_view text)
 {
     std::string lines;
@@ -1519,15 +1519,16 @@ std::string exitCodeText(int code)
 // parser computes gives each count 1: `missing(1)` names nothing (unknownName), `two(1)` two
 // functions (overloadSet), `p->g()` a member of a class only declared (memberOfUnknownClass),
 // `made.f()` a member of an `auto` local (deducedType), `t.run()` a member of a template's
-// parameter (dependent); `z = 1 +;` is a statement not read (unreadStatement), which may hide
-// calls. `k.f()`, `one(1)` and `make()` are resolved, `fp(1)` goes through a pointer. The kinds
-// later steps compute are named as not counted, never 0.
+// parameter (dependent); `z = 1 +;` is a statement not read (unreadStatement) and `mystery(fp);`
+// one left ambiguous between a declaration and an expression (ambiguousStatement), each of which
+// may hide calls. `k.f()`, `one(1)` and `make()` are resolved, `fp(1)` goes through a pointer. The
+// kinds later steps compute are named as not counted, never 0.
 void eachCallIsResolvedOrOfOneUnresolvedKind()
 {
     const Result run = factsOfTree({ { "a.cpp", "struct Known { void f(); };\nstruct Incomplete;\nvoid one(int v);\nvoid two(int v);\nvoid two(double v);\nKnown make();\n"
                                                 "template <class T> void generic(T t) { t.run(); }\n"
                                                 "void use(Known k, Incomplete* p, void (*fp)(int)) {\n    k.f();\n    one(1);\n    missing(1);\n    two(1);\n    p->g();\n"
-                                                "    auto made = make();\n    made.f();\n    fp(1);\n    int z = 0;\n    z = 1 +;\n}\n" } });
+                                                "    auto made = make();\n    made.f();\n    fp(1);\n    int z = 0;\n    z = 1 +;\n    mystery(fp);\n}\n" } });
     CHECK(run.code == 0);
     std::size_t rows = 0;
     for (std::string_view row : splitLines(run.out))
@@ -1536,7 +1537,7 @@ void eachCallIsResolvedOrOfOneUnresolvedKind()
     CHECK(run.err ==
           "calls 9 in the units' own files: resolved 3, pointer 1 (awaiting pointer flow), unresolved 5 (unknownName 1, overloadSet 1, memberOfUnknownClass 1, "
           "deducedType 1, dependent 1)\n"
-          "unreadStatement 1; not counted yet: castPointer and emptyPointerSet (need pointer flow), multipleDefinitions (needs the units merged)\n");
+          "unreadStatement 1, ambiguousStatement 1; not counted yet: castPointer and emptyPointerSet (need pointer flow), multipleDefinitions (needs the units merged)\n");
 }
 
 // Each rule of the call accounting (Reader::resolutionOf) the fixture of
@@ -1547,11 +1548,12 @@ void eachCallIsResolvedOrOfOneUnresolvedKind()
 // `this->inherited()` in a class with a dependent base (dependent), `this->g()` in a class whose
 // base the index does not have (memberOfUnknownClass), `k.absent()` of a class known with its bases
 // (unknownName), `u.g()` of an object of a type the index does not have (memberOfUnknownClass),
-// `a.operator=(b)` of the operator the language declares (resolved). h.h's two calls are counted
-// once, in h.h's own unit, not again in a.cpp's, which reads them too.
+// `a.operator=(b)` of the operator the language declares (resolved). h.h's two calls and its
+// statement left ambiguous, `mystery(v);`, are counted once, in h.h's own unit, not again in
+// a.cpp's, which reads them too.
 void eachRuleOfTheCallAccountingCountsItsSite()
 {
-    const Result run = factsOfTree({ { "h.h", "#pragma once\ninline int twice(int v) { return v + v; }\ninline int quad(int v) { return twice(twice(v)); }\n" },
+    const Result run = factsOfTree({ { "h.h", "#pragma once\ninline int twice(int v) { return v + v; }\ninline int quad(int v) { return twice(twice(v)); }\ninline void hidden(int v) { mystery(v); }\n" },
                                      { "a.cpp", "#include \"h.h\"\nstruct Known { void f(); };\nKnown* makePointer();\n"
                                                 "void closure() { auto f = [](int v) { return v; }; f(1); }\n"
                                                 "void autoPointer() { auto* p = makePointer(); p->f(); }\n"
@@ -1567,7 +1569,7 @@ void eachRuleOfTheCallAccountingCountsItsSite()
     CHECK(run.err ==
           "calls 12 in the units' own files: resolved 4, pointer 0 (awaiting pointer flow), unresolved 8 (unknownName 1, overloadSet 0, memberOfUnknownClass 2, "
           "deducedType 2, dependent 3)\n"
-          "unreadStatement 0; not counted yet: castPointer and emptyPointerSet (need pointer flow), multipleDefinitions (needs the units merged)\n");
+          "unreadStatement 0, ambiguousStatement 1; not counted yet: castPointer and emptyPointerSet (need pointer flow), multipleDefinitions (needs the units merged)\n");
 }
 
 // The gate's passing case: a tree whose calls all resolve gives every unresolved count 0, in the
@@ -1583,7 +1585,7 @@ void resolvedCallsGiveNoUnresolvedCount()
     CHECK(callAccountingLines(run.out) ==
           "calls 3 in the units' own files: resolved 3, pointer 0 (awaiting pointer flow), unresolved 0 (unknownName 0, overloadSet 0, memberOfUnknownClass 0, "
           "deducedType 0, dependent 0)\n"
-          "unreadStatement 0; not counted yet: castPointer and emptyPointerSet (need pointer flow), multipleDefinitions (needs the units merged)\n");
+          "unreadStatement 0, ambiguousStatement 0; not counted yet: castPointer and emptyPointerSet (need pointer flow), multipleDefinitions (needs the units merged)\n");
 }
 
 // Each case of fixtures/parse/cases.txt: the facts forge prints are clang's, as strings, and forge
