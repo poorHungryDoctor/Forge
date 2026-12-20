@@ -211,6 +211,16 @@ void factsOfAllAreWrittenUnitByUnit()
         largest = largestAllocation;
     });
     removeAll(tree);
+    // stderr is the call accounting's lines and nothing else, line for line by their starts: the
+    // units make no call, and no problem is named.
+    constexpr std::string_view accountingLines[] = { "calls 0 in the units' own files: ", "unreadStatement 0" };
+    std::size_t lines = 0;
+    bool accountingOnly = true;
+    for (std::string_view line : splitLines(err))
+        accountingOnly = accountingOnly && lines < std::size(accountingLines) && line.starts_with(accountingLines[lines++]);
+    accountingOnly = accountingOnly && lines == std::size(accountingLines);
+    if (!accountingOnly)
+        std::fprintf(stderr, "stderr:\n%s", err.c_str());
     const bool eachUnit = writes.size() == 8 && std::ranges::all_of(writes, [&](std::size_t written) { return written == unit; });
     if (!eachUnit || largest >= 3 * unit) {
         std::fprintf(stderr, "a unit's rows %zu bytes; the largest allocation %zu; writes:", unit, largest);
@@ -218,7 +228,7 @@ void factsOfAllAreWrittenUnitByUnit()
             std::fprintf(stderr, " %zu", written);
         std::fprintf(stderr, "\n");
     }
-    CHECK(code == 0 && err.empty() && unit > 100000 && eachUnit);
+    CHECK(code == 0 && accountingOnly && unit > 100000 && eachUnit);
     CHECK(largest < 3 * unit);
 }
 
@@ -556,6 +566,18 @@ Result factsOfTree(std::initializer_list<std::pair<std::string_view, std::string
     withCurrentDirectory(tree, [&] { run = runForge({ "tokens", "--all", "--facts" }); });
     removeAll(tree);
     return run;
+}
+
+// The lines of text that are the call accounting `--all --facts` prints on stderr and `--all
+// --resolved` in its summary (README "forge tokens --resolved"), its `calls` line and its
+// `unreadStatement` line.
+std::string callAccountingLines(std::string_view text)
+{
+    std::string lines;
+    for (std::string_view line : splitLines(text))
+        if (line.starts_with("calls ") || line.starts_with("unreadStatement "))
+            lines.append(line).append("\n");
+    return lines;
 }
 
 // What a FunctionReader gives for the units of the working directory's repository, by the unit's
@@ -1492,6 +1514,78 @@ std::string exitCodeText(int code)
     return std::string(digits, std::to_chars(digits, digits + sizeof digits, code).ptr);
 }
 
+// Each call of the units' own files is resolved, through a pointer (awaiting pointer flow), or
+// unresolved of one kind, and the counts sum to the call rows printed. One site of each kind the
+// parser computes gives each count 1: `missing(1)` names nothing (unknownName), `two(1)` two
+// functions (overloadSet), `p->g()` a member of a class only declared (memberOfUnknownClass),
+// `made.f()` a member of an `auto` local (deducedType), `t.run()` a member of a template's
+// parameter (dependent); `z = 1 +;` is a statement not read (unreadStatement), which may hide
+// calls. `k.f()`, `one(1)` and `make()` are resolved, `fp(1)` goes through a pointer. The kinds
+// later steps compute are named as not counted, never 0.
+void eachCallIsResolvedOrOfOneUnresolvedKind()
+{
+    const Result run = factsOfTree({ { "a.cpp", "struct Known { void f(); };\nstruct Incomplete;\nvoid one(int v);\nvoid two(int v);\nvoid two(double v);\nKnown make();\n"
+                                                "template <class T> void generic(T t) { t.run(); }\n"
+                                                "void use(Known k, Incomplete* p, void (*fp)(int)) {\n    k.f();\n    one(1);\n    missing(1);\n    two(1);\n    p->g();\n"
+                                                "    auto made = make();\n    made.f();\n    fp(1);\n    int z = 0;\n    z = 1 +;\n}\n" } });
+    CHECK(run.code == 0);
+    std::size_t rows = 0;
+    for (std::string_view row : splitLines(run.out))
+        rows += row.substr(row.find('\t') + 1).starts_with("call\t") ? 1 : 0; // a call row, not `span call`
+    CHECK(rows == 9);
+    CHECK(run.err ==
+          "calls 9 in the units' own files: resolved 3, pointer 1 (awaiting pointer flow), unresolved 5 (unknownName 1, overloadSet 1, memberOfUnknownClass 1, "
+          "deducedType 1, dependent 1)\n"
+          "unreadStatement 1; not counted yet: castPointer and emptyPointerSet (need pointer flow), multipleDefinitions (needs the units merged)\n");
+}
+
+// Each rule of the call accounting (Reader::resolutionOf) the fixture of
+// eachCallIsResolvedOrOfOneUnresolvedKind does not reach has a site here, so that a rule dropped
+// moves a count: `f(1)` through an `auto` local (deducedType, not pointer), `p->f()` through an
+// `auto*` local (deducedType, not memberOfUnknownClass), `t(1)` through a parameter of type `T`
+// (dependent, not pointer), `helper(t)` with an argument of type `T` (dependent, not unknownName),
+// `this->inherited()` in a class with a dependent base (dependent), `this->g()` in a class whose
+// base the index does not have (memberOfUnknownClass), `k.absent()` of a class known with its bases
+// (unknownName), `u.g()` of an object of a type the index does not have (memberOfUnknownClass),
+// `a.operator=(b)` of the operator the language declares (resolved). h.h's two calls are counted
+// once, in h.h's own unit, not again in a.cpp's, which reads them too.
+void eachRuleOfTheCallAccountingCountsItsSite()
+{
+    const Result run = factsOfTree({ { "h.h", "#pragma once\ninline int twice(int v) { return v + v; }\ninline int quad(int v) { return twice(twice(v)); }\n" },
+                                     { "a.cpp", "#include \"h.h\"\nstruct Known { void f(); };\nKnown* makePointer();\n"
+                                                "void closure() { auto f = [](int v) { return v; }; f(1); }\n"
+                                                "void autoPointer() { auto* p = makePointer(); p->f(); }\n"
+                                                "template <class T> void callT(T t) { t(1); }\n"
+                                                "template <class T> int adl(T t) { return helper(t); }\n"
+                                                "template <class T> struct Base { void inherited(); };\n"
+                                                "template <class T> struct Derived : Base<T> { void use() { this->inherited(); } };\n"
+                                                "struct FromUnread : Unread { void use() { this->g(); } };\n"
+                                                "void viaKnown(Known k) { k.absent(); }\n"
+                                                "void viaUnknown(Unknown& u) { u.g(); }\n"
+                                                "struct Plain { int x; };\nvoid assign(Plain a, Plain b) { a.operator=(b); }\n" } });
+    CHECK(run.code == 0);
+    CHECK(run.err ==
+          "calls 12 in the units' own files: resolved 4, pointer 0 (awaiting pointer flow), unresolved 8 (unknownName 1, overloadSet 0, memberOfUnknownClass 2, "
+          "deducedType 2, dependent 3)\n"
+          "unreadStatement 0; not counted yet: castPointer and emptyPointerSet (need pointer flow), multipleDefinitions (needs the units merged)\n");
+}
+
+// The gate's passing case: a tree whose calls all resolve gives every unresolved count 0, in the
+// summary of `--all --resolved`.
+void resolvedCallsGiveNoUnresolvedCount()
+{
+    const std::string tree = makeSourceTree({ { "a.cpp", "struct Known { void f(); static int count(); };\nvoid one(int v);\nvoid use(Known k) {\n    k.f();\n    one(Known::count());\n}\n" } },
+                                            true);
+    Result run;
+    withCurrentDirectory(tree, [&] { run = runForge({ "tokens", "--all", "--resolved" }); });
+    removeAll(tree);
+    CHECK(run.code == 0);
+    CHECK(callAccountingLines(run.out) ==
+          "calls 3 in the units' own files: resolved 3, pointer 0 (awaiting pointer flow), unresolved 0 (unknownName 0, overloadSet 0, memberOfUnknownClass 0, "
+          "deducedType 0, dependent 0)\n"
+          "unreadStatement 0; not counted yet: castPointer and emptyPointerSet (need pointer flow), multipleDefinitions (needs the units merged)\n");
+}
+
 // Each case of fixtures/parse/cases.txt: the facts forge prints are clang's, as strings, and forge
 // exits with the code and names the problems the case's forge section gives.
 void factsAreClangsOnEachCase()
@@ -1559,6 +1653,9 @@ int runParseTests()
     aLongListIsReadInLinearWork();
     aUnitsWorkIsTheSameHoweverManyUnitsReadItsHeader();
     deepOrCostlyInputEndsNamed();
+    eachCallIsResolvedOrOfOneUnresolvedKind();
+    eachRuleOfTheCallAccountingCountsItsSite();
+    resolvedCallsGiveNoUnresolvedCount();
     aUnitReadsTheSameInAllAsAlone();
     allReadsEachUnitWithAnIndexOfItsOwn();
     aFunctionReaderKeepsItsMemoryFromUnitToUnit();

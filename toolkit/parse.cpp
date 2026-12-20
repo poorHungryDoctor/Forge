@@ -1305,8 +1305,9 @@ struct Note {
 
 // A node of a function's tree. first, last: the unit's tokens it spans; token: its main token (an
 // operator, a name, a literal, a statement's keyword). child: its first child, whose `next` leads
-// to the others. decl: a declaration statement's first declaration, a lambda's function. type: a
-// cast's, `new`'s, `sizeof`'s type.
+// to the others. decl: a declaration statement's first declaration, a lambda's function, the class
+// of a member access's object (`.`, `->`; null where the tables do not give it). type: a cast's,
+// `new`'s, `sizeof`'s type, a member access's object's (references looked through; null: unknown).
 struct Node {
     NodeKind kind = NodeKind::fallback;
     Role role = Role::none;
@@ -1339,13 +1340,32 @@ enum class CallKind : std::uint8_t { direct,
 
 constexpr std::string_view callKindNames[] = { "direct", "member", "pointer" };
 
+// What the parser makes of a call, for the call accounting (README "forge tokens --resolved"):
+// resolved, to one function, or a special member the language declares; pointer, through a pointer,
+// whose targets pointer flow gives; or unresolved, of one kind. The rules are
+// Reader::resolutionOf's. The kinds the index design also names that a unit alone cannot give are
+// not among them: castPointer and emptyPointerSet (pointer flow), multipleDefinitions (the units
+// merged).
+enum class CallResolution : std::uint8_t { resolved,
+                                           pointer,
+                                           unknownName,
+                                           overloadSet,
+                                           memberOfUnknownClass,
+                                           deducedType,
+                                           dependent,
+                                           count };
+
+constexpr std::string_view callResolutionNames[] = { "resolved", "pointer", "unknownName", "overloadSet", "memberOfUnknownClass", "deducedType", "dependent" };
+static_assert(std::size(callResolutionNames) == static_cast<std::size_t>(CallResolution::count));
+
 // A call a unit's trees hold. file, offset: its place in the program (programPlace) of token, the
 // unit's token of the callee's name, or of the callee expression's first token when that has no
 // name (`(*fp)(x)`, `get()(x)`). macro: the name of the outermost macro token came from
 // (outerInvocation), 0 for a token written in a file. caller: the function or lambda whose body
 // holds the call, null outside a body (a namespace-scope initializer). callee, ref: what the name
 // the call goes through refers to, as its note says (the function, or the variable, parameter or
-// field called through); ref none when the callee expression names nothing.
+// field called through); ref none when the callee expression names nothing. resolution: what the
+// parser makes of it (Reader::resolutionOf).
 struct Call {
     std::uint32_t file = 0;
     std::uint32_t offset = 0;
@@ -1355,6 +1375,7 @@ struct Call {
     const Decl* callee = nullptr;
     Ref ref = Ref::none;
     CallKind kind = CallKind::direct;
+    CallResolution resolution = CallResolution::resolved;
 };
 
 // --- Pass 1: the declarations of a unit ---
@@ -1635,10 +1656,13 @@ public:
     // trees read outside them, into calls, emptied first and its memory kept. Not among them, as
     // clang's syntax tree has no call expression of its own for them: overloaded operators, a call
     // of an object of class type (its `operator()`), constructors and functional casts,
-    // destructors, conversions.
-    void readCalls(std::vector<Call>& calls)
+    // destructors, conversions. unread: the program places (file, offset) of the statements and
+    // expressions of those trees the parser did not read (`NodeKind::fallback`), each of which may
+    // hide calls, emptied first and its memory kept.
+    void readCalls(std::vector<Call>& calls, std::vector<std::pair<std::uint32_t, std::uint32_t>>& unread)
     {
         calls.clear();
+        unread.clear();
         callStack.clear();
         if (notes == nullptr || sourceUnit == nullptr)
             return;
@@ -1657,6 +1681,8 @@ public:
                 callStack.emplace_back(child, node->kind == NodeKind::lambda && child->kind == NodeKind::compound ? node->decl : caller);
             if (node->kind == NodeKind::call)
                 addCall(node, caller, calls);
+            else if (node->kind == NodeKind::fallback)
+                unread.push_back(programPlace(*sourceUnit, source[node->token]));
         }
     }
 
@@ -5572,6 +5598,7 @@ private:
                 }
             }
         }
+        made.resolution = resolutionOf(call, through, made);
         const SourceToken& token = source[made.token];
         std::tie(made.file, made.offset) = programPlace(*sourceUnit, token);
         if (const std::uint32_t outer = outerInvocation(*sourceUnit, token); outer != 0)
@@ -5579,11 +5606,91 @@ private:
         calls.push_back(made);
     }
 
-    // The class whose member `object.` (arrow: `object->`) names, through a pointer or a class's
-    // one `operator->`; null where the tables do not give it.
-    const Decl* memberClass(const Node* object, bool arrow)
+    // Whether a token of the unit's from first to last names a template parameter, or a variable,
+    // parameter, field or binding whose type depends on one: what makes an expression dependent, as
+    // far as the notes say. A function's type is left out: a function template's names its own
+    // parameters, and calling one is not dependent for that.
+    bool mentionsDependent(std::uint32_t first, std::uint32_t last) const
     {
-        const Type* type = withoutReference(expressionType(object));
+        for (std::uint32_t i = first; i <= last && i < notes->size(); ++i) {
+            const Decl* decl = (*notes)[i].decl;
+            if (decl != nullptr && (decl->kind == DeclKind::templateParameter ||
+                                    (decl->kind != DeclKind::function && decl->kind != DeclKind::method && dependsOnParameter(entityType(decl)))))
+                return true;
+        }
+        return false;
+    }
+
+    // Why lookup of a member in cls (a class the tables give) and its bases found nothing:
+    // dependent when a base depends on a template parameter (the member may be one of its
+    // specialization's), memberOfUnknownClass when the class was only declared in the unit or a
+    // base is one the tables do not give, unknownName when the class and its bases are all known. A
+    // base the tables do not give set one of the class's flags when it was read; past inClass's
+    // depth the bases are not known.
+    CallResolution memberNotFound(const Decl* cls, int depth = 0) const
+    {
+        if (depth > 64 || !(cls->flags & declComplete) || (cls->flags & declUnreadBase))
+            return CallResolution::memberOfUnknownClass;
+        if (cls->flags & declDependentBase)
+            return CallResolution::dependent;
+        for (const Base& base : cls->bases) {
+            const Decl* baseClass = classOf(base.type);
+            if (baseClass != nullptr && baseClass != cls)
+                if (const CallResolution why = memberNotFound(baseClass, depth + 1); why != CallResolution::unknownName)
+                    return why;
+        }
+        return CallResolution::unknownName;
+    }
+
+    // What the parser makes of a call (CallResolution), from made's kind and ref (addCall) and, for
+    // one the parser did not resolve, the tokens and the member access through is. Each rule, in
+    // order:
+    // - pointer: through a variable, parameter or field whose type is `auto` or the like
+    //   (`TypeKind::deduced`) is deducedType (a closure's `operator()`, perhaps, and no call of a
+    //   pointer); one whose type depends on a template parameter is dependent; any other is
+    //   pointer, its targets pointer flow's.
+    // - `overloads:` is overloadSet: several functions, which overload resolution chooses among.
+    // - one function, or a special member the language declares (`implicit`), is resolved; one
+    //   with no body in the repository too, a leaf.
+    // - a name lookup did not find: a direct call is dependent when a token of the call (callee or
+    //   arguments: argument-dependent lookup waits for the arguments' types) mentions a template
+    //   parameter (mentionsDependent), unknownName otherwise. A member is dependent when a token
+    //   of the member access (object or qualifier) does; when the object's class is known, as
+    //   memberNotFound says; when it is not, deducedType for an object whose type is `auto` or the
+    //   like (through a pointer after `->`), memberOfUnknownClass for any other.
+    CallResolution resolutionOf(const Node* call, const Node* through, const Call& made) const
+    {
+        if (made.kind == CallKind::pointer) {
+            if (made.ref == Ref::declaration && made.callee != nullptr) {
+                const Type* type = withoutReference(entityType(made.callee));
+                if (type != nullptr && type->kind == TypeKind::deduced)
+                    return CallResolution::deducedType;
+                if (dependsOnParameter(type))
+                    return CallResolution::dependent;
+            }
+            return CallResolution::pointer;
+        }
+        if (made.ref == Ref::overloads)
+            return CallResolution::overloadSet;
+        if (made.ref == Ref::declaration || made.ref == Ref::implicit)
+            return CallResolution::resolved;
+        if (through == nullptr || (through->kind != NodeKind::member && through->kind != NodeKind::arrow))
+            return mentionsDependent(call->first, call->last) ? CallResolution::dependent : CallResolution::unknownName;
+        if (mentionsDependent(through->first, through->last))
+            return CallResolution::dependent;
+        if (through->decl != nullptr)
+            return memberNotFound(through->decl);
+        const Type* type = through->type;
+        if (through->kind == NodeKind::arrow && type != nullptr && type->kind == TypeKind::pointer)
+            type = withoutReference(type->inner);
+        return type != nullptr && type->kind == TypeKind::deduced ? CallResolution::deducedType : CallResolution::memberOfUnknownClass;
+    }
+
+    // The class whose member `object.` (arrow: `object->`) names, through a pointer or a class's
+    // one `operator->`; null where the tables do not give it. type: the object's, references looked
+    // through (expressionType), null for unknown.
+    const Decl* memberClass(const Type* type, bool arrow)
+    {
         if (type == nullptr)
             return nullptr;
         if (arrow) {
@@ -7233,7 +7340,11 @@ private:
                 if (isWord(Word::template_))
                     ++at;
                 append(made, left);
-                const Decl* cls = memberClass(left, made->kind == NodeKind::arrow);
+                // The object's type and class, kept on the node for the call accounting
+                // (Reader::resolutionOf).
+                made->type = withoutReference(expressionType(left));
+                const Decl* cls = memberClass(made->type, made->kind == NodeKind::arrow);
+                made->decl = const_cast<Decl*>(cls);
                 // The member's name: `x`, `~T`, `operator+`, `A::x`, `f<T>`; its node's token is
                 // the name's own (`f` of `f<T>`, `operator`), as an id-expression's.
                 const std::size_t nameAt = at;
@@ -8014,7 +8125,8 @@ private:
 
 // What reads a session's units one after another, kept from one unit to the next: the index and the
 // parser (renewed for each unit, it holds what the largest needed). declared, notes, functions: the
-// last unit's, as Reader::read gives them; calls: its calls, as Reader::readCalls gives them.
+// last unit's, as Reader::read gives them; calls, unread: its calls and statements not read, as
+// Reader::readCalls gives them.
 struct Reading {
     Index index;
     Words words;
@@ -8024,6 +8136,7 @@ struct Reading {
     std::vector<Note> notes;
     std::vector<Function> functions;
     std::vector<Call> calls;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> unread; // the last unit's statements not read, as Reader::readCalls gives them
 
     // session: the units' (Reader::bodiesOutside skips its bodies outside the repository unless
     // FORGE_ALL_BODIES is set, for comparison).
@@ -8235,6 +8348,57 @@ void callFacts(UnitRows& rows, std::span<Decl* const> declared, std::span<const 
             text += '-';
     }
 }
+
+// The call accounting of a run (README "forge tokens --resolved"): the calls of the units' own
+// files (those the call rows of `--all --facts` give) by what the parser makes of them
+// (CallResolution), and the statements and expressions not read there, which may hide calls. A
+// header is counted as a unit of its own, not in each unit that includes it. Counts only, in fixed
+// arrays: nothing is made per call.
+struct CallAccounting {
+    std::size_t calls[static_cast<std::size_t>(CallResolution::count)] = {};
+    std::size_t unreadStatements = 0;
+
+    // Adds a unit's calls and the places of its statements not read (Reader::readCalls). file: the
+    // unit's own.
+    void add(std::span<const Call> unitCalls, std::span<const std::pair<std::uint32_t, std::uint32_t>> unread, std::uint32_t file)
+    {
+        for (const Call& call : unitCalls)
+            if (call.file == file)
+                ++calls[static_cast<std::size_t>(call.resolution)];
+        for (const auto& [unreadFile, offset] : unread)
+            if (unreadFile == file)
+                ++unreadStatements;
+    }
+
+    // Appends its two lines: the calls, resolved, through a pointer and unresolved by kind, which
+    // sum to the calls; then the statements not read and the kinds the design names that a unit
+    // alone cannot give, as not counted (a 0 would read as checked).
+    void append(std::string& text) const
+    {
+        const auto count = [&](CallResolution resolution) { return calls[static_cast<std::size_t>(resolution)]; };
+        std::size_t total = 0;
+        for (const std::size_t n : calls)
+            total += n;
+        const std::size_t unresolved = total - count(CallResolution::resolved) - count(CallResolution::pointer);
+        text += "calls ";
+        Printer::appendInteger(text, total);
+        text += " in the units' own files: resolved ";
+        Printer::appendInteger(text, count(CallResolution::resolved));
+        text += ", pointer ";
+        Printer::appendInteger(text, count(CallResolution::pointer));
+        text += " (awaiting pointer flow), unresolved ";
+        Printer::appendInteger(text, unresolved);
+        for (std::size_t kind = static_cast<std::size_t>(CallResolution::unknownName); kind < std::size(calls); ++kind) {
+            text += kind == static_cast<std::size_t>(CallResolution::unknownName) ? " (" : ", ";
+            text += callResolutionNames[kind];
+            text += ' ';
+            Printer::appendInteger(text, calls[kind]);
+        }
+        text += ")\nunreadStatement ";
+        Printer::appendInteger(text, unreadStatements);
+        text += "; not counted yet: castPointer and emptyPointerSet (need pointer flow), multipleDefinitions (needs the units merged)\n";
+    }
+};
 
 // The facts of the operators of the unit's own file: each token the parser read as an operator of
 // an expression, with its role.
@@ -8473,7 +8637,10 @@ constexpr std::string_view resolvedHelp =
     "\n"
     "The summary counts files, tokens, declarations by kind, the declarations\n"
     "forge could not read (by construct, with the first --top places), the headers\n"
-    "that read differently under two units, and the seconds of each phase.\n"
+    "that read differently under two units, the seconds of each phase, and the\n"
+    "calls of the units' own files: resolved, through a pointer, or unresolved\n"
+    "by kind, and the statements not read there (--all --facts prints these two\n"
+    "lines on stderr; README \"forge tokens --resolved\").\n"
     "\n"
     "Exit 0 when the files were read; 1 when a unit reached a limit of the\n"
     "preprocessor (it is named); 2 for an argument or a file that cannot be read.\n";
@@ -8736,6 +8903,8 @@ int resolvedOfAll(const Arguments& arguments, Units& units, Sink out, Sink err)
     HeaderReadings headers;
     DeclarationRecords records; // the summary's declarations
     std::size_t indexBytes = 0; // the most a unit's index and trees took
+    CallAccounting accounting; // printed with the summary, and on stderr with --facts
+    const bool accounted = arguments.facts || !arguments.files;
     std::string problems;
     const auto sources = units.session.sources();
     if (!sources) {
@@ -8773,8 +8942,10 @@ int resolvedOfAll(const Arguments& arguments, Units& units, Sink out, Sink err)
         indexBytes = std::max(indexBytes, index.arena.bytes());
         if (!rowsOfEach)
             records.add(index, number + 1);
-        if (arguments.facts)
-            state.parser.readCalls(state.calls);
+        if (accounted) {
+            state.parser.readCalls(state.calls, state.unread);
+            accounting.add(state.calls, state.unread, *read);
+        }
         if (parser.workLimited()) {
             ++totals.truncated;
             problems += "forge tokens: " + std::string(units.shown(path)) + ": truncated at the parser's work limit\n";
@@ -8796,6 +8967,11 @@ int resolvedOfAll(const Arguments& arguments, Units& units, Sink out, Sink err)
     }
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     if (rowsOfEach) {
+        if (accounted) {
+            std::string counts;
+            accounting.append(counts);
+            problems.insert(0, counts);
+        }
         if (!problems.empty())
             say(err, problems);
         return totals.unreadable != 0 ? 2 : totals.truncated != 0 ? 1
@@ -8844,6 +9020,7 @@ int resolvedOfAll(const Arguments& arguments, Units& units, Sink out, Sink err)
     row(", template or comparison ", totals.ambiguousLess);
     text += '\n';
     appendByConstruct(text, "statements and expressions not read (fallback) ", totals.fallbacks, printer, arguments.top);
+    accounting.append(text);
     row("deepest nesting ", static_cast<std::size_t>(totals.deepest));
     row(", constructs read flat for nesting deeper than the limit ", totals.tooDeep);
     text += '\n';
@@ -8907,7 +9084,7 @@ int resolvedOfFile(const Arguments& arguments, Units& units, Sink out, Sink err)
     const Reader& parser = state.parser;
     state.read(units.unit, 1);
     if (arguments.facts)
-        state.parser.readCalls(state.calls);
+        state.parser.readCalls(state.calls, state.unread);
     UnitRows rows(names, &units.session);
     Printer& printer = rows.printer;
     printer.mainFile = *read;
@@ -9343,7 +9520,7 @@ bool FactReader::read(const SourceUnit& unit, std::uint32_t file, std::uint32_t 
     Reading& reading = state->reading;
     reading.renewKeepingTotals();
     reading.read(unit, number);
-    reading.parser.readCalls(reading.calls);
+    reading.parser.readCalls(reading.calls, reading.unread);
     UnitRows& rows = state->rows;
     rows.printer.mainFile = file;
     rows.printer.c = unit.mode.c;

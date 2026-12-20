@@ -4819,6 +4819,33 @@ read (a name where the grammar has no place for one: `class EXPORT C : B`, `EXPO
 deepest nesting and the most parse work per token of any unit, the seconds of preprocessing and of
 parsing, and the most memory one unit's index and trees took.
 
+The summary also accounts for the calls of the units' own files, the ones the call rows of `--all
+--facts` give (a header is counted as a unit of its own, not again in each unit that includes it),
+and `--all --facts` prints the same two lines on stderr (`forge tokens <file> --facts` does not):
+
+```
+calls 9 in the units' own files: resolved 3, pointer 1 (awaiting pointer flow), unresolved 5 (unknownName 1, overloadSet 1, memberOfUnknownClass 1, deducedType 1, dependent 1)
+unreadStatement 1; not counted yet: castPointer and emptyPointerSet (need pointer flow), multipleDefinitions (needs the units merged)
+```
+
+Each call is in one count, so they sum to the calls. `resolved`: one function, with or without a
+body in the repository (a library function is a leaf, not a defect), or a special member the
+language declares (`implicit`). `pointer`: a `pointer` call row, whose targets pointer flow is to
+give. Unresolved, by the first rule that holds: `deducedType` for a call through a variable whose
+type is `auto` or the like, which the parser does not type yet (a lambda's closure, perhaps, and no
+pointer); `dependent` for one through a variable or parameter whose type depends on a template
+parameter; `overloadSet` for `overloads:`; then, for a name lookup did not find, `dependent` when a
+token of an unqualified call (callee or arguments: argument-dependent lookup waits for the
+arguments' types) or of a member access (object or qualifier) names a template parameter or a
+value whose type depends on one; for a member, when the object's class is known, `dependent` if a
+base of it depends on a template parameter, `memberOfUnknownClass` if it was only declared in the
+unit or a base is one the index does not have, `unknownName` if it and its bases are all known;
+when the class is not known, `deducedType` for an object whose type is `auto` or the like (through
+a pointer after `->`), `memberOfUnknownClass` for any other; `unknownName` for any other name not
+found. `unreadStatement` counts the statements and expressions not read (fallback) in the units'
+own files: sites, not calls, each of which may hide calls. The kinds a unit alone cannot give are
+named as not counted, never as 0.
+
 ### Each unit read alone
 
 `--all` reads each unit as `forge tokens <unit>` reads it alone: with an index and a parser emptied
