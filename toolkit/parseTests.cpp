@@ -399,7 +399,7 @@ void aMacroCallBeforeABodyIsAFunction()
                            "7:5\tspan\tdeclaration\t7:14", "7:9\tdecl\tlocal\tb", "7:9\ttype\ti32" }));
     const Result call = factsOfText("call.cpp", "TEST(Suite, first) {}\nint use() { return TEST(1); }\n");
     CHECK(sameFacts(call, { "1:1\tdecl\tfunction\tTEST", "1:20\tspan\tcompound\t1:21", "2:5\tdecl\tfunction\tuse", "2:11\tspan\tcompound\t2:29", "2:13\tspan\treturn\t2:26",
-                            "2:20\tref\t?", "2:20\tspan\tcall\t2:26" }));
+                            "2:20\tref\t?", "2:20\tspan\tcall\t2:26", "2:20\tcall\tdirect\t?\tuse\t-" }));
 }
 
 // Where another reading of `NAME(args) {` stands, it is kept: a `;` after the braces ends a
@@ -413,7 +413,7 @@ void aMacroCallBeforeABodyIsNoFunctionWhereAnotherReadingStands()
                                                 "auto v = MAKE(a) {1};\n#define DEFINE(n) int n() { return 1; }\nDEFINE(g)\nUNKNOWN_TYPE(y);\nint after() { return 0; }\n");
     CHECK(sameFacts(run, { "1:14\tdecl\tvariable\tx", "1:14\ttype\t?", "2:8\tdecl\tvariable\tS", "2:8\ttype\t?", "3:8\tdecl\tstruct\tC", "4:5\tdecl\tconstructor\tC::C",
                            "4:11\tdecl\tparameter\tn", "4:11\ttype\ti32", "4:14\tspan\tcompound\t4:27", "4:16\tspan\tdeclaration\t4:25", "4:20\tdecl\tlocal\tm",
-                           "4:20\ttype\ti32", "6:6\tdecl\tvariable\tv", "6:6\ttype\t?", "6:10\tspan\tcall\t6:16", "8:1\tspan\tcompound\t8:1", "8:1\tspan\treturn\t8:1",
+                           "4:20\ttype\ti32", "6:6\tdecl\tvariable\tv", "6:6\ttype\t?", "6:10\tspan\tcall\t6:16", "6:10\tcall\tdirect\t?\t-\t-", "8:1\tspan\tcompound\t8:1", "8:1\tspan\treturn\t8:1",
                            "8:8\tdecl\tfunction\tg", "9:14\tdecl\tvariable\ty", "9:14\ttype\t?", "10:5\tdecl\tfunction\tafter", "10:13\tspan\tcompound\t10:25",
                            "10:15\tspan\treturn\t10:22" }));
     CHECK(run.err == "forge tokens: 6:1: declaration not read (declaration end)\n");
@@ -996,7 +996,8 @@ void aReaderAsksAHeaderOutsideTheRepositoryOnlyItsPath()
 // declarator texts) is kept from unit to unit at its largest. a.cpp has rows of each kind, with
 // names longer than a string holds without allocating: decl and type rows whose types print through
 // each declarator (a pointer to member, a function pointer, an array, an alias template, a pack),
-// ref rows to its own declarations and to a header's, op and span rows. The first reading
+// ref rows to its own declarations and to a header's, op and span rows, and call rows: direct and
+// member, through a macro (its macro field) and from a lambda's body (`lambda@`). The first reading
 // allocates, which shows that the count sees the reader's allocations.
 void aFactReaderReadsAUnitAgainWithNoAllocation()
 {
@@ -1011,9 +1012,11 @@ void aFactReaderReadsAUnitAgainWithNoAllocation()
                                "void overloaded(int);\nvoid overloaded(char);\n"
                                "int (AnotherLongClassNameToo::*memberOfArrays)[3];\n"
                                "template <class... Ts>\nvoid packed(Ts AnotherLongClassNameToo::*... members);\n"
+                               "#define CALLED_THROUGH_A_LONG_ENOUGH_MACRO(x) overloaded(x)\n"
                                "int user(ALongEnoughClassNameForTheHeap& object) {\n"
                                "    AnotherLongClassNameToo copy{ 1 };\n    AnotherLongClassNameToo other = copy;\n"
-                               "    object.method();\n    overloaded(unknownName);\n"
+                               "    object.method();\n    overloaded(unknownName);\n    CALLED_THROUGH_A_LONG_ENOUGH_MACRO(1);\n"
+                               "    auto aLambdaWithALongEnoughName = [&] { object.method(); };\n    aLambdaWithALongEnoughName();\n"
                                "    for (int i = 0; i < 3; ++i)\n        if (object.member > i)\n            return object.member + copy.field * i + other.field;\n"
                                "    return -1;\n}\n";
     const std::string tree = makeSourceTree({ { "a.cpp", source }, { "b.cpp", "int b;\n" }, { "h.h", header } }, true);
@@ -1048,7 +1051,8 @@ void aFactReaderReadsAUnitAgainWithNoAllocation()
     removeAll(tree);
     if (again != 0)
         std::fprintf(stderr, "a.cpp's facts read again made %zu allocations\n", again);
-    for (std::string_view kind : { "\tdecl\t", "\ttype\t", "\tref\t", "\tref\th.h:", "\top\t", "\tspan\t" })
+    for (std::string_view kind : { "\tdecl\t", "\ttype\t", "\tref\t", "\tref\th.h:", "\top\t", "\tspan\t", "\tcall\tdirect\t", "\tcall\tmember\t",
+                                   "\tCALLED_THROUGH_A_LONG_ENOUGH_MACRO\n", "\tlambda@" })
         CHECK(rows.find(kind) != std::string::npos);
     CHECK(first > 0 && again == 0);
 }
@@ -1085,7 +1089,7 @@ void aMemberOfAClassTheIndexDoesNotHaveIsReadWithItsBody()
                      "forge tokens: 12:1: declaration not read (qualified name the index does not have)\n"
                      "forge tokens: 13:1: declaration not read (qualified name the index does not have)\n");
     const Result after = factsOfText("after.cpp", "int A::f() { return 0; }\nint g() { return f(); }\n");
-    CHECK(sameFacts(after, { "1:5\tref\t?", "1:8\tdecl\tfunction\t?::f", "2:5\tdecl\tfunction\tg", "2:18\tref\t?" }));
+    CHECK(sameFacts(after, { "1:5\tref\t?", "1:8\tdecl\tfunction\t?::f", "2:5\tdecl\tfunction\tg", "2:18\tref\t?", "2:18\tcall\tdirect\t?\tg\t-" }));
 }
 
 // An ambiguous name's row names the declaration lookup met first, so that order is the parser's
@@ -1430,22 +1434,41 @@ constexpr std::pair<std::string_view, std::string_view> pendingPlaces[] = {
     // A structured binding in a function body: its type comes from its initializer.
     { "structuredBindings", "5:11" },
     { "structuredBindings", "5:14" },
+    // A default argument of a function declared without a body: its expression is not read (index
+    // design, call coverage row 18).
+    { "calls", "20:23" },
+};
+
+// The places of call rows forge cannot give yet, by case, each left out of both sides (the call
+// rows only) until the milestone that gives them.
+constexpr std::pair<std::string_view, std::string_view> pendingCalls[] = {
+    // A call of a local whose type `auto` takes from a lambda, the closure's `operator()` and no
+    // call row once forge has the type (C: `auto` from initializers).
+    { "lambdas", "6:16" },
+    { "lambdas", "9:12" },
+    { "lambdas", "9:21" },
+    { "lambdas", "9:31" },
 };
 
 // The facts forge reads so far, each row's fields (tabFields): declarations, their types, the
-// references, the operators and the spans; the places of pendingPlaces are left out. A row of
-// clang's not left out must be forge's, field for field, and only those. rows: the facts, one a
-// row.
+// references, the operators, the spans and the calls; the places of pendingPlaces are left out, and
+// the call rows of those of pendingCalls. A row of clang's not left out must be forge's, field for
+// field, and only those. rows: the facts, one a row.
 std::vector<Strings> factsReadSoFar(std::string_view rows, std::string_view name)
 {
     Strings bodyPlaces;
     for (const auto& [pendingCase, place] : pendingPlaces)
         if (pendingCase == name)
             bodyPlaces.emplace_back(place);
+    Strings callPlaces;
+    for (const auto& [pendingCase, place] : pendingCalls)
+        if (pendingCase == name)
+            callPlaces.emplace_back(place);
     std::vector<Strings> kept;
     for (Strings& fields : tabFields(rows)) {
-        static constexpr std::string_view read[] = { "decl", "ref", "type", "op", "span" };
-        if (fields.size() >= 3 && std::ranges::find(read, fields[1]) != std::end(read) && std::ranges::find(bodyPlaces, fields[0]) == bodyPlaces.end())
+        static constexpr std::string_view read[] = { "decl", "ref", "type", "op", "span", "call" };
+        if (fields.size() >= 3 && std::ranges::find(read, fields[1]) != std::end(read) && std::ranges::find(bodyPlaces, fields[0]) == bodyPlaces.end() &&
+            (fields[1] != "call" || std::ranges::find(callPlaces, fields[0]) == callPlaces.end()))
             kept.push_back(std::move(fields));
     }
     return kept;

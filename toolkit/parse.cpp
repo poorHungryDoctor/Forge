@@ -1328,7 +1328,48 @@ struct Function {
     Node* body = nullptr;
 };
 
+// How a call reaches what it calls: direct, a function named (qualified or not, found by
+// argument-dependent lookup, a static member); member, a non-static member function through an
+// object, `.`, `->` or `this` (a virtual one by its static target); pointer, through anything that
+// is not a function (a variable, parameter or field, `*fp`, a call's result, a subscript).
+enum class CallKind : std::uint8_t { direct,
+                                     member,
+                                     pointer };
+
+constexpr std::string_view callKindNames[] = { "direct", "member", "pointer" };
+
+// A call a unit's trees hold. file, offset: its place in the program (programPlace) of token, the
+// unit's token of the callee's name, or of the callee expression's first token when that has no
+// name (`(*fp)(x)`, `get()(x)`). macro: the name of the outermost macro token came from
+// (outerInvocation), 0 for a token written in a file. caller: the function or lambda whose body
+// holds the call, null outside a body (a namespace-scope initializer). callee, ref: what the name
+// the call goes through refers to, as its note says (the function, or the variable, parameter or
+// field called through); ref none when the callee expression names nothing.
+struct Call {
+    std::uint32_t file = 0;
+    std::uint32_t offset = 0;
+    std::uint32_t token = 0;
+    std::uint32_t macro = 0;
+    const Decl* caller = nullptr;
+    const Decl* callee = nullptr;
+    Ref ref = Ref::none;
+    CallKind kind = CallKind::direct;
+};
+
 // --- Pass 1: the declarations of a unit ---
+
+// The macro call written in a file's own text that a token of a macro's text (and one `##`, `#` or
+// the preprocessor made) came from, the outermost (in `F(G(x))` the tokens of G's body came from
+// F): its index in the unit's invocations; 0 for a token written in a file's text, also as a
+// macro's argument.
+std::uint32_t outerInvocation(const SourceUnit& unit, const SourceToken& token)
+{
+    if (!(token.flags & tokenBody) && token.origin == TokenOrigin::written)
+        return 0;
+    if (token.invocation == 0 || token.invocation >= unit.invocations.size())
+        return 0;
+    return unit.invocations[token.invocation].outer;
+}
 
 // Where a token stands in the program, as clang's expansion location has it: a token written in a
 // file's text, also as a macro's argument, where it is written; a token of a macro's text (and one
@@ -1336,12 +1377,10 @@ struct Function {
 // the outermost (in `F(G(x))` the tokens of G's body stand at F).
 std::pair<std::uint32_t, std::uint32_t> programPlace(const SourceUnit& unit, const SourceToken& token)
 {
-    if (!(token.flags & tokenBody) && token.origin == TokenOrigin::written)
+    const std::uint32_t outer = outerInvocation(unit, token);
+    if (outer == 0)
         return { token.file, token.offset };
-    if (token.invocation == 0 || token.invocation >= unit.invocations.size())
-        return { token.file, token.offset };
-    const SourceInvocation& outer = unit.invocations[unit.invocations[token.invocation].outer];
-    return { outer.file, outer.begin };
+    return { unit.invocations[outer].file, unit.invocations[outer].begin };
 }
 
 // A token of the program as the parser reads it: the tokens of inactive branches and pragmas are
@@ -1590,6 +1629,35 @@ public:
     // The trees read outside function bodies in the unit read last: initializers, enumerators'
     // values, bit-fields' widths, array bounds, constraints.
     std::span<Node* const> loose() const { return looseTrees; }
+
+    // The calls of the unit read last with its bodies (Call), from its functions' trees and the
+    // trees read outside them, into calls, emptied first and its memory kept. Not among them, as
+    // clang's syntax tree has no call expression of its own for them: overloaded operators, a call
+    // of an object of class type (its `operator()`), constructors and functional casts,
+    // destructors, conversions.
+    void readCalls(std::vector<Call>& calls)
+    {
+        calls.clear();
+        callStack.clear();
+        if (notes == nullptr || sourceUnit == nullptr)
+            return;
+        if (functions != nullptr)
+            for (const Function& made : *functions)
+                callStack.emplace_back(made.body, made.decl);
+        for (const Node* tree : looseTrees)
+            callStack.emplace_back(tree, nullptr);
+        while (!callStack.empty()) {
+            const auto [node, caller] = callStack.back();
+            callStack.pop_back();
+            if (node == nullptr)
+                continue;
+            // A lambda's body is its own function's; its captures' initializers are the caller's.
+            for (const Node* child = node->child; child != nullptr; child = child->next)
+                callStack.emplace_back(child, node->kind == NodeKind::lambda && child->kind == NodeKind::compound ? node->decl : caller);
+            if (node->kind == NodeKind::call)
+                addCall(node, caller, calls);
+        }
+    }
 
 private:
     enum class ScopeKind : std::uint8_t { namespace_,
@@ -5423,6 +5491,86 @@ private:
         }
     }
 
+    // node through the parentheses around it.
+    static const Node* unparenthesised(const Node* node)
+    {
+        while (node != nullptr && node->kind == NodeKind::parenthesised)
+            node = node->child;
+        return node;
+    }
+
+    // The unit's token of the name an expression is: an id-expression's, or the member's after `.`
+    // or `->`; none32 for any other expression.
+    static std::uint32_t nameOf(const Node* node)
+    {
+        if (node == nullptr)
+            return none32;
+        if (node->kind == NodeKind::name)
+            return node->token;
+        if ((node->kind == NodeKind::member || node->kind == NodeKind::arrow) && node->child != nullptr && node->child->next != nullptr)
+            return node->child->next->token;
+        return none32;
+    }
+
+    // Adds the Call of a call node to calls, unless it is none (readCalls). caller: the function or
+    // lambda whose body holds it, null for none.
+    void addCall(const Node* call, const Decl* caller, std::vector<Call>& calls) const
+    {
+        const Node* callee = call->child;
+        if (callee == nullptr)
+            return;
+        const Node* named = unparenthesised(callee);
+        if (named == nullptr || named->kind == NodeKind::lambda)
+            return; // `[] { ... }()`: the closure's `operator()`
+        // What the call goes through, where clang's `Expr::getReferencedDeclOfCallee` looks:
+        // through `*`, `&` and unary `+`, and to the right of `.*` and `->*`.
+        const Node* through = named;
+        while (through != nullptr) {
+            if (through->kind == NodeKind::unary && (through->role == Role::deref || through->role == Role::addrof || through->role == Role::plus))
+                through = unparenthesised(through->child);
+            else if (through->kind == NodeKind::binary && (through->role == Role::memberPointer || through->role == Role::arrowPointer) && through->child != nullptr)
+                through = unparenthesised(through->child->next);
+            else
+                break;
+        }
+        Call made;
+        made.token = nameOf(named) != none32 ? nameOf(named) : callee->first;
+        made.caller = caller;
+        made.kind = CallKind::pointer;
+        if (const std::uint32_t name = nameOf(through); name < notes->size()) {
+            const Note& note = (*notes)[name];
+            made.ref = note.ref;
+            made.callee = note.decl;
+            if (note.decl == nullptr || (note.ref != Ref::declaration && note.ref != Ref::overloads)) {
+                // Not found: a member's name says a member function, as `implicit` does.
+                made.kind = through->kind == NodeKind::member || through->kind == NodeKind::arrow || note.ref == Ref::implicit ? CallKind::member : CallKind::direct;
+            } else {
+                switch (note.decl->kind) {
+                case DeclKind::function: made.kind = CallKind::direct; break;
+                case DeclKind::method:   made.kind = (note.decl->flags & declStatic) ? CallKind::direct : CallKind::member; break;
+                case DeclKind::templateParameter:
+                    if (note.decl->flags & (declTypeParameter | declTemplateParameter))
+                        return; // `T(x)`: a type's value
+                    break;
+                case DeclKind::variable:
+                case DeclKind::local:
+                case DeclKind::parameter:
+                case DeclKind::field:
+                case DeclKind::binding:
+                    if (classOf(withoutReference(entityType(note.decl))) != nullptr)
+                        return; // the object's `operator()`
+                    break;
+                default: return; // a type, a constructor, destructor or conversion
+                }
+            }
+        }
+        const SourceToken& token = source[made.token];
+        std::tie(made.file, made.offset) = programPlace(*sourceUnit, token);
+        if (const std::uint32_t outer = outerInvocation(*sourceUnit, token); outer != 0)
+            made.macro = sourceUnit->invocations[outer].macro;
+        calls.push_back(made);
+    }
+
     // The class whose member `object.` (arrow: `object->`) names, through a pointer or a class's
     // one `operator->`; null where the tables do not give it.
     const Decl* memberClass(const Node* object, bool arrow)
@@ -7078,8 +7226,10 @@ private:
                     ++at;
                 append(made, left);
                 const Decl* cls = memberClass(left, made->kind == NodeKind::arrow);
-                // The member's name: `x`, `~T`, `operator+`, `A::x`, `f<T>`.
+                // The member's name: `x`, `~T`, `operator+`, `A::x`, `f<T>`; its node's token is
+                // the name's own (`f` of `f<T>`, `operator`), as an id-expression's.
                 const std::size_t nameAt = at;
+                std::size_t nameToken = at;
                 const bool destructor = is(Punctuator::tilde);
                 if (destructor) {
                     role(at, Role::destructor);
@@ -7090,6 +7240,7 @@ private:
                     if (!unqualifiedId(name))
                         return nullptr;
                     referToMember(name.token, cls, name.name);
+                    nameToken = name.token;
                 } else {
                     const bool qualified = isIdentifier() && is(Punctuator::colonColon, 1);
                     while (isIdentifier() && is(Punctuator::colonColon, 1))
@@ -7108,13 +7259,14 @@ private:
                     } else if (!qualified) {
                         referToMember(at, cls, peek().spelling);
                     }
+                    nameToken = at;
                     ++at;
                     if (is(Punctuator::less) && memberTemplateAhead()) {
                         std::span<const TemplateArgument> ignored;
                         templateArguments(ignored);
                     }
                 }
-                Node* name = node(NodeKind::name, nameAt, at - 1);
+                Node* name = node(NodeKind::name, nameAt, nameToken);
                 append(made, finish(name));
                 left = finish(made);
                 continue;
@@ -7819,6 +7971,7 @@ private:
     std::vector<Deferred> deferred;
     bool readingDeferred = false;
     std::vector<Node*> looseTrees; // see keep
+    std::vector<std::pair<const Node*, const Decl*>> callStack; // readCalls's: the nodes to visit, each with its caller
     Decl* function = nullptr;             // the function whose body is read
     std::vector<Decl*> locals;             // the locals in scope, innermost last
     std::size_t localsFloor = 0;           // the body's locals start here: those below are a body's around it
@@ -7842,7 +7995,7 @@ private:
 
 // What reads a session's units one after another, kept from one unit to the next: the index and the
 // parser (renewed for each unit, it holds what the largest needed). declared, notes, functions: the
-// last unit's, as Reader::read gives them.
+// last unit's, as Reader::read gives them; calls: its calls, as Reader::readCalls gives them.
 struct Reading {
     Index index;
     Words words;
@@ -7851,6 +8004,7 @@ struct Reading {
     std::vector<Decl*> declared;
     std::vector<Note> notes;
     std::vector<Function> functions;
+    std::vector<Call> calls;
 
     // session: the units' (Reader::bodiesOutside skips its bodies outside the repository unless
     // FORGE_ALL_BODIES is set, for comparison).
@@ -7879,12 +8033,13 @@ struct Reading {
         parser.renew();
     }
 
-    // Reads a unit, bodies included. number: from 1, a new one for each unit.
+    // Reads a unit, bodies and calls included. number: from 1, a new one for each unit.
     void read(const SourceUnit& unit, std::uint32_t number)
     {
         declared.clear();
         functions.clear();
         parser.read(unit, number, unit.mode, declared, Reader::Pass::both, &notes, &functions);
+        parser.readCalls(calls);
     }
 };
 
@@ -7961,24 +8116,57 @@ void declarationFacts(UnitRows& rows, std::span<Decl* const> declared)
     }
 }
 
+// Fills rows.firstRead with the first declaration a unit read of each entity, by the entity: the
+// one a ref row names, as clang's canonical declaration is per translation unit. declared is in the
+// order the unit read its declarations; the table gives a declaration's place in it.
+void firstReadOf(UnitRows& rows, std::span<Decl* const> declared)
+{
+    KeyTable& firstRead = rows.firstRead;
+    firstRead.clear();
+    for (std::size_t d = 0; d < declared.size(); ++d)
+        firstRead.add(reinterpret_cast<std::uintptr_t>(entityOf(declared[d])), static_cast<std::uint32_t>(d));
+}
+
+// Appends what a name refers to, as a ref row gives it: the place of the declaration it names (the
+// entity's first declaration the unit read, rows.firstRead over declared), `implicit` for a special
+// member the language declares, `overloads:` and a qualified name for several functions, `?` when
+// lookup found none. ref, decl: the name's note's.
+void appendReference(const UnitRows& rows, std::span<Decl* const> declared, Ref ref, const Decl* decl, std::string& text)
+{
+    const Printer& printer = rows.printer;
+    if (decl != nullptr)
+        if (const std::uint32_t first = rows.firstRead.find(reinterpret_cast<std::uintptr_t>(entityOf(decl))); first != KeyTable::none)
+            decl = declared[first];
+    if (ref == Ref::implicit) {
+        text += "implicit";
+    } else if (ref == Ref::overloads) {
+        // The set by its qualified name: that of the first candidate lookup found, which is in the
+        // first scope it searched that has one.
+        text += "overloads:";
+        if (decl != nullptr)
+            printer.appendName(text, decl);
+    } else if (ref != Ref::declaration || decl == nullptr) {
+        text += '?';
+    } else if (decl->file == printer.mainFile) {
+        const auto [declLine, declColumn] = printer.position(decl->file, decl->offset);
+        Printer::appendInteger(text, static_cast<std::uint64_t>(declLine));
+        text += ':';
+        Printer::appendInteger(text, static_cast<std::uint64_t>(declColumn));
+    } else {
+        printer.appendPlace(text, decl->file, decl->offset);
+    }
+}
+
 // The facts of the names of the unit's own file that refer: each name the parser looked up and that
-// declares nothing, with the place of the declaration it names (the entity's first declaration the
-// unit reads, as clang's canonical declaration is per translation unit), `implicit` for a special
-// member the language declares, `?` when lookup found none or several.
+// declares nothing, with what it refers to (appendReference).
 void referenceFacts(UnitRows& rows, const SourceUnit& unit, std::span<Decl* const> declared, std::span<const Note> notes)
 {
     const Printer& printer = rows.printer;
     std::vector<bool>& declaring = rows.declaring;
     declaring.assign(unit.tokens.size(), false);
-    // declared is in the order the unit read its declarations.
-    KeyTable& firstRead = rows.firstRead;
-    firstRead.clear();
-    for (std::size_t d = 0; d < declared.size(); ++d) {
-        const Decl* decl = declared[d];
+    for (const Decl* decl : declared)
         if (decl->name != 0 && decl->token < declaring.size())
             declaring[decl->token] = true;
-        firstRead.add(reinterpret_cast<std::uintptr_t>(entityOf(decl)), static_cast<std::uint32_t>(d));
-    }
     for (std::size_t i = 0; i < unit.tokens.size() && i < notes.size(); ++i) {
         if (notes[i].ref == Ref::none || declaring[i])
             continue;
@@ -7988,28 +8176,44 @@ void referenceFacts(UnitRows& rows, const SourceUnit& unit, std::span<Decl* cons
         const auto [line, column] = printer.position(file, offset);
         std::string& text = rows.add(line, column, 1, i);
         text += "ref\t";
-        const Decl* decl = notes[i].decl;
-        if (decl != nullptr)
-            if (const std::uint32_t first = firstRead.find(reinterpret_cast<std::uintptr_t>(entityOf(decl))); first != KeyTable::none)
-                decl = declared[first];
-        if (notes[i].ref == Ref::implicit) {
-            text += "implicit";
-        } else if (notes[i].ref == Ref::overloads) {
-            // The set by its qualified name: that of the first candidate lookup found, which is in
-            // the first scope it searched that has one.
-            text += "overloads:";
-            if (decl != nullptr)
-                printer.appendName(text, decl);
-        } else if (notes[i].ref != Ref::declaration || decl == nullptr) {
-            text += '?';
-        } else if (decl->file == printer.mainFile) {
-            const auto [declLine, declColumn] = printer.position(decl->file, decl->offset);
-            Printer::appendInteger(text, static_cast<std::uint64_t>(declLine));
-            text += ':';
-            Printer::appendInteger(text, static_cast<std::uint64_t>(declColumn));
+        appendReference(rows, declared, notes[i].ref, notes[i].decl, text);
+    }
+}
+
+// The facts of the calls of the unit's own file (README "forge tokens --resolved"): `call`, kind,
+// callee, caller and macro, a tab apart, at each Call's place. callee: as appendReference gives the
+// name called through, `?` for none. caller: by its decl row's name; a lambda's call operator as
+// `lambda@<place>::operator()`, its closure's type row and the operator's name, as decl rows have
+// no row for either; `-` for none. macro: the outermost macro the callee's name came from, `-` for
+// none, so that every call row has the same fields. declared: as referenceFacts's, which fills
+// rows.firstRead first.
+void callFacts(UnitRows& rows, std::span<Decl* const> declared, std::span<const Call> calls)
+{
+    const Printer& printer = rows.printer;
+    for (const Call& call : calls) {
+        if (call.file != printer.mainFile)
+            continue;
+        const auto [line, column] = printer.position(call.file, call.offset);
+        std::string& text = rows.add(line, column, 7, call.token);
+        text += "call\t";
+        text += callKindNames[static_cast<std::size_t>(call.kind)];
+        text += '\t';
+        appendReference(rows, declared, call.ref, call.callee, text);
+        text += '\t';
+        if (call.caller == nullptr) {
+            text += '-';
+        } else if (call.caller->flags & declClosure) {
+            text += "lambda@";
+            printer.appendPlace(text, call.caller->file, call.caller->offset);
+            text += "::operator()";
         } else {
-            printer.appendPlace(text, decl->file, decl->offset);
+            printer.appendName(text, call.caller);
         }
+        text += '\t';
+        if (call.macro != 0)
+            text += printer.names.text(call.macro);
+        else
+            text += '-';
     }
 }
 
@@ -8239,6 +8443,11 @@ constexpr std::string_view resolvedHelp =
     "                      lookup finds none or several\n"
     "  op <role>           an operator and what it does there: add, deref, ...\n"
     "  span <kind> <place> a node of the tree, at its first token, to its last\n"
+    "  call <kind> <callee> <caller> <macro>\n"
+    "                      a call, at the callee's name: kind direct, member or\n"
+    "                      pointer; callee as a ref row names it; caller the\n"
+    "                      function whose body holds it, - for none; macro the\n"
+    "                      outermost macro the name came from, - for none\n"
     "and with --all, == <file> before each unit's. A --resolved row is\n"
     "<line>:<column>, the spelling, then decl <kind> <name> <type> (- for none),\n"
     "the role, inactive or -, then ambiguous or fallback when the token is.\n"
@@ -8460,17 +8669,19 @@ void appendByConstruct(std::string& text, std::string_view label, std::span<cons
 // Appends the rows of a unit's own file, rows.printer's main file: `--resolved`'s (resolved), or
 // `--facts`'s. lines: only those that start on them, when given.
 void appendUnitRows(std::string& out, bool resolved, UnitRows& rows, const SourceUnit& unit, std::span<Decl* const> declared, std::span<const Note> notes,
-                    std::span<const Function> functions, std::span<Node* const> loose, const std::optional<LineRange>& lines)
+                    std::span<const Function> functions, std::span<Node* const> loose, std::span<const Call> calls, const std::optional<LineRange>& lines)
 {
     rows.text.clear();
     rows.rows.clear();
     if (resolved) {
         tokenRows(rows, unit, declared, notes);
     } else {
+        firstReadOf(rows, declared);
         declarationFacts(rows, declared);
         referenceFacts(rows, unit, declared, notes);
         operatorFacts(rows, unit, notes);
         spanFacts(rows, unit, functions, loose);
+        callFacts(rows, declared, calls);
     }
     for (std::size_t i = 0; i < rows.rows.size(); ++i)
         rows.rows[i].end = i + 1 < rows.rows.size() ? rows.rows[i + 1].begin : rows.text.size();
@@ -8504,9 +8715,6 @@ int resolvedOfAll(const Arguments& arguments, Units& units, Sink out, Sink err)
     std::string rows;
     UnitRows unitRows(names, &units.session);
     HeaderReadings headers;
-    const std::vector<Decl*>& declared = state.declared;
-    const std::vector<Note>& notes = state.notes;
-    const std::vector<Function>& functions = state.functions;
     DeclarationRecords records; // the summary's declarations
     std::size_t indexBytes = 0; // the most a unit's index and trees took
     std::string problems;
@@ -8556,7 +8764,7 @@ int resolvedOfAll(const Arguments& arguments, Units& units, Sink out, Sink err)
             rows += '\n';
             unitRows.printer.mainFile = *read;
             unitRows.printer.c = units.unit.mode.c;
-            appendUnitRows(rows, arguments.resolved, unitRows, units.unit, declared, notes, functions, parser.loose(), std::nullopt);
+            appendUnitRows(rows, arguments.resolved, unitRows, units.unit, state.declared, state.notes, state.functions, parser.loose(), state.calls, std::nullopt);
         }
         totals.parseSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - parsing).count();
         if (rowsOfEach) {
@@ -8682,7 +8890,7 @@ int resolvedOfFile(const Arguments& arguments, Units& units, Sink out, Sink err)
     printer.mainFile = *read;
     printer.c = units.unit.mode.c;
     std::string text;
-    appendUnitRows(text, arguments.resolved, rows, units.unit, state.declared, state.notes, state.functions, parser.loose(), lines);
+    appendUnitRows(text, arguments.resolved, rows, units.unit, state.declared, state.notes, state.functions, parser.loose(), state.calls, lines);
     say(out, text);
     std::string problems;
     for (const Unread& unread : totals.unread) {
@@ -9115,7 +9323,7 @@ bool FactReader::read(const SourceUnit& unit, std::uint32_t file, std::uint32_t 
     UnitRows& rows = state->rows;
     rows.printer.mainFile = file;
     rows.printer.c = unit.mode.c;
-    appendUnitRows(out, false, rows, unit, reading.declared, reading.notes, reading.functions, reading.parser.loose(), std::nullopt);
+    appendUnitRows(out, false, rows, unit, reading.declared, reading.notes, reading.functions, reading.parser.loose(), reading.calls, std::nullopt);
     return reading.parser.workLimited();
 }
 

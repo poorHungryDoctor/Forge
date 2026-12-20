@@ -4730,6 +4730,7 @@ is `<line>:<column>`. The rows:
 | `--facts` reference | place, `ref`, target |
 | `--facts` operator | place, `op`, role |
 | `--facts` span | place, `span`, kind, the place of its last token |
+| `--facts` call | place, `call`, kind, callee, caller, macro (`-` for none) |
 | `--all --facts`, before each unit's rows | `==`, the unit's path |
 | `--resolved` | place, spelling, then `decl`, kind, name and type (`-` for a declaration that has none: a type, a namespace alias), or the role, or `inactive`, or `-`; then `ambiguous` or `fallback` when the token is: the only field a row leaves out is its last |
 
@@ -4781,6 +4782,23 @@ is `<line>:<column>`. The rows:
   holds another (a label, `case`, `if`, a loop) where that one ends. Spans at one place are written
   outermost first. `a - b - c` is `3:13 span sub 3:21` then `3:13 span sub 3:17` (tabs between the fields): which operands each
   operator has, which the role rows alone do not say.
+- `call`, kind, callee, caller, macro: a call of a function, at the callee's name (`f` of
+  `ns::f(x)`, `o.f(x)`, `p->f(x)`, `fp(x)`), or at the callee expression's first token when that is
+  no name (`(*fp)(x)`, `get()(x)`, `table[i](x)`). kind: `direct` for a function named (qualified
+  or not, found by argument-dependent lookup, a static member), `member` for a non-static member
+  function through an object, `.`, `->` or `this` (a virtual one by its static target), `pointer`
+  for anything else (a variable, parameter or field of function pointer type, `*fp`, a call's
+  result, a subscript). callee: as a `ref` row names the name the call goes through (for `pointer`
+  the variable, parameter or field, where clang's `getCalleeDecl` looks: through `*`, `&` and to
+  the right of `.*` and `->*`), `?` when there is none. caller: the decl row's name of the function
+  whose body holds the call, a lambda's call operator as `lambda@<line>:<column>::operator()` (its
+  closure's type row and the operator's name), `-` outside any body (a namespace-scope
+  initializer). macro: the outermost macro the callee's name came from, `-` when it came from no
+  macro's text, so that every call row has the same fields (`LOG(x)` in a function `use`, with
+  `#define LOG(x) logLine(x)` and `logLine` declared at 1:6, is `call direct 1:6 use LOG` at the
+  `LOG`, tabs between the fields). Overloaded
+  operators, a call of an object of class type (its `operator()`), constructors, destructors and
+  conversions have no call row, as clang's syntax tree has no call expression of its own for them.
 
 A `--resolved` row's fields after the spelling say what the token is: `decl`, kind, name and type
 for the token that names a declaration, the token's role for one the parser gave a role (an

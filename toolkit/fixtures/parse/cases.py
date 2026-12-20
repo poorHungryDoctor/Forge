@@ -1,8 +1,8 @@
 # Writes into cases.txt what the pinned clang knows about each case, in the facts format: the
-# declarations, references, types, operators and null pointer conversions that the tests of forge's
-# parser then require of it, so that the expected side of those tests is clang's and not forge's own
-# reading. Run after a case is added or changed, or the pinned LLVM changes (build.sh names the
-# version):
+# declarations, references, types, operators, null pointer conversions and calls that the tests of
+# forge's parser then require of it, so that the expected side of those tests is clang's and not
+# forge's own reading. Run after a case is added or changed, or the pinned LLVM changes (build.sh
+# names the version):
 #
 #     uv run --project harness python toolkit/fixtures/parse/cases.py <the pinned LLVM's bin directory>
 #
@@ -42,7 +42,7 @@ from types import SimpleNamespace
 
 defaultTarget = "--target=x86_64-unknown-linux-gnu"
 defaultStandard = "-std=c++23"
-keywords = ["decl", "ref", "type", "value", "op", "null", "span"]  # the order of facts at one position
+keywords = ["decl", "ref", "type", "value", "op", "null", "span", "call"]  # the order of facts at one position
 
 
 class Failure(Exception):
@@ -317,6 +317,7 @@ class Unit:
         self.texts = dict(files)
         self.lineStarts = {path: [0] + [i + 1 for i, byte in enumerate(text) if byte == 10] for path, text in files}
         self.invocations = {}  # a macro invocation's first key -> the offset after its closing parenthesis
+        self.macros = {}       # a macro invocation's first key -> the macro's name
         self.tokens = []       # after preprocessing: (kind, spelling, location)
         self.tokenIndex = {}   # location -> indices into tokens
 
@@ -436,6 +437,12 @@ def written(node):
     """node and every node below it that the source writes: not what clang makes implicitly,
     instantiates from a template, or dumps twice (a lambda's body is also its call operator's)."""
     yield node
+    for child in writtenChildren(node):
+        yield from written(child)
+
+
+def writtenChildren(node):
+    """The nodes directly below node that the source writes (see written)."""
     kind = node.get("kind")
     children = [child for child in node.get("inner", []) if child and not child.get("isImplicit") and child.get("kind") not in unwritten]
     if kind in templateWrappers:
@@ -463,8 +470,7 @@ def written(node):
         children = [child for child in (parts[0], parts[1]["inner"][0]["inner"][0], loopVariable, parts[7]) if child]
     elif node.get("explicitlyDefaulted"):
         children = [child for child in children if child.get("kind") == "ParmVarDecl"]
-    for child in children:
-        yield from written(child)
+    return children
 
 
 def statementExpressions(node):
@@ -646,8 +652,9 @@ def formatType(spelling, unit, classNames):
             out.append((word, False))
     text = ""
     for j, (word, isWord) in enumerate(out):
-        # The format's examples put a space between words and before a qualifier: `i32* const`.
-        if j and isWord and (out[j - 1][1] or word in qualifiers):
+        # The format's examples put a space between words and before a qualifier (`i32* const`), but
+        # not at the start of a parameter (`i32(*)(const char*)`).
+        if j and isWord and (out[j - 1][1] or (word in qualifiers and out[j - 1][0] not in ("(", ","))):
             text += " "
         text += word
     return text
@@ -690,16 +697,21 @@ def clangFacts(libclang, binDirectory, files, options):
         # An invocation in another's body starts at no place of its own in the file.
         if record.kind == macroExpansion and record.extent[0] and record.extent[0][0] == record.extent[0][1]:
             unit.invocations[record.extent[0][1]] = record.extent[1][1][1]
+            unit.macros[record.extent[0][1]] = record.spelling
     facts = []  # (position key, keyword, token index, text)
 
-    # Every JSON declaration by its location, for what libclang leaves unexposed or implicit.
+    # Every JSON declaration by its location, for what libclang leaves unexposed or implicit, and by
+    # its id, for what a call's callee names.
     jsonDeclarations = {}
+    jsonById = {}
     stack = [tree]
     while stack:
         node = stack.pop()
         location = jsonLocation(node.get("loc"))
         if location and node.get("kind", "").endswith("Decl"):
             jsonDeclarations.setdefault(location, []).append(node)
+        if node.get("kind", "").endswith("Decl") and "id" in node:
+            jsonById[node["id"]] = node
         stack += [child for child in node.get("inner", []) if child]
 
     # Declarations: each declaration cursor whose own token spells its name. libclang does not visit
@@ -944,6 +956,8 @@ def clangFacts(libclang, binDirectory, files, options):
         for i in marked:
             facts[i] = facts[i][:3] + ("ref\toverloads:" + found.group(1).decode() if facts[i][1] == "ref" else "value\t?",)
 
+    facts += callFacts(tree, unit, declared, classNames, jsonById, {fact[2]: fact[3][len("ref "):] for fact in facts if fact[1] == "ref"})
+
     # Every identifier is accounted for: it declares, refers, or is one the format has no row for.
     attribute = 0
     for index, (kind, spelling, location) in enumerate(unit.tokens):
@@ -1024,6 +1038,143 @@ def operatorTokens(node, unit):
             raise Failure("%s is at %s, not where its operands put it" % (name, unit.describe(jsonLocation(callee["range"]["begin"]))))
         return [(index, role)]
     return []
+
+
+functionDeclarations = {"FunctionDecl", "CXXMethodDecl", "CXXConstructorDecl", "CXXDestructorDecl", "CXXConversionDecl"}
+# Callees clang left unresolved in a template, by the kind of call the format gives them.
+unresolvedCallees = {"UnresolvedLookupExpr": "direct", "DependentScopeDeclRefExpr": "direct",
+                     "CXXDependentScopeMemberExpr": "member", "UnresolvedMemberExpr": "member"}
+namedCallees = {"DeclRefExpr", "MemberExpr"} | set(unresolvedCallees)
+
+
+def withoutParentheses(node):
+    """node through clang's implicit casts and parentheses (IgnoreParenImpCasts)."""
+    while node.get("kind") in ("ImplicitCastExpr", "ParenExpr"):
+        node = node["inner"][0]
+    return node
+
+
+def calledThrough(node):
+    """The expression a callee expression names what it calls by, as clang's
+    Expr::getReferencedDeclOfCallee finds it: through parentheses, `*`, `&` and unary `+`, and to the
+    right of `.*` and `->*`."""
+    node = withoutParentheses(node)
+    while True:
+        if node.get("kind") == "UnaryOperator" and node["opcode"] in ("*", "&", "+"):
+            node = withoutParentheses(node["inner"][0])
+        elif node.get("kind") == "BinaryOperator" and node["opcode"] in (".*", "->*"):
+            node = withoutParentheses(node["inner"][1])
+        else:
+            return node
+
+
+def nameToken(node, unit):
+    """The token of the name a name expression (namedCallees) ends in, before its template
+    arguments: the `operator` of an operator's name."""
+    kind = node["kind"]
+    name = {"DeclRefExpr": node.get("referencedDecl", {}).get("name"), "CXXDependentScopeMemberExpr": node.get("member")}.get(kind, node.get("name"))
+    index = unit.tokenAt(jsonLocation(node["range"]["end"]), "the end of a callee's name")
+    if unit.tokens[index][0] in ("greater", "greatergreater") and name and unit.tokens[index][1] != name:
+        depth = 0
+        while index > 0:
+            depth += {"greater": 1, "greatergreater": 2, "less": -1}.get(unit.tokens[index][0], 0)
+            index -= 1
+            if depth == 0:
+                break
+    if name and name.startswith("operator"):
+        while index > 0 and unit.tokens[index][0] != "operator":
+            index -= 1
+        return index
+    if unit.tokens[index][0] != "identifier" or (name and unit.tokens[index][1] != name):
+        raise Failure("callee %s at %s does not end in its name %s" % (kind, unit.describe(unit.tokens[index][2]), name))
+    return index
+
+
+def callFacts(tree, unit, declared, classNames, jsonById, refTexts):
+    """The call facts: each call of a function the source writes (clang's CallExpr and
+    CXXMemberCallExpr; an overloaded operator's, a constructor's, a destructor's and a conversion's
+    are not), `call <kind> <callee> <caller> <macro>` (a tab apart) at the callee's name, or at the callee
+    expression's first token when that is no name (`(*fp)(x)`, `get()(x)`, `table[i](x)`). kind:
+    direct for a function named (a static member too), member for a non-static member function
+    through an object or `this`, pointer for anything else. callee: as the ref row of the name
+    calledThrough finds names it, `?` when there is none. caller: the decl row's name of the function
+    whose body holds the call, a lambda's call operator as `lambda@<line>:<column>::operator()` (the
+    closure's type row and the operator's name, as decl rows have no row for either), `-` outside
+    any body (a namespace-scope initializer, a default argument). macro: the outermost macro the
+    place's token came from, `-` when it came from no macro's text. declared: token index -> decl fact
+    text. refTexts: token index -> the target its ref fact gives, markers applied."""
+
+    def callerName(node):
+        if node["kind"] == "LambdaExpr":
+            return formatType(node["type"]["qualType"], unit, classNames) + "::operator()"
+        index = unit.tokenAt(jsonLocation(node["loc"]), "a function's name")
+        if index not in declared:
+            raise Failure("the function at %s whose body holds a call has no decl row" % unit.describe(unit.tokens[index][2]))
+        return declared[index].split("\t", 2)[2]
+
+    found = []  # (call node, caller)
+
+    def findCalls(node, caller):
+        kind = node.get("kind")
+        if kind in ("CallExpr", "CXXMemberCallExpr"):
+            found.append((node, caller))
+        for child in writtenChildren(node):
+            inner = caller
+            if kind in functionDeclarations:
+                inner = callerName(node) if child.get("kind") in ("CompoundStmt", "CXXTryStmt", "CXXCtorInitializer") else "-"
+            elif kind == "LambdaExpr" and child is node["inner"][-1]:
+                inner = callerName(node)
+            findCalls(child, inner)
+
+    findCalls(tree, "-")
+    facts = []
+    for node, caller in found:
+        callee = node["inner"][0]
+        named, target = withoutParentheses(callee), calledThrough(callee)
+        targetKind = target.get("kind")
+        if targetKind in unresolvedCallees:
+            kind = unresolvedCallees[targetKind]
+        elif targetKind in ("DeclRefExpr", "MemberExpr"):
+            reference = target["referencedDecl"]["id"] if targetKind == "DeclRefExpr" else target["referencedMemberDecl"]
+            if reference not in jsonById:
+                raise Failure("the callee at %s names a declaration the JSON AST does not have" % unit.describe(jsonLocation(target["range"]["begin"])))
+            declaration = jsonById[reference]
+            while "previousDecl" in declaration and declaration["previousDecl"] in jsonById:
+                declaration = jsonById[declaration["previousDecl"]]  # `static` is the first declaration's
+            declarationKind = declaration["kind"]
+            if declarationKind in ("CXXConstructorDecl", "CXXDestructorDecl", "CXXConversionDecl"):
+                continue
+            if declarationKind == "FunctionDecl" or (declarationKind == "CXXMethodDecl" and declaration.get("storageClass") == "static"):
+                kind = "direct"
+            elif declarationKind == "CXXMethodDecl":
+                kind = "member"
+            elif declarationKind in ("VarDecl", "ParmVarDecl", "FieldDecl", "NonTypeTemplateParmDecl", "BindingDecl"):
+                kind = "pointer"
+            else:
+                raise Failure("a call at %s through a %s, which has no kind in the format" % (unit.describe(jsonLocation(target["range"]["begin"])), declarationKind))
+        else:
+            kind = "pointer"
+        if named.get("kind") in namedCallees:
+            place = nameToken(named, unit)
+        else:
+            place = unit.tokenAt(jsonLocation(callee["range"]["begin"]), "the start of a callee")
+        if targetKind in namedCallees:
+            calleeToken = nameToken(target, unit)
+            if calleeToken not in refTexts:
+                raise Failure("the callee's name at %s has no ref fact" % unit.describe(unit.tokens[calleeToken][2]))
+            called = refTexts[calleeToken]
+        else:
+            called = "?"
+        location = unit.tokens[place][2]
+        position = unit.position(location)
+        macro = "-"
+        if location[0] != location[1] and position == location[1]:
+            if position not in unit.macros:
+                raise Failure("no macro invocation that libclang records starts at %s" % unit.describe(location))
+            macro = unit.macros[position]
+        text = "call\t%s\t%s\t%s\t%s" % (kind, called, caller, macro)
+        facts.append((position, "call", (place, text), text))
+    return facts
 
 
 def main():
