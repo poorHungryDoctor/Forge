@@ -52,11 +52,12 @@ Result factsOfText(std::string_view name, std::string_view text, std::string_vie
 // row (the shape of the trees, which the clang cases check) is not given them.
 bool sameFacts(const Result& run, const Strings& expected)
 {
-    // Span and ref rows are compared only by a test that expects some.
+    // Span and ref rows are compared only by a test that expects some, and the units' rows only:
+    // the merged rows after them have tests of their own.
     const bool spans = std::ranges::any_of(expected, [](const std::string& row) { return row.find("\tspan\t") != std::string::npos; });
     const bool refs = std::ranges::any_of(expected, [](const std::string& row) { return row.find("\tref\t") != std::string::npos; });
     Strings rows;
-    for (std::string_view row : splitLines(run.out))
+    for (std::string_view row : splitLines(run.out.substr(0, run.out.find("==\tmerged\n"))))
         if ((spans || row.find("\tspan\t") == std::string_view::npos) && (refs || row.find("\tref\t") == std::string_view::npos))
             rows.emplace_back(row);
     if (rows == expected)
@@ -184,39 +185,70 @@ void parenthesesAfterANameAreParametersOrAnInitializer()
 // the declaration a token declares with its type, `inactive` in a branch that is not part of the
 // program, `-` otherwise.
 // `--all --facts` writes each unit's rows when the unit ends, from a buffer that holds one unit's
-// rows at a time: no allocation of the run comes near the rows of all its units, only about the
-// largest unit's (the buffer's capacity, which grows to at most twice what it holds). Eight units
-// alike, each 3,000 variables with long qualified names, so that a unit's rows outweigh what else a
-// unit allocates (its tokens, its index); the sink keeps only the size of each write, each of which
-// is one unit's rows.
+// rows at a time, and then the merged rows from that buffer too: no allocation of the run comes
+// near the rows of all its units, only about the larger of the largest unit's rows and the merged
+// rows (the buffer's capacity, which grows to at most twice what it holds), and none as large as
+// the merged rows is made for them. Eight units alike, each 3,000 variables and 300 functions with
+// long qualified names, so that a unit's rows outweigh what else a unit allocates (its tokens, its
+// index) and the merged rows (an entity row for each function) are smaller than a unit's, so that
+// the buffer holds them as it is. The sink keeps the size of each write, whether it is the merged
+// rows, and the largest allocation since the write before it.
 void factsOfAllAreWrittenUnitByUnit()
 {
-    std::string body = "namespace a_namespace_whose_name_is_long_enough_to_make_rows_long {\n"
-                       "namespace and_another_one_inside_it_to_make_them_longer_still {\n";
-    for (int i = 0; i < 3000; ++i)
-        body += "int variable" + std::to_string(i) + ";\n";
-    body += "}\n}\n";
+    const std::string_view scope = "a_namespace_whose_name_is_long_enough_to_make_rows_long::and_another_one_inside_it_to_make_them_longer_still";
+    constexpr int variables = 3000;
+    constexpr int functions = 300;
+    constexpr int units = 8;
+    const auto bodyOf = [&](int unit) {
+        std::string body = "namespace a_namespace_whose_name_is_long_enough_to_make_rows_long {\n"
+                           "namespace and_another_one_inside_it_to_make_them_longer_still {\n";
+        for (int i = 0; i < variables; ++i)
+            body += "int variable" + std::to_string(i) + ";\n";
+        for (int i = 0; i < functions; ++i)
+            body += "int function" + std::to_string(i) + "_of_unit" + std::to_string(unit) + "() { return 0; }\n";
+        return body + "}\n}\n";
+    };
+    // The merged rows' bytes, from the rows' format: the `==`, `merged` row, then an entity row for
+    // each function (the key and the place of its name, at column 5 of its line).
+    std::size_t merged = std::string_view("==\tmerged\n").size();
+    for (int unit = 0; unit < units; ++unit)
+        for (int i = 0; i < functions; ++i)
+            merged += ("entity\t" + std::string(scope) + "::function" + std::to_string(i) + "_of_unit" + std::to_string(unit) + "()\tu" + std::to_string(unit) +
+                       ".cpp:" + std::to_string(2 + variables + i + 1) + ":5\n")
+                          .size();
     const std::string tree = makeSourceTree({}, true);
-    for (int unit = 0; unit < 8; ++unit)
-        writeFixture(tree + "u" + std::to_string(unit) + ".cpp", body);
-    std::vector<std::size_t> writes;
-    writes.reserve(64);
+    for (int unit = 0; unit < units; ++unit)
+        writeFixture(tree + "u" + std::to_string(unit) + ".cpp", bodyOf(unit));
+    struct Write {
+        std::size_t size = 0;
+        bool merged = false;
+        std::size_t largestBefore = 0; // the largest allocation since the write before
+    };
+    struct Writes {
+        std::vector<Write> list;
+        std::size_t largest = 0;
+    } writes;
+    writes.list.reserve(64);
     std::string err;
     int code = 0;
-    std::size_t largest = 0;
     std::size_t unit = 0; // the bytes of one unit's rows: of u0.cpp alone, with the line naming it
     withCurrentDirectory(tree, [&] {
         unit = runForge({ "tokens", "u0.cpp", "--facts" }).out.size() + std::string_view("==\tu0.cpp\n").size();
-        const Sink out{ &writes, [](void* context, std::string_view text) { static_cast<std::vector<std::size_t>*>(context)->push_back(text.size()); } };
+        const Sink out{ &writes, [](void* context, std::string_view text) {
+                           auto& made = *static_cast<Writes*>(context);
+                           made.list.push_back({ text.size(), text.starts_with("==\tmerged\n"), largestAllocation });
+                           made.largest = std::max(made.largest, largestAllocation);
+                           largestAllocation = 0;
+                       } };
         const std::string_view args[] = { "tokens", "--all", "--facts" };
         largestAllocation = 0;
         code = run(args, out, Sink{ &err, writeString });
-        largest = largestAllocation;
+        writes.largest = std::max(writes.largest, largestAllocation);
     });
     removeAll(tree);
     // stderr is the call accounting's and the merge's lines and nothing else, line for line by
     // their starts: the units make no call, and no problem is named.
-    constexpr std::string_view accountingLines[] = { "calls 0 in the units' own files: ", "unreadStatement 0", "merge: keys 0," };
+    constexpr std::string_view accountingLines[] = { "calls 0 in the units' own files: ", "unreadStatement 0", "merge: keys 2400, entities 2400," };
     std::size_t lines = 0;
     bool accountingOnly = true;
     for (std::string_view line : splitLines(err))
@@ -224,15 +256,21 @@ void factsOfAllAreWrittenUnitByUnit()
     accountingOnly = accountingOnly && lines == std::size(accountingLines);
     if (!accountingOnly)
         std::fprintf(stderr, "stderr:\n%s", err.c_str());
-    const bool eachUnit = writes.size() == 8 && std::ranges::all_of(writes, [&](std::size_t written) { return written == unit; });
-    if (!eachUnit || largest >= 3 * unit) {
-        std::fprintf(stderr, "a unit's rows %zu bytes; the largest allocation %zu; writes:", unit, largest);
-        for (const std::size_t written : writes)
-            std::fprintf(stderr, " %zu", written);
+    const std::vector<Write>& list = writes.list;
+    bool eachUnit = list.size() == units + 1;
+    for (std::size_t i = 0; i < list.size(); ++i)
+        eachUnit = eachUnit && list[i].size == (i < units ? unit : merged) && list[i].merged == (i == units);
+    const bool mergedInPlace = list.size() == units + 1 && list[units].largestBefore < merged;
+    if (!eachUnit || !mergedInPlace || writes.largest >= 3 * std::max(unit, merged)) {
+        std::fprintf(stderr, "a unit's rows %zu bytes, the merged rows %zu; the largest allocation %zu; writes (size, largest allocation before):", unit, merged,
+                     writes.largest);
+        for (const Write& written : list)
+            std::fprintf(stderr, " %zu%s %zu", written.size, written.merged ? " merged" : "", written.largestBefore);
         std::fprintf(stderr, "\n");
     }
-    CHECK(code == 0 && accountingOnly && unit > 100000 && eachUnit);
-    CHECK(largest < 3 * unit);
+    CHECK(code == 0 && accountingOnly && unit > 100000 && merged > 100000 && merged < unit && eachUnit);
+    CHECK(mergedInPlace);
+    CHECK(writes.largest < 3 * std::max(unit, merged));
 }
 
 // The fields of each row a text holds, split on tabs.
@@ -282,6 +320,7 @@ void rowFieldsAreATabApart()
         { "3:16", "ref", "my dir/h.h:1:8" },
         { "==", "my dir/h.h" },
         { "1:8", "decl", "struct", "Base" },
+        { "==", "merged" },
     };
     CHECK(facts.code == 0 && factRows == expected);
     const std::vector<Strings> tokenRows = tabFields(resolved.out);
@@ -1675,6 +1714,109 @@ void theMergeLinksEachCallByItsFunctionsKey()
           "merge: keys 2, entities 2, links across units 0, within the unit 0, to no repository definition 0, unlinkable 1, odr 0\n");
 }
 
+// The `== merged` section `forge tokens --all --facts` ends its output with, on a tree of files:
+// what follows its line, or `(none)`.
+std::string mergedOfTree(std::initializer_list<std::pair<std::string_view, std::string_view>> files)
+{
+    const Result run = factsOfTree(files);
+    const std::size_t at = run.out.find("==\tmerged\n");
+    return at == std::string::npos ? "(none)\n" : run.out.substr(at + std::string_view("==\tmerged\n").size());
+}
+
+// The `== merged` section has a row for each entity, odr and link, one site for each: an entity row
+// for each key a unit's own file defines with its definitions' places (several for
+// multipleDefinitions, whose calls have no link row, c.cpp's from another unit too); an odr row
+// with the first definition and the first whose body differs from it, not the second, which reads
+// as the first; a link row for a call whose function another unit's own file defines, none for one
+// its own file defines. Rows go by key in byte order, then by place, path in byte order then line
+// and column (line 10 after line 2).
+void theMergedSectionHasARowForEachEntityOdrAndLink()
+{
+    CHECK(mergedOfTree({ { "h.h", "int twice(int v);\n" },
+                         { "a.cpp", "#include \"h.h\"\nint use() { return twice(2); }\n\n\n\n\n\n\n\nint later() { return twice(3); }\n" },
+                         { "b.cpp", "#include \"h.h\"\nint twice(int v) { return v + v; }\nint again() { return twice(1); }\n" } }) ==
+          "entity\tagain()\tb.cpp:3:5\n"
+          "entity\tlater()\ta.cpp:10:5\n"
+          "entity\ttwice(i32)\tb.cpp:2:5\n"
+          "link\ta.cpp:2:20\ttwice(i32)\tb.cpp:2:5\n"
+          "link\ta.cpp:10:22\ttwice(i32)\tb.cpp:2:5\n"
+          "entity\tuse()\ta.cpp:2:5\n");
+    CHECK(mergedOfTree({ { "a.cpp", "int f() { return 1; }\nint a() { return f(); }\n" }, { "b.cpp", "int f() { return 2; }\n" }, { "c.cpp", "int f();\nint c() { return f(); }\n" } }) ==
+          "entity\ta()\ta.cpp:2:5\n"
+          "entity\tc()\tc.cpp:2:5\n"
+          "entity\tf()\ta.cpp:1:5\tb.cpp:1:5\n");
+    CHECK(mergedOfTree({ { "a.cpp", "inline int f() { return 1; }\nint a() { return f(); }\n" },
+                         { "b.cpp", "inline int f() { return 1; }\n" },
+                         { "c.cpp", "inline int f() { return 2; }\n" } }) ==
+          "entity\ta()\ta.cpp:2:5\n"
+          "entity\tf()\ta.cpp:1:12\tb.cpp:1:12\tc.cpp:1:12\n"
+          "odr\tf()\ta.cpp:1:12\tc.cpp:1:12\n");
+}
+
+// The `== merged` section does not depend on the order of the units: four units read one way and
+// the other, each in a session of its own (so that the files' and the keys' ids are given in the
+// other order too), give one section, `--all --facts`'s, with rows of each kind.
+void theMergedSectionIsTheSameInEitherOrderOfTheUnits()
+{
+    const std::string tree = makeSourceTree({ { "h.h", "inline int shared() { return 1; }\nint twice(int v);\n" },
+                                              { "a.cpp", "#include \"h.h\"\nint f() { return 1; }\nint useA() { return twice(shared()) + f(); }\n" },
+                                              { "b.cpp", "#include \"h.h\"\nint twice(int v) { return v + v; }\ninline int g() { return 1; }\nint useB() { return g(); }\n" },
+                                              { "c.cpp", "int f() { return 2; }\ninline int g() { return 2; }\nint useC() { return g(); }\n" } },
+                                            true);
+    const auto mergedIn = [&](bool reversed) {
+        std::string merged;
+        SourceSession session;
+        CHECK(session.start().has_value());
+        FactReader reader = FactReader::open(session);
+        const auto sources = session.sources();
+        CHECK(sources.has_value() && sources->size() == 4);
+        if (!sources || sources->size() != 4)
+            return merged;
+        SourceUnit unit;
+        for (std::uint32_t i = 0; i < 4; ++i) {
+            const auto file = session.preprocess((*sources)[reversed ? 3 - i : i], unit);
+            CHECK(file.has_value());
+            if (file)
+                reader.merge(unit, *file, i + 1);
+        }
+        reader.appendMerged(merged);
+        return merged;
+    };
+    std::string forward;
+    std::string backward;
+    Result run;
+    withCurrentDirectory(tree, [&] {
+        forward = mergedIn(false);
+        backward = mergedIn(true);
+        run = runForge({ "tokens", "--all", "--facts" });
+    });
+    removeAll(tree);
+    if (forward != backward)
+        std::fprintf(stderr, "the merged section in the units' order:\n%sand the other way:\n%s", forward.c_str(), backward.c_str());
+    CHECK(forward == backward);
+    CHECK(run.out.ends_with(forward));
+    for (std::string_view kind : { "==\tmerged\n", "\nentity\t", "\nodr\t", "\nlink\t" })
+        CHECK(forward.find(kind) != std::string::npos);
+}
+
+// The call rows and the merged rows give their fields apart by tabs, as names, keys and paths hold
+// spaces: a repository path with a space (`my dir/`), a caller in an unnamed namespace and a key
+// with a parameter list, called across units. Split at spaces instead, the call row's callee and
+// caller, the entity row's key and place and the link row's places and key would run together.
+void callAndMergedRowsGiveTheirFieldsApartByTabs()
+{
+    const Result run = factsOfTree({ { "my dir/h.h", "int pair(int a, long b);\n" },
+                                     { "my dir/a.cpp", "#include \"h.h\"\nnamespace {\nint use() { return pair(1, 2); }\n}\nint run() { return use(); }\n" },
+                                     { "my dir/b.cpp", "#include \"h.h\"\nint pair(int a, long b) { return a + b; }\n" } });
+    for (std::string_view row : { "3:20\tcall\tdirect\tmy dir/h.h:1:5\t(anonymous namespace)::use\t-", "entity\t(anonymous namespace)::use()@my dir/a.cpp\tmy dir/a.cpp:3:5",
+                                  "link\tmy dir/a.cpp:3:20\tpair(i32, long)\tmy dir/b.cpp:2:5" }) {
+        const bool found = ("\n" + run.out).find("\n" + std::string(row) + "\n") != std::string::npos;
+        if (!found)
+            std::fprintf(stderr, "no row %s in:\n%s", std::string(row).c_str(), run.out.c_str());
+        CHECK(found);
+    }
+}
+
 // A warm unit's merge allocates nothing for each function and call: a fourth copy of a unit costs
 // the same allocations whether it defines and calls 50 functions or 100, so the keys (in a scratch
 // string, by a printer that keeps its strings, and found in the pool) allocate nothing per function
@@ -1797,6 +1939,9 @@ int runParseTests()
     eachRuleOfTheCallAccountingCountsItsSite();
     resolvedCallsGiveNoUnresolvedCount();
     theMergeLinksEachCallByItsFunctionsKey();
+    theMergedSectionHasARowForEachEntityOdrAndLink();
+    theMergedSectionIsTheSameInEitherOrderOfTheUnits();
+    callAndMergedRowsGiveTheirFieldsApartByTabs();
     aWarmUnitsMergeAllocatesNothingPerFunctionOrCall();
     aUnitReadsTheSameInAllAsAlone();
     allReadsEachUnitWithAnIndexOfItsOwn();

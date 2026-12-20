@@ -8448,6 +8448,12 @@ struct FunctionMerge {
     std::size_t odr = 0;
     double addSeconds = 0;    // adding the units, part of the parse's seconds
     double finishSeconds = 0;
+    // finish's orders, which no order of the units changes: the key ids by their text in byte order;
+    // each file's rank by its path in byte order (none32 for a file with no definition or call), and
+    // those files.
+    std::vector<std::uint32_t> keyOrder;
+    std::vector<std::uint32_t> fileRank;
+    std::vector<std::uint32_t> ranked;
 
     Printer printer; // the keys' types and names, every place with its path (mainFile none)
 
@@ -8505,11 +8511,48 @@ struct FunctionMerge {
     // (150, GoogleTest's `TEST` read as a function) and `Ipopt` (0). When tokens reads the arms not
     // taken (parse.md "Inactive arms"), a pair under two arms of one conditional is one function
     // with a definition for each arm, not this.
-    void finish()
+    // section: when given, the `== merged` section is appended to it (README "forge tokens
+    // --resolved"): by key in byte order, then by place, path in byte order then offset, so that it
+    // is the same in any order of the units, which give the keys' and the files' ids in the order
+    // they read them; a key's entity row, then its odr row, then its link rows.
+    void finish(std::string* section)
     {
         const auto from = std::chrono::steady_clock::now();
-        std::ranges::sort(definitions, [](const Definition& a, const Definition& b) { return std::tie(a.key, a.file, a.offset) < std::tie(b.key, b.file, b.offset); });
-        std::ranges::sort(calls, [](const CallSite& a, const CallSite& b) { return std::tie(a.key, a.file, a.offset) < std::tie(b.key, b.file, b.offset); });
+        keyOrder.resize(keys.size());
+        for (std::uint32_t k = 0; k < keyOrder.size(); ++k)
+            keyOrder[k] = k;
+        std::ranges::sort(keyOrder, {}, [this](std::uint32_t k) { return textOf(k); });
+        std::vector<std::uint32_t> rank(keys.size());
+        for (std::uint32_t r = 0; r < keyOrder.size(); ++r)
+            rank[keyOrder[r]] = r;
+        std::uint32_t files = 0;
+        for (Definition& made : definitions) {
+            made.key = rank[made.key];
+            files = std::max(files, made.file + 1);
+        }
+        for (CallSite& call : calls) {
+            call.key = rank[call.key];
+            files = std::max(files, call.file + 1);
+        }
+        fileRank.assign(files, none32);
+        ranked.clear();
+        const auto see = [&](std::uint32_t file) {
+            if (fileRank[file] == none32) {
+                fileRank[file] = 0;
+                ranked.push_back(file);
+            }
+        };
+        for (const Definition& made : definitions)
+            see(made.file);
+        for (const CallSite& call : calls)
+            see(call.file);
+        std::ranges::sort(ranked, {}, [this](std::uint32_t file) { return printer.session->shown(printer.session->path(file)); });
+        for (std::uint32_t r = 0; r < ranked.size(); ++r)
+            fileRank[ranked[r]] = r;
+        std::ranges::sort(definitions, {}, [this](const Definition& a) { return std::tuple(a.key, fileRank[a.file], a.offset); });
+        std::ranges::sort(calls, {}, [this](const CallSite& a) { return std::tuple(a.key, fileRank[a.file], a.offset); });
+        if (section != nullptr)
+            *section += "==\tmerged\n";
         std::size_t d = 0;
         std::size_t c = 0;
         while (d < definitions.size() || c < calls.size()) {
@@ -8523,10 +8566,34 @@ struct FunctionMerge {
                 differ = differ || definitions[dEnd].hash != definitions[d].hash;
                 collides = collides || (dEnd > d && definitions[dEnd].file == definitions[dEnd - 1].file && definitions[dEnd].offset != definitions[dEnd - 1].offset);
             }
-            if (dEnd > d && !collides)
+            if (dEnd > d && !collides) {
                 ++entities;
-            if (shared && differ && !collides)
+                if (section != nullptr) {
+                    *section += "entity\t";
+                    *section += textOf(keyOrder[at]);
+                    for (std::size_t i = d; i < dEnd; ++i) {
+                        *section += '\t';
+                        printer.appendPlace(*section, definitions[i].file, definitions[i].offset);
+                    }
+                    *section += '\n';
+                }
+            }
+            if (shared && differ && !collides) {
                 ++odr;
+                if (section != nullptr) {
+                    // The first definition and the first whose body differs from it.
+                    std::size_t other = d + 1;
+                    while (definitions[other].hash == definitions[d].hash)
+                        ++other;
+                    *section += "odr\t";
+                    *section += textOf(keyOrder[at]);
+                    *section += '\t';
+                    printer.appendPlace(*section, definitions[d].file, definitions[d].offset);
+                    *section += '\t';
+                    printer.appendPlace(*section, definitions[other].file, definitions[other].offset);
+                    *section += '\n';
+                }
+            }
             const bool several = !shared && dEnd - d > 1;
             for (; c < calls.size() && calls[c].key == at; ++c) {
                 if (collides) {
@@ -8540,6 +8607,16 @@ struct FunctionMerge {
                     for (std::size_t i = d; i < dEnd; ++i)
                         same = same || definitions[i].file == calls[c].file;
                     ++(same ? within : across);
+                    if (!same && section != nullptr) {
+                        // To the first definition, by place, of a function several units define.
+                        *section += "link\t";
+                        printer.appendPlace(*section, calls[c].file, calls[c].offset);
+                        *section += '\t';
+                        *section += textOf(keyOrder[at]);
+                        *section += '\t';
+                        printer.appendPlace(*section, definitions[d].file, definitions[d].offset);
+                        *section += '\n';
+                    }
                 }
             }
             d = dEnd;
@@ -8653,6 +8730,9 @@ struct FunctionMerge {
         printer.appendType(key, &adjusted);
     }
 
+    // The text of the key whose id is k.
+    std::string_view textOf(std::uint32_t k) const { return std::string_view(chars).substr(keys[k].from, keys[k].size); }
+
     // The key's id: an equal key's, or a new one.
     std::uint32_t intern()
     {
@@ -8663,7 +8743,7 @@ struct FunctionMerge {
             hash = 0; // KeyTable's empty slot
         const std::uint32_t newest = byHash.find(hash);
         for (std::uint32_t k = newest; k != none32; k = keys[k].next)
-            if (std::string_view(chars).substr(keys[k].from, keys[k].size) == key)
+            if (textOf(k) == key)
                 return k;
         const auto made = static_cast<std::uint32_t>(keys.size());
         keys.push_back({ static_cast<std::uint32_t>(chars.size()), static_cast<std::uint32_t>(key.size()), newest });
@@ -8937,7 +9017,17 @@ constexpr std::string_view resolvedHelp =
     "                      pointer; callee as a ref row names it; caller the\n"
     "                      function whose body holds it, - for none; macro the\n"
     "                      outermost macro the name came from, - for none\n"
-    "and with --all, == <file> before each unit's. A --resolved row is\n"
+    "and with --all, == <file> before each unit's. --all --facts ends with\n"
+    "== merged, then the merge's rows, by key and then by place, a place\n"
+    "<path>:<line>:<column>:\n"
+    "  entity <key> <place>...\n"
+    "                      a key a unit's own file defines, at each definition\n"
+    "  odr <key> <place> <place>\n"
+    "                      its first definition and the first whose body differs\n"
+    "  link <place> <key> <place>\n"
+    "                      a call that links across units, to the key's first\n"
+    "                      definition\n"
+    "A --resolved row is\n"
     "<line>:<column>, the spelling, then decl <kind> <name> <type> (- for none),\n"
     "the role, inactive or -, then ambiguous or fallback when the token is.\n"
     "\n"
@@ -9276,8 +9366,15 @@ int resolvedOfAll(const Arguments& arguments, Units& units, Sink out, Sink err)
         }
     }
     if (accounted) {
-        merge.finish();
+        // The section goes into the buffer the last unit's rows left empty, its capacity that of
+        // the largest unit's rows, and is written as the units' rows are.
+        merge.finish(arguments.facts ? &rows : nullptr);
         accounting.multipleDefinitions = merge.multipleDefinitions;
+        if (arguments.facts) {
+            say(out, rows);
+            flushSink(out);
+            rows.clear();
+        }
     }
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     if (rowsOfEach) {
@@ -9812,9 +9909,10 @@ std::size_t FunctionReader::heldBytes() const
 struct FactReader::State {
     Reading reading;
     UnitRows rows;
+    FunctionMerge merge;
 
     explicit State(SourceSession& session)
-        : reading(session), rows(session.names(), &session)
+        : reading(session), rows(session.names(), &session), merge(session.names(), session)
     {
     }
 };
@@ -9844,6 +9942,20 @@ bool FactReader::read(const SourceUnit& unit, std::uint32_t file, std::uint32_t 
     rows.printer.c = unit.mode.c;
     appendUnitRows(out, false, rows, unit, reading.declared, reading.notes, reading.functions, reading.parser.loose(), reading.calls, std::nullopt);
     return reading.parser.workLimited();
+}
+
+void FactReader::merge(const SourceUnit& unit, std::uint32_t file, std::uint32_t number)
+{
+    Reading& reading = state->reading;
+    reading.renewKeepingTotals();
+    reading.read(unit, number);
+    reading.parser.readCalls(reading.calls, reading.unread, reading.ambiguous);
+    state->merge.add(reading, unit, file);
+}
+
+void FactReader::appendMerged(std::string& out)
+{
+    state->merge.finish(&out);
 }
 
 std::expected<ParsedRepository, std::string> parseRepository(unsigned jobs, const std::function<void(const ParsedFunction&)>& visit)

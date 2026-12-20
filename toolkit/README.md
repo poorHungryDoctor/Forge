@@ -4732,6 +4732,10 @@ is `<line>:<column>`. The rows:
 | `--facts` span | place, `span`, kind, the place of its last token |
 | `--facts` call | place, `call`, kind, callee, caller, macro (`-` for none) |
 | `--all --facts`, before each unit's rows | `==`, the unit's path |
+| `--all --facts`, after the last unit's rows | `==`, `merged` |
+| `--all --facts` merged entity | `entity`, key, then the place of each definition, `<path>:<line>:<column>` |
+| `--all --facts` merged odr | `odr`, key, place, place |
+| `--all --facts` merged link | `link`, the call's place, key, the definition's place |
 | `--resolved` | place, spelling, then `decl`, kind, name and type (`-` for a declaration that has none: a type, a namespace alias), or the role, or `inactive`, or `-`; then `ambiguous` or `fallback` when the token is: the only field a row leaves out is its last |
 
 `--facts` rows are sorted by place. What each field holds:
@@ -4870,8 +4874,29 @@ not choose among them); or whose key two places of one file define, overloads th
 what the key leaves out (a template's constraints), which are then no entity. `odr`: the inline or
 template keys defined more than once whose bodies' tokens differ. The merge is the repository's, not a
 program's: the index does not know which units are linked into one program, so two programs' own
-functions of one key (Forge's `Handle` and the `similar` fixtures' copies) count as odr or
-`multipleDefinitions` though no program holds both. The summary's seconds give the merge's apart.
+functions of one key count as odr or `multipleDefinitions` though no program holds both: Forge's
+`Handle` and the `similar` fixtures' copies of it (odr), and `scoreText`, defined in `seek.cpp` and
+in the `similar` fixture `scoreText.cpp` with another return type (its 3 calls
+`multipleDefinitions`). The summary's seconds give the merge's apart.
+
+`--all --facts` ends with the merge's rows, after the row `==`, `merged`: by key in byte order, then
+by place (path in byte order, then line and column), so they are the same in any order of the units.
+They are written from the buffer that held each unit's rows, after the last unit, so they take no
+memory of their own while it is as large. With tabs between the fields:
+
+```
+entity  twice(i32)  b.cpp:2:5
+link    a.cpp:2:20  twice(i32)  b.cpp:2:5
+entity  f()  a.cpp:1:12  b.cpp:1:12  c.cpp:1:12
+odr     f()  a.cpp:1:12  c.cpp:1:12
+```
+
+`entity`, key, places: a key a unit's own file defines, with its definitions' places (several for
+`multipleDefinitions`, or an inline function or template each unit defines). `odr`, key, two places:
+its first definition and the first whose body differs from it. `link`, call place, key, definition
+place: a call that links across units, to the key's first definition; a call within the unit has no
+row. A key holds spaces (`pair(i32, long)`, `(anonymous namespace)::use()@my dir/a.cpp`), and so
+does a path.
 
 ### Each unit read alone
 

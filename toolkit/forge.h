@@ -4143,6 +4143,14 @@ public:
     // a new one for each unit. Returns whether the parser's work limit cut the reading short.
     bool read(const SourceUnit& unit, std::uint32_t file, std::uint32_t number, std::string& out);
 
+    // Reads unit as read does, into the merge of the units (the `== merged` section of `--all
+    // --facts`) rather than into rows. unit, file, number: as read's.
+    void merge(const SourceUnit& unit, std::uint32_t file, std::uint32_t number);
+
+    // Appends the `== merged` section of the units given to merge, its `== merged` line first.
+    // Once, after the last of them.
+    void appendMerged(std::string& out);
+
     struct State;
 
 private:
