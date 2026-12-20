@@ -1339,8 +1339,8 @@ constexpr std::string_view callKindNames[] = { "direct", "member", "pointer" };
 // resolved, to one function, or a special member the language declares; pointer, through a pointer,
 // whose targets pointer flow gives; or unresolved, of one kind. The rules are
 // Reader::resolutionOf's. The kinds the index design also names that a unit alone cannot give are
-// not among them: castPointer and emptyPointerSet (pointer flow), multipleDefinitions (the units
-// merged).
+// not among them: castPointer and emptyPointerSet (pointer flow), and multipleDefinitions, which
+// the merge of the units counts (FunctionMerge).
 enum class CallResolution : std::uint8_t { resolved,
                                            pointer,
                                            unknownName,
@@ -8338,6 +8338,7 @@ struct CallAccounting {
     std::size_t calls[static_cast<std::size_t>(CallResolution::count)] = {};
     std::size_t unreadStatements = 0;
     std::size_t ambiguousStatements = 0;
+    std::size_t multipleDefinitions = 0; // resolved calls the merge found several definitions for (FunctionMerge)
 
     // Adds a unit's calls and the places of its statements not read and left ambiguous
     // (Reader::readCalls). file: the unit's own.
@@ -8355,20 +8356,22 @@ struct CallAccounting {
                 ++ambiguousStatements;
     }
 
-    // Appends its two lines: the calls, resolved, through a pointer and unresolved by kind, which
-    // sum to the calls; then the statements not read and those left ambiguous, and the kinds the
-    // design names that a unit alone cannot give, as not counted (a 0 would read as checked).
+    // Appends its two lines: the calls, resolved, through a pointer and unresolved by kind (the
+    // merge's multipleDefinitions last), which sum to the calls; then the statements not read and
+    // those left ambiguous, and the kinds the design names that the parser does not give yet, as
+    // not counted (a 0 would read as checked).
     void append(std::string& text) const
     {
         const auto count = [&](CallResolution resolution) { return calls[static_cast<std::size_t>(resolution)]; };
         std::size_t total = 0;
         for (const std::size_t n : calls)
             total += n;
-        const std::size_t unresolved = total - count(CallResolution::resolved) - count(CallResolution::pointer);
+        const std::size_t resolved = count(CallResolution::resolved) - multipleDefinitions;
+        const std::size_t unresolved = total - resolved - count(CallResolution::pointer);
         text += "calls ";
         Printer::appendInteger(text, total);
         text += " in the units' own files: resolved ";
-        Printer::appendInteger(text, count(CallResolution::resolved));
+        Printer::appendInteger(text, resolved);
         text += ", pointer ";
         Printer::appendInteger(text, count(CallResolution::pointer));
         text += " (awaiting pointer flow), unresolved ";
@@ -8379,11 +8382,327 @@ struct CallAccounting {
             text += ' ';
             Printer::appendInteger(text, calls[kind]);
         }
+        text += ", multipleDefinitions ";
+        Printer::appendInteger(text, multipleDefinitions);
         text += ")\nunreadStatement ";
         Printer::appendInteger(text, unreadStatements);
         text += ", ambiguousStatement ";
         Printer::appendInteger(text, ambiguousStatements);
-        text += "; not counted yet: castPointer and emptyPointerSet (need pointer flow), multipleDefinitions (needs the units merged)\n";
+        text += "; not counted yet: castPointer and emptyPointerSet (need pointer flow)\n";
+    }
+};
+
+// The merge of a run's units (README "forge tokens --resolved"): the functions the units' own files
+// define and the calls there that resolved to one function, by the function's key (keyOf), kept
+// from unit to unit and matched after the last one (finish). A header's functions are recorded
+// once, from the header's own unit. What it keeps grows with the run, and nothing else: a key
+// already in the pool allocates nothing, nor does a function or a call once the lists have grown.
+struct FunctionMerge {
+    // keys: by key id, each key's text in chars, and the next key of the same hash (byHash finds
+    // the newest); key: the one being built.
+    struct Key {
+        std::uint32_t from = 0;
+        std::uint32_t size = 0;
+        std::uint32_t next = none32;
+    };
+    std::string chars;
+    std::vector<Key> keys;
+    KeyTable byHash;
+    std::string key;
+
+    // A function a unit's own file defines: its key, its name's place, the hash of its body's
+    // tokens (bodyHash) and whether one definition may stand in each unit (an inline function, a
+    // template or a member of one: sharable).
+    struct Definition {
+        std::uint32_t key = 0;
+        std::uint32_t file = 0;
+        std::uint32_t offset = 0;
+        std::uint32_t hash : 31 = 0;
+        std::uint32_t sharable : 1 = 0;
+    };
+    // A call of a unit's own file, at its callee's name, to one function.
+    struct CallSite {
+        std::uint32_t key = 0;
+        std::uint32_t file = 0;
+        std::uint32_t offset = 0;
+    };
+    std::vector<Definition> definitions;
+    std::vector<CallSite> calls;
+    // The unit's explicit specializations of functions, by scope and name, sorted: a call the
+    // parser resolved to a template of one of them may call the specialization (the parser does not
+    // choose among them), so it is unlinkable.
+    std::vector<std::pair<const Decl*, std::uint32_t>> specialized;
+
+    // What finish counts (the merge line, append). links across units: calls whose function has its
+    // definition in another unit's own file; within the unit: in the calling unit's own file (one
+    // of them, for a sharable function defined in several); to no repository definition: none
+    // defined in a unit's own file; multipleDefinitions: a function that is not sharable defined in
+    // several; unlinkable: a call whose callee has no key (keyOf), counted as the units are read,
+    // or whose key two places of one file define (finish).
+    std::size_t entities = 0;
+    std::size_t across = 0;
+    std::size_t within = 0;
+    std::size_t nowhere = 0;
+    std::size_t multipleDefinitions = 0;
+    std::size_t unlinkable = 0;
+    std::size_t odr = 0;
+    double addSeconds = 0;    // adding the units, part of the parse's seconds
+    double finishSeconds = 0;
+
+    Printer printer; // the keys' types and names, every place with its path (mainFile none)
+
+    FunctionMerge(const SourceNames& names, SourceSession& session)
+        : printer(names, &session, none32, false)
+    {
+    }
+
+    // Adds the functions that unit's own file (file) defines and the calls there that resolved to
+    // one function, as reading read them.
+    void add(const Reading& reading, const SourceUnit& unit, std::uint32_t file)
+    {
+        const auto from = std::chrono::steady_clock::now();
+        const bool c = unit.mode.c;
+        specialized.clear();
+        for (const Decl* decl : reading.index.decls)
+            if (isFunctionDecl(decl->kind) && (decl->flags & declSpecialization))
+                specialized.emplace_back(entityOf(decl)->parent, decl->name);
+        std::ranges::sort(specialized);
+        for (const Function& function : reading.functions) {
+            const Decl* decl = function.decl;
+            if (decl == nullptr || decl->file != file || !isFunctionDecl(decl->kind) || !keyOf(decl, c))
+                continue;
+            Definition made;
+            made.key = intern();
+            made.file = decl->file;
+            made.offset = decl->offset;
+            made.hash = bodyHash(unit, function);
+            made.sharable = sharable(decl) ? 1 : 0;
+            definitions.push_back(made);
+        }
+        for (const Call& call : reading.calls) {
+            if (call.file != file || call.resolution != CallResolution::resolved || call.ref != Ref::declaration || call.callee == nullptr ||
+                !isFunctionDecl(call.callee->kind))
+                continue;
+            const Decl* callee = entityOf(call.callee);
+            if (!keyOf(call.callee, c) || ((callee->flags & declTemplate) && std::ranges::binary_search(specialized, std::pair(callee->parent, callee->name)))) {
+                ++unlinkable;
+                continue;
+            }
+            calls.push_back({ intern(), call.file, call.offset });
+        }
+        addSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
+    }
+
+    // Matches the calls to the definitions by key, after the last unit: both sorted, then one pass.
+    // A key two places of one file define is two functions' (a file's definitions come from one
+    // unit, where one function is defined once): overloads that differ in what the key leaves out,
+    // a template's constraints or the kinds of its parameters (`fmt`: before this rule and keyOf's
+    // for members of class specializations, the first 12 of its 107 odr keys were such pairs, all
+    // in `base.h`). Its calls are unlinkable, and it is neither an entity nor odr. The two are not
+    // one function's alternatives under configuration, as `forge tokens` reads only the arm of each
+    // `#if` its configuration takes (FunctionReader alone reads the others): every such pair was
+    // under one arm, none under two arms of one conditional, in Forge (0 pairs), `fmt` (64), `re2`
+    // (150, GoogleTest's `TEST` read as a function) and `Ipopt` (0). When tokens reads the arms not
+    // taken (parse.md "Inactive arms"), a pair under two arms of one conditional is one function
+    // with a definition for each arm, not this.
+    void finish()
+    {
+        const auto from = std::chrono::steady_clock::now();
+        std::ranges::sort(definitions, [](const Definition& a, const Definition& b) { return std::tie(a.key, a.file, a.offset) < std::tie(b.key, b.file, b.offset); });
+        std::ranges::sort(calls, [](const CallSite& a, const CallSite& b) { return std::tie(a.key, a.file, a.offset) < std::tie(b.key, b.file, b.offset); });
+        std::size_t d = 0;
+        std::size_t c = 0;
+        while (d < definitions.size() || c < calls.size()) {
+            const std::uint32_t at = std::min(d < definitions.size() ? definitions[d].key : none32, c < calls.size() ? calls[c].key : none32);
+            std::size_t dEnd = d;
+            bool shared = false;
+            bool differ = false;
+            bool collides = false;
+            for (; dEnd < definitions.size() && definitions[dEnd].key == at; ++dEnd) {
+                shared = shared || definitions[dEnd].sharable;
+                differ = differ || definitions[dEnd].hash != definitions[d].hash;
+                collides = collides || (dEnd > d && definitions[dEnd].file == definitions[dEnd - 1].file && definitions[dEnd].offset != definitions[dEnd - 1].offset);
+            }
+            if (dEnd > d && !collides)
+                ++entities;
+            if (shared && differ && !collides)
+                ++odr;
+            const bool several = !shared && dEnd - d > 1;
+            for (; c < calls.size() && calls[c].key == at; ++c) {
+                if (collides) {
+                    ++unlinkable;
+                } else if (dEnd == d) {
+                    ++nowhere;
+                } else if (several) {
+                    ++multipleDefinitions;
+                } else {
+                    bool same = false;
+                    for (std::size_t i = d; i < dEnd; ++i)
+                        same = same || definitions[i].file == calls[c].file;
+                    ++(same ? within : across);
+                }
+            }
+            d = dEnd;
+        }
+        finishSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
+    }
+
+    // Appends the merge line.
+    void append(std::string& text) const
+    {
+        const std::pair<std::string_view, std::size_t> counts[] = { { "merge: keys ", keys.size() },
+                                                                    { ", entities ", entities },
+                                                                    { ", links across units ", across },
+                                                                    { ", within the unit ", within },
+                                                                    { ", to no repository definition ", nowhere },
+                                                                    { ", unlinkable ", unlinkable },
+                                                                    { ", odr ", odr } };
+        for (const auto& [label, value] : counts) {
+            text += label;
+            Printer::appendInteger(text, value);
+        }
+        text += '\n';
+    }
+
+    // Writes decl's key into key and returns whether it may be linked (parse.md "Identity across
+    // runs"): the qualified name; a template's parameters `<$depth.index, ...>`; the parameters'
+    // types in the facts spelling with their top-level `const` and `volatile` left out and an array
+    // or a function as the pointer it adjusts to (the same function either way); the function's
+    // `const`, `volatile`, `&` or `&&`. A function of a C unit or one declared `extern "C"`: its
+    // name alone, as C links by name. Internal linkage (`static` at namespace scope, an unnamed
+    // namespace): `@` and the repository-relative path of its first declaration's file. Not
+    // linkable: an explicit specialization or instantiation, a lambda's function, a local class's
+    // member, a member of a class's explicit or partial specialization (its key would be the
+    // template's members'; the index design's C3 closes this by keying specializations by their
+    // arguments), and a key with an unknown part (`?`, `?::`), as two unknowns would otherwise
+    // meet. The entity's first declaration is keyed, so that a definition and the declarations a
+    // call names give one key. c: the unit is C.
+    bool keyOf(const Decl* decl, bool c)
+    {
+        key.clear();
+        const Decl* entity = entityOf(decl);
+        std::uint64_t flags = 0;
+        for (const Decl* at = decl; at != nullptr; at = at->previous)
+            flags |= at->flags;
+        if (flags & (declSpecialization | declInstantiation | declClosure | declUnknownScope))
+            return false;
+        bool internal = (flags & declStatic) && entity->parent != nullptr && entity->parent->kind == DeclKind::namespace_;
+        for (const Decl* at = entity->parent; at != nullptr; at = at->parent) {
+            if (isFunctionDecl(at->kind) || (at->flags & declSpecialization))
+                return false;
+            if (at->kind == DeclKind::namespace_ && at->name == 0 && at->parent != nullptr)
+                internal = true; // an unnamed namespace: the global one has no parent
+        }
+        if (c || (flags & declExternC)) {
+            key += printer.names.text(entity->name);
+        } else {
+            const Type* type = entity->type;
+            if (type == nullptr || type->kind != TypeKind::function)
+                return false;
+            printer.appendName(key, entity);
+            for (std::size_t i = 0; i < entity->templateParameters.size(); ++i) {
+                key += i == 0 ? "<$" : ", $";
+                Printer::appendInteger(key, entity->templateParameters[i]->depth);
+                key += '.';
+                Printer::appendInteger(key, entity->templateParameters[i]->index);
+                if (i + 1 == entity->templateParameters.size())
+                    key += '>';
+            }
+            key += '(';
+            for (std::size_t i = 0; i < type->parameters.size(); ++i) {
+                if (i > 0)
+                    key += ", ";
+                appendParameter(type->parameters[i]->type);
+            }
+            if (type->flags & functionVariadic)
+                key += type->parameters.empty() ? "..." : ", ...";
+            key += ')';
+            Printer::appendQualifiers(key, type->qualifiers, false);
+            if (type->flags & functionLvalueQualified)
+                key += " &";
+            if (type->flags & functionRvalueQualified)
+                key += " &&";
+        }
+        if (internal) {
+            key += '@';
+            key += printer.session->shown(printer.session->path(entity->file)); // '/' separated
+        }
+        return key.find('?') == std::string::npos;
+    }
+
+    // Appends a parameter's type as the key gives it: the type a typedef names (whose qualifiers
+    // are top-level too) without its top-level qualifiers, an array or a function as a pointer.
+    void appendParameter(const Type* type)
+    {
+        while (type != nullptr && type->kind == TypeKind::declared && type->decl != nullptr &&
+               (type->decl->kind == DeclKind::typedef_ || type->decl->kind == DeclKind::alias) && type->decl->type != nullptr &&
+               type->decl->templateParameters.empty())
+            type = type->decl->type;
+        if (type == nullptr) {
+            key += '?';
+            return;
+        }
+        Type adjusted;
+        if (type->kind == TypeKind::array || type->kind == TypeKind::function) {
+            adjusted.kind = TypeKind::pointer;
+            adjusted.inner = type->kind == TypeKind::array ? type->inner : type;
+        } else {
+            adjusted = *type;
+            adjusted.qualifiers = 0;
+        }
+        printer.appendType(key, &adjusted);
+    }
+
+    // The key's id: an equal key's, or a new one.
+    std::uint32_t intern()
+    {
+        std::uint64_t hash = 0xcbf29ce484222325ull; // FNV-1a, 64 bits
+        for (const char ch : key)
+            hash = (hash ^ static_cast<unsigned char>(ch)) * 0x100000001b3ull;
+        if (hash == ~std::uint64_t{ 0 })
+            hash = 0; // KeyTable's empty slot
+        const std::uint32_t newest = byHash.find(hash);
+        for (std::uint32_t k = newest; k != none32; k = keys[k].next)
+            if (std::string_view(chars).substr(keys[k].from, keys[k].size) == key)
+                return k;
+        const auto made = static_cast<std::uint32_t>(keys.size());
+        keys.push_back({ static_cast<std::uint32_t>(chars.size()), static_cast<std::uint32_t>(key.size()), newest });
+        chars += key;
+        byHash.put(hash, made);
+        return made;
+    }
+
+    // FNV-1a over the spellings of a function's tokens, from its body's first to its last, those of
+    // inactive branches and pragmas left out: two definitions under one key whose hashes differ
+    // read differently (odr).
+    static std::uint32_t bodyHash(const SourceUnit& unit, const Function& function)
+    {
+        std::uint64_t hash = 0xcbf29ce484222325ull;
+        for (std::size_t i = function.first; i <= function.last && i < unit.tokens.size(); ++i) {
+            const SourceToken& token = unit.tokens[i];
+            if ((token.flags & tokenInactive) || token.kind == TokenKind::pragma)
+                continue;
+            hash = (hash ^ token.spelling) * 0x100000001b3ull;
+        }
+        return static_cast<std::uint32_t>((hash ^ (hash >> 32)) & 0x7fffffffu);
+    }
+
+    // Whether a definition of decl may stand in each unit that uses it: an inline function
+    // (written, `constexpr`, a member or friend defined in its class), a template or a member of a
+    // class template.
+    static bool sharable(const Decl* decl)
+    {
+        std::uint64_t flags = 0;
+        for (const Decl* at = decl; at != nullptr; at = at->previous)
+            flags |= at->flags;
+        if ((flags & (declInline | declConstexpr | declConsteval | declTemplate)) || (decl->flags & declFriend))
+            return true;
+        if (decl->previous == nullptr && decl->parent != nullptr && isRecord(decl->parent->kind))
+            return true; // defined in its class
+        for (const Decl* at = decl->parent; at != nullptr; at = at->parent)
+            if (at->flags & declTemplate)
+                return true;
+        return false;
     }
 };
 
@@ -8626,8 +8945,10 @@ constexpr std::string_view resolvedHelp =
     "forge could not read (by construct, with the first --top places), the headers\n"
     "that read differently under two units, the seconds of each phase, and the\n"
     "calls of the units' own files: resolved, through a pointer, or unresolved\n"
-    "by kind, and the statements not read or left ambiguous there (--all --facts\n"
-    "prints these two lines on stderr; README \"forge tokens --resolved\").\n"
+    "by kind, the statements not read or left ambiguous there, and the merge of\n"
+    "the calls with the definitions across the units, by each function's key\n"
+    "(--all --facts prints these three lines on stderr; README \"forge tokens\n"
+    "--resolved\").\n"
     "\n"
     "Exit 0 when the files were read; 1 when a unit reached a limit of the\n"
     "preprocessor (it is named); 2 for an argument or a file that cannot be read.\n";
@@ -8892,6 +9213,7 @@ int resolvedOfAll(const Arguments& arguments, Units& units, Sink out, Sink err)
     std::size_t indexBytes = 0; // the most a unit's index and trees took
     CallAccounting accounting; // printed with the summary, and on stderr with --facts
     const bool accounted = arguments.facts || !arguments.files;
+    FunctionMerge merge(names, units.session); // likewise
     std::string problems;
     const auto sources = units.session.sources();
     if (!sources) {
@@ -8932,6 +9254,7 @@ int resolvedOfAll(const Arguments& arguments, Units& units, Sink out, Sink err)
         if (accounted) {
             state.parser.readCalls(state.calls, state.unread, state.ambiguous);
             accounting.add(state.calls, state.unread, state.ambiguous, *read);
+            merge.add(state, units.unit, *read);
         }
         if (parser.workLimited()) {
             ++totals.truncated;
@@ -8952,11 +9275,16 @@ int resolvedOfAll(const Arguments& arguments, Units& units, Sink out, Sink err)
             rows.clear();
         }
     }
+    if (accounted) {
+        merge.finish();
+        accounting.multipleDefinitions = merge.multipleDefinitions;
+    }
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     if (rowsOfEach) {
         if (accounted) {
             std::string counts;
             accounting.append(counts);
+            merge.append(counts);
             problems.insert(0, counts);
         }
         if (!problems.empty())
@@ -9008,6 +9336,7 @@ int resolvedOfAll(const Arguments& arguments, Units& units, Sink out, Sink err)
     text += '\n';
     appendByConstruct(text, "statements and expressions not read (fallback) ", totals.fallbacks, printer, arguments.top);
     accounting.append(text);
+    merge.append(text);
     row("deepest nesting ", static_cast<std::size_t>(totals.deepest));
     row(", constructs read flat for nesting deeper than the limit ", totals.tooDeep);
     text += '\n';
@@ -9040,7 +9369,9 @@ int resolvedOfAll(const Arguments& arguments, Units& units, Sink out, Sink err)
     text += " (preprocess ";
     appendSeconds(text, totals.readSeconds);
     text += ", parse ";
-    appendSeconds(text, totals.parseSeconds);
+    appendSeconds(text, totals.parseSeconds - merge.addSeconds);
+    text += ", merge ";
+    appendSeconds(text, merge.addSeconds + merge.finishSeconds);
     text += ")\nindex ";
     Printer::appendInteger(text, indexBytes >> 20);
     text += " MiB\n";

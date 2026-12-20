@@ -4821,11 +4821,12 @@ parsing, and the most memory one unit's index and trees took.
 
 The summary also accounts for the calls of the units' own files, the ones the call rows of `--all
 --facts` give (a header is counted as a unit of its own, not again in each unit that includes it),
-and `--all --facts` prints the same two lines on stderr (`forge tokens <file> --facts` does not):
+and `--all --facts` prints the same three lines on stderr (`forge tokens <file> --facts` does not):
 
 ```
-calls 9 in the units' own files: resolved 3, pointer 1 (awaiting pointer flow), unresolved 5 (unknownName 1, overloadSet 1, memberOfUnknownClass 1, deducedType 1, dependent 1)
-unreadStatement 1, ambiguousStatement 1; not counted yet: castPointer and emptyPointerSet (need pointer flow), multipleDefinitions (needs the units merged)
+calls 9 in the units' own files: resolved 3, pointer 1 (awaiting pointer flow), unresolved 5 (unknownName 1, overloadSet 1, memberOfUnknownClass 1, deducedType 1, dependent 1, multipleDefinitions 0)
+unreadStatement 1, ambiguousStatement 1; not counted yet: castPointer and emptyPointerSet (need pointer flow)
+merge: keys 5, entities 2, links across units 0, within the unit 0, to no repository definition 3, unlinkable 0, odr 0
 ```
 
 Each call is in one count, so they sum to the calls. `resolved`: one function, with or without a
@@ -4846,7 +4847,31 @@ found. `unreadStatement` counts the statements and expressions not read (fallbac
 own files, and `ambiguousStatement` the statements there left ambiguous between a declaration and
 an expression (`helper(t);` with `helper` a name the index does not have: a call if an expression,
 a variable `t` of type `helper` if a declaration, so no call row): sites, not calls, each of which
-may hide calls. The kinds a unit alone cannot give are named as not counted, never as 0.
+may hide calls. `multipleDefinitions`: a call `resolved` to a function that is not inline, a
+template or a member of one, which the units' own files define more than once under its key (two
+programs' `main`, or a function each build configuration defines in its own file); it is taken
+from `resolved`. The kinds the parser does not give yet are named as not counted, never as 0.
+
+The merge line matches the calls to the definitions across the run's units, by key, the identity
+`parse.md` "Identity across runs" gives a function: its qualified name, a template's parameters
+(`<$0.0>`), its parameters' types with their top-level `const` and `volatile` left out and an array
+or a function as a pointer, and the function's own `const`, `volatile`, `&` or `&&`
+(`geo::Circle::area() const`); a C function's or an `extern "C"` one's name alone; with `@` and the
+repository-relative path of its file for internal linkage (`static` at namespace scope, an unnamed
+namespace). `keys`: the keys of the definitions and calls; `entities`: the keys a unit's own file
+defines (a header's functions from its own unit, once); then each call of the units' own files
+resolved to one function, in one of: `links across units` (defined in another unit's own file),
+`within the unit` (in the calling file), `to no repository definition` (a library's function, or one
+declared and never defined), `multipleDefinitions` as above, and `unlinkable`, a call whose function
+has no key: a part of it is unknown (`?`, `?::`), it is a lambda's or a local class's, an explicit
+specialization or instantiation, a member of a class's explicit or partial specialization, or a
+template the unit specializes explicitly, whose call may be the specialization's (the parser does
+not choose among them); or whose key two places of one file define, overloads that differ only in
+what the key leaves out (a template's constraints), which are then no entity. `odr`: the inline or
+template keys defined more than once whose bodies' tokens differ. The merge is the repository's, not a
+program's: the index does not know which units are linked into one program, so two programs' own
+functions of one key (Forge's `Handle` and the `similar` fixtures' copies) count as odr or
+`multipleDefinitions` though no program holds both. The summary's seconds give the merge's apart.
 
 ### Each unit read alone
 

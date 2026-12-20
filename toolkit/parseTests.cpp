@@ -214,9 +214,9 @@ void factsOfAllAreWrittenUnitByUnit()
         largest = largestAllocation;
     });
     removeAll(tree);
-    // stderr is the call accounting's lines and nothing else, line for line by their starts: the
-    // units make no call, and no problem is named.
-    constexpr std::string_view accountingLines[] = { "calls 0 in the units' own files: ", "unreadStatement 0" };
+    // stderr is the call accounting's and the merge's lines and nothing else, line for line by
+    // their starts: the units make no call, and no problem is named.
+    constexpr std::string_view accountingLines[] = { "calls 0 in the units' own files: ", "unreadStatement 0", "merge: keys 0," };
     std::size_t lines = 0;
     bool accountingOnly = true;
     for (std::string_view line : splitLines(err))
@@ -573,12 +573,12 @@ Result factsOfTree(std::initializer_list<std::pair<std::string_view, std::string
 
 // The lines of text that are the call accounting `--all --facts` prints on stderr and `--all
 // --resolved` in its summary (README "forge tokens --resolved"), its `calls` line and its
-// `unreadStatement` and `ambiguousStatement` line.
+// `unreadStatement` and `ambiguousStatement` line, and the merge's line.
 std::string callAccountingLines(std::string_view text)
 {
     std::string lines;
     for (std::string_view line : splitLines(text))
-        if (line.starts_with("calls ") || line.starts_with("unreadStatement "))
+        if (line.starts_with("calls ") || line.starts_with("unreadStatement ") || line.starts_with("merge: "))
             lines.append(line).append("\n");
     return lines;
 }
@@ -1524,8 +1524,9 @@ std::string exitCodeText(int code)
 // `made.f()` a member of an `auto` local (deducedType), `t.run()` a member of a template's
 // parameter (dependent); `z = 1 +;` is a statement not read (unreadStatement) and `mystery(fp);`
 // one left ambiguous between a declaration and an expression (ambiguousStatement), each of which
-// may hide calls. `k.f()`, `one(1)` and `make()` are resolved, `fp(1)` goes through a pointer. The
-// kinds later steps compute are named as not counted, never 0.
+// may hide calls. `k.f()`, `one(1)` and `make()` are resolved, `fp(1)` goes through a pointer, and
+// the merge finds no definition of the three. The kinds later steps compute are named as not
+// counted, never 0.
 void eachCallIsResolvedOrOfOneUnresolvedKind()
 {
     const Result run = factsOfTree({ { "a.cpp", "struct Known { void f(); };\nstruct Incomplete;\nvoid one(int v);\nvoid two(int v);\nvoid two(double v);\nKnown make();\n"
@@ -1539,8 +1540,9 @@ void eachCallIsResolvedOrOfOneUnresolvedKind()
     CHECK(rows == 9);
     CHECK(run.err ==
           "calls 9 in the units' own files: resolved 3, pointer 1 (awaiting pointer flow), unresolved 5 (unknownName 1, overloadSet 1, memberOfUnknownClass 1, "
-          "deducedType 1, dependent 1)\n"
-          "unreadStatement 1, ambiguousStatement 1; not counted yet: castPointer and emptyPointerSet (need pointer flow), multipleDefinitions (needs the units merged)\n");
+          "deducedType 1, dependent 1, multipleDefinitions 0)\n"
+          "unreadStatement 1, ambiguousStatement 1; not counted yet: castPointer and emptyPointerSet (need pointer flow)\n"
+          "merge: keys 5, entities 2, links across units 0, within the unit 0, to no repository definition 3, unlinkable 0, odr 0\n");
 }
 
 // Each rule of the call accounting (Reader::resolutionOf) the fixture of
@@ -1571,8 +1573,9 @@ void eachRuleOfTheCallAccountingCountsItsSite()
     CHECK(run.code == 0);
     CHECK(run.err ==
           "calls 12 in the units' own files: resolved 4, pointer 0 (awaiting pointer flow), unresolved 8 (unknownName 1, overloadSet 0, memberOfUnknownClass 2, "
-          "deducedType 2, dependent 3)\n"
-          "unreadStatement 0, ambiguousStatement 1; not counted yet: castPointer and emptyPointerSet (need pointer flow), multipleDefinitions (needs the units merged)\n");
+          "deducedType 2, dependent 3, multipleDefinitions 0)\n"
+          "unreadStatement 0, ambiguousStatement 1; not counted yet: castPointer and emptyPointerSet (need pointer flow)\n"
+          "merge: keys 12, entities 11, links across units 0, within the unit 2, to no repository definition 1, unlinkable 0, odr 0\n");
 }
 
 // The gate's passing case: a tree whose calls all resolve gives every unresolved count 0, in the
@@ -1587,8 +1590,140 @@ void resolvedCallsGiveNoUnresolvedCount()
     CHECK(run.code == 0);
     CHECK(callAccountingLines(run.out) ==
           "calls 3 in the units' own files: resolved 3, pointer 0 (awaiting pointer flow), unresolved 0 (unknownName 0, overloadSet 0, memberOfUnknownClass 0, "
-          "deducedType 0, dependent 0)\n"
-          "unreadStatement 0, ambiguousStatement 0; not counted yet: castPointer and emptyPointerSet (need pointer flow), multipleDefinitions (needs the units merged)\n");
+          "deducedType 0, dependent 0, multipleDefinitions 0)\n"
+          "unreadStatement 0, ambiguousStatement 0; not counted yet: castPointer and emptyPointerSet (need pointer flow)\n"
+          "merge: keys 4, entities 1, links across units 0, within the unit 0, to no repository definition 3, unlinkable 0, odr 0\n");
+}
+
+// The merge's line of `forge tokens --all --facts` on a tree of files (stderr), and the calls line
+// when calls is set.
+std::string mergeOfTree(std::initializer_list<std::pair<std::string_view, std::string_view>> files, bool calls = false)
+{
+    const Result run = factsOfTree(files);
+    std::string lines;
+    for (std::string_view line : splitLines(run.err))
+        if (line.starts_with("merge: ") || (calls && line.starts_with("calls ")))
+            lines.append(line).append("\n");
+    return lines;
+}
+
+// The merge links each call that resolved to one function to the definition of the function's key
+// (FunctionMerge::keyOf), across the units: one site for each rule of the key and of the merge.
+void theMergeLinksEachCallByItsFunctionsKey()
+{
+    // A declaration in a header, called in a.cpp and defined in b.cpp: a link across units.
+    const std::string across = mergeOfTree({ { "h.h", "int twice(int v);\n" },
+                                             { "a.cpp", "#include \"h.h\"\nint use() { return twice(2); }\n" },
+                                             { "b.cpp", "#include \"h.h\"\nint twice(int v) { return v + v; }\n" } });
+    CHECK(across == "merge: keys 2, entities 2, links across units 1, within the unit 0, to no repository definition 0, unlinkable 0, odr 0\n");
+    // The same with the units the other way round (b.cpp calls, a.cpp defines): the same line.
+    CHECK(mergeOfTree({ { "h.h", "int twice(int v);\n" },
+                        { "a.cpp", "#include \"h.h\"\nint twice(int v) { return v + v; }\n" },
+                        { "b.cpp", "#include \"h.h\"\nint use() { return twice(2); }\n" } }) == across);
+    // Two `static` functions of one name are two entities, each called in its unit.
+    CHECK(mergeOfTree({ { "a.cpp", "static int helper() { return 1; }\nint a() { return helper(); }\n" },
+                        { "b.cpp", "static int helper() { return 2; }\nint b() { return helper(); }\n" } }) ==
+          "merge: keys 4, entities 4, links across units 0, within the unit 2, to no repository definition 0, unlinkable 0, odr 0\n");
+    // An inline function of a header two units read is defined once, in the header's own unit.
+    CHECK(mergeOfTree({ { "h.h", "inline int one() { return 1; }\n" },
+                        { "a.cpp", "#include \"h.h\"\nint a() { return one(); }\n" },
+                        { "b.cpp", "#include \"h.h\"\nint b() { return one(); }\n" } }) ==
+          "merge: keys 3, entities 3, links across units 2, within the unit 0, to no repository definition 0, unlinkable 0, odr 0\n");
+    // So is one that is not inline, which defined again in the unit that reads the header would be
+    // two definitions.
+    CHECK(mergeOfTree({ { "h.h", "int one() { return 1; }\n" }, { "a.cpp", "#include \"h.h\"\nint a() { return one(); }\n" } }, true) ==
+          "calls 1 in the units' own files: resolved 1, pointer 0 (awaiting pointer flow), unresolved 0 (unknownName 0, overloadSet 0, memberOfUnknownClass 0, "
+          "deducedType 0, dependent 0, multipleDefinitions 0)\n"
+          "merge: keys 2, entities 2, links across units 1, within the unit 0, to no repository definition 0, unlinkable 0, odr 0\n");
+    // Inline bodies that differ under one key: one entity, odr 1.
+    CHECK(mergeOfTree({ { "a.cpp", "inline int f() { return 1; }\nint a() { return f(); }\n" },
+                        { "b.cpp", "inline int f() { return 2; }\nint b() { return f(); }\n" } }) ==
+          "merge: keys 3, entities 3, links across units 0, within the unit 2, to no repository definition 0, unlinkable 0, odr 1\n");
+    // A function that is not inline defined in two units: its call moves from resolved to
+    // multipleDefinitions.
+    CHECK(mergeOfTree({ { "a.cpp", "int f() { return 1; }\nint a() { return f(); }\n" }, { "b.cpp", "int f() { return 2; }\n" } }, true) ==
+          "calls 1 in the units' own files: resolved 0, pointer 0 (awaiting pointer flow), unresolved 1 (unknownName 0, overloadSet 0, memberOfUnknownClass 0, "
+          "deducedType 0, dependent 0, multipleDefinitions 1)\n"
+          "merge: keys 2, entities 2, links across units 0, within the unit 0, to no repository definition 0, unlinkable 0, odr 0\n");
+    // A C definition meets the C++ unit's `extern "C"` declaration by its name, as C links, though
+    // their parameters' types differ: the C definition is K&R's, whose `float` is passed as the
+    // `double` the prototype gives.
+    CHECK(mergeOfTree({ { "c.c", "double half(x) float x; { return x / 2; }\n" },
+                        { "a.cpp", "extern \"C\" double half(double x);\ndouble use() { return half(1.0); }\n" } }) ==
+          "merge: keys 2, entities 2, links across units 1, within the unit 0, to no repository definition 0, unlinkable 0, odr 0\n");
+    // A parameter's top-level const is no part of the function, and an array parameter is a
+    // pointer: `f(const int, const int[2])` defines `f(int, const int*)`.
+    CHECK(mergeOfTree({ { "a.cpp", "int f(int v, const int* w);\nint use(const int* w) { return f(1, w); }\n" },
+                        { "b.cpp", "int f(const int v, const int w[2]) { return v + w[0]; }\n" } }) ==
+          "merge: keys 2, entities 2, links across units 1, within the unit 0, to no repository definition 0, unlinkable 0, odr 0\n");
+    // A type the index does not have makes the key unlinkable: counted, never linked.
+    CHECK(mergeOfTree({ { "a.cpp", "int f(Unknown u);\nint use(Unknown u) { return f(u); }\n" } }) ==
+          "merge: keys 0, entities 0, links across units 0, within the unit 0, to no repository definition 0, unlinkable 1, odr 0\n");
+    // A member of a class's explicit specialization is unlinkable, as its key would be the
+    // template's member's: `b.get()` is unlinkable and the two bodies are no odr; `c.get()` links.
+    CHECK(mergeOfTree({ { "h.h", "template <class T> struct Box { int get() { return 1; } };\n" },
+                        { "s.h", "#include \"h.h\"\ntemplate <> struct Box<int> { int get() { return 2; } };\n" },
+                        { "a.cpp", "#include \"s.h\"\nint use(Box<int> b, Box<long> c) { return b.get() + c.get(); }\n" } }) ==
+          "merge: keys 2, entities 2, links across units 1, within the unit 0, to no repository definition 0, unlinkable 1, odr 0\n");
+    // Overloads the key does not tell apart, defined in one file, are no entity: their calls are
+    // unlinkable, and their bodies no odr.
+    CHECK(mergeOfTree({ { "a.cpp", "template <class T, int N = 0> int fill(T t) { return 1; }\ntemplate <class T, long N = 0> int fill(T t) { return 2; }\n"
+                                   "int use() { return fill(1); }\n" } }) ==
+          "merge: keys 2, entities 1, links across units 0, within the unit 0, to no repository definition 0, unlinkable 1, odr 0\n");
+    // A call of an explicit specialization is unlinkable (the specialization has no key yet).
+    CHECK(mergeOfTree({ { "a.cpp", "template <class T> int f(T t) { return 0; }\ntemplate <> int f<int>(int t) { return 1; }\nint use() { return f<int>(1); }\n" } }) ==
+          "merge: keys 2, entities 2, links across units 0, within the unit 0, to no repository definition 0, unlinkable 1, odr 0\n");
+}
+
+// A warm unit's merge allocates nothing for each function and call: a fourth copy of a unit costs
+// the same allocations whether it defines and calls 50 functions or 100, so the keys (in a scratch
+// string, by a printer that keeps its strings, and found in the pool) allocate nothing per function
+// or call. The names are longer than a string holds without allocating, in a namespace and with an
+// array parameter, which the key gives as a pointer. The fourth unit is the difference of two runs
+// in one tree, 3 units then 4, after a run not counted: the first run in a directory asks git where
+// the repository is and later ones find the answer kept (`repositoryPosition`), 3 allocations
+// apart, so runs in two fresh trees, or in a tree whose directory an earlier test had, differ by
+// that (seen as 3 and 28). With 100 functions the fourth unit allocates exactly 2 more than with
+// 50: the run-wide definitions grow from 303 to 404, past the 316 their vector holds (MSVC's
+// library grows by half: 211, 316, 474), and the calls from 300 to 400, past 316 too; with 50 they
+// grow from 153 to 204 and from 150 to 200, within 211.
+void aWarmUnitsMergeAllocatesNothingPerFunctionOrCall()
+{
+    const auto fourthUnit = [](int functions) {
+        std::string text;
+        std::string calls;
+        char digits[16];
+        for (int i = 0; i < functions; ++i) {
+            const std::string_view number(digits, std::to_chars(digits, digits + sizeof digits, i).ptr);
+            text.append("namespace aNamespaceNamedLongEnoughToNeedTheHeap { int aFunctionNamedLongEnoughToNeedTheHeap")
+                .append(number)
+                .append("(const int values[2]) { return values[0]; } }\n");
+            calls.append(" + aNamespaceNamedLongEnoughToNeedTheHeap::aFunctionNamedLongEnoughToNeedTheHeap").append(number).append("(values)");
+        }
+        text.append("int use(const int* values) { return 0").append(calls).append("; }\n");
+        const std::string tree = makeSourceTree({}, true);
+        for (const char* name : { "ua.cpp", "ub.cpp", "uc.cpp" })
+            writeFixture(tree + name, text);
+        std::size_t three = 0;
+        std::size_t four = 0;
+        withCurrentDirectory(tree, [&] {
+            CHECK(runForge({ "tokens", "--all", "--resolved" }).code == 0);
+            std::size_t before = heapAllocations;
+            CHECK(runForge({ "tokens", "--all", "--resolved" }).code == 0);
+            three = heapAllocations - before;
+            writeFixture(tree + "ud.cpp", text);
+            before = heapAllocations;
+            CHECK(runForge({ "tokens", "--all", "--resolved" }).code == 0);
+            four = heapAllocations - before;
+        });
+        removeAll(tree);
+        return four - three;
+    };
+    const std::size_t of50 = fourthUnit(50);
+    const std::size_t of100 = fourthUnit(100);
+    if (of100 != of50 + 2)
+        std::fprintf(stderr, "a fourth unit: %zu allocations with 50 functions, %zu with 100\n", of50, of100);
+    CHECK(of100 == of50 + 2);
 }
 
 // Each case of fixtures/parse/cases.txt: the facts forge prints are clang's, as strings, and forge
@@ -1661,6 +1796,8 @@ int runParseTests()
     eachCallIsResolvedOrOfOneUnresolvedKind();
     eachRuleOfTheCallAccountingCountsItsSite();
     resolvedCallsGiveNoUnresolvedCount();
+    theMergeLinksEachCallByItsFunctionsKey();
+    aWarmUnitsMergeAllocatesNothingPerFunctionOrCall();
     aUnitReadsTheSameInAllAsAlone();
     allReadsEachUnitWithAnIndexOfItsOwn();
     aFunctionReaderKeepsItsMemoryFromUnitToUnit();
