@@ -185,19 +185,20 @@ void parenthesesAfterANameAreParametersOrAnInitializer()
 // the declaration a token declares with its type, `inactive` in a branch that is not part of the
 // program, `-` otherwise.
 // `--all --facts` writes each unit's rows when the unit ends, from a buffer that holds one unit's
-// rows at a time, and then the merged rows from that buffer too: no allocation of the run comes
-// near the rows of all its units, only about the larger of the largest unit's rows and the merged
-// rows (the buffer's capacity, which grows to at most twice what it holds), and none as large as
-// the merged rows is made for them. Eight units alike, each 3,000 variables and 300 functions with
-// long qualified names, so that a unit's rows outweigh what else a unit allocates (its tokens, its
-// index) and the merged rows (an entity row for each function) are smaller than a unit's, so that
-// the buffer holds them as it is. The sink keeps the size of each write, whether it is the merged
-// rows, and the largest allocation since the write before it.
+// rows at a time, and then the merged rows from that buffer too, a part at a time: no allocation of
+// the run comes near the rows of all its units, and none as large as a unit's rows is made after
+// the last unit's are written, though the merged rows outweigh a unit's. Eight units alike, each
+// 1,000 variables and 1,000 functions with long qualified names, so that a unit's rows outweigh
+// what else a unit allocates (its tokens, its index) and the merged rows (an entity row for each
+// function of every unit) are more than 3 times a unit's. The merge keeps each key's text for the
+// whole run, about the merged rows' bytes less their places, below all units' rows. The sink keeps
+// the size of each write, whether it starts the merged rows, and the largest allocation since the
+// write before it.
 void factsOfAllAreWrittenUnitByUnit()
 {
     const std::string_view scope = "a_namespace_whose_name_is_long_enough_to_make_rows_long::and_another_one_inside_it_to_make_them_longer_still";
-    constexpr int variables = 3000;
-    constexpr int functions = 300;
+    constexpr int variables = 1000;
+    constexpr int functions = 1000;
     constexpr int units = 8;
     const auto bodyOf = [&](int unit) {
         std::string body = "namespace a_namespace_whose_name_is_long_enough_to_make_rows_long {\n"
@@ -228,7 +229,7 @@ void factsOfAllAreWrittenUnitByUnit()
         std::vector<Write> list;
         std::size_t largest = 0;
     } writes;
-    writes.list.reserve(64);
+    writes.list.reserve(256);
     std::string err;
     int code = 0;
     std::size_t unit = 0; // the bytes of one unit's rows: of u0.cpp alone, with the line naming it
@@ -248,7 +249,7 @@ void factsOfAllAreWrittenUnitByUnit()
     removeAll(tree);
     // stderr is the call accounting's and the merge's lines and nothing else, line for line by
     // their starts: the units make no call, and no problem is named.
-    constexpr std::string_view accountingLines[] = { "calls 0 in the units' own files: ", "unreadStatement 0", "merge: keys 2400, entities 2400," };
+    constexpr std::string_view accountingLines[] = { "calls 0 in the units' own files: ", "unreadStatement 0", "merge: keys 8000, entities 8000," };
     std::size_t lines = 0;
     bool accountingOnly = true;
     for (std::string_view line : splitLines(err))
@@ -256,21 +257,29 @@ void factsOfAllAreWrittenUnitByUnit()
     accountingOnly = accountingOnly && lines == std::size(accountingLines);
     if (!accountingOnly)
         std::fprintf(stderr, "stderr:\n%s", err.c_str());
+    // A write for each unit, then the merged rows in writes of their own, the first starting them.
     const std::vector<Write>& list = writes.list;
-    bool eachUnit = list.size() == units + 1;
-    for (std::size_t i = 0; i < list.size(); ++i)
-        eachUnit = eachUnit && list[i].size == (i < units ? unit : merged) && list[i].merged == (i == units);
-    const bool mergedInPlace = list.size() == units + 1 && list[units].largestBefore < merged;
-    if (!eachUnit || !mergedInPlace || writes.largest >= 3 * std::max(unit, merged)) {
+    bool eachUnit = list.size() > units + 1;
+    std::size_t mergedWritten = 0;
+    for (std::size_t i = 0; i < list.size(); ++i) {
+        eachUnit = eachUnit && list[i].merged == (i == units) && (i >= units || list[i].size == unit);
+        mergedWritten += i >= units ? list[i].size : 0;
+    }
+    eachUnit = eachUnit && mergedWritten == merged;
+    // Nothing as large as a unit's rows is allocated for the merged rows: they fit the buffer.
+    bool mergedInPlace = list.size() > units;
+    for (std::size_t i = units; i < list.size(); ++i)
+        mergedInPlace = mergedInPlace && list[i].largestBefore < unit;
+    if (!eachUnit || !mergedInPlace || writes.largest >= units * unit) {
         std::fprintf(stderr, "a unit's rows %zu bytes, the merged rows %zu; the largest allocation %zu; writes (size, largest allocation before):", unit, merged,
                      writes.largest);
         for (const Write& written : list)
             std::fprintf(stderr, " %zu%s %zu", written.size, written.merged ? " merged" : "", written.largestBefore);
         std::fprintf(stderr, "\n");
     }
-    CHECK(code == 0 && accountingOnly && unit > 100000 && merged > 100000 && merged < unit && eachUnit);
+    CHECK(code == 0 && accountingOnly && unit > 100000 && merged > 3 * unit && eachUnit);
     CHECK(mergedInPlace);
-    CHECK(writes.largest < 3 * std::max(unit, merged));
+    CHECK(writes.largest < units * unit);
 }
 
 // The fields of each row a text holds, split on tabs.
@@ -1825,10 +1834,17 @@ void callAndMergedRowsGiveTheirFieldsApartByTabs()
 // in one tree, 3 units then 4, after a run not counted: the first run in a directory asks git where
 // the repository is and later ones find the answer kept (`repositoryPosition`), 3 allocations
 // apart, so runs in two fresh trees, or in a tree whose directory an earlier test had, differ by
-// that (seen as 3 and 28). With 100 functions the fourth unit allocates exactly 2 more than with
-// 50: the run-wide definitions grow from 303 to 404, past the 316 their vector holds (MSVC's
-// library grows by half: 211, 316, 474), and the calls from 300 to 400, past 316 too; with 50 they
-// grow from 153 to 204 and from 150 to 200, within 211.
+// that (seen as 3 and 28). The tree is a git repository, its units listed by `git ls-files`: a tree
+// outside git is walked by walkPaths, whose calling thread lists the top directory only when it
+// reaches it before the walker's other threads do, and only this thread's allocations are counted,
+// so a run counted that listing's allocations (20 with 3 units, 25 with 4) or not as the threads
+// were scheduled (the fourth unit's 25 seen as 5, 30 and 51 in runs of the parse tests; with the
+// other threads held back 50 ms, every run counts it). The fourth unit's allocations with 100
+// functions are those with 50, but for the run-wide vectors of definitions and calls: each grows by
+// a third with the fourth unit (from 153 to 204 and 150 to 200 with 50, from 303 to 404 and 300 to
+// 400 with 100), across at most one growth of its capacity with a library that grows it by half or
+// more (MSVC's by half, libstdc++'s and libc++'s by double), so the two differ by at most 2 either
+// way, whichever library; an allocation per function or call would be 50 more.
 void aWarmUnitsMergeAllocatesNothingPerFunctionOrCall()
 {
     const auto fourthUnit = [](int functions) {
@@ -1846,6 +1862,7 @@ void aWarmUnitsMergeAllocatesNothingPerFunctionOrCall()
         const std::string tree = makeSourceTree({}, true);
         for (const char* name : { "ua.cpp", "ub.cpp", "uc.cpp" })
             writeFixture(tree + name, text);
+        makeRepository(tree, { "-A" }, "units", __LINE__);
         std::size_t three = 0;
         std::size_t four = 0;
         withCurrentDirectory(tree, [&] {
@@ -1854,6 +1871,7 @@ void aWarmUnitsMergeAllocatesNothingPerFunctionOrCall()
             CHECK(runForge({ "tokens", "--all", "--resolved" }).code == 0);
             three = heapAllocations - before;
             writeFixture(tree + "ud.cpp", text);
+            runGit(tree, { "add", "ud.cpp" }, __LINE__);
             before = heapAllocations;
             CHECK(runForge({ "tokens", "--all", "--resolved" }).code == 0);
             four = heapAllocations - before;
@@ -1863,9 +1881,10 @@ void aWarmUnitsMergeAllocatesNothingPerFunctionOrCall()
     };
     const std::size_t of50 = fourthUnit(50);
     const std::size_t of100 = fourthUnit(100);
-    if (of100 != of50 + 2)
+    const bool same = of100 <= of50 + 2 && of50 <= of100 + 2;
+    if (!same)
         std::fprintf(stderr, "a fourth unit: %zu allocations with 50 functions, %zu with 100\n", of50, of100);
-    CHECK(of100 == of50 + 2);
+    CHECK(same);
 }
 
 // Each case of fixtures/parse/cases.txt: the facts forge prints are clang's, as strings, and forge

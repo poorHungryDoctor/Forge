@@ -4881,8 +4881,9 @@ in the `similar` fixture `scoreText.cpp` with another return type (its 3 calls
 
 `--all --facts` ends with the merge's rows, after the row `==`, `merged`: by key in byte order, then
 by place (path in byte order, then line and column), so they are the same in any order of the units.
-They are written from the buffer that held each unit's rows, after the last unit, so they take no
-memory of their own while it is as large. With tabs between the fields:
+They are written from the buffer that held each unit's rows, after the last unit, a part of half its
+capacity at a time (at least 32 KiB), so they take no memory of their own however many there are.
+With tabs between the fields:
 
 ```
 entity  twice(i32)  b.cpp:2:5

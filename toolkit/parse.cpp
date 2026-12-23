@@ -22,6 +22,11 @@ constexpr std::uint32_t none32 = std::numeric_limits<std::uint32_t>::max();
 constexpr std::uint64_t workPerToken = 64;
 constexpr std::uint64_t workBase = std::uint64_t{ 1 } << 20;
 
+// The least capacity of the buffer `--all --facts` writes the merged rows from, a part of half of
+// it at a time (FunctionMerge::finish): with units whose rows are small, the section is still
+// written in parts of 32 KiB or more rather than a write for each few rows.
+constexpr std::size_t mergedPart = std::size_t{ 1 } << 16;
+
 // How deep the parser's recursion may go (statements, expressions, declarators, template arguments,
 // classes, braced lists, each a level): deeper input is read as flat tokens, so that no input
 // exhausts the stack. Measured 2026-12-13: the deepest real code went is 47 (this repository;
@@ -8511,13 +8516,29 @@ struct FunctionMerge {
     // (150, GoogleTest's `TEST` read as a function) and `Ipopt` (0). When tokens reads the arms not
     // taken (parse.md "Inactive arms"), a pair under two arms of one conditional is one function
     // with a definition for each arm, not this.
-    // section: when given, the `== merged` section is appended to it (README "forge tokens
+    // section: when given, the buffer the `== merged` section is written from (README "forge tokens
     // --resolved"): by key in byte order, then by place, path in byte order then offset, so that it
     // is the same in any order of the units, which give the keys' and the files' ids in the order
-    // they read them; a key's entity row, then its odr row, then its link rows.
-    void finish(std::string* section)
+    // they read them; a key's entity row, then its odr row, then its link rows. write: given the
+    // buffer whenever it holds half its capacity or more after a row, and at the end; the buffer is
+    // emptied after each. The section grows with the repository's functions and calls, a buffer of
+    // a unit's rows does not: so it keeps its capacity (at least `mergedPart`) and grows only for a
+    // row longer than half of it.
+    template <class Write>
+    void finish(std::string* section, Write&& write)
     {
         const auto from = std::chrono::steady_clock::now();
+        std::size_t part = 0; // write the buffer when it holds this much
+        if (section != nullptr) {
+            section->reserve(mergedPart);
+            part = section->capacity() / 2;
+        }
+        const auto rowEnd = [&] {
+            if (section->size() >= part) {
+                write(*section);
+                section->clear();
+            }
+        };
         keyOrder.resize(keys.size());
         for (std::uint32_t k = 0; k < keyOrder.size(); ++k)
             keyOrder[k] = k;
@@ -8576,6 +8597,7 @@ struct FunctionMerge {
                         printer.appendPlace(*section, definitions[i].file, definitions[i].offset);
                     }
                     *section += '\n';
+                    rowEnd();
                 }
             }
             if (shared && differ && !collides) {
@@ -8592,6 +8614,7 @@ struct FunctionMerge {
                     *section += '\t';
                     printer.appendPlace(*section, definitions[other].file, definitions[other].offset);
                     *section += '\n';
+                    rowEnd();
                 }
             }
             const bool several = !shared && dEnd - d > 1;
@@ -8616,10 +8639,15 @@ struct FunctionMerge {
                         *section += '\t';
                         printer.appendPlace(*section, definitions[d].file, definitions[d].offset);
                         *section += '\n';
+                        rowEnd();
                     }
                 }
             }
             d = dEnd;
+        }
+        if (section != nullptr && !section->empty()) {
+            write(*section);
+            section->clear();
         }
         finishSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
     }
@@ -9367,14 +9395,12 @@ int resolvedOfAll(const Arguments& arguments, Units& units, Sink out, Sink err)
     }
     if (accounted) {
         // The section goes into the buffer the last unit's rows left empty, its capacity that of
-        // the largest unit's rows, and is written as the units' rows are.
-        merge.finish(arguments.facts ? &rows : nullptr);
-        accounting.multipleDefinitions = merge.multipleDefinitions;
-        if (arguments.facts) {
-            say(out, rows);
+        // the largest unit's rows, and is written a part at a time as the units' rows are.
+        merge.finish(arguments.facts ? &rows : nullptr, [&](std::string_view part) {
+            say(out, part);
             flushSink(out);
-            rows.clear();
-        }
+        });
+        accounting.multipleDefinitions = merge.multipleDefinitions;
     }
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     if (rowsOfEach) {
@@ -9955,7 +9981,8 @@ void FactReader::merge(const SourceUnit& unit, std::uint32_t file, std::uint32_t
 
 void FactReader::appendMerged(std::string& out)
 {
-    state->merge.finish(&out);
+    std::string section;
+    state->merge.finish(&section, [&](std::string_view part) { out += part; });
 }
 
 std::expected<ParsedRepository, std::string> parseRepository(unsigned jobs, const std::function<void(const ParsedFunction&)>& visit)
