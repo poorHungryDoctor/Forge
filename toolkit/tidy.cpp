@@ -20,36 +20,36 @@ std::string tidyHelp()
            "                  [-j|--jobs <N>] [--text]\n"
            "\n"
            "Run clang-tidy " +
-           std::string(clangFormatVersion) + " on C/C++ translation units.\n"
-                                             "\n"
-                                             "  --changed         Select units changed from HEAD plus untracked units\n"
-                                             "                    (default).\n"
-                                             "  --base <rev>      Select units changed between the merge base and HEAD;\n"
-                                             "                    check current files.\n"
-                                             "  --all             Select all units in compile_commands.json.\n"
-                                             "  <path>...         Select specific source files, relative to the working\n"
-                                             "                    directory.\n"
-                                             "  --checks <list>   Replace the enabled checks with these comma-separated\n"
-                                             "                    globs.\n"
-                                             "  --only-targets    Limit findings to selected units and Git-changed\n"
-                                             "                    headers they include.\n"
-                                             "  --system-headers  Include system header findings (excluded by default).\n"
-                                             "  --fix             Apply available fixes (read-only by default); runs\n"
-                                             "                    one unit at a time.\n"
-                                             "  -j, --jobs <N>    clang-tidy processes at once (default: available\n"
-                                             "                    hardware threads).\n"
-                                             "  --compile-commands <p>\n"
-                                             "                    Explicit compile_commands.json path or build directory.\n"
-                                             "  --text            Show diagnostics and per-check counts instead of JSON.\n"
-                                             "  -h, --help        Show this help.\n"
-                                             "\n"
-                                             "Needs compile_commands.json at the repository root (or working directory\n"
-                                             "outside Git). Uses each source's .clang-tidy config, or defaults to\n"
-                                             "performance, bugprone, and analyzer checks.\n"
-                                             "Example: forge tidy src/main.cpp --checks 'modernize-use-nullptr' --text\n"
-                                             "Exit 0 when clean, 1 for findings, 2 for invalid input or an incomplete check.\n"
-                                             "A unit clang-tidy skips (no database entry it matches) is named on stderr,\n"
-                                             "is not counted as checked, and makes the check incomplete.\n";
+           std::string(clangFormatVersion) + " on C/C++ translation units.\n" + std::string(codeLoadsHelp) +
+           "\n"
+           "  --changed         Select units changed from HEAD plus untracked units\n"
+           "                    (default).\n"
+           "  --base <rev>      Select units changed between the merge base and HEAD;\n"
+           "                    check current files.\n"
+           "  --all             Select all units in compile_commands.json.\n"
+           "  <path>...         Select specific source files, relative to the working\n"
+           "                    directory.\n"
+           "  --checks <list>   Replace the enabled checks with these comma-separated\n"
+           "                    globs.\n"
+           "  --only-targets    Limit findings to selected units and Git-changed\n"
+           "                    headers they include.\n"
+           "  --system-headers  Include system header findings (excluded by default).\n"
+           "  --fix             Apply available fixes (read-only by default); runs\n"
+           "                    one unit at a time.\n"
+           "  -j, --jobs <N>    clang-tidy processes at once (default: available\n"
+           "                    hardware threads).\n"
+           "  --compile-commands <p>\n"
+           "                    Explicit compile_commands.json path or build directory.\n"
+           "  --text            Show diagnostics and per-check counts instead of JSON.\n"
+           "  -h, --help        Show this help.\n"
+           "\n"
+           "Needs compile_commands.json at the repository root (or working directory\n"
+           "outside Git). Uses each source's .clang-tidy config, or defaults to\n"
+           "performance, bugprone, and analyzer checks.\n"
+           "Example: forge tidy src/main.cpp --checks 'modernize-use-nullptr' --text\n"
+           "Exit 0 when clean, 1 for findings, 2 for invalid input or an incomplete check.\n"
+           "A unit clang-tidy skips (no database entry it matches) is named on stderr,\n"
+           "is not counted as checked, and makes the check incomplete.\n";
 }
 
 struct TidyOptions {
@@ -503,14 +503,15 @@ void emitTidyReport(const TidyOptions& opts, std::size_t checkedCount,
                  std::to_string(errorCount) + " error" + (errorCount == 1 ? "" : "s") + "\n");
 }
 
-// The compile_commands.json clang-tidy reads: every entry of database, its arguments passed through
+// The compile_commands.json clang-tidy reads: each entry of database, its arguments passed through
 // slashedOpenMp. Given the database itself, clang-tidy dropped clang-cl's -openmp as `-o penmp` and
 // parsed OpenMP units without _OPENMP (LLVM 23.1.1, 2026-12-08).
-std::string tidyDatabase(std::span<const DatabaseUnit> database)
+std::string tidyDatabase(std::span<const DatabaseUnit* const> database)
 {
     JsonWriter json;
     json.beginArray();
-    for (const DatabaseUnit& unit : database) {
+    for (const DatabaseUnit* entry : database) {
+        const DatabaseUnit& unit = *entry;
         const bool clStyle = isClStyle(unit.command);
         json.beginObject().key("directory").string(unit.command.directory).key("file").string(unit.command.file).key("arguments").beginArray();
         for (const std::string& argument : unit.command.arguments)
@@ -577,7 +578,21 @@ int tidyCommand(std::span<const std::string_view> args, Sink out, Sink err)
     if (!databaseDirectory)
         return fail(databaseDirectory.error());
     const std::string databasePath = pathToUtf8(databaseDirectory->path);
-    if (auto written = writeFileAtomically(joinPath(databasePath, "compile_commands.json"), tidyDatabase(*database)); !written)
+    // The entries of each file run, by the key selectCompileUnits chose them by; the database
+    // clang-tidy reads holds these alone, so it can run no entry forge did not check.
+    std::unordered_multimap<std::string, const DatabaseUnit*> entriesOf;
+    std::vector<const DatabaseUnit*> checkedEntries;
+    {
+        std::unordered_set<std::string> chosen;
+        for (const DatabaseUnit* unit : *selected)
+            chosen.insert(normalizedPath(unit->file));
+        for (const DatabaseUnit& unit : *database)
+            if (std::string key = normalizedPath(unit.file); chosen.contains(key)) {
+                entriesOf.emplace(std::move(key), &unit);
+                checkedEntries.push_back(&unit);
+            }
+    }
+    if (auto written = writeFileAtomically(joinPath(databasePath, "compile_commands.json"), tidyDatabase(checkedEntries)); !written)
         return fail(written.error());
 
     const std::size_t total = selected->size();
@@ -620,6 +635,25 @@ int tidyCommand(std::span<const std::string_view> args, Sink out, Sink err)
             argv.push_back(unit.absolute);
 
             UnitResult& report = results[idx];
+            // clang-tidy reads the unit's arguments from the database itself, and its response
+            // files by its own rule: they are checked as it will read them. It builds clang's jobs
+            // only to take the -cc1 arguments, and runs none of them.
+            // clang-tidy runs every entry of the file, each checked here.
+            std::string refusal;
+            for (auto [entry, last] = entriesOf.equal_range(normalizedPath(unit.file)); entry != last && refusal.empty(); ++entry) {
+                const CompileCommand& command = entry->second->command;
+                auto expanded = expandResponseFiles(command, ResponseFileRule::tooling);
+                if (!expanded)
+                    refusal = expanded.error();
+                else if (auto checked = checkCodeLoads(*expanded, command); !checked)
+                    refusal = checked.error();
+                else if (auto compiler = checkCompilerPath(command); !compiler)
+                    refusal = compiler.error();
+            }
+            if (!refusal.empty()) {
+                report.failure = std::move(refusal);
+                continue;
+            }
             auto result = runProcess(*clangTidy, argv, "", root);
             if (!result) {
                 report.failure = result.error();

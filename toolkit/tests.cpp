@@ -363,9 +363,25 @@ int runChildMode(const std::vector<std::string>& args)
         return 3;
     }
     if (mode == "compiler") {
-        // Stands in for a gcc asked `-x <language> -E -v -` (`fakeCompiler`): args[2..] are its own
-        // arguments.
+        // Stands in for a gcc asked `-x <language> -E -v -`, or for the pinned clang or clang-tidy
+        // (`fakeCompiler`): args[2..] are its own arguments.
         const std::string self = testExecutablePath();
+        if (args.size() == 3 && args[2] == "--version") {
+            std::fputs(("clang version " + std::string(clangFormatVersion) + "\n").c_str(), stdout);
+            return 0;
+        }
+        if (std::find(args.begin() + 2, args.end(), "-###") != args.end()) {
+            std::string job = " \"";
+            for (const char c : self) {
+                if (c == '"' || c == '\\' || c == '$')
+                    job.push_back('\\');
+                job.push_back(c);
+            }
+            job += "\" \"-cc1\"\n" + readFile(self + ".jobs").value_or("");
+            std::fwrite(job.data(), 1, job.size(), stderr);
+            std::ofstream(pathFromUtf8(self + ".listings"), std::ios::binary | std::ios::app) << "-###\n";
+            return 0;
+        }
         std::string line, language;
         for (std::size_t i = 2; i < args.size(); ++i) {
             line += (i == 2 ? "" : " ") + args[i];
@@ -373,6 +389,8 @@ int runChildMode(const std::vector<std::string>& args)
                 language = args[i + 1];
         }
         std::ofstream(pathFromUtf8(self + ".runs"), std::ios::binary | std::ios::app) << line << '\n';
+        if (language.empty())
+            return 1;
         const std::expected<std::string, std::string> said = readFile(self + "." + language);
         if (!said)
             return 1;

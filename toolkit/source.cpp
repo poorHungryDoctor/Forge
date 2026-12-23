@@ -6479,16 +6479,6 @@ struct CompilerHeaders {
     std::string missing;
 };
 
-// root (a repository's top) as `compilerFile` spells a file in it, links followed and, on Windows,
-// a short name long, so that whether a file is inside it can be told from the two spellings; root
-// itself when it cannot be followed.
-std::string canonicalTop(std::string_view root)
-{
-    std::error_code error;
-    const std::filesystem::path real = std::filesystem::canonical(pathFromUtf8(root), error);
-    return error ? std::string(root) : pathToUtf8(real);
-}
-
 // The file the program compiler runs, as the build runs it: a path, as written or under directory
 // (the command's); a bare name, from the first of PATH's directories that has it, on Windows with
 // `.exe` after a name without an extension. file: it, links followed; place: where it is named,
@@ -8702,6 +8692,12 @@ std::expected<void, std::string> compareWithClang(Session& session, Reference& r
     if (!clang)
         return std::unexpected(clang.error());
     const std::string directory = session.canonical(command.directory);
+    // Each of the two clang runs, once its jobs are clang's own; path is forge's own file in it.
+    auto runChecked = [&](std::vector<std::string>& arguments, std::string_view path) -> std::expected<ProcessResult, std::string> {
+        if (auto jobs = checkClangJobs(*clang, arguments, command, UnitOutput::none, std::array<std::string_view, 1>{ path }); !jobs)
+            return failed(jobs.error());
+        return runProcess(*clang, arguments, "", directory);
+    };
     auto stripped = stripCompileOutputArgs(command);
     if (!stripped)
         return failed(stripped.error());
@@ -8764,8 +8760,8 @@ std::expected<void, std::string> compareWithClang(Session& session, Reference& r
     }
     if (!unit.unresolved.empty())
         searchLast(stubs);
-    arguments.insert(arguments.end(), command.arguments.begin() + static_cast<std::ptrdiff_t>(stripped->tailIndex), command.arguments.end());
-    const auto ran = runProcess(*clang, arguments, "", directory);
+    arguments.insert(arguments.end(), stripped->tail.begin(), stripped->tail.end());
+    const auto ran = runChecked(arguments, stubs);
     if (!ran)
         return std::unexpected(ran.error());
     // A unit clang names an error in has no reading to compare with, whatever it printed.
@@ -8929,7 +8925,7 @@ std::expected<void, std::string> compareWithClang(Session& session, Reference& r
     for (std::string_view more : { stripped->clStyle ? "/Zs" : "-fsyntax-only", stripped->clStyle ? "/w" : "-w", "-Xclang", "-dump-tokens" })
         reading.emplace_back(more);
     reading.push_back(readBack);
-    const auto dumped = runProcess(*clang, reading, "", directory);
+    const auto dumped = runChecked(reading, readBack);
     if (!dumped)
         return std::unexpected(dumped.error());
     if (dumped->exitCode != 0)
@@ -9372,7 +9368,10 @@ constexpr std::string_view tokensHelp =
     "  --reference  compare forge's --expanded tokens of each file's unit with\n"
     "               the pinned clang's (clang -E with the arguments of the file's\n"
     "               compile_commands.json entry, each one it has; --all: every\n"
-    "               entry), read back by clang's own lexer\n"
+    "               entry), read back by clang's own lexer; an entry whose\n"
+    "               arguments load code or run a program from inside the\n"
+    "               repository (-fplugin=, -Xclang -load, -B, ...) or name a\n"
+    "               configuration file is not run: that is the unit's problem\n"
     "  --replay M   on, off, check, resource or check-resource, with --expanded\n"
     "               or --reference: on reads a file included again under the\n"
     "               same macros, directories and dialect once, and copies what\n"

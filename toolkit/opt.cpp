@@ -63,56 +63,56 @@ std::string optHelp()
            "                 [--profile <file>] [--text]\n"
            "\n"
            "Compile C/C++ units with Clang " +
-           std::string(clangFormatVersion) + " and report optimization remarks.\n"
-                                             "\n"
-                                             "  --loops          Also report each loop: its versions in the optimized IR,\n"
-                                             "                   their loop-carried cycles, trip counts and operations.\n"
-                                             "  --machine <file> Bound each loop version's cycles per iteration by its\n"
-                                             "                   slowest cycle and its busiest resource (an operation\n"
-                                             "                   class, L1 loads or stores, or the issue slots of its\n"
-                                             "                   machine loop), from a forge-machine-1 file (forge\n"
-                                             "                   hardware measure). Implies --loops.\n"
-                                             "  --what-if <file>:<line>\n"
-                                             "                   Compile the loop at that line again with one promise\n"
-                                             "                   each (__restrict, reassociation, alignment, a trip\n"
-                                             "                   count multiple, -fno-math-errno for the math\n"
-                                             "                   functions it calls, [[gnu::const]] on other\n"
-                                             "                   functions it calls) and list those that change the\n"
-                                             "                   machine code of the functions that hold it, with its\n"
-                                             "                   vector width, copies of the body per iteration\n"
-                                             "                   (unrolled), versions and instructions per element,\n"
-                                             "                   the fewest predicted cycles per element first with\n"
-                                             "                   --machine, else the fewest instructions per element;\n"
-                                             "                   and with every promise at once, listed when that\n"
-                                             "                   beats each promise alone.\n"
-                                             "                   Selects the file's unit when no other is named.\n"
-                                             "                   Implies --loops.\n"
-                                             "  --profile <file> Keep the loops of functions with samples in a profile\n"
-                                             "                   from forge cpu --out, most sampled first, and list\n"
-                                             "                   only those functions' remarks; summary.leftOut\n"
-                                             "                   counts the rest. Implies --loops.\n"
-                                             "  --changed        Select units changed from HEAD plus untracked units\n"
-                                             "                   (default).\n"
-                                             "  --base <rev>     Select units changed between the merge base and HEAD;\n"
-                                             "                   compile current files.\n"
-                                             "  --all            Select all units in compile_commands.json.\n"
-                                             "  <path>...        Select specific source files, relative to the working\n"
-                                             "                   directory.\n"
-                                             "  --missed-only    List missed optimizations only (default).\n"
-                                             "  --all-remarks    Also list successful optimizations and analysis remarks.\n"
-                                             "  --pass <name>    Filter by exact pass name, ignoring case (e.g. inline,\n"
-                                             "                   loop-vectorize).\n"
-                                             "  --compile-commands <p>\n"
-                                             "                   Explicit compile_commands.json path or build directory.\n"
-                                             "  --text           Show remarks and summary as text instead of JSON.\n"
-                                             "  -h, --help       Show this help.\n"
-                                             "\n"
-                                             "Needs compile_commands.json at the repository root (or working directory\n"
-                                             "outside Git). Keeps explicit optimization levels; otherwise uses -O2. Counts\n"
-                                             "include all matching kinds.\n"
-                                             "Example: forge opt src/main.cpp --pass loop-vectorize --text\n"
-                                             "Exit 0 on success (including missed remarks), 2 on invalid input or\n"
-                                             "compilation failure.\n";
+           std::string(clangFormatVersion) + " and report optimization remarks.\n" + std::string(codeLoadsHelp) +
+           "\n"
+           "  --loops          Also report each loop: its versions in the optimized IR,\n"
+           "                   their loop-carried cycles, trip counts and operations.\n"
+           "  --machine <file> Bound each loop version's cycles per iteration by its\n"
+           "                   slowest cycle and its busiest resource (an operation\n"
+           "                   class, L1 loads or stores, or the issue slots of its\n"
+           "                   machine loop), from a forge-machine-1 file (forge\n"
+           "                   hardware measure). Implies --loops.\n"
+           "  --what-if <file>:<line>\n"
+           "                   Compile the loop at that line again with one promise\n"
+           "                   each (__restrict, reassociation, alignment, a trip\n"
+           "                   count multiple, -fno-math-errno for the math\n"
+           "                   functions it calls, [[gnu::const]] on other\n"
+           "                   functions it calls) and list those that change the\n"
+           "                   machine code of the functions that hold it, with its\n"
+           "                   vector width, copies of the body per iteration\n"
+           "                   (unrolled), versions and instructions per element,\n"
+           "                   the fewest predicted cycles per element first with\n"
+           "                   --machine, else the fewest instructions per element;\n"
+           "                   and with every promise at once, listed when that\n"
+           "                   beats each promise alone.\n"
+           "                   Selects the file's unit when no other is named.\n"
+           "                   Implies --loops.\n"
+           "  --profile <file> Keep the loops of functions with samples in a profile\n"
+           "                   from forge cpu --out, most sampled first, and list\n"
+           "                   only those functions' remarks; summary.leftOut\n"
+           "                   counts the rest. Implies --loops.\n"
+           "  --changed        Select units changed from HEAD plus untracked units\n"
+           "                   (default).\n"
+           "  --base <rev>     Select units changed between the merge base and HEAD;\n"
+           "                   compile current files.\n"
+           "  --all            Select all units in compile_commands.json.\n"
+           "  <path>...        Select specific source files, relative to the working\n"
+           "                   directory.\n"
+           "  --missed-only    List missed optimizations only (default).\n"
+           "  --all-remarks    Also list successful optimizations and analysis remarks.\n"
+           "  --pass <name>    Filter by exact pass name, ignoring case (e.g. inline,\n"
+           "                   loop-vectorize).\n"
+           "  --compile-commands <p>\n"
+           "                   Explicit compile_commands.json path or build directory.\n"
+           "  --text           Show remarks and summary as text instead of JSON.\n"
+           "  -h, --help       Show this help.\n"
+           "\n"
+           "Needs compile_commands.json at the repository root (or working directory\n"
+           "outside Git). Keeps explicit optimization levels; otherwise uses -O2. Counts\n"
+           "include all matching kinds.\n"
+           "Example: forge opt src/main.cpp --pass loop-vectorize --text\n"
+           "Exit 0 on success (including missed remarks), 2 on invalid input or\n"
+           "compilation failure.\n";
 }
 
 std::expected<OptOptions, std::string> parseOptArgs(std::span<const std::string_view> args)
@@ -1288,6 +1288,8 @@ std::expected<StagedCompile, std::string> compileStaged(const std::string& drive
     auto arguments = unitCompileArguments(command, UnitOutput::textIr, UnitFlags::analysis, frontEndFlags, frontEnd);
     if (!arguments)
         return std::unexpected(arguments.error());
+    if (auto jobs = checkClangJobs(driver, *arguments, command, UnitOutput::textIr, std::array<std::string_view, 1>{ frontEnd }); !jobs)
+        return std::unexpected(command.file + ": " + jobs.error());
     if (auto ran = runClang(driver, *arguments, command); !ran)
         return std::unexpected(ran.error());
     if (auto ran = runClang(driver, irStageArguments(*flags, cl, false, optimizerFlags(optimizerYaml), frontEnd, optimized), command); !ran)
@@ -2773,24 +2775,247 @@ std::string formatLoopText(const std::vector<LoopReport>& loops)
     return out;
 }
 
+// The options of clang 23.1.1 (`clang --help-hidden`, `clang -cc1 -help`, `clang-cl /?`, then each
+// tried; options with no help text, `-fuse-ld=`, `--ld-path=`, `--prefix`, are listed by none of
+// the three) whose value is code clang loads, or a place it runs a program from before `-###` can
+// list its jobs, so that one inside the repository runs the repository's code:
+//   `-fplugin=`, `-fpass-plugin=` (driver and -cc1), `-load` (-cc1; `-load=` is an unknown
+//   argument): a plugin. A DLL's `DllMain` ran in clang.exe for `-fplugin=` under -fsyntax-only
+//   and for `-fpass-plugin=` under -c; `-fplugin=` reaches -cc1 as `-load`.
+//   `--hipspv-pass-plugin=`: a pass plugin of HIP's `SPIR-V` compile (help: `<dsopath>`; not tried).
+//   `-B`, `--prefix`, `-ccc-install-dir`: where clang looks for its programs, and among them the
+//   GPU probe it runs while it builds the jobs, under -### too: `--target=amdgcn-amd-amdhsa
+//   -mcpu=native -B <dir>` ran `<dir>/amdgpu-arch`, `-ccc-install-dir <dir>` the same, and
+//   `-fopenmp -fopenmp-targets=nvptx64-nvidia-cuda -B <dir>` ran `<dir>/nvptx-arch`.
+//   `--offload-arch-tool=`: that probe itself (ran under -### with `--offload-arch=native`).
+// Not on the list, since what they locate runs as a job, if at all, and forge runs a compile only
+// when `checkClangJobs` finds every job is clang's own: `--sysroot`, `--gcc-toolchain=`,
+// `--gcc-install-dir=` (a Linux target's gcc installation, whose `as` clang runs only without the
+// integrated assembler, which `checkClangJobs` then asks for; under -### none of them made clang
+// run the GPU probe from them), `--cuda-path=` and `--ptxas-path=` (`ptxas` and `fatbinary` jobs of
+// a CUDA object), `--dxv-path=` and `--spirv-val-path=` (validators, jobs by their help; -### ran
+// neither from them), and `-ccc-gcc-name`, `-fuse-ld=`, `--ld-path=` and `-fthinlto-distributor=`
+// (a link's; forge never links, and under -c -### ran nothing of them). Nor are `-mllvm -load=`
+// (run: LLVM's unknown argument), `-Xclangas -load` (run: -cc1as's unknown argument), `-isysroot`
+// (runs no `as` from it), `/vctoolsdir` and `/winsysroot` (clang-cl links with its own lld-link;
+// they give -libpath alone); by their help, `--rocm-path`, `--hip-path`, `--hip-device-lib=` and
+// the `--libomptarget-*-bc-path=` (bitcode linked into device code, which clang does not run),
+// `-fplugin-arg-`, `-plugin` and `-add-plugin` (name what a loaded plugin does, load nothing), and
+// `-resource-dir` and the include, module and profile paths (data clang reads, not code).
+enum class LoadForm {
+    joined,     // -fplugin=<path>
+    separate,   // -load <path>
+    joinedOrNot // -B<path> or -B <path>
+};
+enum class LoadValue {
+    path,  // a file or directory, resolved as clang does: absolute, or under the working directory
+    config // a configuration file or its directory: refused wherever it is
+};
+struct LoadOption {
+    std::string_view name;
+    LoadForm form;
+    LoadValue value;
+};
+constexpr std::array<LoadOption, 13> loadOptions{ {
+    { "-fplugin=", LoadForm::joined, LoadValue::path },
+    { "-fpass-plugin=", LoadForm::joined, LoadValue::path },
+    { "-load", LoadForm::separate, LoadValue::path },
+    { "--hipspv-pass-plugin=", LoadForm::joined, LoadValue::path },
+    { "-B", LoadForm::joinedOrNot, LoadValue::path },
+    { "--prefix=", LoadForm::joined, LoadValue::path },
+    { "--prefix", LoadForm::separate, LoadValue::path },
+    { "-ccc-install-dir", LoadForm::separate, LoadValue::path },
+    { "--offload-arch-tool=", LoadForm::joined, LoadValue::path },
+    // A configuration file holds arguments forge would not see, and clang searches the two
+    // directories for one, its default configuration included.
+    { "--config=", LoadForm::joined, LoadValue::config },
+    { "--config", LoadForm::separate, LoadValue::config },
+    { "--config-user-dir=", LoadForm::joined, LoadValue::config },
+    { "--config-system-dir=", LoadForm::joined, LoadValue::config },
+} };
+
+// Whether value, an option's path, is inside top or cannot be told to be outside it (top empty). A
+// relative path is taken under directory, the command's, where clang runs, and under forge's own
+// working directory, where libclang runs in forge; a bare name too, since Windows' LoadLibrary
+// searches the working directory. Each place is taken as written and with links followed, as for a
+// compiler (`compilerHeaders`).
+bool loadsFromInside(std::string_view value, std::string_view directory, std::string_view top)
+{
+    if (top.empty())
+        return true;
+    std::error_code error;
+    const std::filesystem::path named = pathFromUtf8(value);
+    const std::filesystem::path working = std::filesystem::current_path(error);
+    if (error)
+        return true;
+    for (const std::filesystem::path& base : { pathFromUtf8(directory), working }) {
+        const std::filesystem::path place = (base / named).lexically_normal();
+        if (isPathUnderRoot(pathToUtf8(place), top))
+            return true;
+        const std::filesystem::path real = std::filesystem::weakly_canonical(place, error);
+        if (error || isPathUnderRoot(pathToUtf8(real), top))
+            return true;
+    }
+    return false;
+}
+
+// Whether value starts with two separators: a share on another machine (`\\host\share`,
+// `//host/share`, the loopback `\\localhost\C$` too) or a Windows device path (`\\?\`, `\\.\`),
+// which the repository names and the machine forge runs on does not own.
+bool namesAnotherMachine(std::string_view value)
+{
+    auto separator = [](char c) { return c == '/' || c == '\\'; };
+    return value.size() > 1 && separator(value[0]) && separator(value[1]);
+}
+
+// What `checkCodeLoads` knows of a command across the argument lists it reads: forwarded, an
+// argument of a -cc1 list (-Xclang, -Wp, -Xpreprocessor, -Xanalyzer) went to an offload compile
+// (-Xarch_, -Xopenmp-target, -Xoffload-compiler), where clang puts it among the host's in the order
+// written; load, a -load is in some list.
+struct CodeLoadScan {
+    std::string_view directory, top;
+    bool forwarded = false;
+    bool load = false;
+};
+
+// Checks one list of arguments that clang reads in order: the command's, or those one carrier
+// gathers. clang adds the values of each carrier to its -cc1 command together, in the order
+// written: those of -Xclang and -Xclang= in one run, those of -Wp, and -Xpreprocessor in another,
+// those of -Xanalyzer in a third (measured, `-###`); clang-cl parses its /clang: values as one list
+// of their own, after the command's. Each list is checked in the same way, in every spelling, so
+// that an option clang-cl ignores but clang reads is still seen. An argument after an option that
+// takes one is checked as its value and as an argument itself. Such an option last in its list is a
+// problem: clang pairs it with what follows the list (`-Xclang -load` alone loaded `-faddrsig`, the
+// next -cc1 argument, by `-###`).
+std::expected<void, std::string> scanCodeLoads(std::span<const std::string_view> arguments, CodeLoadScan& scan)
+{
+    std::vector<std::string_view> xclang, preprocessor, analyzer, passThrough;
+    auto unpaired = [](std::string_view option) {
+        return std::unexpected(std::string(option).append(" with no argument after it is not passed: forge cannot tell what clang pairs with it"));
+    };
+    for (std::size_t i = 0; i < arguments.size(); ++i) {
+        const std::string_view argument = arguments[i];
+        const bool last = i + 1 == arguments.size();
+        // clang expands the command's own response files before it reads an argument
+        // (`expandResponseFiles`), but those it passes on to -cc1, which -cc1 expands, are not
+        // forge's to read.
+        if (argument.starts_with('@'))
+            return std::unexpected("response file passed on to clang's -cc1 is not supported: " + std::string(argument));
+        if (argument.starts_with("/clang:") || argument.starts_with("-clang:")) {
+            passThrough.push_back(argument.substr(7));
+            continue;
+        }
+        if (argument.starts_with("-Xclang=")) {
+            xclang.push_back(argument.substr(8));
+            continue;
+        }
+        if (argument.starts_with("-Wp,")) {
+            for (std::string_view rest = argument.substr(4);;) {
+                const std::size_t comma = rest.find(',');
+                preprocessor.push_back(rest.substr(0, comma));
+                if (comma == std::string_view::npos)
+                    break;
+                rest.remove_prefix(comma + 1);
+            }
+            continue;
+        }
+        std::vector<std::string_view>* list = argument == "-Xclang"          ? &xclang
+                                              : argument == "-Xpreprocessor" ? &preprocessor
+                                              : argument == "-Xanalyzer"     ? &analyzer
+                                                                             : nullptr;
+        if (list != nullptr) {
+            if (last)
+                return unpaired(argument);
+            list->push_back(arguments[++i]);
+            continue;
+        }
+        if (argument.starts_with("-Xarch_") || argument == "-Xopenmp-target" || argument.starts_with("-Xopenmp-target=") ||
+            argument.starts_with("-Xoffload-compiler")) {
+            if (last)
+                return unpaired(argument);
+            const std::string_view forwarded = arguments[++i];
+            scan.forwarded = scan.forwarded || forwarded.starts_with("-Xclang") || forwarded.starts_with("-Wp,") || forwarded == "-Xpreprocessor" ||
+                             forwarded == "-Xanalyzer";
+            if (auto checked = scanCodeLoads(arguments.subspan(i, 1), scan); !checked)
+                return checked;
+            continue;
+        }
+        for (const LoadOption& option : loadOptions) {
+            const bool separate = argument == option.name && option.form != LoadForm::joined;
+            const bool joined = option.form != LoadForm::separate && argument.starts_with(option.name) &&
+                                (option.form == LoadForm::joined || argument.size() > option.name.size());
+            if (!separate && !joined)
+                continue;
+            if (separate && last)
+                return unpaired(argument);
+            const std::string_view value = separate ? arguments[i + 1] : argument.substr(option.name.size());
+            const std::string written = separate ? std::string(argument).append(" ").append(value) : std::string(argument);
+            if (option.value == LoadValue::config)
+                return std::unexpected("configuration files are not supported; put their arguments in compile_commands.json: " + written);
+            scan.load = scan.load || option.name == "-load";
+            if (namesAnotherMachine(value))
+                return std::unexpected("argument that loads code from another machine or a device is not passed: " + written);
+            if (loadsFromInside(value, scan.directory, scan.top))
+                return std::unexpected("argument that loads code from inside the repository is not passed: " + written);
+            break;
+        }
+    }
+    for (const std::vector<std::string_view>* list : { &xclang, &preprocessor, &analyzer, &passThrough })
+        if (!list->empty())
+            if (auto checked = scanCodeLoads(*list, scan); !checked)
+                return checked;
+    return {};
+}
+
 } // namespace
+
+std::expected<void, std::string> checkCodeLoads(std::span<const std::string> expanded, const CompileCommand& command)
+{
+    std::vector<std::string_view> arguments;
+    for (std::size_t i = 1; i < expanded.size() && expanded[i] != "--"; ++i)
+        arguments.emplace_back(expanded[i]);
+    CodeLoadScan scan{ command.directory, command.top };
+    if (auto checked = scanCodeLoads(arguments, scan); !checked)
+        return checked;
+    if (scan.load && scan.forwarded)
+        return std::unexpected("-load with -cc1 arguments forwarded to an offload compile is not passed: forge cannot tell which argument it loads");
+    return {};
+}
+
+std::expected<void, std::string> checkCompilerPath(const CompileCommand& command)
+{
+    if (command.arguments.empty())
+        return {};
+    const std::string_view compiler = command.arguments.front();
+    // A bare name has no directory: clang searches none for its configuration (llvm's
+    // `ExpansionContext::findConfigFile` skips an empty directory).
+    if (compiler.find_first_of("/\\") == std::string_view::npos)
+        return {};
+    if (namesAnotherMachine(compiler) || loadsFromInside(compiler, command.directory, command.top))
+        return std::unexpected("compiler inside the repository or on another machine is not given to clang-tidy, which reads configuration files and runs programs from its directory: " +
+                               std::string(compiler));
+    return {};
+}
 
 std::expected<StrippedCompileArgs, std::string> stripCompileOutputArgs(const CompileCommand& command,
                                                                        bool stripOptRemarks)
 {
+    auto expanded = expandResponseFiles(command, ResponseFileRule::driver);
+    if (!expanded)
+        return std::unexpected(expanded.error());
+    if (auto checked = checkCodeLoads(*expanded, command); !checked)
+        return std::unexpected(checked.error());
     StrippedCompileArgs stripped;
     stripped.clStyle = isClStyle(command);
-    std::size_t end = command.arguments.size();
+    std::size_t end = expanded->size();
 
     for (std::size_t i = 1; i < end; ++i) {
-        const std::string spelled = slashedOpenMp(command.arguments[i], stripped.clStyle);
+        const std::string spelled = slashedOpenMp((*expanded)[i], stripped.clStyle);
         std::string_view original = spelled;
         if (original == "--") {
             end = i;
             break;
         }
-        if (original.starts_with('@'))
-            return std::unexpected("response files are not supported; expand them in compile_commands.json");
         std::string_view arg = original;
         // clang-cl reads a bare -MD, -MDd, -MT, -MTd or -LDd as the runtime library (the spelling
         // CMake writes; -MD defines `_DLL`), takes no value after it, and ignores the other bare -M
@@ -2806,7 +3031,7 @@ std::expected<StrippedCompileArgs, std::string> stripCompileOutputArgs(const Com
                                 (stripped.clStyle && (arg == "/Fo" || arg == "/Fe" || arg == "/Fd" || arg == "/Fa" || arg == "/FA"));
         if (takesValue) {
             ++i;
-            if (i == end || command.arguments[i] == "--")
+            if (i == end || (*expanded)[i] == "--")
                 return std::unexpected(std::string(arg) + " is missing its value in compile_commands.json");
             continue;
         }
@@ -2832,7 +3057,18 @@ std::expected<StrippedCompileArgs, std::string> stripCompileOutputArgs(const Com
         }
         stripped.arguments.emplace_back(original);
     }
-    stripped.tailIndex = end;
+    stripped.tail.assign(std::make_move_iterator(expanded->begin() + static_cast<std::ptrdiff_t>(end)), std::make_move_iterator(expanded->end()));
+    // The unit's file last, as a build writes it, goes after what forge adds: clang then reads it
+    // as an input whatever the argument before it takes, and the file stands for any other in the
+    // compile's key (`ClangJobPlans`). One clang would read as an option or a response file stays.
+    if (stripped.tail.empty() && !stripped.arguments.empty()) {
+        const std::string_view last = stripped.arguments.back();
+        const bool plain = !last.starts_with('-') && !last.starts_with('@') && !(stripped.clStyle && last.starts_with('/'));
+        if (plain && namesFile(last, command.file, command.directory)) {
+            stripped.tail.push_back(std::move(stripped.arguments.back()));
+            stripped.arguments.pop_back();
+        }
+    }
     return stripped;
 }
 
@@ -2869,8 +3105,7 @@ std::expected<std::vector<std::string>, std::string> unitCompileArguments(const 
         result.push_back("/Fo" + std::string(output));
     else
         result.insert(result.end(), { "-o", std::string(output) });
-    const auto tailOffset = static_cast<std::ptrdiff_t>(stripped->tailIndex);
-    result.insert(result.end(), command.arguments.begin() + tailOffset, command.arguments.end());
+    result.insert(result.end(), stripped->tail.begin(), stripped->tail.end());
     return result;
 }
 
@@ -3027,6 +3262,8 @@ int optCommand(std::span<const std::string_view> args, Sink out, Sink err)
             auto compileArgs = optCompileArguments(unit.command, objPath, yamlPath);
             if (!compileArgs)
                 return fail(unit.file + ": " + compileArgs.error());
+            if (auto jobs = checkClangJobs(*driver, *compileArgs, unit.command, UnitOutput::object, std::array<std::string_view, 2>{ objPath, yamlPath }); !jobs)
+                return fail(unit.file + ": " + jobs.error());
             auto compiled = runProcess(*driver, *compileArgs, "", unit.command.directory);
             if (!compiled)
                 return fail(unit.file + ": " + compiled.error());
@@ -3246,9 +3483,9 @@ int runOptTests()
         // clang command drops the same spellings as dependency-file options.
         using Strings = std::vector<std::string>;
         auto runtime = stripCompileOutputArgs(CompileCommand{ "C:/b", "a.c", { "clang-cl", "-MT", "-DFOO", "-MTd", "-MD", "/clang:-MD", "/clang:-MF", "/clang:x.d", "/c", "a.c" } });
-        OPT_CHECK(runtime && runtime->arguments == Strings({ "-MT", "-DFOO", "-MTd", "-MD", "a.c" }));
+        OPT_CHECK(runtime && runtime->arguments == Strings({ "-MT", "-DFOO", "-MTd", "-MD" }) && runtime->tail == Strings({ "a.c" }));
         auto dependencies = stripCompileOutputArgs(CompileCommand{ "/b", "a.c", { "clang", "-MT", "target", "-MD", "-MF", "x.d", "-DFOO", "-c", "a.c" } });
-        OPT_CHECK(dependencies && dependencies->arguments == Strings({ "-DFOO", "a.c" }));
+        OPT_CHECK(dependencies && dependencies->arguments == Strings({ "-DFOO" }) && dependencies->tail == Strings({ "a.c" }));
     }
 
     // 6. Natural loops, their nesting, cycles and trip counts, on hand-written IR: a sum over a

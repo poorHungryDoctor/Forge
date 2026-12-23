@@ -39,8 +39,7 @@ std::string odrHelp()
            "\n"
            "Detect cross-translation-unit ODR violations and ABI layout drift with\n"
            "libclang " +
-           std::string(clangFormatVersion) +
-           ".\n"
+           std::string(clangFormatVersion) + ".\n" + std::string(codeLoadsHelp) +
            "\n"
            "  --all           Analyze all units in compile_commands.json (default).\n"
            "  --changed       Analyze units changed from HEAD plus untracked units.\n"

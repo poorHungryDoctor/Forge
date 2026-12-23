@@ -2911,6 +2911,23 @@ void includedHeadersTakeTheIncludersLanguage()
     removeTree(tree);
 }
 
+// `--reference` runs the pinned clang only on jobs that are its own: a command whose last argument
+// takes a value (`-I`) would take forge's -E as it, and clang would then link, with the command's
+// --ld-path= (a fake that records its runs). The unit is that problem, and nothing runs.
+void referenceRunsOnlyClangsOwnJobs()
+{
+    const std::string tree = makeSourceTree({ { "a.c", "int a;\n" } }, true);
+    const ScopedVariable mode(childModeEnvVar, "compiler");
+    const std::string linker = fakeCompiler(tree + "tools", "ld");
+    writeFixture(tree + "compile_commands.json", "[{\"directory\":\".\",\"file\":\"a.c\",\"arguments\":[\"clang\",\"--target=x86_64-linux-gnu\",\"--ld-path=" + slashes(linker) +
+                                                     "\",\"a.c\",\"-I\"]}]");
+    const Result run = tokensIn(tree, { "--reference", "a.c" });
+    CHECK((run.out + run.err).find("a.c: -I, the command's last argument, takes a value: clang would take forge's -E as it, so forge cannot pass the command") != std::string::npos);
+    std::error_code error;
+    CHECK(!std::filesystem::exists(pathFromUtf8(linker + ".runs"), error));
+    removeTree(tree);
+}
+
 // `--reference` sets forge's expanded tokens of a file against the pinned clang's. They are equal
 // when every macro is the repository's or clang's own: a header neither finds counts as nothing,
 // strings join across the branch between them, `_Pragma` leaves the program, a raw string keeps a
@@ -3293,6 +3310,7 @@ int runSourceTests()
     limitsStopAUnitAndAreNamed();
     includedHeadersTakeTheIncludersLanguage();
     referenceComparesWithClangAndNamesTheCause();
+    referenceRunsOnlyClangsOwnJobs();
     referenceIsAGate();
     aDirectoryReachedByItsShortNameReadsAsByItsLongName();
     unitsStartWithTheMacrosOfTheirCommand();

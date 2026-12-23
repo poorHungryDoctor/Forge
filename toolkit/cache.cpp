@@ -119,6 +119,9 @@ std::string cacheHelp()
            "                     thread).\n"
            "  -h, --help         Show this help.\n"
            "\n"
+           "gaps compiles each unit with the pinned clang.\n" +
+           std::string(codeLoadsHelp) +
+           "\n"
            "Each thread has its own L1 and L2; all threads share the last level.\n"
            "Example: forge cache run --text -- ./matmul 512\n"
            "Exit 0 with a report; 2 on invalid input, or when the program writes no\n"
@@ -1280,6 +1283,8 @@ int cacheGaps(std::span<const std::string_view> args, Sink out, Sink err)
             auto arguments = unitCompileArguments(unit.command, UnitOutput::textIr, UnitFlags::analysis, extra, irPath);
             if (!arguments)
                 return std::unexpected(unit.file + ": " + arguments.error());
+            if (auto jobs = checkClangJobs(drivers[i], *arguments, unit.command, UnitOutput::textIr, std::array<std::string_view, 1>{ irPath }); !jobs)
+                return std::unexpected(unit.file + ": " + jobs.error());
             if (auto compiled = runClang(drivers[i], *arguments, unit.command); !compiled)
                 return std::unexpected(compiled.error());
             auto ir = readFile(irPath);

@@ -73,6 +73,44 @@ bool isAbsolutePath(std::string_view path)
     return !path.empty() && (path[0] == '/' || path[0] == '\\' || (path.size() > 1 && path[1] == ':'));
 }
 
+bool namesFile(std::string_view argument, std::string_view file, std::string_view directory)
+{
+    // A path as it is compared: itself when absolute, else directory, a slash and the path, read in
+    // place, since `ClangJobPlans` asks it of each argument of each unit.
+    struct Joined {
+        std::string_view head, separator, tail;
+        std::size_t size() const { return head.size() + separator.size() + tail.size(); }
+        char operator[](std::size_t i) const
+        {
+            return i < head.size() ? head[i] : i < head.size() + separator.size() ? separator[i - head.size()]
+                                                                                  : tail[i - head.size() - separator.size()];
+        }
+    };
+    auto joined = [&](std::string_view path) {
+        if (isAbsolutePath(path))
+            return Joined{ path, {}, {} };
+        const bool slash = !directory.empty() && directory.back() != '/' && directory.back() != '\\';
+        return Joined{ directory, slash ? "/" : "", path };
+    };
+    auto comparable = [](char c) {
+        if (c == '\\')
+            return '/';
+#ifdef _WIN32
+        // Windows paths ignore case.
+        return static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+#else
+        return c;
+#endif
+    };
+    const Joined a = joined(argument), b = joined(file);
+    if (a.size() != b.size())
+        return false;
+    for (std::size_t i = 0; i < a.size(); ++i)
+        if (comparable(a[i]) != comparable(b[i]))
+            return false;
+    return true;
+}
+
 // --- Cache keys, shared with forge keys ---
 
 std::filesystem::path pathFromUtf8(std::string_view text)
@@ -725,6 +763,13 @@ bool isPathUnderRoot(std::string_view path, std::string_view root)
     return path.size() == root.size() || normalizedPathChar(path[root.size()]) == '/';
 }
 
+std::string canonicalTop(std::string_view root)
+{
+    std::error_code error;
+    const std::filesystem::path real = std::filesystem::canonical(pathFromUtf8(root), error);
+    return error ? std::string(root) : pathToUtf8(real);
+}
+
 std::expected<std::string_view, std::string> metadataRecord(const std::vector<std::string_view>& records, long id)
 {
     if (id < 0 || static_cast<std::size_t>(id) >= records.size() || records[static_cast<std::size_t>(id)].empty())
@@ -1329,56 +1374,340 @@ std::string longPath(std::string path)
     return path;
 }
 
-std::vector<std::string> splitShellCommand(std::string_view cmd)
-{
-    std::vector<std::string> out;
-    std::string cur;
-    bool inToken = false;
-    bool inSingle = false;
-    bool inDouble = false;
+// --- Command lines and response files, as clang 23.1.1 splits and reads them ---
 
-    for (std::size_t i = 0; i < cmd.size(); ++i) {
-        char c = cmd[i];
-        if (inSingle) {
-            if (c == '\'')
-                inSingle = false;
-            else
-                cur.push_back(c);
+namespace {
+
+bool isCommandLineSpace(char c)
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+bool isWindowsSpace(char c)
+{
+    return isCommandLineSpace(c) || c == '\0';
+}
+
+// llvm's `parseBackslash`: the run of backslashes at text[i] and the double quote after it, if any.
+// Before a double quote, each pair is one backslash, and an odd one out makes the quote literal;
+// elsewhere every backslash is literal. Returns the index of the run's last character consumed.
+std::size_t windowsBackslashes(std::string_view text, std::size_t i, std::string& token)
+{
+    std::size_t count = 0;
+    do {
+        ++i;
+        ++count;
+    } while (i != text.size() && text[i] == '\\');
+    if (i != text.size() && text[i] == '"') {
+        token.append(count / 2, '\\');
+        if (count % 2 == 0)
+            return i - 1;
+        token.push_back('"');
+        return i;
+    }
+    token.append(count, '\\');
+    return i - 1;
+}
+
+} // namespace
+
+std::vector<std::string> tokenizeGnuCommandLine(std::string_view text)
+{
+    std::vector<std::string> tokens;
+    std::string token;
+    bool inToken = false;
+    for (std::size_t i = 0, end = text.size(); i != end; ++i) {
+        if (!inToken) {
+            while (i != end && isCommandLineSpace(text[i]))
+                ++i;
+            if (i == end)
+                break;
+            inToken = true;
+        }
+        const char c = text[i];
+        if (i + 1 < end && c == '\\') {
+            token.push_back(text[++i]);
             continue;
         }
-        if (inDouble) {
-            if (c == '\\' && i + 1 < cmd.size() && (cmd[i + 1] == '"' || cmd[i + 1] == '\\')) {
-                cur.push_back(cmd[++i]);
-            } else if (c == '"') {
-                inDouble = false;
-            } else {
-                cur.push_back(c);
+        if (c == '"' || c == '\'') {
+            ++i;
+            while (i != end && text[i] != c) {
+                if (text[i] == '\\' && i + 1 != end)
+                    ++i;
+                token.push_back(text[i]);
+                ++i;
             }
+            if (i == end)
+                break;
             continue;
         }
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-            if (inToken) {
-                out.push_back(std::move(cur));
-                cur.clear();
-                inToken = false;
-            }
+        if (isCommandLineSpace(c)) {
+            tokens.push_back(std::move(token));
+            token.clear();
+            inToken = false;
             continue;
         }
-        inToken = true;
-        if (c == '\'') {
-            inSingle = true;
-        } else if (c == '"') {
-            inDouble = true;
-        } else if (c == '\\' && i + 1 < cmd.size() &&
-                   (cmd[i + 1] == ' ' || cmd[i + 1] == '\t' || cmd[i + 1] == '"' || cmd[i + 1] == '\'')) {
-            cur.push_back(cmd[++i]);
-        } else {
-            cur.push_back(c);
-        }
+        token.push_back(c);
     }
     if (inToken)
-        out.push_back(std::move(cur));
-    return out;
+        tokens.push_back(std::move(token));
+    return tokens;
+}
+
+std::vector<std::string> tokenizeWindowsCommandLine(std::string_view text)
+{
+    std::vector<std::string> tokens;
+    std::string token;
+    enum class State { between,
+                       unquoted,
+                       quoted } state = State::between;
+    for (std::size_t i = 0, end = text.size(); i < end; ++i) {
+        switch (state) {
+        case State::between: {
+            while (i < end && isWindowsSpace(text[i]))
+                ++i;
+            if (i >= end)
+                break;
+            const std::size_t start = i;
+            while (i < end && !isWindowsSpace(text[i]) && text[i] != '\\' && text[i] != '"')
+                ++i;
+            token.append(text.substr(start, i - start));
+            if (i >= end || isWindowsSpace(text[i])) {
+                tokens.push_back(std::move(token));
+                token.clear();
+            } else if (text[i] == '"') {
+                state = State::quoted;
+            } else {
+                i = windowsBackslashes(text, i, token);
+                state = State::unquoted;
+            }
+            break;
+        }
+        case State::unquoted:
+            if (isWindowsSpace(text[i])) {
+                tokens.push_back(std::move(token));
+                token.clear();
+                state = State::between;
+            } else if (text[i] == '"') {
+                state = State::quoted;
+            } else if (text[i] == '\\') {
+                i = windowsBackslashes(text, i, token);
+            } else {
+                token.push_back(text[i]);
+            }
+            break;
+        case State::quoted:
+            if (text[i] == '"') {
+                if (i < end - 1 && text[i + 1] == '"') {
+                    token.push_back('"');
+                    ++i;
+                } else {
+                    state = State::unquoted;
+                }
+            } else if (text[i] == '\\') {
+                i = windowsBackslashes(text, i, token);
+            } else {
+                token.push_back(text[i]);
+            }
+            break;
+        }
+    }
+    if (state != State::between)
+        tokens.push_back(std::move(token));
+    return tokens;
+}
+
+std::vector<std::string> tokenizeToolingGnuCommand(std::string_view text)
+{
+    // A port of the parser's methods, each true while there is more text: `at` is the character
+    // read, and the parser starts before the first.
+    std::vector<std::string> tokens;
+    std::size_t at = std::string_view::npos;
+    auto next = [&] { return ++at != text.size(); };
+    auto skipEscape = [&] { return text[at] != '\\' || next(); };
+    auto doubleQuoted = [&](std::string& token) {
+        if (!next())
+            return false;
+        while (text[at] != '"') {
+            if (!skipEscape())
+                return false;
+            token.push_back(text[at]);
+            if (!next())
+                return false;
+        }
+        return next();
+    };
+    auto singleQuoted = [&](std::string& token) {
+        if (!next())
+            return false;
+        while (text[at] != '\'') {
+            token.push_back(text[at]);
+            if (!next())
+                return false;
+        }
+        return next();
+    };
+    auto unquoted = [&](std::string& token) {
+        do {
+            if (!skipEscape())
+                return false;
+            token.push_back(text[at]);
+            if (!next())
+                return false;
+        } while (text[at] != ' ' && text[at] != '"' && text[at] != '\'');
+        return true;
+    };
+    auto argument = [&](std::string& token) {
+        do {
+            const bool more = text[at] == '"' ? doubleQuoted(token) : text[at] == '\'' ? singleQuoted(token)
+                                                                                       : unquoted(token);
+            if (!more)
+                return false;
+        } while (text[at] != ' ');
+        return true;
+    };
+    auto nextNonSpace = [&] {
+        do {
+            if (!next())
+                return false;
+        } while (text[at] == ' ');
+        return true;
+    };
+    for (bool more = true; more && nextNonSpace();) {
+        std::string token;
+        more = argument(token);
+        tokens.push_back(std::move(token));
+    }
+    return tokens;
+}
+
+std::vector<std::string> tokenizeDatabaseCommand(std::string_view command)
+{
+#ifdef _WIN32
+    return tokenizeWindowsCommandLine(command);
+#else
+    return tokenizeToolingGnuCommand(command);
+#endif
+}
+
+namespace {
+
+// The problem of an argument holding a NUL: clang reads each as a C string and ends it there, while
+// forge would check the whole of it.
+std::expected<void, std::string> checkNoNul(std::span<const std::string> arguments)
+{
+    for (const std::string& argument : arguments)
+        if (const std::size_t nul = argument.find('\0'); nul != std::string::npos)
+            return std::unexpected("argument holding a NUL character is not passed: clang would end it at the NUL, after " + argument.substr(0, nul));
+    return {};
+}
+
+// Whether a response file's name is absolute as llvm's `sys::path::is_absolute` takes it on this
+// host, which clang asks before it puts a relative one under the working directory with
+// `sys::path::append`: on Windows a root name and a root directory both (`C:\x`, `\\host\share\x`),
+// so that `/x.rsp` and `C:x.rsp` are put under it; elsewhere a leading `/`.
+bool responseFileNameIsAbsolute(std::string_view name)
+{
+#ifdef _WIN32
+    auto separator = [](char c) { return c == '/' || c == '\\'; };
+    if (name.size() > 2 && std::isalpha(static_cast<unsigned char>(name[0])) && name[1] == ':')
+        return separator(name[2]);
+    if (name.size() > 2 && separator(name[0]) && separator(name[1]) && !separator(name[2]))
+        return name.find_first_of("/\\", 2) != std::string_view::npos;
+    return false;
+#else
+    return name.starts_with('/');
+#endif
+}
+
+} // namespace
+
+std::expected<std::vector<std::string>, std::string> expandResponseFiles(const CompileCommand& command, ResponseFileRule rule)
+{
+    std::vector<std::string> arguments = command.arguments;
+    if (auto clean = checkNoNul(arguments); !clean)
+        return std::unexpected(clean.error());
+    if (std::ranges::none_of(arguments, [](std::string_view argument) { return argument.starts_with('@'); }))
+        return arguments;
+    bool windows = false;
+#ifdef _WIN32
+    windows = rule == ResponseFileRule::tooling;
+#endif
+    bool clMode = false;
+    if (rule == ResponseFileRule::driver) {
+        // clang's `expandResponseFiles`: clang-cl's mode (its name, or the last --driver-mode= on
+        // the command line as written) reads them as Windows does, and --rsp-quoting= overrides it.
+        std::string_view mode;
+        enum class Quoting { unset,
+                             posix,
+                             windows } quoting = Quoting::unset;
+        for (std::size_t i = 1; i < arguments.size(); ++i) {
+            const std::string_view argument = arguments[i];
+            if (argument.starts_with("--driver-mode="))
+                mode = argument.substr(14);
+            else if (argument == "--rsp-quoting=posix")
+                quoting = Quoting::posix;
+            else if (argument == "--rsp-quoting=windows")
+                quoting = Quoting::windows;
+        }
+        clMode = mode.empty() ? isClStyle(command) : mode == "cl";
+        windows = quoting == Quoting::windows || (quoting == Quoting::unset && clMode);
+    }
+    // llvm's `ExpansionContext::expandResponseFiles`: each file's arguments replace it in place and
+    // are read in turn, so a nested file is expanded too. clang sets no `RelativeNames`, so a
+    // nested relative name is under the working directory, as a top-level one is, not under the
+    // file that names it (measured, `-###`). llvm bounds the nesting by refusing a file already
+    // being expanded (`recursive expansion of`), not by a depth: without a cycle, the files bound
+    // it.
+    struct Open {
+        std::filesystem::path file;
+        std::size_t end;
+    };
+    std::vector<Open> open;
+    for (std::size_t i = 0; i < arguments.size();) {
+        while (!open.empty() && i == open.back().end)
+            open.pop_back();
+        if (!arguments[i].starts_with('@')) {
+            ++i;
+            continue;
+        }
+        const std::string name = arguments[i].substr(1);
+        const std::filesystem::path file = pathFromUtf8(responseFileNameIsAbsolute(name) ? name : joinPath(command.directory, name));
+        std::error_code error;
+        if (!std::filesystem::exists(file, error))
+            return std::unexpected("response file " + name + " does not exist, so clang would take @" + name + " as a file to compile");
+        for (const Open& outer : open) {
+            const bool same = std::filesystem::equivalent(file, outer.file, error);
+            if (error)
+                return std::unexpected("response file " + name + ": " + error.message());
+            if (same)
+                return std::unexpected("response file " + name + " is already being expanded, from " + pathToUtf8(outer.file) + ": clang refuses its recursive expansion");
+        }
+        auto text = readFile(pathToUtf8(file));
+        if (!text)
+            return std::unexpected("response file " + name + ": " + text.error());
+        std::string_view read = *text;
+        if (read.starts_with("\xFF\xFE") || read.starts_with("\xFE\xFF"))
+            return std::unexpected("response file " + name + " is UTF-16; forge reads response files in UTF-8");
+        if (read.starts_with("\xEF\xBB\xBF"))
+            read.remove_prefix(3);
+        std::vector<std::string> expanded = windows ? tokenizeWindowsCommandLine(read) : tokenizeGnuCommandLine(read);
+        if (auto clean = checkNoNul(expanded); !clean)
+            return std::unexpected("response file " + name + ": " + clean.error());
+        // clang-cl ends /link's arguments at the end of the response file's line, by either split
+        // (measured, `-###`; clang marks the ends of lines in clang-cl's mode alone, `MarkEOLs`): a
+        // list of arguments has no lines to end them at.
+        if (clMode)
+            for (const std::string& argument : expanded)
+                if (argument.starts_with("/link") || argument.starts_with("-link"))
+                    return std::unexpected("response file " + name + " holds " + argument + ", which clang-cl ends at the end of its line: forge cannot pass it as clang reads it");
+        for (Open& outer : open)
+            outer.end += expanded.size() - 1;
+        open.push_back({ file, i + expanded.size() });
+        arguments.erase(arguments.begin() + static_cast<std::ptrdiff_t>(i));
+        arguments.insert(arguments.begin() + static_cast<std::ptrdiff_t>(i), std::make_move_iterator(expanded.begin()), std::make_move_iterator(expanded.end()));
+    }
+    return arguments;
 }
 
 std::expected<std::vector<CompileCommand>, std::string> parseCompileCommands(std::string_view json, std::string_view databaseDirectory)
@@ -1424,7 +1753,7 @@ std::expected<std::vector<CompileCommand>, std::string> parseCompileCommands(std
         } else if (const JsonValue* cmd = entry.get("command"); cmd != nullptr) {
             if (!cmd->isString())
                 return std::unexpected(where + " has \"command\" that is not a string");
-            command.arguments = splitShellCommand(cmd->strVal);
+            command.arguments = tokenizeDatabaseCommand(cmd->strVal);
             if (command.arguments.empty())
                 return std::unexpected(where + " has an empty \"command\" string");
         } else {
@@ -1653,6 +1982,336 @@ std::expected<void, std::string> runClang(std::string_view clang, const std::vec
 
 namespace {
 
+// One -### listing: its jobs, the program of the first that is not clang's own -cc1 or -cc1as
+// (empty when there is none), and whether one compiles CUDA or HIP device code.
+struct JobListing {
+    std::size_t jobs = 0;
+    std::string foreign;
+    bool cudaDevice = false;
+};
+
+// clang's -### listing of arguments run in directory, or the named error of a run that failed.
+std::expected<JobListing, std::string> listClangJobs(std::string_view clang, std::span<const std::string> arguments, std::string_view directory)
+{
+    std::vector<std::string> asked{ "-###" };
+    asked.insert(asked.end(), arguments.begin(), arguments.end());
+    auto listed = runProcess(clang, asked, "", directory);
+    if (!listed)
+        return std::unexpected(listed.error());
+    if (listed->exitCode != 0) {
+        const std::string line = firstErrorLine(listed->err);
+        return std::unexpected(line.empty() ? "clang -### failed and named no error" : line);
+    }
+    // -### prints each job on a line of its own, each argument in double quotes, with a backslash
+    // before each `"`, `\` and `$` in it (llvm's `printArg`).
+    auto quoted = [](std::string_view line, std::size_t& at) {
+        std::string argument;
+        at = line.find('"', at);
+        if (at == std::string_view::npos)
+            return argument;
+        for (++at; at < line.size() && line[at] != '"'; ++at) {
+            if (line[at] == '\\' && at + 1 < line.size())
+                ++at;
+            argument.push_back(line[at]);
+        }
+        ++at;
+        return argument;
+    };
+    JobListing listing;
+    std::error_code error;
+    for (std::string_view rest = listed->err; !rest.empty();) {
+        const std::size_t newline = rest.find('\n');
+        const std::string_view line = rest.substr(0, newline);
+        rest.remove_prefix(newline == std::string_view::npos ? rest.size() : newline + 1);
+        if (!line.starts_with(" \""))
+            continue;
+        std::size_t at = 0;
+        const std::string program = quoted(line, at);
+        const std::string tool = quoted(line, at);
+        ++listing.jobs;
+        if (listing.foreign.empty() && (!std::filesystem::equivalent(pathFromUtf8(program), pathFromUtf8(clang), error) || (tool != "-cc1" && tool != "-cc1as")))
+            listing.foreign = program;
+        // clang's -cc1 of CUDA or HIP device code has -fcuda-is-device, and so has OpenMP's of an
+        // nvptx target, with -fopenmp-is-target-device (`-###`, clang 23.1.1).
+        bool cudaDevice = false, openMpDevice = false;
+        for (std::string argument = quoted(line, at); at != std::string_view::npos; argument = quoted(line, at)) {
+            cudaDevice = cudaDevice || argument == "-fcuda-is-device";
+            openMpDevice = openMpDevice || argument == "-fopenmp-is-target-device";
+        }
+        listing.cudaDevice = listing.cudaDevice || (cudaDevice && !openMpDevice);
+    }
+    return listing;
+}
+
+// The refusal of a compile whose listing runs program, of CUDA or HIP device code when cudaDevice.
+std::string jobRefusal(std::string_view program, bool cudaDevice)
+{
+    const std::string name = pathToUtf8(pathFromUtf8(program).stem());
+    if (cudaDevice && (name == "ptxas" || name == "fatbinary"))
+        return "clang would run " + std::string(program) +
+               " for it: CUDA's ptxas and fatbinary are outside the pinned LLVM, and forge compiles a CUDA unit only to IR of its host code";
+    return "clang would run " + std::string(program) + " for it, a program other than its own compiler, which forge does not run";
+}
+
+// Whether the last of the command's own arguments, before forgeStart, takes a value and so would
+// take forge's next one: clang, given them alone, says its value is missing (its own parser; no
+// table of clang's options).
+bool takesForgesArgument(std::string_view clang, std::span<const std::string> arguments, std::size_t forgeStart, std::string_view directory)
+{
+    if (forgeStart == 0 || forgeStart > arguments.size())
+        return false;
+    std::vector<std::string> asked{ "-###" };
+    asked.insert(asked.end(), arguments.begin(), arguments.begin() + static_cast<std::ptrdiff_t>(forgeStart));
+    auto listed = runProcess(clang, asked, "", directory);
+    return listed && listed->err.find("argument to '" + arguments[forgeStart - 1] + "' is missing") != std::string::npos;
+}
+
+// A key's verdict: the flag accepted arguments get (empty for none), or the refusal.
+struct JobVerdict {
+    std::string flag;
+    std::string error;
+};
+
+// The verdict on arguments, which compile to kind in directory with clang (clang-cl's spellings
+// when cl), forge's own arguments from forgeStart; or the named error of a listing of them as built
+// that failed, which is the unit's and not a verdict.
+std::expected<JobVerdict, std::string> decideJobs(std::string_view clang, std::span<const std::string> arguments, std::size_t forgeStart, bool cl,
+                                                  std::string_view directory, UnitOutput kind)
+{
+    auto given = listClangJobs(clang, arguments, directory);
+    // A command whose last argument takes a value pairs it with forge's first: `-I -c` leaves no
+    // -c, and clang links, so the listing names a linker or fails.
+    if ((!given || !given->foreign.empty()) && takesForgesArgument(clang, arguments, forgeStart, directory))
+        return JobVerdict{ {}, arguments[forgeStart - 1] + ", the command's last argument, takes a value: clang would take forge's " + arguments[forgeStart] + " as it, so forge cannot pass the command" };
+    if (!given)
+        return std::unexpected(given.error());
+    // A compile has at least one job; none listed means the listing was not read, not that it is
+    // clean.
+    if (given->jobs == 0)
+        return JobVerdict{ {}, "clang -### listed no job for it" };
+    if (given->foreign.empty())
+        return JobVerdict{};
+    // An IR compile lists no assembler, whatever the target and -fno-integrated-as (xcore's, a
+    // Linux target's: `everyCompileRunsOnlyClangsOwnCompiler`), and an object of CUDA or HIP code
+    // needs ptxas or the bundlers whatever forge adds.
+    std::string_view flag;
+    if (kind == UnitOutput::object)
+        flag = cl ? "/clang:-fintegrated-as" : "-fintegrated-as";
+    else if (given->cudaDevice)
+        flag = cl ? "/clang:--cuda-host-only" : "--cuda-host-only";
+    if (!flag.empty()) {
+        std::vector<std::string> tried(arguments.begin(), arguments.end());
+        tried.insert(tried.begin() + static_cast<std::ptrdiff_t>(forgeStart), std::string(flag));
+        // A listing the flag makes fail (unused, so an error under the unit's -Werror) leaves the
+        // plan as built.
+        if (auto listing = listClangJobs(clang, tried, directory); listing && listing->jobs != 0 && listing->foreign.empty())
+            return JobVerdict{ std::string(flag), {} };
+    }
+    return JobVerdict{ {}, jobRefusal(given->foreign, given->cudaDevice) };
+}
+
+// Where forge's own arguments start in the arguments it built (cl: in clang-cl's spellings): its
+// first -c, -S, -E or -fsyntax-only, of which `stripCompileOutputArgs` leaves the unit's arguments
+// none; the end when there is none.
+std::size_t forgeArgumentsStart(std::span<const std::string> arguments, bool cl)
+{
+    for (std::size_t i = 0; i < arguments.size(); ++i) {
+        const std::string_view argument = arguments[i];
+        if (cl ? argument == "/c" || argument == "/clang:-S" || argument == "/E" || argument == "/Zs"
+               : argument == "-c" || argument == "-S" || argument == "-E" || argument == "-fsyntax-only")
+            return i;
+    }
+    return arguments.size();
+}
+
+// Whether clang reads arguments, run as unit's driver, in clang-cl's mode: by the last
+// --driver-mode= among them, as clang's `ParseDriverMode` reads the expanded command, else by the
+// command's name.
+bool readsAsClangCl(std::span<const std::string> arguments, const CompileCommand& unit)
+{
+    std::string_view mode;
+    for (const std::string& argument : arguments)
+        if (argument.starts_with("--driver-mode="))
+            mode = std::string_view(argument).substr(14);
+    return mode.empty() ? isClStyle(unit) : mode == "cl";
+}
+
+// The values of one unit that stand for any other in its key: its file, named as `namesFile` names
+// it under directory, and its paths, which forge writes as they are.
+struct UnitValues {
+    std::string_view file, directory;
+    std::span<const std::string_view> paths;
+};
+
+// What argument i of a key stands for: its unit's file (0) or path (k, for paths[k - 1]) and the
+// length of what precedes that, or npos when it stands for itself. Only forge's own arguments, from
+// forgeStart, stand for another: where forge puts the file, after its own arguments or the
+// command's "--", clang reads nothing but an input, and its paths are the values of its own
+// options. A value clang could read as an option or a response file stands for itself.
+struct KeyPart {
+    std::size_t value = std::string_view::npos;
+    std::size_t prefix = 0;
+};
+
+KeyPart keyPart(std::string_view argument, std::size_t i, std::size_t forgeStart, const UnitValues& values, bool cl)
+{
+    if (i < forgeStart)
+        return {};
+    for (std::size_t k = 0; k <= values.paths.size(); ++k) {
+        std::size_t prefix = 0;
+        if (k == 0) {
+            if (!namesFile(argument, values.file, values.directory))
+                continue;
+        } else {
+            const std::string_view path = values.paths[k - 1];
+            if (path.empty() || !argument.ends_with(path))
+                continue;
+            prefix = argument.size() - path.size();
+        }
+        const std::string_view value = argument.substr(prefix);
+        if (value.starts_with('-') || value.starts_with('@') || (cl && value.starts_with('/')))
+            continue;
+        return { k, prefix };
+    }
+    return {};
+}
+
+// The extension of path's file name, with its dot; empty when it has none.
+std::string_view extensionOf(std::string_view path)
+{
+    const std::size_t slash = path.find_last_of("/\\");
+    const std::string_view name = slash == std::string_view::npos ? path : path.substr(slash + 1);
+    const std::size_t dot = name.rfind('.');
+    return dot == std::string_view::npos ? std::string_view() : name.substr(dot);
+}
+
+// FNV-1a, 64-bit (Fowler, Noll and Vo's offset basis and prime), over each part and a separator
+// after it: the bucket of a key, never its identity.
+struct KeyHash {
+    std::uint64_t value = 14695981039346656037ull;
+    void add(std::string_view bytes)
+    {
+        for (const char c : bytes) {
+            value ^= static_cast<unsigned char>(c);
+            value *= 1099511628211ull;
+        }
+        value ^= 0x100;
+        value *= 1099511628211ull;
+    }
+};
+
+} // namespace
+
+// One key and its verdict once a listing has given one.
+struct ClangJobPlans::Plan {
+    std::string clang, directory;
+    UnitOutput kind = UnitOutput::object;
+    bool cl = false;
+    std::vector<std::string> arguments; // the first unit's, as built
+    std::string file;
+    std::vector<std::string> paths;
+    std::vector<std::string_view> pathViews; // into paths
+    std::size_t forgeStart = 0;
+    std::mutex deciding; // held while the key's listings run, so that one key is listed once
+    bool decided = false;
+    JobVerdict verdict;
+};
+
+ClangJobPlans::ClangJobPlans(bool oneBucket) : oneBucket(oneBucket) {}
+
+ClangJobPlans::~ClangJobPlans() = default;
+
+std::expected<void, std::string> ClangJobPlans::check(std::string_view clang, std::vector<std::string>& arguments, const CompileCommand& unit, UnitOutput kind,
+                                                      std::span<const std::string_view> unitPaths)
+{
+    // forge spells its own arguments by the command's name; clang reads them by its mode.
+    const bool cl = readsAsClangCl(arguments, unit);
+    const std::size_t forgeStart = forgeArgumentsStart(arguments, isClStyle(unit));
+    const UnitValues values{ unit.file, unit.directory, unitPaths };
+    const std::size_t count = arguments.size();
+    KeyHash hash;
+    if (!oneBucket) {
+        hash.add(clang);
+        hash.add(unit.directory);
+        hash.add(kind == UnitOutput::object ? "o" : kind == UnitOutput::textIr ? "s"
+                                                : kind == UnitOutput::bitcode  ? "b"
+                                                                               : "n");
+        for (std::size_t i = 0; i < count; ++i) {
+            const std::string_view argument = arguments[i];
+            const KeyPart part = keyPart(argument, i, forgeStart, values, cl);
+            if (part.value == std::string_view::npos) {
+                hash.add(argument);
+            } else {
+                hash.add(argument.substr(0, part.prefix));
+                hash.add(extensionOf(argument.substr(part.prefix)));
+            }
+        }
+    }
+    // Compared part by part, each unit's values standing where its own arguments hold them.
+    auto matches = [&](const Plan& plan) {
+        if (plan.clang != clang || plan.directory != unit.directory || plan.kind != kind || plan.cl != cl || plan.arguments.size() != count ||
+            plan.forgeStart != forgeStart)
+            return false;
+        const UnitValues stored{ plan.file, plan.directory, plan.pathViews };
+        for (std::size_t i = 0; i < count; ++i) {
+            const std::string_view argument = arguments[i], kept = plan.arguments[i];
+            const KeyPart part = keyPart(argument, i, forgeStart, values, cl), keptPart = keyPart(kept, i, forgeStart, stored, cl);
+            if (part.value != keptPart.value)
+                return false;
+            if (part.value == std::string_view::npos ? argument != kept
+                                                     : argument.substr(0, part.prefix) != kept.substr(0, keptPart.prefix) ||
+                                                           extensionOf(argument.substr(part.prefix)) != extensionOf(kept.substr(keptPart.prefix)))
+                return false;
+        }
+        return true;
+    };
+    std::unique_lock memo(lock);
+    Plan* plan = nullptr;
+    for (auto [at, end] = plans.equal_range(hash.value); at != end && plan == nullptr; ++at)
+        if (matches(*at->second))
+            plan = at->second.get();
+    std::unique_lock<std::mutex> deciding;
+    if (plan == nullptr) {
+        auto made = std::make_unique<Plan>();
+        made->clang = clang;
+        made->directory = unit.directory;
+        made->kind = kind;
+        made->cl = cl;
+        made->arguments = arguments;
+        made->file = unit.file;
+        made->paths.assign(unitPaths.begin(), unitPaths.end());
+        made->pathViews.assign(made->paths.begin(), made->paths.end());
+        made->forgeStart = forgeStart;
+        plan = made.get();
+        deciding = std::unique_lock(plan->deciding);
+        plans.emplace(hash.value, std::move(made));
+    }
+    memo.unlock();
+    if (!deciding.owns_lock())
+        deciding = std::unique_lock(plan->deciding);
+    if (!plan->decided) {
+        auto verdict = decideJobs(clang, arguments, forgeStart, cl, unit.directory, kind);
+        if (!verdict)
+            return std::unexpected(verdict.error());
+        plan->verdict = std::move(*verdict);
+        plan->decided = true;
+    }
+    if (!plan->verdict.error.empty())
+        return std::unexpected(plan->verdict.error);
+    if (!plan->verdict.flag.empty())
+        arguments.insert(arguments.begin() + static_cast<std::ptrdiff_t>(forgeStart), plan->verdict.flag);
+    return {};
+}
+
+std::expected<void, std::string> checkClangJobs(std::string_view clang, std::vector<std::string>& arguments, const CompileCommand& unit, UnitOutput kind,
+                                                std::span<const std::string_view> unitPaths)
+{
+    static ClangJobPlans plans;
+    return plans.check(clang, arguments, unit, kind, unitPaths);
+}
+
+namespace {
+
 // One unit's bitcode as the front end leaves it: made by whichever of the unit's two passes misses
 // its cache first, read by the optimiser run of each pass that misses, and deleted when both passes
 // are done.
@@ -1692,6 +2351,9 @@ std::expected<UnitIr, std::string> compileUnitIr(std::string_view clang, const C
     auto arguments = irArguments(unit, inlined, irPath, depPath);
     if (!arguments)
         return std::unexpected(unit.file + ": " + arguments.error());
+    const std::array<std::string_view, 2> unitPaths{ irPath, depPath };
+    if (auto jobs = checkClangJobs(clang, *arguments, unit, UnitOutput::textIr, unitPaths); !jobs)
+        return std::unexpected(unit.file + ": " + jobs.error());
     if (auto ran = runClang(clang, *arguments, unit); !ran)
         return std::unexpected(ran.error());
     auto ir = readFile(irPath);
@@ -1774,6 +2436,8 @@ std::expected<UnitTokens, std::string> compileUnitTokensCached(std::string_view 
             auto arguments = irArguments(unit, true, bitcodePath, bitcodeDeps, IrStage::FrontEnd);
             if (!arguments)
                 shared->error = unit.file + ": " + arguments.error();
+            else if (auto jobs = checkClangJobs(clang, *arguments, unit, UnitOutput::bitcode, std::array<std::string_view, 2>{ bitcodePath, bitcodeDeps }); !jobs)
+                shared->error = unit.file + ": " + jobs.error();
             else if (auto ran = runClang(clang, *arguments, unit); !ran)
                 shared->error = ran.error();
             else if (auto made = readFile(bitcodeDeps); !made)
@@ -3296,7 +3960,8 @@ std::string similarHelp()
            "build/similar/*.tok. Corpus-wide IR-BPE idiom compression discounts ubiquitous\n"
            "boilerplate (e.g. fluent serializer chains and error returns) while keeping\n"
            "rare clones at full weight. Every entry of a source listed more than once in\n"
-           "the database is compiled; a place several entries compile is one occurrence.\n"
+           "the database is compiled; a place several entries compile is one occurrence.\n" +
+           std::string(codeLoadsHelp) +
            "\n"
            "  <file>:<first>-<last>  query: for each range, the groups with an occurrence\n"
            "                         on one of its lines, best first, each with the\n"
@@ -4683,7 +5348,9 @@ std::expected<std::vector<DatabaseUnit>, std::string> readDatabaseUnits(std::str
     if (!commands)
         return std::unexpected(commands.error());
     std::vector<DatabaseUnit> units;
+    const std::string top = canonicalTop(root);
     for (CompileCommand& command : *commands) {
+        command.top = top;
         std::string absolute = isAbsolutePath(command.file) ? command.file : joinPath(command.directory, command.file);
         std::string normal = lexicallyNormal(absolute);
         auto relative = compilePathUnderRoot(normal, root);

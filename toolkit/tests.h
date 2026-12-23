@@ -211,9 +211,12 @@ void makeDirectory(const std::string& path);
 std::string testCompiler(std::string_view name);
 // A gcc that answers forge's query of its include directories as a test says, whatever gcc the
 // machine has: a copy of this test binary at directory/name (name.exe on Windows), returned. Run
-// while `childModeEnvVar` is "compiler", it appends its arguments as a line to <path>.runs, then
-// writes the file <path>.<language> (the value of its -x: c, c++) to stderr and exits 0; without
-// that file it exits 1.
+// while `childModeEnvVar` is "compiler", it answers --version alone as the pinned clang does (so
+// that forge's search for the pinned LLVM takes it, when it is in that LLVM's bin directory);
+// else it appends its arguments as a line to <path>.runs, then writes the file <path>.<language>
+// (the value of its -x: c, c++) to stderr and exits 0; without -x or that file it exits 1. Asked
+// -###, it appends a line to <path>.listings and lists one job, its own -cc1, then the lines of
+// <path>.jobs if any.
 std::string fakeCompiler(const std::string& directory, std::string_view name);
 
 // An empty directory beside testCompiler's clang, the --sysroot of a test's command for a Linux
@@ -540,6 +543,11 @@ void unitFlagsAddWhatEachCommandNeeds();
 void irArgumentsForAClStyleCompiler();
 void irArgumentsForAGccStyleCompiler();
 void irArgumentsDecideTheStyleFromTheCompilerName();
+void anArgumentThatLoadsCodeFromInsideTheTopIsNotPassed();
+void theCommandLineSplitsAreClangs();
+void responseFilesAreExpandedAsClangExpandsThem();
+void everyCompileRunsOnlyClangsOwnCompiler();
+void aCompilesJobsAreListedOncePerKey();
 void pinnedClangsGiveEachCommandItsOwnDriver();
 void blockOrderValueNumbersAndConstantsDoNotChangeTokens();
 void aReversedComparisonIsADifferentToken();

@@ -51,7 +51,8 @@ std::string layoutHelp()
            "Analyze C/C++ struct and class layouts with libclang " +
            std::string(clangFormatVersion) +
            " and suggest\n"
-           "field reorderings that reduce padding, while flagging reorder hazards.\n"
+           "field reorderings that reduce padding, while flagging reorder hazards.\n" +
+           std::string(codeLoadsHelp) +
            "\n"
            "  --changed             Select units changed from HEAD plus untracked units\n"
            "                        (default).\n"

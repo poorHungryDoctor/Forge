@@ -683,21 +683,6 @@ std::string libClangVersion(const LibClang& library)
 
 namespace {
 
-// Whether argument names the unit's source file, however the database spells it.
-bool namesUnit(const CompileCommand& command, std::string_view argument)
-{
-    auto absolute = [&](std::string_view path) {
-        std::string joined = slashes(isAbsolutePath(path) ? std::string(path) : joinPath(command.directory, path));
-#ifdef _WIN32
-        // Windows paths are case-insensitive, so a database may spell the file in another case.
-        for (char& c : joined)
-            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-#endif
-        return joined;
-    };
-    return absolute(argument) == absolute(command.file);
-}
-
 // Whether argument makes warnings errors. forge keys reads only what is an error anyway: libclang
 // adds -fno-spell-checking and -fallow-editor-placeholders itself, clang-cl warns that it ignores
 // them, and /WX made each of those an error that ended the unit (2026-10-27, Windows: all 14 units
@@ -721,7 +706,7 @@ std::expected<std::vector<std::string>, std::string> libClangArguments(const Com
     if (clStyle)
         result.push_back("--driver-mode=cl");
     for (std::string& arg : stripped->arguments)
-        if (!namesUnit(command, arg) && !promotesWarnings(arg))
+        if (!namesFile(arg, command.file, command.directory) && !promotesWarnings(arg))
             result.push_back(std::move(arg));
     result.push_back("-DFORGE_KEYS");
     // clang-cl's driver ignores a bare -working-directory (measured 2026-10-22: a relative /I then
@@ -2252,7 +2237,8 @@ std::string keysHelp()
            " with FORGE_KEYS defined, and every call of an annotated\n"
            "function is checked. A class may carry its own key set (forge.keys.class), and a\n"
            "method parameter marked forge.keys.classKey is checked against the set of the\n"
-           "static class of the object each call is made on.\n"
+           "static class of the object each call is made on.\n" +
+           std::string(codeLoadsHelp) +
            "\n"
            "  (no path)  every unit of the database\n"
            "  <path>     the units the database has for these paths, relative to the\n"

@@ -119,7 +119,8 @@ std::string buildtimeHelp()
            "\n"
            "Compile with pinned Clang " +
            std::string(clangFormatVersion) +
-           " -ftime-trace and aggregate build costs.\n"
+           " -ftime-trace and aggregate build costs.\n" +
+           std::string(codeLoadsHelp) +
            "\n"
            "  --changed          Select units changed from HEAD plus untracked units\n"
            "                     (default).\n"
@@ -647,6 +648,7 @@ struct CompilationPlan {
     const DatabaseUnit* unit = nullptr;
     std::string driver;
     std::vector<std::string> arguments;
+    std::string objectPath;
     std::string tracePath;
     std::string alternateTracePath;
     std::string error;
@@ -671,6 +673,7 @@ compileTraces(std::span<const DatabaseUnit* const> selected, std::string_view ro
         auto trace = guard.path / ("unit-" + std::to_string(i) + ".json");
         auto altTrace = obj;
         altTrace.replace_extension(".json");
+        plan.objectPath = pathToUtf8(obj);
         plan.tracePath = pathToUtf8(trace);
         plan.alternateTracePath = pathToUtf8(altTrace);
         auto driver = drivers.find(unit.command);
@@ -678,7 +681,7 @@ compileTraces(std::span<const DatabaseUnit* const> selected, std::string_view ro
             return std::unexpected(driver.error());
         plan.driver = std::move(*driver);
         const std::array<std::string, 1> traceFlag{ "-ftime-trace=" + plan.tracePath };
-        auto arguments = unitCompileArguments(unit.command, UnitOutput::object, UnitFlags::asBuilt, traceFlag, pathToUtf8(obj));
+        auto arguments = unitCompileArguments(unit.command, UnitOutput::object, UnitFlags::asBuilt, traceFlag, plan.objectPath);
         if (!arguments)
             return std::unexpected(unit.file + ": " + arguments.error());
         plan.arguments = std::move(*arguments);
@@ -698,13 +701,18 @@ compileTraces(std::span<const DatabaseUnit* const> selected, std::string_view ro
                 std::size_t index = next.fetch_add(1);
                 if (index >= plans.size())
                     break;
-                auto result = runProcess(plans[index].driver, plans[index].arguments, "",
-                                         plans[index].unit->command.directory);
+                CompilationPlan& plan = plans[index];
+                if (auto jobs = checkClangJobs(plan.driver, plan.arguments, plan.unit->command, UnitOutput::object,
+                                               std::array<std::string_view, 2>{ plan.objectPath, plan.tracePath });
+                    !jobs) {
+                    plan.error = plan.unit->file + ": " + jobs.error();
+                    continue;
+                }
+                auto result = runProcess(plan.driver, plan.arguments, "", plan.unit->command.directory);
                 if (!result)
-                    plans[index].error = plans[index].unit->file + ": " + result.error();
+                    plan.error = plan.unit->file + ": " + result.error();
                 else if (result->exitCode != 0)
-                    plans[index].error = plans[index].unit->file + ": " +
-                                         firstBuildtimeError(result->err.empty() ? result->out : result->err);
+                    plan.error = plan.unit->file + ": " + firstBuildtimeError(result->err.empty() ? result->out : result->err);
             }
         });
     }

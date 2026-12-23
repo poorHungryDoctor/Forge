@@ -61,34 +61,37 @@ void compileCommandsRejectWhatTheyCannotRead()
 
 // What each UnitFlags adds to a unit's own flags, in the order unitCompileArguments documents:
 // asBuilt nothing, keeping the unit's optimization records; analysis -O2 only where the unit names
-// no level, and line tables. The arguments after a "--" stay last.
+// no level, and line tables. The unit's file, last in its command, and the arguments after a "--"
+// stay last.
 void unitFlagsAddWhatEachCommandNeeds()
 {
     const CompileCommand plain{ "/b", "a.c", { "clang", "-fsave-optimization-record", "-c", "a.c" } };
-    CHECK(unitCompileArguments(plain, UnitOutput::object, UnitFlags::asBuilt, {}, "a.o") == Strings({ "-fsave-optimization-record", "a.c", "-c", "-o", "a.o" }));
-    CHECK(unitCompileArguments(plain, UnitOutput::object, UnitFlags::analysis, {}, "a.o") == Strings({ "a.c", "-c", "-O2", "-gline-tables-only", "-o", "a.o" }));
+    CHECK(unitCompileArguments(plain, UnitOutput::object, UnitFlags::asBuilt, {}, "a.o") == Strings({ "-fsave-optimization-record", "-c", "-o", "a.o", "a.c" }));
+    CHECK(unitCompileArguments(plain, UnitOutput::object, UnitFlags::analysis, {}, "a.o") == Strings({ "-c", "-O2", "-gline-tables-only", "-o", "a.o", "a.c" }));
     const CompileCommand atO0{ "/b", "a.c", { "clang", "-O0", "-c", "--", "a.c" } };
     CHECK(unitCompileArguments(atO0, UnitOutput::object, UnitFlags::analysis, {}, "a.o") == Strings({ "-O0", "-c", "-gline-tables-only", "-o", "a.o", "--", "a.c" }));
+    // A file not last stays where the command has it.
+    const CompileCommand defineLast{ "/b", "a.c", { "clang", "-c", "a.c", "-DX" } };
+    CHECK(unitCompileArguments(defineLast, UnitOutput::object, UnitFlags::asBuilt, {}, "a.o") == Strings({ "a.c", "-DX", "-c", "-o", "a.o" }));
 }
 
 // Expected lists written by hand in the order unitCompileArguments and irStageArguments document.
 // The command's own output and dependency-file options go; /O2 follows its /Od, since every unit is
-// compared at one level; a response file is a named error, since the options in it would pass
-// unread.
+// compared at one level; the file goes last; a response file that does not exist is a named error.
 void irArgumentsForAClStyleCompiler()
 {
     CompileCommand command{ "C:/b", "a.cpp", { "C:/x/CL.EXE", "/nologo", "/DFORGE_TESTS", "/Od", "-openmp", "/Fobuild/x.obj", "/Febuild/y.exe", "/clang:-MD", "/clang:-MFbuild/x.d", "/c", "a.cpp" } };
-    Strings expected = { "/nologo", "/DFORGE_TESTS", "/Od", "/openmp", "a.cpp", "/clang:-S", "/clang:-emit-llvm", "/O2", "/clang:-gline-tables-only",
-                         "/clang:-fno-vectorize", "/clang:-fno-slp-vectorize", "/clang:-fno-unroll-loops", "/clang:-MD", "/clang:-MFdep.d", "/Foir.ll" };
+    Strings expected = { "/nologo", "/DFORGE_TESTS", "/Od", "/openmp", "/clang:-S", "/clang:-emit-llvm", "/O2", "/clang:-gline-tables-only",
+                         "/clang:-fno-vectorize", "/clang:-fno-slp-vectorize", "/clang:-fno-unroll-loops", "/clang:-MD", "/clang:-MFdep.d", "/Foir.ll", "a.cpp" };
     CHECK(irArguments(command, true, "ir.ll", "dep.d") == expected);
-    expected.insert(expected.end() - 3, "/clang:-fno-inline");
+    expected.insert(expected.end() - 4, "/clang:-fno-inline");
     CHECK(irArguments(command, false, "ir.ll", "dep.d") == expected);
     // The two stages the tokens come from: the front end keeps the command's flags and stops before
     // the optimiser; an optimiser run has none of them, and forces noinline where the whole compile
     // has -fno-inline.
-    const Strings frontEnd = { "/nologo", "/DFORGE_TESTS", "/Od", "/openmp", "a.cpp", "/c", "/clang:-emit-llvm", "/O2", "/clang:-gline-tables-only",
+    const Strings frontEnd = { "/nologo", "/DFORGE_TESTS", "/Od", "/openmp", "/c", "/clang:-emit-llvm", "/O2", "/clang:-gline-tables-only",
                                "/clang:-fno-vectorize", "/clang:-fno-slp-vectorize", "/clang:-fno-unroll-loops", "/clang:-Xclang",
-                               "/clang:-disable-llvm-passes", "/clang:-MD", "/clang:-MFdep.d", "/Foa.bc" };
+                               "/clang:-disable-llvm-passes", "/clang:-MD", "/clang:-MFdep.d", "/Foa.bc", "a.cpp" };
     CHECK(irArguments(command, true, "a.bc", "dep.d", IrStage::FrontEnd) == frontEnd);
     CHECK(irArguments(command, false, "a.bc", "dep.d", IrStage::FrontEnd) == frontEnd);
     Strings optimise = { "--no-default-config", "/O2", "/clang:-S", "/clang:-emit-llvm", "/clang:-fno-vectorize", "/clang:-fno-slp-vectorize",
@@ -102,12 +105,12 @@ void irArgumentsForAClStyleCompiler()
 void irArgumentsForAGccStyleCompiler()
 {
     CompileCommand command{ "/b", "a.cpp", { "/usr/bin/clang++", "-std=c++23", "-DX", "-MD", "-MF", "a.d", "-c", "-o", "a.o", "-ob.o", "a.cpp" } };
-    Strings expected = { "-std=c++23", "-DX", "a.cpp", "-S", "-emit-llvm", "-O2", "-gline-tables-only", "-fno-vectorize", "-fno-slp-vectorize", "-fno-unroll-loops", "-MD", "-MF", "dep.d", "-o", "ir.ll" };
+    Strings expected = { "-std=c++23", "-DX", "-S", "-emit-llvm", "-O2", "-gline-tables-only", "-fno-vectorize", "-fno-slp-vectorize", "-fno-unroll-loops", "-MD", "-MF", "dep.d", "-o", "ir.ll", "a.cpp" };
     CHECK(irArguments(command, true, "ir.ll", "dep.d") == expected);
-    expected.insert(expected.end() - 5, "-fno-inline");
+    expected.insert(expected.end() - 6, "-fno-inline");
     CHECK(irArguments(command, false, "ir.ll", "dep.d") == expected);
-    const Strings frontEnd = { "-std=c++23", "-DX", "a.cpp", "-c", "-emit-llvm", "-O2", "-gline-tables-only", "-fno-vectorize", "-fno-slp-vectorize",
-                               "-fno-unroll-loops", "-Xclang", "-disable-llvm-passes", "-MD", "-MF", "dep.d", "-o", "a.bc" };
+    const Strings frontEnd = { "-std=c++23", "-DX", "-c", "-emit-llvm", "-O2", "-gline-tables-only", "-fno-vectorize", "-fno-slp-vectorize",
+                               "-fno-unroll-loops", "-Xclang", "-disable-llvm-passes", "-MD", "-MF", "dep.d", "-o", "a.bc", "a.cpp" };
     CHECK(irArguments(command, false, "a.bc", "dep.d", IrStage::FrontEnd) == frontEnd);
     const Strings optimise = { "--no-default-config", "-O2", "-S", "-emit-llvm", "-fno-vectorize", "-fno-slp-vectorize", "-fno-unroll-loops",
                                "-gline-tables-only", "-mllvm", "-force-attribute=noinline", "a.bc", "-o", "ir.ll" };
@@ -117,14 +120,588 @@ void irArgumentsForAGccStyleCompiler()
 
 void irArgumentsDecideTheStyleFromTheCompilerName()
 {
+    // The output option, before the file.
     auto last = [](const char* compiler) {
         auto arguments = irArguments(CompileCommand{ "", "a.cpp", { compiler, "a.cpp" } }, true, "ir.ll", "dep.d");
-        return arguments && !arguments->empty() ? arguments->back() : std::string();
+        return arguments && arguments->size() > 1 ? (*arguments)[arguments->size() - 2] : std::string();
     };
     for (const char* compiler : { "C:/x/CL.EXE", "clang-cl.exe", "C:\\LLVM\\bin\\clang-cl", "cl" })
         CHECK(last(compiler) == "/Foir.ll");
     for (const char* compiler : { "/usr/bin/clang++", "g++", "clang" })
         CHECK(last(compiler) == "ir.ll");
+}
+
+// An argument that loads code (a plugin, -B's programs) from inside the command's top is never
+// given clang: the unit is the named problem, whichever of clang's spellings carries it, relative
+// paths taken under the command's directory, response files expanded as clang expands them. The
+// same argument naming a file outside the top is passed as written. A configuration file, which
+// could carry one unseen, is a problem wherever it is; with no top known, nothing may load. What
+// locates only a program clang runs as a job (a sysroot's `as`, CUDA's ptxas, a linker) is passed
+// from anywhere: `checkClangJobs` decides on the jobs.
+void anArgumentThatLoadsCodeFromInsideTheTopIsNotPassed()
+{
+    const std::string top = slashes(makeTempDir());
+    const std::string outside = slashes(makeTempDir());
+    const std::string directory = top + "build";
+    makeDirectory(directory);
+    const std::string relativeOutside = slashes(pathToUtf8(std::filesystem::relative(pathFromUtf8(outside + "p.dll"), pathFromUtf8(directory))));
+    auto command = [&](const char* compiler, const Strings& arguments, std::string known) {
+        CompileCommand made{ directory, "a.c", { compiler }, std::move(known) };
+        made.arguments.insert(made.arguments.end(), arguments.begin(), arguments.end());
+        made.arguments.insert(made.arguments.end(), { "-c", "a.c" });
+        return made;
+    };
+    auto object = [](const CompileCommand& made) { return unitCompileArguments(made, UnitOutput::object, UnitFlags::analysis, {}, "a.o"); };
+    const std::string refused = "argument that loads code from inside the repository is not passed: ";
+    struct Spelling {
+        const char* compiler;
+        Strings (*arguments)(const std::string& path);
+        std::string_view inside;  // the path in the top
+        std::string_view written; // the argument the problem names, with <path> for the path
+    };
+    const Spelling spellings[] = {
+        { "clang", [](const std::string& p) { return Strings{ "-fplugin=" + p }; }, "plugins/p.dll", "-fplugin=<path>" },
+        { "clang", [](const std::string& p) { return Strings{ "-Xclang", "-load", "-Xclang", p }; }, "plugins/p.dll", "-load <path>" },
+        { "clang", [](const std::string& p) { return Strings{ "-Wp,-load," + p }; }, "plugins/p.dll", "-load <path>" },
+        { "clang-cl", [](const std::string& p) { return Strings{ "/clang:-fpass-plugin=" + p }; }, "plugins/p.dll", "-fpass-plugin=<path>" },
+        { "clang-cl", [](const std::string& p) { return Strings{ "/clang:-Xclang", "/clang:-load", "/clang:-Xclang", "/clang:" + p }; }, "plugins/p.dll", "-load <path>" },
+        { "clang", [](const std::string& p) { return Strings{ "-B", p }; }, "tools/", "-B <path>" },
+        { "clang", [](const std::string& p) { return Strings{ "-B" + p }; }, "tools/x-", "-B<path>" },
+        { "clang", [](const std::string& p) { return Strings{ "-ccc-install-dir", p }; }, "tools", "-ccc-install-dir <path>" },
+        { "clang", [](const std::string& p) { return Strings{ "--offload-arch-tool=" + p }; }, "tools/arch.exe", "--offload-arch-tool=<path>" },
+        // Each carrier, and each option of the list not spelled above.
+        { "clang", [](const std::string& p) { return Strings{ "-Xclang=-load", "-Xclang=" + p }; }, "plugins/p.dll", "-load <path>" },
+        { "clang", [](const std::string& p) { return Strings{ "-Xpreprocessor", "-load", "-Xpreprocessor", p }; }, "plugins/p.dll", "-load <path>" },
+        { "clang", [](const std::string& p) { return Strings{ "-Xanalyzer", "-load", "-Xanalyzer", p }; }, "plugins/p.dll", "-load <path>" },
+        { "clang", [](const std::string& p) { return Strings{ "-Xarch_x86_64", "-fplugin=" + p }; }, "plugins/p.dll", "-fplugin=<path>" },
+        { "clang", [](const std::string& p) { return Strings{ "-Xopenmp-target", "-fplugin=" + p }; }, "plugins/p.dll", "-fplugin=<path>" },
+        { "clang", [](const std::string& p) { return Strings{ "-Xoffload-compiler", "-fplugin=" + p }; }, "plugins/p.dll", "-fplugin=<path>" },
+        { "clang", [](const std::string& p) { return Strings{ "--prefix", p }; }, "tools/", "--prefix <path>" },
+        { "clang", [](const std::string& p) { return Strings{ "--prefix=" + p }; }, "tools/", "--prefix=<path>" },
+        { "clang", [](const std::string& p) { return Strings{ "--hipspv-pass-plugin=" + p }; }, "plugins/p.dll", "--hipspv-pass-plugin=<path>" },
+    };
+    for (const Spelling& spelling : spellings) {
+        const std::string path = top + std::string(spelling.inside);
+        std::string written(spelling.written);
+        written.replace(written.find("<path>"), 6, path);
+        const auto in = object(command(spelling.compiler, spelling.arguments(path), canonicalTop(top)));
+        CHECK(!in && in.error() == refused + written);
+        const Strings passed = spelling.arguments(outside + "p.dll");
+        const auto out = object(command(spelling.compiler, passed, canonicalTop(top)));
+        CHECK(out && !std::ranges::search(*out, passed).empty());
+    }
+    // A relative path under the command's directory; libclang's arguments (forge keys) are the same
+    // strip's.
+    const CompileCommand relative = command("clang", { "-fplugin=../plugins/p.dll" }, canonicalTop(top));
+    const auto relativeIn = libClangArguments(relative);
+    CHECK(!relativeIn && relativeIn.error() == refused + "-fplugin=../plugins/p.dll");
+    const auto relativeOut = libClangArguments(command("clang", { "-fplugin=" + relativeOutside }, canonicalTop(top)));
+    CHECK(relativeOut && std::ranges::count(*relativeOut, "-fplugin=" + relativeOutside) == 1);
+    const auto noTop = object(command("clang", { "-fplugin=" + outside + "p.dll" }, ""));
+    CHECK(!noTop && noTop.error() == refused + "-fplugin=" + outside + "p.dll");
+    // What a job runs, from inside the top: the jobs are `checkClangJobs`'.
+    for (const Strings& located : { Strings{ "--sysroot=" + top + "sysroot" }, Strings{ "--sysroot", top + "sysroot" }, Strings{ "--gcc-toolchain=" + top + "gcc" },
+                                    Strings{ "--gcc-install-dir=" + top + "gcc/lib/gcc/x86_64-linux-gnu/13" }, Strings{ "--cuda-path=" + top + "cuda" },
+                                    Strings{ "--ptxas-path=" + top + "ptxas.exe" }, Strings{ "-ccc-gcc-name", top + "gcc.exe" }, Strings{ "-fuse-ld=" + top + "ld.exe" },
+                                    Strings{ "--ld-path=" + top + "ld.exe" }, Strings{ "-fthinlto-distributor=" + top + "d.exe" } })
+        CHECK(object(command("clang", located, canonicalTop(top))));
+    // Configuration files, whatever they hold.
+    writeFixture(directory + "/a.cfg", "-fplugin=" + outside + "p.dll\n");
+    const std::string configs = "configuration files are not supported; put their arguments in compile_commands.json: ";
+    for (const Strings& named : { Strings{ "--config=a.cfg" }, Strings{ "--config", "a.cfg" }, Strings{ "--config-user-dir=" + outside }, Strings{ "--config-system-dir=" + outside } }) {
+        const auto config = object(command("clang", named, canonicalTop(top)));
+        CHECK(!config && config.error() == configs + (named.size() == 1 ? named[0] : named[0] + " " + named[1]));
+    }
+    // An option that takes the next argument, last in its list: clang would pair it with what
+    // follows.
+    for (const Strings& unpaired : { Strings{ "-Xclang" }, Strings{ "-Xarch_x86_64" }, Strings{ "-Xoffload-compiler" }, Strings{ "-B" } }) {
+        CompileCommand last{ directory, "a.c", { "clang", "-c", "a.c" }, canonicalTop(top) };
+        last.arguments.insert(last.arguments.end(), unpaired.begin(), unpaired.end());
+        const auto checked = object(last);
+        CHECK(!checked && checked.error() == unpaired[0] + " with no argument after it is not passed: forge cannot tell what clang pairs with it");
+    }
+    // A -load among -cc1 arguments when others go to an offload compile: clang puts those among the
+    // host's, so forge cannot tell which one -load takes.
+    const auto forwarded = object(command("clang", { "-Xclang", "-load", "-Xclang", outside + "p.dll", "-Xopenmp-target", "-Xclang=-DX" }, canonicalTop(top)));
+    CHECK(!forwarded && forwarded.error() == "-load with -cc1 arguments forwarded to an offload compile is not passed: forge cannot tell which argument it loads");
+    // A plugin or program on another machine, or behind a device path, is the repository's choice:
+    // the loopback share of this machine's own drive too.
+    const std::string loopback = "\\\\localhost\\" + std::string(1, top.empty() ? 'C' : top[0]) + "$" + (top.size() > 2 ? top.substr(2) : std::string()) + "plugins/p.dll";
+    for (const std::string& remote : { std::string("\\\\host\\share\\p.dll"), std::string("//host/share/p.dll"), std::string("\\\\?\\C:\\p.dll"),
+                                       std::string("\\\\.\\pipe\\p"), loopback }) {
+        const auto plugin = object(command("clang", { "-fplugin=" + remote }, canonicalTop(top)));
+        CHECK(!plugin && plugin.error() == "argument that loads code from another machine or a device is not passed: -fplugin=" + remote);
+    }
+    const auto share = object(command("clang", { "-B\\\\host\\share\\" }, canonicalTop(top)));
+    CHECK(!share && share.error() == "argument that loads code from another machine or a device is not passed: -B\\\\host\\share\\");
+    // clang-tidy takes the compiler's directory as clang's: its configuration and `offload-arch`.
+    CHECK(checkCompilerPath(CompileCommand{ directory, "a.c", { "clang", "-c", "a.c" }, canonicalTop(top) }));
+    CHECK(checkCompilerPath(CompileCommand{ directory, "a.c", { outside + "clang", "-c", "a.c" }, canonicalTop(top) }));
+    for (const std::string& compiler : { top + "tools/clang", std::string("../tools/clang"), std::string("\\\\host\\share\\clang") }) {
+        const auto inTop = checkCompilerPath(CompileCommand{ directory, "a.c", { compiler, "-c", "a.c" }, canonicalTop(top) });
+        CHECK(!inTop && inTop.error() == "compiler inside the repository or on another machine is not given to clang-tidy, which reads configuration files and runs programs from its directory: " + compiler);
+    }
+    // A response file's arguments are the command's, checked and passed in its place; one passed on
+    // to -cc1 is not forge's to read.
+    writeFixture(directory + "/inside.rsp", "-DA\n-fplugin=" + top + "plugins/p.dll\n");
+    writeFixture(directory + "/outside.rsp", "-DA -fplugin=" + outside + "p.dll");
+    const auto inside = object(command("clang", { "@inside.rsp" }, canonicalTop(top)));
+    CHECK(!inside && inside.error() == refused + "-fplugin=" + top + "plugins/p.dll");
+    const auto expanded = object(command("clang", { "@outside.rsp" }, canonicalTop(top)));
+    CHECK(expanded && !std::ranges::search(*expanded, Strings{ "-DA", "-fplugin=" + outside + "p.dll" }).empty() && std::ranges::none_of(*expanded, [](std::string_view argument) { return argument.starts_with('@'); }));
+    const auto passedOn = object(command("clang", { "-Wp,@outside.rsp" }, canonicalTop(top)));
+    CHECK(!passedOn && passedOn.error() == "response file passed on to clang's -cc1 is not supported: @outside.rsp");
+    removeAll(top);
+    removeAll(outside);
+}
+
+namespace {
+
+// The tokens text splits into, as clang reports them: each an unknown argument (every case's tokens
+// start with -zz), in order, from `clang -### --rsp-quoting=<quoting> @<file>`; clang quotes each
+// in its message, which may add "; did you mean".
+Strings clangSplit(const std::string& clang, const std::string& directory, std::string_view quoting, std::string_view text)
+{
+    writeFixture(directory + "case.rsp", text);
+    writeFixture(directory + "a.c", "int x;\n");
+    const Strings asked{ "-###", "--rsp-quoting=" + std::string(quoting), "-fsyntax-only", "@case.rsp", "a.c" };
+    auto listed = runProcess(clang, asked, "", directory);
+    Strings tokens;
+    if (!listed)
+        return tokens;
+    for (std::string_view rest = listed->err; !rest.empty();) {
+        const std::size_t newline = rest.find('\n');
+        std::string_view line = rest.substr(0, newline);
+        rest.remove_prefix(newline == std::string_view::npos ? rest.size() : newline + 1);
+        const std::size_t named = line.find("unknown argument");
+        if (named == std::string_view::npos)
+            continue;
+        line.remove_prefix(line.find('\'', named) + 1);
+        const std::size_t mean = line.find("'; did you mean");
+        tokens.emplace_back(line.substr(0, mean != std::string_view::npos ? mean : line.rfind('\'')));
+    }
+    return tokens;
+}
+
+} // namespace
+
+// llvm's two splits of a command line, where they differ: quotes of either kind (GNU) or double
+// alone (Windows); backslashes, which escape any character (GNU) or count only before a double
+// quote, 2n of them n backslashes and the quote still a quote, 2n+1 n and a literal quote
+// (Windows); "" inside quotes; a backslash at a token's end. Each is clang's own split, by -###
+// with the pinned clang. clang tooling's split of a database's "command" off Windows, which has no
+// clang to ask here, is its parser's: a space alone separates, single quotes escape nothing, and an
+// empty quote is an empty argument.
+void theCommandLineSplitsAreClangs()
+{
+    struct Case {
+        std::string_view text;
+        Strings gnu, windows;
+    };
+    const Case cases[] = {
+        { R"(-zz'a -zzb')", { "-zza -zzb" }, { "-zz'a", "-zzb'" } },
+        { R"(-zz\x -zz\\w)", { "-zzx", "-zz\\w" }, { "-zz\\x", "-zz\\\\w" } },
+        { R"(-zz\\\\"u v" -zz\\\"q)", { "-zz\\\\u v", "-zz\\\"q" }, { "-zz\\\\u v", "-zz\\\"q" } },
+        { R"("-zz""q" "-zz\y")", { "-zzq", "-zzy" }, { "-zz\"q", "-zz\\y" } },
+        { R"(-zz\ -zzc -zzd\)", { "-zz -zzc", "-zzd\\" }, { "-zz\\", "-zzc", "-zzd\\" } },
+        { "", {}, {} },
+        { R"(-zz"a b)", { "-zza b" }, { "-zza b" } },
+        { R"("-zz\\\"q")", { "-zz\\\"q" }, { "-zz\\\"q" } },
+    };
+    for (const Case& each : cases) {
+        CHECK(tokenizeGnuCommandLine(each.text) == each.gnu);
+        CHECK(tokenizeWindowsCommandLine(each.text) == each.windows);
+    }
+    CHECK(tokenizeToolingGnuCommand("clang  -DA='b\\c' \"-DB=\\\"x\\\"\" a\\ b.c\tc.c ''") == Strings({ "clang", "-DA=b\\c", "-DB=\"x\"", "a b.c\tc.c", "" }));
+    // Text that ends inside a quote or after a backslash ends its argument there.
+    CHECK(tokenizeToolingGnuCommand("a\"b c") == Strings({ "ab c" }));
+    CHECK(tokenizeToolingGnuCommand("a'b c") == Strings({ "ab c" }));
+    CHECK(tokenizeToolingGnuCommand("a b\\") == Strings({ "a", "b" }));
+    // A NUL is a character of its argument to GNU's split, which `expandResponseFiles` then
+    // refuses, and a space to Windows' (llvm's `isWhitespaceOrNull`).
+    const std::string_view nul("-zza\0b c", 8);
+    CHECK(tokenizeGnuCommandLine(nul) == Strings({ std::string("-zza\0b", 6), "c" }) && tokenizeWindowsCommandLine(nul) == Strings({ "-zza", "b", "c" }));
+    auto clang = findPinnedClang(CompileCommand{ "", "a.c", { "clang" } });
+    if (!clang) {
+        skip("theCommandLineSplitsAreClangs: no pinned clang to compare with: " + clang.error());
+        return;
+    }
+    const std::string directory = slashes(makeTempDir());
+    for (const Case& each : cases) {
+        CHECK(clangSplit(*clang, directory, "posix", each.text) == each.gnu);
+        CHECK(clangSplit(*clang, directory, "windows", each.text) == each.windows);
+    }
+    removeAll(directory);
+}
+
+// A command's response files are expanded as clang expands them: by Windows' split in clang-cl's
+// mode or under --rsp-quoting=windows and by GNU's otherwise, on any host; a nested one too, named
+// under the command's directory, not under the file naming it; clang-tidy's by the host's split.
+// A UTF-8 byte order mark is not an argument. A file that does not exist or that is already being
+// expanded, a UTF-16 file, and clang-cl's /link in one, are named problems.
+void responseFilesAreExpandedAsClangExpandsThem()
+{
+    const std::string directory = slashes(makeTempDir());
+    makeDirectory(directory + "sub");
+    writeFixture(directory + "quoted.rsp", "-DA='b c'");
+    writeFixture(directory + "sub/outer.rsp", "-DOUTER @inner.rsp");
+    writeFixture(directory + "inner.rsp", "-DDIRECTORY");
+    writeFixture(directory + "sub/inner.rsp", "-DSUB");
+    writeFixture(directory + "self.rsp", "-DSELF @self.rsp");
+    writeFixture(directory + "link.rsp", "/link x.lib\n/DAFTER");
+    writeFixture(directory + "marked.rsp", "\xEF\xBB\xBF-DMARKED");
+    writeFixture(directory + "wide.rsp", std::string_view("\xFF\xFE-\0D\0", 6));
+    auto expand = [&](Strings arguments, ResponseFileRule rule) { return expandResponseFiles(CompileCommand{ directory, "a.c", std::move(arguments) }, rule); };
+    CHECK(expand({ "clang", "@quoted.rsp", "a.c" }, ResponseFileRule::driver) == Strings({ "clang", "-DA=b c", "a.c" }));
+    CHECK(expand({ "clang", "--rsp-quoting=windows", "@quoted.rsp", "a.c" }, ResponseFileRule::driver) == Strings({ "clang", "--rsp-quoting=windows", "-DA='b", "c'", "a.c" }));
+    CHECK(expand({ "clang-cl", "@quoted.rsp", "a.c" }, ResponseFileRule::driver) == Strings({ "clang-cl", "-DA='b", "c'", "a.c" }));
+    CHECK(expand({ "clang", "--driver-mode=cl", "@quoted.rsp", "a.c" }, ResponseFileRule::driver) == Strings({ "clang", "--driver-mode=cl", "-DA='b", "c'", "a.c" }));
+    CHECK(expand({ "clang-cl", "--rsp-quoting=posix", "@quoted.rsp", "a.c" }, ResponseFileRule::driver) == Strings({ "clang-cl", "--rsp-quoting=posix", "-DA=b c", "a.c" }));
+#ifdef _WIN32
+    CHECK(expand({ "clang", "@quoted.rsp", "a.c" }, ResponseFileRule::tooling) == Strings({ "clang", "-DA='b", "c'", "a.c" }));
+#else
+    CHECK(expand({ "clang-cl", "@quoted.rsp", "a.c" }, ResponseFileRule::tooling) == Strings({ "clang-cl", "-DA=b c", "a.c" }));
+#endif
+    CHECK(expand({ "clang", "@sub/outer.rsp", "-DLAST", "a.c" }, ResponseFileRule::driver) == Strings({ "clang", "-DOUTER", "-DDIRECTORY", "-DLAST", "a.c" }));
+    CHECK(expand({ "clang", "@marked.rsp", "a.c" }, ResponseFileRule::driver) == Strings({ "clang", "-DMARKED", "a.c" }));
+    const auto wide = expand({ "clang", "@wide.rsp", "a.c" }, ResponseFileRule::driver);
+    CHECK(!wide && wide.error() == "response file wide.rsp is UTF-16; forge reads response files in UTF-8");
+    const auto missing = expand({ "clang", "@none.rsp", "a.c" }, ResponseFileRule::driver);
+    CHECK(!missing && missing.error() == "response file none.rsp does not exist, so clang would take @none.rsp as a file to compile");
+    const auto recursive = expand({ "clang", "@self.rsp", "a.c" }, ResponseFileRule::driver);
+    CHECK(!recursive && recursive.error().starts_with("response file self.rsp is already being expanded, from ") &&
+          recursive.error().ends_with("self.rsp: clang refuses its recursive expansion"));
+    const auto link = expand({ "clang-cl", "@link.rsp", "a.c" }, ResponseFileRule::driver);
+    CHECK(!link && link.error() == "response file link.rsp holds /link, which clang-cl ends at the end of its line: forge cannot pass it as clang reads it");
+    CHECK(expand({ "clang", "@link.rsp", "a.c" }, ResponseFileRule::driver) == Strings({ "clang", "/link", "x.lib", "/DAFTER", "a.c" }));
+    // clang-cl marks the ends of lines whatever its split.
+    const auto posixLink = expand({ "clang-cl", "--rsp-quoting=posix", "@link.rsp", "a.c" }, ResponseFileRule::driver);
+    CHECK(!posixLink && posixLink.error() == "response file link.rsp holds /link, which clang-cl ends at the end of its line: forge cannot pass it as clang reads it");
+    // clang reads an argument to its NUL, where forge would read the whole: in the database or in a
+    // response file.
+    const auto read = parseCompileCommands(R"([{"directory": "/b", "file": "a.c", "arguments": ["clang", "-fplugin=p.dll\u0000/../..", "a.c"]}])", "/b");
+    CHECK(read && read->size() == 1);
+    const auto nul = read ? expand((*read)[0].arguments, ResponseFileRule::tooling) : std::unexpected(std::string("unread"));
+    CHECK(!nul && nul.error() == "argument holding a NUL character is not passed: clang would end it at the NUL, after -fplugin=p.dll");
+    writeFixture(directory + "nul.rsp", std::string_view("-DA -fplugin=p.dll\0/..", 22));
+    const auto nulFile = expand({ "clang", "@nul.rsp", "a.c" }, ResponseFileRule::driver);
+    CHECK(!nulFile && nulFile.error() == "response file nul.rsp: argument holding a NUL character is not passed: clang would end it at the NUL, after -fplugin=p.dll");
+#ifdef _WIN32
+    // A name with a root and no drive is relative to llvm on Windows, so under the directory.
+    writeFixture(directory + "rooted.rsp", "-DROOTED");
+    CHECK(expand({ "clang", "@/rooted.rsp", "a.c" }, ResponseFileRule::driver) == Strings({ "clang", "-DROOTED", "a.c" }));
+#endif
+    // A database's "command" is split as clang tooling splits it on this host.
+    const auto entries = parseCompileCommands(R"([{"directory": "/b", "file": "a.c", "command": "clang -DA='b c' a.c"}])", "/b");
+#ifdef _WIN32
+    CHECK(entries && entries->size() == 1 && (*entries)[0].arguments == Strings({ "clang", "-DA='b", "c'", "a.c" }));
+#else
+    CHECK(entries && entries->size() == 1 && (*entries)[0].arguments == Strings({ "clang", "-DA=b c", "a.c" }));
+#endif
+    removeAll(directory);
+}
+
+// Each kind of clang run forge makes on a database's arguments, as forge's own builders make it and
+// `checkClangJobs` accepts it, is clang's own jobs alone by the pinned clang's -###: an object, IR
+// and bitcode (forge buildtime, opt, cache gaps, similar), the IR stages, a preprocess (forge
+// tokens --reference) and a syntax check (its read-back, libclang's arguments). It is so on a
+// target whose own -c runs an assembler (xcore's `xcc`), and on a Linux target whose command asks
+// for an external assembler with a --sysroot inside the top holding the gcc installation whose `as`
+// clang then runs, in clang's and clang-cl's spellings: an object gets -fintegrated-as, the rest
+// list no assembler and get nothing. A CUDA or HIP unit's IR is its host code's, by
+// --cuda-host-only (the device code's, by --cuda-device-only, lists clang's jobs alone too); its
+// object, and an OpenMP offload compile, are refused. A unit under -Werror gets no flag it would
+// not use: the pinned LLVM makes IR for a `SPIR-V` Vulkan target, which has no assembler to
+// integrate. A listing that fails for one unit (its file is missing) is not the verdict of another
+// unit of its key.
+void everyCompileRunsOnlyClangsOwnCompiler()
+{
+    auto clang = findPinnedClang(CompileCommand{ "", "a.c", { "clang" } });
+    auto clangCl = findPinnedClang(CompileCommand{ "", "a.c", { "clang-cl" } });
+    if (!clang || !clangCl) {
+        skip("everyCompileRunsOnlyClangsOwnCompiler: no pinned clang to ask for its jobs");
+        return;
+    }
+    const std::string top = slashes(makeTempDir());
+    const std::string sysroot = top + "sysroot";
+    std::error_code error;
+    for (std::string_view directory : { "/usr/lib/gcc/x86_64-linux-gnu/13", "/usr/x86_64-linux-gnu/bin" })
+        std::filesystem::create_directories(pathFromUtf8(sysroot + std::string(directory)), error);
+    writeFixture(sysroot + "/usr/lib/gcc/x86_64-linux-gnu/13/crtbegin.o", "");
+    writeFixture(sysroot + "/usr/x86_64-linux-gnu/bin/as", "");
+    for (std::string_view file : { "a.c", "a.ll", "a.bc", "a.cu", "a.hip" })
+        writeFixture(top + std::string(file), "int f(void) { return 0; }\n");
+    // The jobs -### lists, one line each.
+    auto jobs = [&](const std::string& driver, const Strings& arguments) {
+        Strings asked{ "-###" };
+        asked.insert(asked.end(), arguments.begin(), arguments.end());
+        auto listed = runProcess(driver, asked, "", top);
+        Strings lines;
+        for (std::string_view rest = listed ? std::string_view(listed->err) : std::string_view(); !rest.empty();) {
+            const std::size_t newline = rest.find('\n');
+            if (rest.starts_with(" \""))
+                lines.emplace_back(rest.substr(0, newline));
+            rest.remove_prefix(newline == std::string_view::npos ? rest.size() : newline + 1);
+        }
+        return lines;
+    };
+    auto ownJobOnly = [&](const std::string& driver, const Strings& arguments) {
+        const Strings listed = jobs(driver, arguments);
+        return listed.size() == 1 && listed[0].find("\" \"-cc1\" ") != std::string::npos;
+    };
+    struct Built {
+        std::expected<Strings, std::string> arguments;
+        UnitOutput kind;
+    };
+    // The runs forge checks, as its builders make them for command.
+    auto built = [](const CompileCommand& command) {
+        return std::vector<Built>{
+            { unitCompileArguments(command, UnitOutput::object, UnitFlags::asBuilt, {}, "a.o"), UnitOutput::object },
+            { unitCompileArguments(command, UnitOutput::object, UnitFlags::analysis, {}, "a.o"), UnitOutput::object },
+            { unitCompileArguments(command, UnitOutput::textIr, UnitFlags::analysis, {}, "a.s.ll"), UnitOutput::textIr },
+            { irArguments(command, true, "a.s.ll", "a.d"), UnitOutput::textIr },
+            { irArguments(command, true, "a.bc", "a.d", IrStage::FrontEnd), UnitOutput::bitcode },
+        };
+    };
+    const CompileCommand commands[] = {
+        { top, "a.c", { "clang", "--target=xcore", "-c", "a.c" }, canonicalTop(top) },
+        { top, "a.c", { "clang", "--target=x86_64-linux-gnu", "-fno-integrated-as", "--sysroot=" + sysroot, "-c", "a.c" }, canonicalTop(top) },
+        { top, "a.c", { "clang-cl", "--target=x86_64-linux-gnu", "/clang:-fno-integrated-as", "/clang:--sysroot=" + sysroot, "/c", "a.c" }, canonicalTop(top) },
+    };
+    for (const CompileCommand& command : commands) {
+        const std::string& driver = isClStyle(command) ? *clangCl : *clang;
+        // Without forge's own flags, an assembler runs.
+        CHECK(jobs(driver, Strings(command.arguments.begin() + 1, command.arguments.end())).size() == 2);
+        auto stripped = stripCompileOutputArgs(command);
+        auto libClang = libClangArguments(command);
+        CHECK(stripped && libClang);
+        if (!stripped || !libClang)
+            continue;
+        const bool cl = stripped->clStyle;
+        const std::string integrated = cl ? "/clang:-fintegrated-as" : "-fintegrated-as";
+        for (Built& run : built(command)) {
+            CHECK(run.arguments.has_value());
+            if (!run.arguments)
+                continue;
+            CHECK(checkClangJobs(driver, *run.arguments, command, run.kind, {}));
+            CHECK(std::ranges::count(*run.arguments, integrated) == (run.kind == UnitOutput::object ? 1 : 0));
+            CHECK(ownJobOnly(driver, *run.arguments));
+        }
+        // The runs forge does not check, which get no flag: forge opt's stages, given the flags of
+        // the command that steer them (its target); a preprocess; libclang's syntax check.
+        Strings preprocess = stripped->arguments;
+        preprocess.push_back(cl ? "/E" : "-E");
+        preprocess.insert(preprocess.end(), stripped->tail.begin(), stripped->tail.end());
+        Strings syntax = *libClang;
+        syntax.insert(syntax.end(), { cl ? "/Zs" : "-fsyntax-only", "a.c" });
+        for (const Strings& arguments : { irStageArguments(Strings{ command.arguments[1] }, cl, false, {}, "a.ll", "a.s.ll"),
+                                          irStageArguments(Strings{ command.arguments[1] }, cl, true, {}, "a.ll", "a.s"), preprocess, syntax }) {
+            CHECK(std::ranges::count(arguments, integrated) == 0);
+            CHECK(ownJobOnly(driver, arguments));
+        }
+    }
+    // CUDA and HIP, in clang's and clang-cl's spellings: IR of the host code, and no object; OpenMP
+    // offload, whose device code --cuda-host-only drops but whose --offload-arch it leaves unused,
+    // and HIP's object, which needs the bundlers.
+    struct Offload {
+        CompileCommand command;
+        std::string_view hostOnly; // what IR gets, empty when it is refused
+        std::string_view object;   // what the refusal of an object names
+    };
+    const Offload offloads[] = {
+        { { top, "a.c", { "clang", "-x", "cuda", "-nocudainc", "-nocudalib", "--cuda-gpu-arch=sm_80", "-c", "a.c" }, canonicalTop(top) },
+          "--cuda-host-only",
+          "ptxas for it: CUDA's ptxas and fatbinary are outside the pinned LLVM" },
+        { { top, "a.cu", { "clang-cl", "/clang:-nocudainc", "/clang:-nocudalib", "/clang:--cuda-gpu-arch=sm_80", "/c", "a.cu" }, canonicalTop(top) },
+          "/clang:--cuda-host-only",
+          "ptxas for it: CUDA's ptxas and fatbinary are outside the pinned LLVM" },
+        { { top, "a.c", { "clang", "-x", "hip", "-nogpuinc", "-nogpulib", "--offload-arch=gfx90a", "-c", "a.c" }, canonicalTop(top) }, "--cuda-host-only", "llvm-offload-binary" },
+        { { top, "a.hip", { "clang-cl", "/clang:-nogpuinc", "/clang:-nogpulib", "/clang:--offload-arch=gfx90a", "/c", "a.hip" }, canonicalTop(top) },
+          "/clang:--cuda-host-only",
+          "llvm-offload-binary" },
+        { { top, "a.c", { "clang", "-fopenmp", "-fopenmp-targets=nvptx64-nvidia-cuda", "-nogpulib", "--offload-arch=sm_80", "-c", "a.c" }, canonicalTop(top) },
+          "",
+          "ptxas for it, a program other than its own compiler" },
+    };
+    for (const Offload& offload : offloads) {
+        const std::string& driver = isClStyle(offload.command) ? *clangCl : *clang;
+        for (Built& run : built(offload.command)) {
+            CHECK(run.arguments.has_value());
+            if (!run.arguments)
+                continue;
+            Strings asBuilt = *run.arguments;
+            const auto checked = checkClangJobs(driver, *run.arguments, offload.command, run.kind, {});
+            if (run.kind == UnitOutput::object || offload.hostOnly.empty()) {
+                const std::string_view named = run.kind == UnitOutput::object ? offload.object : "llvm-offload-binary";
+                CHECK(!checked && checked.error().starts_with("clang would run ") && checked.error().find(named) != std::string::npos);
+                continue;
+            }
+            CHECK(checked && std::ranges::count(*run.arguments, offload.hostOnly) == 1);
+            CHECK(ownJobOnly(driver, *run.arguments));
+            // The device code's IR lists clang's jobs alone too.
+            const std::string deviceOnly = isClStyle(offload.command) ? "/clang:--cuda-device-only" : "--cuda-device-only";
+            asBuilt.insert(asBuilt.begin(), deviceOnly);
+            CHECK(ownJobOnly(driver, asBuilt));
+        }
+    }
+    // An nvptx object under -Werror: -fintegrated-as leaves ptxas and is unused, and the refusal is
+    // of the plan as built.
+    const CompileCommand nvptx{ top, "a.c", { "clang", "--target=nvptx64-nvidia-cuda", "-march=sm_80", "-Werror", "-c", "a.c" }, canonicalTop(top) };
+    auto nvptxObject = unitCompileArguments(nvptx, UnitOutput::object, UnitFlags::asBuilt, {}, "a.o");
+    CHECK(nvptxObject);
+    if (nvptxObject) {
+        const auto refused = checkClangJobs(*clang, *nvptxObject, nvptx, UnitOutput::object, {});
+        CHECK(!refused && refused.error().starts_with("clang would run ") && refused.error().ends_with("ptxas for it, a program other than its own compiler, which forge does not run"));
+    }
+    // similar's whole compile of a CUDA unit is its host code's IR.
+    const auto cudaIr = compileUnitIr(*clang, offloads[0].command, true, top + "cache");
+    CHECK(cudaIr && cudaIr->ir.find("define") != std::string::npos && cudaIr->ir.find("target triple = \"nvptx") == std::string::npos);
+    // and refuses OpenMP offload's.
+    const auto openMpIr = compileUnitIr(*clang, offloads[4].command, true, top + "cache");
+    CHECK(!openMpIr && openMpIr.error().starts_with("a.c: clang would run "));
+    // Under -Werror: the IR of a target with no assembler forge could integrate.
+    const CompileCommand spirv{ top, "a.c", { "clang", "--target=spirv64-unknown-vulkan", "-Werror", "-c", "a.c" }, canonicalTop(top) };
+    const auto spirvIr = compileUnitIr(*clang, spirv, true, top + "cache");
+    CHECK(spirvIr && spirvIr->ir.find("target triple = \"spirv64-unknown-vulkan\"") != std::string::npos);
+    // A command whose last argument takes a value would take forge's first as it: `-I -c` leaves no
+    // -c, and clang links, with the command's own linker.
+    const CompileCommand dangling{ top, "a.c", { "clang", "--target=x86_64-linux-gnu", "--ld-path=" + top + "ld.exe", "-c", "a.c", "-I" }, canonicalTop(top) };
+    auto danglingObject = unitCompileArguments(dangling, UnitOutput::object, UnitFlags::asBuilt, {}, "a.o");
+    CHECK(danglingObject);
+    if (danglingObject) {
+        const auto swallowed = checkClangJobs(*clang, *danglingObject, dangling, UnitOutput::object, {});
+        CHECK(!swallowed && swallowed.error() == "-I, the command's last argument, takes a value: clang would take forge's -c as it, so forge cannot pass the command");
+    }
+    // A preprocess (forge tokens --reference) of a language clang leaves to gcc lists gcc.
+    const CompileCommand fortran{ top, "a.c", { "clang", "--target=x86_64-linux-gnu", "-x", "f95", "-c", "a.c" }, canonicalTop(top) };
+    auto kept = stripCompileOutputArgs(fortran);
+    CHECK(kept);
+    if (kept) {
+        Strings preprocess = kept->arguments;
+        preprocess.push_back("-E");
+        preprocess.insert(preprocess.end(), kept->tail.begin(), kept->tail.end());
+        // clang names gcc as PATH finds it (measured, -###): the bare name with none on PATH, which
+        // is how this machine and a Linux runner list it, and its full path on a Windows runner,
+        // whose PATH has one. PATH is set here so that each case is the same on every machine.
+        const std::string noGcc = slashes(makeTempDir());
+        {
+            const ScopedVariable path("PATH", noGcc);
+            const auto gcc = checkClangJobs(*clang, preprocess, fortran, UnitOutput::none, {});
+            CHECK(!gcc && gcc.error() == "clang would run gcc for it, a program other than its own compiler, which forge does not run");
+        }
+#ifdef _WIN32
+        const std::string withGcc = slashes(makeTempDir());
+        const std::string fakeGcc = fakeCompiler(withGcc, "gcc");
+        writeFixture(withGcc + "a.c", "int x;\n");
+        // Its own directory, so its own key: the verdicts are the process's, and PATH, which a run
+        // does not change, is not part of a key.
+        const CompileCommand fortranHere{ withGcc, "a.c", fortran.arguments, canonicalTop(withGcc) };
+        auto keptHere = stripCompileOutputArgs(fortranHere);
+        CHECK(keptHere);
+        if (keptHere) {
+            Strings preprocessHere = keptHere->arguments;
+            preprocessHere.push_back("-E");
+            preprocessHere.insert(preprocessHere.end(), keptHere->tail.begin(), keptHere->tail.end());
+            const ScopedVariable path("PATH", pathToUtf8(pathFromUtf8(withGcc).make_preferred())); // clang searches PATH in Windows' spelling
+            const auto gcc = checkClangJobs(*clang, preprocessHere, fortranHere, UnitOutput::none, {});
+            const std::string_view lead = "clang would run ", tail = " for it, a program other than its own compiler, which forge does not run";
+            CHECK(!gcc && gcc.error().starts_with(lead) && gcc.error().ends_with(tail));
+            if (!gcc && gcc.error().starts_with(lead) && gcc.error().ends_with(tail)) {
+                const std::string named = gcc.error().substr(lead.size(), gcc.error().size() - lead.size() - tail.size());
+                std::error_code error;
+                CHECK(std::filesystem::equivalent(pathFromUtf8(named), pathFromUtf8(fakeGcc), error));
+            }
+        }
+        removeAll(withGcc);
+#endif
+        removeAll(noGcc);
+    }
+    // One unit's missing file, listed first, is its own problem; the next unit of its key compiles.
+    for (const char* file : { "gone.c", "a.c" }) {
+        const CompileCommand unit{ top, file, { "clang", "-DORDER", "-c", file }, canonicalTop(top) };
+        auto arguments = unitCompileArguments(unit, UnitOutput::object, UnitFlags::asBuilt, {}, "a.o");
+        CHECK(arguments);
+        if (!arguments)
+            continue;
+        const auto checked = checkClangJobs(*clang, *arguments, unit, UnitOutput::object, std::array<std::string_view, 1>{ "a.o" });
+        CHECK(std::string_view(file) == "a.c" ? checked.has_value() : !checked && checked.error().find("gone.c") != std::string::npos);
+    }
+    // A -### that lists no job proves nothing, and is refused: the echo child exits 0 and writes
+    // nothing to stderr.
+    {
+        const ScopedVariable echo(childModeEnvVar, "echo");
+        Strings arguments{ "-c", "a.c" };
+        const auto silent = checkClangJobs(testExecutablePath(), arguments, CompileCommand{ top, "a.c", { "clang", "-c", "a.c" } }, UnitOutput::object, {});
+        CHECK(!silent && silent.error() == "clang -### listed no job for it");
+    }
+    removeAll(top);
+}
+
+// The jobs of a compile are listed once for each key: units whose only difference is their file
+// (its name and directory, of one extension) and forge's paths for them (output, dependency file)
+// share one listing and its verdict, from one thread or many at once. A file of another extension,
+// a file the unit's arguments do not end with, any other argument, and the unit's directory each
+// make another key, told apart by comparison when their hashes agree. The pinned LLVM is a fake
+// that counts its listings.
+void aCompilesJobsAreListedOncePerKey()
+{
+    const std::string dir = slashes(makeTempDir());
+    const ScopedVariable mode(childModeEnvVar, "compiler");
+    const std::string clang = fakeCompiler(dir, "clang");
+    makeDirectory(dir + "other");
+    auto backslashed = [](std::string path) {
+        std::ranges::replace(path, '/', '\\');
+        return path;
+    };
+    auto listings = [&] { return std::ranges::count(readFile(clang + ".listings").value_or(""), '\n'); };
+    // The check of a unit compiling file, its arguments, in directory.
+    auto unitJobs = [&](ClangJobPlans& plans, std::string_view file, Strings arguments, std::string directory = {}) {
+        CompileCommand unit{ directory.empty() ? dir : directory, std::string(file), { "clang" } };
+        unit.arguments.insert(unit.arguments.end(), arguments.begin(), arguments.end());
+        const std::string name = pathToUtf8(pathFromUtf8(file).filename());
+        const std::string output = dir + "out/" + name + ".o";
+        const std::string dependencies = dir + "out/" + name + ".d";
+        auto built = unitCompileArguments(unit, UnitOutput::object, UnitFlags::asBuilt, {}, output, dependencies);
+        if (!built)
+            return std::expected<void, std::string>(std::unexpected(built.error()));
+        return plans.check(clang, *built, unit, UnitOutput::object, std::array<std::string_view, 2>{ output, dependencies });
+    };
+    for (const bool oneBucket : { false, true }) {
+        ClangJobPlans plans(oneBucket);
+        std::error_code error;
+        std::filesystem::remove(pathFromUtf8(clang + ".listings"), error);
+        CHECK(unitJobs(plans, "src/a.c", { "-DX", "-c", "src/a.c" }) && unitJobs(plans, "lib/b.c", { "-DX", "-c", "lib/b.c" }) && listings() == 1);
+        CHECK(unitJobs(plans, "c.cpp", { "-DX", "-c", "c.cpp" }) && listings() == 2);
+        CHECK(unitJobs(plans, "d.c", { "-c", "d.c", "-DX" }) && unitJobs(plans, "e.c", { "-c", "e.c", "-DX" }) && listings() == 4);
+        CHECK(unitJobs(plans, "f.c", { "-DY", "-c", "f.c" }) && listings() == 5);
+        // The file as a CMake database spells it, after "--" and with backslashes, or relative.
+        CHECK(unitJobs(plans, dir + "x/p.c", { "-DW", "-c", "--", backslashed(dir + "x/p.c") }) && unitJobs(plans, dir + "y/q.c", { "-DW", "-c", "--", backslashed(dir + "y/q.c") }) &&
+              unitJobs(plans, dir + "z/r.c", { "-DW", "-c", "--", "z/r.c" }) && listings() == 6);
+        CHECK(unitJobs(plans, "g.c", { "-DX", "-c", "g.c" }, dir + "other") && listings() == 7);
+        // Many threads at once, one key.
+        std::vector<std::thread> threads;
+        std::atomic<int> accepted{ 0 };
+        for (int t = 0; t < 8; ++t)
+            threads.emplace_back([&, t] {
+                const std::string file = "t" + std::string(1, static_cast<char>('0' + t)) + ".c";
+                if (unitJobs(plans, file, { "-DT", "-c", file }))
+                    ++accepted;
+            });
+        for (std::thread& thread : threads)
+            thread.join();
+        CHECK(accepted == 8 && listings() == 8);
+        // In clang-cl's mode, by --driver-mode=, a file led by `/` could be read as an option
+        // (`/Ik.c` as /I), so it stands for itself.
+        CHECK(unitJobs(plans, "/u/j.c", { "--driver-mode=cl", "-c", "/u/j.c" }) && unitJobs(plans, "/Ik.c", { "--driver-mode=cl", "-c", "/Ik.c" }) && listings() == 10);
+        // A refusal is the key's: both units get it, from the listing of the first, of its own
+        // arguments alone (whether its last takes a value) and of its -fintegrated-as.
+        writeFixture(clang + ".jobs", " \"as\" \"--64\"\n");
+        const auto first = unitJobs(plans, "x/h.c", { "-DZ", "-c", "x/h.c" });
+        const auto second = unitJobs(plans, "y/i.c", { "-DZ", "-c", "y/i.c" });
+        CHECK(!first && !second && first.error() == second.error() && first.error().starts_with("clang would run as for it") && listings() == 13);
+        std::filesystem::remove(pathFromUtf8(clang + ".jobs"), error);
+    }
+    removeAll(dir);
 }
 
 // One run's drivers: each command gets the one findPinnedClang finds for it, whatever driver the
@@ -3386,6 +3963,11 @@ int runSimilarTests()
     coverageIsByTheLineSetNotTheSpan();
     aNestedGroupIsDroppedFromTheAudit();
     similarArgumentsAreCheckedAndNamed();
+    anArgumentThatLoadsCodeFromInsideTheTopIsNotPassed();
+    theCommandLineSplitsAreClangs();
+    responseFilesAreExpandedAsClangExpandsThem();
+    everyCompileRunsOnlyClangsOwnCompiler();
+    aCompilesJobsAreListedOncePerKey();
     similarNeedsACompileDatabaseAtTheRepositoryRoot();
     thePinnedClangFindsTheLabelledPairsAndRanksNoControlAboveThem();
     similarChangedExplicitFilesAndBrokenUnits();

@@ -41,8 +41,7 @@ std::string traitsHelp()
            "\n"
            "Report what the compiler generates for each C++ class's special members, read\n"
            "from its own type-trait builtins and overload selection with libclang " +
-           std::string(clangFormatVersion) +
-           ".\n"
+           std::string(clangFormatVersion) + ".\n" + std::string(codeLoadsHelp) +
            "\n"
            "  --changed        Select units changed from HEAD plus untracked units\n"
            "                   (default).\n"

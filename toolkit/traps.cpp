@@ -101,7 +101,8 @@ std::string trapsHelp()
            "                      loop bodies\n"
            "  needless-heap       a local owning a small heap object (new,\n"
            "                      make_unique/make_shared, a fixed-size std::vector) that\n"
-           "                      never leaves the function\n"
+           "                      never leaves the function\n" +
+           std::string(codeLoadsHelp) +
            "\n"
            "  --changed           Analyze units changed from HEAD plus untracked units\n"
            "                      (default).\n"

@@ -437,7 +437,7 @@ void aCleanUnitParsesAndFailuresAreNamedWithTheirLocation()
     // A command libclang cannot be given is named, as for the commands that compile it.
     auto unreadable = parseUnit(*library, keysUnit("clean.c", { "@clean.rsp" }));
     CHECK(!unreadable &&
-          unreadable.error() == fixturesDirectory() + "keys/clean.c: response files are not supported; expand them in compile_commands.json");
+          unreadable.error() == fixturesDirectory() + "keys/clean.c: response file clean.rsp does not exist, so clang would take @clean.rsp as a file to compile");
 }
 
 void relativePathsResolveAgainstTheDatabaseDirectoryAndClStyleIsRecognised()

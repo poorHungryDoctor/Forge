@@ -3136,6 +3136,79 @@ base to `HEAD`, then analyzes your current files and compiler flags, not a histo
 Changed headers without their own database entry do not automatically select dependent translation
 units; pass an affected source file or use `--all`.
 
+A database is whatever was cloned, so an argument in it that loads code, or names a place clang
+runs a program from while it plans a compile, from inside the repository's top, is never passed:
+these eight, `similar`, `keys`, `cache gaps` and `tokens --reference` give that unit the problem
+`argument that loads code from inside the repository is not passed: <argument>` and do not compile
+or parse it (the unit is not compiled without the argument either, which would be a different
+compile). The options are those of clang 23.1.1 that do so, in each spelling clang reads
+(`-Xclang`, `-Xclang=`, `-Wp,`, `-Xpreprocessor`, `-Xanalyzer`, clang-cl's `/clang:`, and those
+forwarded by `-Xarch_`, `-Xopenmp-target` and `-Xoffload-compiler`): the plugins `-fplugin=`,
+`-fpass-plugin=`, `-load` and `--hipspv-pass-plugin=`; `-B`, `--prefix` and `-ccc-install-dir`,
+where clang finds the GPU probe (`amdgpu-arch`, `nvptx-arch`) it runs for `-mcpu=native` or an
+OpenMP offload with no architecture, even under `-###`; and `--offload-arch-tool=`, that probe
+(`checkCodeLoads` in opt.cpp says how each was found). A relative path is taken under the entry's
+directory, and under the working directory, where libclang runs; a path outside the top is passed
+as written, unless it is on another machine or a device (`\\host\share`, `//host/share`, the
+loopback `\\localhost\C$` too, `\\?\`, `\\.\`: `argument that loads code from another machine or
+a device is not passed`). A configuration file (`--config`, `--config-user-dir=`,
+`--config-system-dir=`), which clang reads as more arguments, is a problem of the unit wherever it
+is: expand it in the database. An argument holding a NUL character, in the database (`\u0000`) or in
+a response file, is a problem too: clang ends it there. clang-tidy takes the database's compiler as
+clang's own path, reads its default configuration (`clang.cfg`) from that directory and runs
+`offload-arch` from it, so `tidy` refuses a compiler whose path names a directory inside the top or
+on another machine; a bare name (`clang`) names none, and clang reads no configuration beside the
+unit for it. `tidy` checks every entry of each file it is given, since clang-tidy runs each, and
+the database clang-tidy reads holds those entries alone.
+
+What only names a program a compile runs as a job (`--sysroot`, `--gcc-toolchain=` and
+`--gcc-install-dir=`, whose `as` a Linux target runs without the integrated assembler;
+`--cuda-path=` and `--ptxas-path=`; the validators' `--dxv-path=` and `--spirv-val-path=`; and a
+link's `-ccc-gcc-name`, `-fuse-ld=`, `--ld-path=` and `-fthinlto-distributor=`) is passed from
+anywhere, since forge decides on the jobs themselves, and none of its clang runs links. Before each
+compile (`opt`, `buildtime`, `cache gaps`, `similar`) forge asks the pinned clang for its jobs with
+`-###`. When one is not clang's own `-cc1` or `-cc1as`, forge asks once more with one flag before
+its own arguments, and compiles with that flag only if the jobs are then clang's own: for an
+object, `-fintegrated-as` (`/clang:-fintegrated-as` for clang-cl), which turns an external
+assembler (a Linux target's gcc `as`, xcore's `xcc`) into clang's; for IR of a CUDA or HIP unit,
+`--cuda-host-only` (`/clang:--cuda-host-only`), so that its IR is that of its host code, which
+`similar`'s and `opt --loops`' later stages compile for the host's target. IR lists no assembler,
+so a unit under `-Werror` gets no flag it would not use. Otherwise the unit is the problem `clang
+would run <program> for it, a program other than its own compiler, which forge does not run`, or
+for CUDA's ptxas and fatbinary `clang would run <program> for it: CUDA's ptxas and fatbinary are
+outside the pinned LLVM, and forge compiles a CUDA unit only to IR of its host code`: a CUDA or HIP
+object, an OpenMP offload compile (whose device code `--cuda-host-only` drops, leaving its
+`--offload-arch` unused), an nvptx target's object. `tokens --reference`'s preprocess and syntax
+check are asked too: a preprocess of a language clang leaves to gcc (`-x f95`) plans gcc. A
+command whose last argument takes a value (`-I`) would take forge's first one as it, and clang
+would link: when a listing names another program or fails, forge asks clang about the command's
+own arguments alone, and if clang says the last one's value is missing the unit is the problem
+`<argument>, the command's last argument, takes a value: clang would take forge's <first> as it`.
+libclang and clang-tidy run none of the jobs they plan.
+
+The answer is kept for each compile's key: the driver, the entry's directory, what the compile
+makes, and its arguments, with the unit's file and forge's own output, dependency and trace paths
+each standing for any other of the same extension. Units that differ only in their file share one
+`-###`; a `-###` that fails (a missing file) is that unit's and is not kept. A `-###` costs a clang
+start, 0.22 s for a one-line unit (minimum of three runs of 20, Windows 11, 32 logical processors),
+as much as compiling it. On a real CMake database, llama.cpp's Vulkan build (clang-cl, 311 units,
+51 keys), the listings take 15.70 s one per unit and 2.71 s one per key, in sequence (minimum of
+three interleaved runs).
+
+A response file (`@file`) is expanded as clang expands it, and its arguments are checked and passed
+in its place: by Windows' rules in clang-cl's mode or with `--rsp-quoting=windows`, by GNU's
+otherwise, on any host (llvm's `TokenizeWindowsCommandLine` and `TokenizeGNUCommandLine`); for
+`tidy`, whose clang-tidy expands it itself, by the host's rules, as clang tooling does. A nested
+file is expanded too, a relative name taken under the entry's directory, as clang takes it (on
+Windows, llvm's: `@/x.rsp` names a root and no drive, and so is relative). A file
+that does not exist, one that names itself through any chain (llvm's bound: there is no depth
+limit), a UTF-16 file, clang-cl's `/link` in a file (which clang-cl ends at the end of its line,
+whatever `--rsp-quoting=` says) and
+a response file passed on to `-cc1` (`-Wp,@file`, `-Xclang=@file`) are problems of the unit. A
+database's `"command"` string is split as clang tooling splits it: by Windows' rules on Windows
+(`clang -c 'a b.c'` is `'a` and `b.c'`), and elsewhere by tooling's own parser, where only a space
+separates and `''` is an empty argument.
+
 ### Result cache for keys, layout, odr, traits, headers, and traps
 
 Each of these commands keeps each unit's result in `build/<command>/` under the root, in a file named

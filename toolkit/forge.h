@@ -2359,11 +2359,14 @@ int runInspectResolve(std::span<const std::string_view> args, Sink out, Sink err
 int runInspectPath(std::span<const std::string_view> args, Sink out, Sink err, const InspectEnv& env);
 int inspectCommand(std::span<const std::string_view> args, Sink out, Sink err);
 
-// One translation unit from compile_commands.json.
+// One translation unit from compile_commands.json. top: the top of the repository the database was
+// read for (`canonicalTop`, set by `readDatabaseUnits`), inside which none of the arguments may
+// load code (`checkCodeLoads`); empty when none is known, and then none may load any.
 struct CompileCommand {
     std::string directory;
     std::string file;
     std::vector<std::string> arguments;
+    std::string top = {};
 };
 
 // Whether the database's compiler takes cl-style flags: the file name of the command's first
@@ -2388,6 +2391,9 @@ void joinInto(std::string& into, std::string_view directory, std::string_view na
 
 // Whether path starts with a separator or has a drive letter.
 bool isAbsolutePath(std::string_view path);
+// Whether argument names file, two paths of a compile command whose directory is directory: each
+// taken under directory unless absolute, `\\` as `/`, and on Windows in either case.
+bool namesFile(std::string_view argument, std::string_view file, std::string_view directory);
 
 // path with "." and ".." resolved, '/' separators.
 std::string lexicallyNormal(std::string_view path);
@@ -2409,6 +2415,11 @@ void normalizePath(std::string& path);
 
 // Whether path is root or below it, compared in normalizedPath's form. path, root: UTF-8.
 bool isPathUnderRoot(std::string_view path, std::string_view root);
+
+// root (a repository's top) as `compilerFile` spells a file in it, links followed and, on Windows,
+// a short name long, so that whether a file is inside it can be told from the two spellings; root
+// itself when it cannot be followed.
+std::string canonicalTop(std::string_view root);
 
 // The hash behind the cache keys of forge similar, forge keys and forge plan run: FNV-1a over 64
 // bits. A cache key is not a security boundary and nobody forges inputs against it: a collision
@@ -2723,16 +2734,49 @@ struct StoredReader {
 };
 
 // Entries of a compile database (similar design, "Input"). Supports both the "arguments" array form
-// and quote-aware splitting of the "command" string form. Missing required fields or empty commands
+// and the "command" string form, split by `tokenizeDatabaseCommand`. Missing required fields or empty commands
 // return a named error. A relative "directory" is resolved against databaseDirectory, so every
 // entry's directory is absolute when databaseDirectory is. json: the whole file. databaseDirectory:
 // the directory holding the database file, absolute, UTF-8.
 std::expected<std::vector<CompileCommand>, std::string> parseCompileCommands(std::string_view json,
                                                                              std::string_view databaseDirectory);
 
-// Splits a shell-style compile command string into arguments, handling single/double quotes and
-// backslash escapes.
-std::vector<std::string> splitShellCommand(std::string_view cmd);
+// The arguments of text as llvm 23.1.1's `TokenizeGNUCommandLine` splits it, the rule of a response
+// file to clang outside clang-cl's mode: a backslash makes the next character literal, inside
+// quotes too; single and double quotes both quote; space, tab, CR and LF separate.
+std::vector<std::string> tokenizeGnuCommandLine(std::string_view text);
+
+// The arguments of text as llvm 23.1.1's `TokenizeWindowsCommandLine` splits it, the rule of a
+// response file to clang-cl and of a database's "command" on Windows: only double quotes quote, ""
+// inside them is a quote, and backslashes are literal but before a double quote, where 2n of them
+// are n and 2n+1 are n and a literal quote.
+std::vector<std::string> tokenizeWindowsCommandLine(std::string_view text);
+
+// The arguments of a database's "command" as clang tooling 23.1.1 splits it elsewhere than on
+// Windows (`unescapeCommandLine`'s `CommandLineArgumentParser`): only a space separates; a
+// backslash makes the next character literal outside single quotes; "" is an empty argument.
+std::vector<std::string> tokenizeToolingGnuCommand(std::string_view text);
+
+// A database's "command" split as clang tooling does on this host, which is how clang-tidy reads
+// the same database: `tokenizeWindowsCommandLine` on Windows, `tokenizeToolingGnuCommand`
+// elsewhere.
+std::vector<std::string> tokenizeDatabaseCommand(std::string_view command);
+
+// Who reads a command's response files, and so by which rule. driver: clang itself, run on the
+// command (Windows quoting in clang-cl's mode or with --rsp-quoting=windows, else GNU, on any
+// host). tooling: clang-tidy, which reads the database (the host's quoting,
+// `tokenizeDatabaseCommand`).
+enum class ResponseFileRule {
+    driver,
+    tooling
+};
+
+// command's arguments with each @file replaced by the arguments it holds, as rule's reader expands
+// them: nested files too, a relative name under command.directory (relative as llvm takes it). A
+// file that does not exist (clang would compile `@name` as a file), one already being expanded, a
+// UTF-16 file, in clang-cl's mode a /link in a file (clang-cl ends it at the end of its line), and
+// an argument holding a NUL (clang ends it there) are named errors.
+std::expected<std::vector<std::string>, std::string> expandResponseFiles(const CompileCommand& command, ResponseFileRule rule);
 
 // Where the working directory is in its git repository. root: the top level, '/' separators.
 // prefix: the working directory's path below it, "" at the top and otherwise ending in '/'.
@@ -4332,11 +4376,13 @@ struct KeyVerdict {
 // Checks key against set (keys design, "The contract", "Key paths").
 KeyVerdict checkKey(const KeySet& set, std::string_view key);
 
-// Output/dependency/mode flags stripped from a compile_commands.json entry for unitCompileArguments
-// and libClangArguments. tailIndex is the index in command.arguments where "--" starts.
+// Output/dependency/mode flags stripped from a compile_commands.json entry, its response files
+// expanded, for unitCompileArguments and libClangArguments. tail: the arguments from "--" on, which
+// name the input, or else the unit's file when it was the last argument, so that what forge adds
+// goes before it and it stays an input (`ClangJobPlans`).
 struct StrippedCompileArgs {
     std::vector<std::string> arguments;
-    std::size_t tailIndex = 0;
+    std::vector<std::string> tail;
     bool clStyle = false;
     bool hasOptLevel = false;
 };
@@ -4344,13 +4390,40 @@ struct StrippedCompileArgs {
 std::expected<StrippedCompileArgs, std::string> stripCompileOutputArgs(const CompileCommand& command,
                                                                        bool stripOptRemarks = false);
 
+// Nothing, or the named problem of a command clang must not run: an argument of expanded, the
+// command's arguments with their response files expanded (`expandResponseFiles`), before its "--",
+// that loads code or names a place clang runs a program from (a plugin, -B, ...) inside command.top
+// or on another machine, in any spelling clang 23.1.1 reads (through -Xclang, -Wp, /clang: and the
+// other carriers), or that makes clang read arguments forge does not see (a configuration file, a
+// response file passed on to -cc1). The one check of every place that gives a database's arguments
+// to clang, clang-tidy or libclang: `stripCompileOutputArgs` makes it, and forge tidy, whose
+// clang-tidy reads the database itself.
+std::expected<void, std::string> checkCodeLoads(std::span<const std::string> expanded, const CompileCommand& command);
+
+// Nothing, or the named problem of command's compiler (its first argument) for a reader that takes
+// it as clang's own path, clang-tidy: clang's driver reads its default configuration files from
+// that directory and runs `offload-arch` from it, so one with a directory inside command.top, or on
+// another machine, is refused. forge's own clang runs name the pinned clang instead, and libclang
+// is given none (`libClangArguments`).
+std::expected<void, std::string> checkCompilerPath(const CompileCommand& command);
+
+// What the help of each command that gives a database's arguments to clang, clang-tidy or libclang
+// says of `checkCodeLoads` and `checkClangJobs`.
+inline constexpr std::string_view codeLoadsHelp = "A unit whose arguments load code or run a program from inside the repository\n"
+                                                  "(-fplugin=, -Xclang -load, -B, ...), name a configuration file, or make\n"
+                                                  "clang run a program besides its own compiler (ptxas for a CUDA object) is\n"
+                                                  "not compiled: that is the unit's problem. Response files are read as clang\n"
+                                                  "reads them.\n";
+
 // What unitCompileArguments compiles a unit to: an object file (-c), textual LLVM IR (-S
 // -emit-llvm; with -c too, clang warns that -c is unused, an error under the unit's -Werror), or
-// LLVM bitcode (-c -emit-llvm).
+// LLVM bitcode (-c -emit-llvm). none: no file, what clang prints being what forge reads (forge
+// tokens --reference's -E and -fsyntax-only); `checkClangJobs` alone takes it.
 enum class UnitOutput {
     object,
     textIr,
-    bitcode
+    bitcode,
+    none
 };
 
 // What unitCompileArguments adds to the unit's own flags. asBuilt: nothing, and the unit's
@@ -4369,10 +4442,53 @@ enum class UnitFlags {
 // optimization-record options unless flags is asBuilt), then -c, -S -emit-llvm or -c -emit-llvm as
 // kind says, what flags adds, each of extra (clang flags, spelled /clang:<flag> for a clang-cl
 // command), -MD -MF dependencyFile unless that is empty, the output option, and the arguments after
-// its "--".
+// its "--" or else its file, when that is its last argument (`StrippedCompileArgs`).
 std::expected<std::vector<std::string>, std::string> unitCompileArguments(const CompileCommand& command, UnitOutput kind, UnitFlags flags,
                                                                           std::span<const std::string> extra, std::string_view output,
                                                                           std::string_view dependencyFile = {});
+
+// The verdicts of `clang -###` on the compiles forge runs. A compile is accepted when every job its
+// listing names is clang's own -cc1 or -cc1as, tried on its arguments as built and then with one
+// flag added before forge's own arguments: -fintegrated-as, which turns an external assembler (a
+// Linux target's gcc `as`, xcore's `xcc`) into clang's -cc1as and which an IR compile never needs;
+// for IR alone, --cuda-host-only where the listing compiles CUDA or HIP device code, whose ptxas,
+// fatbinary and bundlers are not the pinned LLVM's. Else it is refused: a CUDA object, a HIP or
+// OpenMP offload compile, a target with no integrated assembler (`-###`, clang 23.1.1).
+//
+// A verdict is kept for the compile's key: the driver, the unit's directory, what it makes, and its
+// arguments with the unit's file and paths each standing for any other of its extension, among
+// forge's own arguments alone: they start at the first -c, -S, -E or -fsyntax-only
+// (`stripCompileOutputArgs` leaves the unit's none), the file is last or after the command's "--",
+// where clang reads nothing but an input, and each path is the value of forge's own option; a value
+// clang-cl's mode could read as an option (`/`-led: the command's name, or its last --driver-mode=)
+// stands for itself. Keys are compared whole, not by their hash alone, since a database is whatever
+// was cloned. A listing that fails is the unit's (a missing input) and is not kept. A listing that
+// fails or names another program, when the command's last argument takes a value, is that problem:
+// clang would read forge's next argument as its value (`-I -c`, and then clang links).
+class ClangJobPlans
+{
+public:
+    // oneBucket: every key hashes alike, so that the comparison alone tells them apart (tests).
+    explicit ClangJobPlans(bool oneBucket = false);
+    ~ClangJobPlans();
+    // Nothing, with arguments as the accepted listing had them, or the named problem. clang: the
+    // pinned driver; arguments: unitCompileArguments' for unit, to kind; unitPaths: the paths forge
+    // chose for this unit alone (its output, dependency and trace files).
+    std::expected<void, std::string> check(std::string_view clang, std::vector<std::string>& arguments, const CompileCommand& unit, UnitOutput kind,
+                                           std::span<const std::string_view> unitPaths);
+
+private:
+    struct Plan;
+    std::mutex lock;
+    std::unordered_multimap<std::uint64_t, std::unique_ptr<Plan>> plans;
+    bool oneBucket;
+};
+
+// `ClangJobPlans::check` with the process's one set of verdicts: every compile forge runs on a
+// database's arguments asks first. A preprocess or a syntax check schedules no other job, and
+// libclang and clang-tidy run none of the jobs they build.
+std::expected<void, std::string> checkClangJobs(std::string_view clang, std::vector<std::string>& arguments, const CompileCommand& unit, UnitOutput kind,
+                                                std::span<const std::string_view> unitPaths);
 
 // The arguments of a driver run over one IR file of a unit compiled in stages (forge opt, forge
 // similar): no configuration file, flags (the optimizer's level and any unit flags that steer it),

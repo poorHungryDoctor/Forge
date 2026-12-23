@@ -59,7 +59,8 @@ std::string headersHelp()
            "which brings that in too. Also reports #includes needed only by other project\n"
            "files, headers that do not compile alone with what gives them the missing name,\n"
            "what each #include alone brings in, which ones forward declarations can replace,\n"
-           "heavy-header blast radius and the heaviest units. Edits no source file.\n"
+           "heavy-header blast radius and the heaviest units. Edits no source file.\n" +
+           std::string(codeLoadsHelp) +
            "\n"
            "  --all            Analyze all units in compile_commands.json (default).\n"
            "  --changed        Analyze units changed from HEAD plus untracked units.\n"
