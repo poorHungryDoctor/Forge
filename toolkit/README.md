@@ -2100,6 +2100,7 @@ forge similar <file>:<first>-<last> ...              groups that cover each rang
 forge similar --changed                              the same, for lines changed since HEAD and untracked C/C++ files
 forge similar --base <rev>                           branch-added/modified lines versus existing code
 forge similar --all                                  audit: every group in the repository
+forge similar --source <any of the four forms above> copies on the parser's trees, nothing compiled
 forge similar --changed --cross-file --min-bits 50 --top 10 --text
 forge similar --like <file>:<first>-<last> ...       function-level IDF-weighted IR shingle similarity
 forge similar --explain <left>:<a>-<b> <right>:<a>-<b>  align one clone pair for review
@@ -2167,6 +2168,51 @@ and limits: [`docs/similar.md`](../docs/similar.md).
     groups with or without `--no-tests`); a repository with several test files is not measured.
     The filter adds 10 to 19 ms to a cached `--all` of 161 to 167 ms (i5-1035G4, minima of 9
     interleaved runs).
+- `--source` with a range, `--changed`, `--base <rev>` or `--all`, and `[--top N] [--jobs N]
+  [--no-tests] [--text] [--candidates]`: duplicated code on the parser's trees (`forge tokens
+  --resolved`). Nothing is compiled; as `forge tokens` does, forge may run a gcc outside the
+  repository with `-E -v` on empty input to ask its include directories, never one inside it. The engine is
+  `match.cpp`; `forge similar --help` gives its rules (units, alphabets, search, refinement, groups,
+  lanes, ranking, what is left out).
+  - Forms: `--all` lists every entry (a group, with the groups between the same files, or with a
+    copy on one of its copies, listed under it). A range, `--changed` (lines changed since HEAD,
+    untracked files whole, as `forge format --changed` selects them) and `--base <rev>` (lines
+    `<rev>...HEAD` added or modified; a clean tracked checkout and one merge base) list the entries
+    with a copy, or a group under them with a copy, on those lines, each with all its copies. The
+    whole repository is still parsed and matched; with no selected lines nothing is parsed and the
+    summary is `total` 0. The forms that select lines need git; `--all` also runs on a directory
+    outside a repository.
+  - Files: every C and C++ file of the repository, headers too, as `forge tokens --all` lists
+    them, each a unit read with the files it includes: with its entry's include directories,
+    macros and language when a `compile_commands.json` at the top lists it. A function two units
+    read is taken once; one in a file outside the repository (a system header, a project beside
+    it) is left out, its body unread ("Each unit read alone"). Each unit is read again for the arms of
+    its own file's conditionals the configuration does not take, so copies in them are found
+    (same section; `FORGE_CONFIGURED_ARMS` set reads the configuration's arms only).
+  - Units: functions, lambdas and long enough blocks from the parser's trees, and, read from each
+    file's text as written (nothing expanded, both sides of every `#if`), macro definitions, `#if`
+    and `#elif` conditions and file-scope declarations with an initialiser, each of 12 tokens or
+    more (the search window: a shorter unit shares no fingerprint). A declaration of more than 512
+    tokens is an initialiser table (a byte array, a lookup table) and no unit, the bound a statement
+    has for pairing.
+  - Output: JSON on stdout, `{"groups","summary"}`; each group has `lane`, `kind`, `share`,
+    `tokens`, `saving`, `acknowledged`, `declarationsDiffer` (the copies shown from their
+    declarations do not have one declaration; the share counts the bodies), `members` (`file`, `first`, `last`, `keep`, `test`, and for
+    a copy against the first its `kind`, `anchored`, `written`, `exact`, `literals`, `calls`) and
+    `related`. The summary has the seconds of each stage, the counts of each (`macroUnits`,
+    `declarationUnits` and `conditionUnits` for the units read from text), `groups` (entries
+    found), `total` (entries after the selection and `--no-tests`) and `returned` (after `--top`).
+    `--text` prints the entries numbered for a reader. Status on stderr.
+  - `--top N` (default 20, `0` for all) caps both outputs; `--jobs N` (1 to 256, default one per
+    hardware thread) never changes the output; `--no-tests` leaves out entries whose copies are all
+    in test files; `--candidates` adds, to the JSON, every pair of whole bodies the search proposed.
+  - Refused with a named error: `--min-tokens` (the bar is the engine's: anchors of 30 tokens, or
+    half of the smaller unit), and the IR modes' `--like`, `--find`, `--explain`,
+    `--compile-commands`, `--min-bits`, `--cross-file`, `--lang` and `--exclude`.
+  - History: until 2026-12-16 `--source` was a token-run matcher (runs of 30 or more equal tokens
+    of the scanner, with every name and literal one token) and `forge match` was this engine. The
+    engine replaced the matcher under the one name; its scanner and lexer measurements are in git
+    history.
 - `--like <file>:<first>-<last> ... [--top N]`: compares functions via IDF-weighted 4-token
   shingles over IR-BPE-compressed tokens across both passes, catching edited/reordered clones and
   shared loop skeletons even when exact contiguous runs break.
@@ -4094,6 +4140,789 @@ library, an atomic add, an `asm` statement with a memory operand, a 4-byte and a
 functions without callbacks, an array cookie's store and load, a function named as the one clang's
 ignorelist exempts), and a header's member function both C++ units compile, which counts once as
 `ns::Box::sum`; it checks each function's counts, file and line.
+
+## forge tokens
+
+The tokens of a C or C++ file as forge reads them, without a compiler: the scanner and the
+preprocessor the source tools are to share, printed so that what they read can be read and checked.
+Nothing is compiled. forge may run a gcc outside the repository, with `-E -v` on empty input, to ask
+which directories it searches (see the compiler's own headers below), and never one inside it;
+`--reference` runs the pinned clang's preprocessor.
+
+```
+forge tokens <file>[:<first>-<last>] [--expanded [--replay M]] [--json]   one file's tokens
+forge tokens --all [--expanded [--replay M]] [--top N] [--json]           counts and seconds
+forge tokens --reference (<file>... | --all) [--replay M] [--top N]       against clang's
+```
+
+A row is `<line>:<column>`, kind, class and spelling, two spaces apart; the column counts characters.
+Line splices are removed (a backslash, any blanks and the line end; a token that had one keeps the
+place it starts at), comments are dropped, and adjacent string literals are one token. A `.c` file
+is C: `class`, `new`, `template` and `this` are names there, `restrict`, `_Generic` and `_Bool`
+keywords, the alternative tokens (`and`, `not`) names. Any other file is C++.
+
+A file the command line names is the file of that path made absolute, with each Windows 8.3 short
+name in it (`RUNNER~1`) spelled long, as git spells the repository's top: from a directory reached
+by a short name, a file has its entry in `compile_commands.json` and is shown as from the long name.
+
+A file is read in the dialect of its compile command, the `-std` and target of its entry in
+`compile_commands.json` as `--expanded` takes them (a file without an entry: those of the first unit
+of its language; no database: the host's target in the newest standards forge knows, with GNU's
+extensions, `gnu++23` and `gnu23` for a `.c` file), and an included file in the dialect of the unit
+including it. Clang's own default (`gnu++17`, `gnu++14` for a Windows target, `gnu17`) is not taken:
+code without a database is as likely new as old, and C++20's keywords read as names turn a
+requires-clause into a declaration. The dialect decides, as clang 23.1.1 decides it:
+
+- where a token ends: `<=>` from C++20; `1'000` from C++14 and C23; raw strings from C++11 and in
+  gcc's C from C99; `u"x"` from C++11 and C11, `u8'x'` from C++17 and C23; `<::` as `<` and `::`
+  from C++11; no `//` comment and no digraph in strict C89; `1p+3` one number in C from C99;
+  `0xe+1` two tokens with Microsoft's extensions;
+- which words are keywords: clang's own answer for each (`__is_identifier`), so `inline` is a name
+  in C89, `bool` one before C23, `co_await` one before C++20, and clang's `__attribute__` a keyword;
+  and from C++20 the `import` or `module` that starts a directive (first on its line or after a
+  line's first `export`, with a word or a `:` after it on the line, for `import` also a header's
+  name and for `module` a `;`), which is a name anywhere else;
+- which literals it takes: the built-in suffixes (`u`, `ll`, C++'s `z`, C's `wb`, `f16`, `i64` for
+  a Windows target), a user-defined suffix from C++11 (`_x`, not `__x`; without the `_` only the
+  library's, `ms` from C++14, `d` and `y` from C++20), where a digit separator may stand, the
+  digits of each base, the escapes of a character or string with C++23's `\x{...}`, `\o{...}`,
+  `\u{...}` and `\N{name}`, and the values an element of each encoding holds.
+
+A name after a string or character is its suffix only when it is a user's or, after a string, the
+library's (`"x"_id`, `"x"sv`): `"%"PRIu64` is a string and a name. An identifier holds the
+characters clang takes there (Unicode's XID sets in C++ and C23, the ranges of the C11 and C99
+annexes in older C), and a universal character name in one is the character it names: `caf\u00e9`
+is `café`. Those sets and the character names of `\N{...}` are data, `unicode.txt`, which
+`unicode.py` writes from the answers of clang itself. The names are those of the Unicode Character
+Database (16.0.0, the newest whose names clang 23.1.1 takes all of); the file's header holds the
+database's licence, and `build.sh` stops at a file without its names.
+
+| kind | what |
+|---|---|
+| `name`, `keyword` | an identifier; a keyword of the file's dialect |
+| `literal` | a number, character, string, `true`, `false`, `nullptr` or `NULL` |
+| `operator` | a punctuator, with digraphs (`<%`) and alternative tokens (`and`) classed as what they stand for; `>>` is one token, as the language's preprocessing tokens have it, which a parser splits where it closes two template lists |
+| `header` | the `<file>` or `"file"` of an `#include`, of a `__has_include` on the line of an `#if`, and from C++20 of an `import` that starts a line or follows a line's first `export` |
+| `pragma` | with `--expanded`, a pragma that is not obeyed: its text |
+| `other` | what starts no token: a character such as `@` or a lone backslash, a universal character name no identifier can hold where it stands, a quote without its closing one (with the rest of its line, as in clang), `''`, a raw string that never closes or whose delimiter the language does not take |
+
+| class | what |
+|---|---|
+| `NULL` | `nullptr`, `NULL`; with `--expanded`, whatever a macro named `NULL` expands to, as one token |
+| `ZERO`, `ONE` | an integer 0 or 1 however written (`0x0`, `1u`, `0b1`) |
+| `INT=<value>` | any other integer, in any base, with digit separators and any standard suffix |
+| `FLOAT=0`, `FLOAT=1`, `FLOAT` | a floating literal, decided on its digits (`0.0f`, `1e0`, `0x1p0`), never by a rounding conversion |
+| `NUL`, `CHAR=<code>` | `'\0'`; any other character literal, by its code (`'\n'` and `'\x0A'` are both 10) |
+| `true`, `false` | themselves |
+| `STR` | a string with any prefix, raw or not |
+| `+<suffix>` | after any of these, a user-defined suffix, part of what the literal is (`INT=100+ms`, `STR+sv`) |
+| `-` | a token of another kind, and a literal the dialect does not take (`0x`, `08`, `1__x`, `1'`, an integer beyond 64 bits, `'\x'`, a character its type does not hold, strings joined across two encoding prefixes) |
+
+No input fails the scan: what is no token is `other`, a literal the dialect does not take has the
+class `-`, and a block comment that never closes is the rest of the file. With `--expanded` each of
+those that the program holds, so not one under an inactive branch, is a problem of the unit, named
+on stderr with its place. `--json` gives `{"file","tokens":[{"line","column","kind","spelling"}]}`
+with `class`, `value`, `suffix` and `punctuator` where a token has them, and `pieces` for a string
+joined from several: each one's `line`, `column` and `spelling` (with `--expanded` its `file`,
+`invocation` and `argument` too).
+
+`--expanded` preprocesses the file (translation phase 4) and prints the program a compiler would
+see, with two more columns before the spelling:
+
+- The calls a token went through: `M` for a token of a macro's text that came through a call of M
+  last (a token of M's body, or one M's `#` or `##` made), `(M)` for a token the user wrote that M
+  took as an argument last, then `<N` for each call that call is inside, `-` for a token of the
+  file's own text that no call took. A token of a macro's text has the place of the call that
+  stands in the program's text, a token the user wrote the place it is written at. `--json` gives
+  each token `invocation` (an index into `invocations`) and `argument` (the user wrote it), and for
+  a token of a macro's text where that is written, `spelledFile`, `spelledLine` and `spelledColumn`
+  (in the `#define` for a token of a body), with `origin` when no text holds it: `pasted` (made by
+  `##`, placed at its left operand), `stringified` (made by `#`, placed at that `#`) or `computed`
+  (put for `__LINE__`, a compiler query, `_Pragma` or a call of NULL, placed at that name).
+- Each of `invocations` has its `macro`; `file`, `line`, `column`, where the call's name is written
+  (in a `#define` for a call a body makes); `endLine`, `endColumn`, after its name or its `)`, with
+  `endFile` when that is in another file; `parent`; `written`, the nearest call up its parents whose
+  name stands in the program's text, when that is not the call itself (that call's stretch is the
+  text of the program this call's tokens replace, and its end is moved past text that a call under
+  it took as arguments: `#define F G` and `F(1)`); `outer`, the call in a file's own text it is
+  under; `definitionFile`, `definitionLine`, `definitionColumn`; `arguments`, each with `line`,
+  `column`, `endLine`, `endColumn` (the `,` or `)` that ends it) and `uses`, how often the
+  replacement holds it, 0 for one the macro drops; `firstToken` and `endToken` for a call in a
+  file's own text, the tokens of the unit it came to, equal when it came to none; `inDirective` for
+  a call in a directive's line. A record with `copyOf` is no call: it stands for the call numbered
+  so, whose tokens `parent` took as arguments after it was replaced (`EVAL(G ARGS())`), so that a
+  token names every call it went through. `readings` lists the files read, the unit's own first:
+  `file`, `firstToken`, `endToken`, and for an included one `parent` and the `line` of its
+  `#include`. The text as written is derived from these: a token without an invocation is written
+  where it stands, and a call in a file's own text replaced the tokens from its start to its end.
+- The line of the `#if`, `#elif` or `#else` the token is under, `!<line>` when that branch is not part
+  of the program, `-` outside every conditional. The tokens of an inactive branch are kept where they
+  stand, unexpanded; nothing in one can fail the file and its `#define`s define nothing. `--json` gives
+  each token `branch` and each of `branches` its `file`, `line`, `column`, `arm` (0 for the `#if`,
+  one more for each `#elif` and `#else`), `group` (the branch of the conditional's `#if`, the same
+  for all its arms), `active`, `condition` and `parent`.
+
+Other code of the toolkit reads a unit through `forge.h` ("forge tokens"): `SourceSession` finds
+the repository, lists the files `--all` reads (`sources`), gives a path as it is shown (`shown`)
+and preprocesses a file into a `SourceUnit`, which has the dialect it was read in and the C++
+standard library it is compiled against (`mode`) and whose tokens, calls, arguments, branches and
+readings are what `--json` prints;
+`SourceUnit::slice` gives the tokens between two offsets of a file, `SourceUnit::place` the text
+of the program a token stands for, and `SourceLines` the line and column of an offset from a
+table, without reading the text again. `splitTarget` reads `<file>:<first>-<last>`.
+
+With `--replay on` (`SourceSession::replay`) a file included again is not read again when all that
+its first reading rested on is as it was: the macros its words name and the macros those name, the
+`#pragma once` and include guards it asked about, the dialect, the include directories, the file it
+was found as and under what name, and for a Windows target where a search through the directories of
+the files including it ended. What that reading came to is copied, and each reading of the unit gets
+a `variant`: two readings of a session have the same one only when they are alike from their first
+token to their end, in every unit of the session. A reading that rests on the unit's other readings
+is not kept, nor one that includes it: one that reads `__COUNTER__`, `__INCLUDE_LEVEL__` or
+`__BASE_FILE__`, pushes or pops a macro, `#import`s, or stops at a limit. `--replay check` reads each
+unit both ways and makes a difference a problem. Both print on stderr the inclusions replayed and
+read, the MiB kept, and the seconds spent matching keys, copying and finishing units. Over nektar++
+5.0.3 (1311 units, no database) replay reads 1684 of 6508 inclusions and keeps 172 MiB; `--all
+--expanded` takes 3.44 s against 3.64 s without it (fastest of 5, interleaved) and 414 MiB against
+184 MiB: copying the replayed tokens (0.94 s) and finishing the units they stand in (1.14 s) take
+most of what not reading them saves.
+
+How it reads:
+
+- Macros expand as the standard says: arguments first, except under `#` and `##`; a macro is not
+  expanded inside its own expansion; variable arguments, `__VA_OPT__` and gcc's `, ## __VA_ARGS__`;
+  `__LINE__`, `__FILE__`, `__COUNTER__`, `__BASE_FILE__`, `__FILE_NAME__` and `__INCLUDE_LEVEL__`.
+  `__DATE__`, `__TIME__` and `__TIMESTAMP__` are fixed text (`"??? ?? ????"`, `"??:??:??"`,
+  `"??? ??? ?? ??:??:?? ????"`), so that no two runs differ by the clock; `--reference` defines the
+  three names so for clang too.
+- A condition is computed as clang computes it, in 64-bit signed and unsigned arithmetic. A name
+  that is no macro is 0 and not `defined`; every such name a condition asked for that no file read
+  defines is counted (`undefined macros in conditions`). A character has the sign of its type on
+  the unit's target (`'\xff'` is -1 where char is signed, 255 on Arm Linux) and computes as
+  unsigned where its type is (`'a' - 98 < 0` is false on Arm Linux, and `U'A' - 66 < 0`
+  everywhere), `true` and `false` are names in C before C23, and a `defined` that a macro's
+  expansion made is the operator, and
+  counted (`defined from a macro's expansion`). Problems, with the condition false: a call of a
+  name that is no macro (`#if UNKNOWN(1)`), a number or character with a user-defined suffix, a
+  number no 64-bit type holds, a division by zero whose value is used, anything that is no
+  expression, and an operand inside more than 200 parentheses, unary operators and arms of `?:`
+  together (each level is a call of the evaluator; clang reads 1,000 parentheses, and a chain of
+  binary operators has no bound in either). Problems, with clang's value: an overflow whose
+  value is used (signed arithmetic, a shift by 64 or more or out of the type) and a decimal number
+  without a suffix that only an unsigned type holds.
+- A unit starts with the macros clang 23.1.1 predefines for the target (`--target`, else the machine
+  forge was built for), the driver (clang, or clang-cl for a cl-style command) and the `-std` of its
+  entry in the `compile_commands.json` at the repository's top, then the entry's `-D` and `-U`:
+  `__clang__`, `__GNUC__`, `_MSC_VER` and `_WIN32` for a Windows target, `__linux__`, `__x86_64__`,
+  `__cplusplus`, the feature-test macros. They are data, `predefines.txt`, which `predefines.py`
+  writes from the answers of clang itself (`clang -dM -E`, 430 of them: six targets, two drivers,
+  C and C++, every standard) and checks by rebuilding each answer from the file. A gcc or cl command
+  is read as clang's, and `-ansi` as the oldest standard. Not modelled: options that change the
+  macros further (`-O`, `-m`, `/MD`, `-fno-exceptions`), and the installed Visual Studio's version
+  (`_MSC_VER` is clang's own default, 1933). A target or standard the file has nothing for is a
+  problem of the unit, named on stderr; so is a target with a version of its system or compiler
+  (`x86_64-apple-macos14`, `x86_64-pc-windows-msvc19.38`) or another environment (`gnux32`), whose
+  macros differ. An option that changes the unit's text and that forge does not read is a problem
+  of the unit too: a language other than the file's (`-x c`, `/TC`, `/TP`), a forced include
+  (`-include`, `-include-pch`, `-imacros`, `/FI`), and Microsoft's extensions switched against the target
+  (`-fms-extensions` off Windows, `-fno-ms-extensions` on it). A
+  file the database does not name (a header) is read with the options of the database's first unit
+  of its language, and without a database as plain clang for the host with `-std=gnu++23` (`gnu23`
+  for a `.c` file), its headers searched for in the platform's installed ones after the
+  repository's, as the compiler's own: on Windows, as that clang searches them, first clang's own
+  (the include directory of the pinned LLVM's resource directory, `lib/clang/<version>/include` in
+  the toolchain cache: its cpuid.h, x86intrin.h, and an iso646.h that defines nothing in C++), then
+  the directories of the INCLUDE variable when it is
+  set, else the include directory of the newest MSVC under `Microsoft Visual Studio` and the ucrt,
+  um, shared and winrt directories of the newest Windows SDK, in either Program Files directory
+  (newest by the numbers of the version: 14.39 is newer than 14.4); on Linux those the `gcc` (C)
+  or `g++` (C++) on PATH lists when asked, as for a gcc command below (gcc's own include directory
+  holds its copies of clang's cpuid.h and the like). Without one outside the repository, the run
+  says so and scans: the newest libstdc++ under /usr/include/c++ with its target directory and
+  `backward` (C++ only), the newest gcc's own include directory under /usr/lib/gcc/<triple>,
+  /usr/local/include, /usr/include/<triple> and /usr/include, for the first triple there that names
+  linux and the machine's processor; the newest is not always the gcc a build runs (Ubuntu 24.04:
+  g++ is gcc 13, and gcc 14's directories are beside it). None are looked for on another system.
+  When any are missing, the run says which once on stderr and reads on. A unit with a command is
+  searched in what its command names and in its compiler's own headers.
+- `__has_include` is answered from the search: 1 for a file forge finds, 0 for a `"header"` it
+  does not, and 1 for a `<header>` it does not: the header of a compiler or library whose directory
+  the command leaves to the compiler is taken as there, and each one is counted by its name
+  (`headers taken as present`), so the guess shows. Its operand is expanded when it is a macro, and `<...>` on the line of an `#if` is
+  one name. Outside a directive it is a problem, as in clang. `__has_embed` says 1, 2 for a file
+  without bytes (a byte order mark is three) or cut to none by `limit`, and 0 for a file forge does
+  not find.
+- The compiler's other questions (`__has_feature`, `__has_extension`, `__has_builtin`,
+  `__has_constexpr_builtin`, `__has_attribute`, `__has_cpp_attribute` or in C `__has_c_attribute`,
+  `__has_declspec_attribute`, `__has_warning`, `__is_identifier`, `__is_target_arch` and its
+  kin) get clang 23.1.1's own answers (`__building_module`, which clang's own headers ask, is 0:
+  forge builds no module) for the unit's target, driver and standard, wherever they
+  stand: `__has_cpp_attribute(nodiscard)` is `201907L`. The answers are data, in `predefines.txt`
+  with the macros. clang has no list of the names its questions know, so `predefines.py` asks each
+  question of every run of identifier characters in the clang binary and keeps the names some
+  answer is not 0 for (13,387 questions, asked under each of the 430 configurations). A question
+  without an answer there is 0, as clang says for a name it does not know, and is counted by its
+  text (`compiler queries without an answer`); `compiler queries` counts all of them by name.
+- A header is searched for as clang searches: a quoted name in the directory the including file
+  was found in (for a Windows target, as Microsoft's compiler does, then in those of the files that
+  include that one, innermost first), then in the entry's `-iquote` directories; both forms in its
+  `-I` (`/I`), `-isystem` (`/external:I`), the compiler's own, `/imsvc`, MSVC's and the Windows
+  SDK's, and `-idirafter` directories, in that order. A directory named twice is searched once,
+  where clang searches it: a `-I` directory that is also a `-isystem` or `-idirafter` one at that
+  one's place. An option given through clang-cl's `/clang:` with its value in the next argument has
+  the value behind a `/clang:` too (`/clang:-isystem /clang:dir`).
+- The compiler's own headers are found as the build runs the compiler, the command's first
+  argument: a path as written, or under the command's directory, and a bare name in the first of
+  PATH's directories that has it (with `.exe` on Windows), links followed. A clang (any name with
+  `clang` in it: clang++, clang-cl, clang-18) searches its resource directory's include,
+  `<its bin>/../lib/clang/<major>/include`, as `clang -v` and `clang-cl -v` 23.1.1 list it: after
+  `-isystem` and `/external:I`, before `/imsvc`; `/X` keeps it, `-nobuiltininc` leaves it out,
+  `-nostdinc` leaves it out with every directory but `-I`, `-isystem`, `/external:I` and
+  `-idirafter`, and the last `-resource-dir` names the resource directory instead. clang knows its
+  own major; forge, which does not run it, takes the newest numbered directory under lib/clang that
+  has an include directory. A gcc (any name with `gcc` or `g++` in it) is asked: forge runs it as
+  `<gcc> -x c -E -v -` (`-x c++` for C++) on empty input in its own directory, once a run for each
+  gcc and language, compiles nothing, and searches what it lists, in its order, after `-isystem`:
+  the directories under `#include <...> search starts here:` up to `End of search list.`, and
+  those under `#include "..." search starts here:` for the quoted form alone, after `-iquote`.
+  `-nostdinc` asks nothing and searches none; `-nostdinc++` searches the C list, which is the C++
+  list without libstdc++'s. A gcc inside the repository is never run: it is code of whatever was
+  cloned. One whose file, or the directory that names it (a link in the repository to a gcc
+  outside it, a PATH directory in the repository), is inside the repository's top is a problem of
+  each unit, `compiler inside the repository is not run`, which then reads none of its headers; so
+  is a gcc that exits with an error or lists no directories. A clang for a Linux target (`--target`,
+  or the host's) searches what clang 23.1.1 does (`Linux::AddClangSystemIncludeArgs`): libstdc++'s
+  directories of the gcc installation it picks, its resource directory, then its
+  `../include/<triple>`, usr/local/include, the installation's `<triple>/include`,
+  usr/include/<arch>-linux-gnu, include and usr/include, all under `--sysroot`; `-nostdinc++` leaves
+  out libstdc++'s, `-nostdlibinc` all but the resource directory. The installation is clang's: under
+  the sysroot, sysroot/usr and the clang's `bin/..` (without a sysroot `bin/..` and /usr), the first
+  with one, in lib64 and lib, `gcc/<triple>` and `gcc-cross/<triple>` for the target's triple, it
+  without an `unknown` vendor and clang's names of the processor's (x86_64, aarch64); the newest
+  version whose directory has crtbegin.o, a version without a minor (`9`) newer than one with it
+  (`9.3.0`); libstdc++'s directories the first of clang's candidates that exists (include/c++/<version>
+  with Debian's `<triple>/c++/<version>` or its own `<triple>`, then `backward`). Each list is copied
+  from `clang++ -v -E` over a tree in that layout. A clang-cl's `-nostdlibinc` (through `/clang:`)
+  is its `/X`: it leaves out MSVC's directories and keeps its own, `/imsvc`'s and the DIA SDK's. A
+  cl has no headers of its own, and any other name (cc, c++) is known by the file a link leads to. Problems of the unit, each
+  naming what it names: a compiler that is not on this machine, a clang without
+  lib/clang/<major>/include, a gcc inside the repository or that lists no directories when asked,
+  a compiler of another kind, a `-resource-dir` without an include directory, and for a
+  Linux clang `-stdlib=libc++`, a Gentoo gcc configuration (etc/env.d/gcc), Red Hat's toolsets
+  (/opt/rh, without a sysroot), a 64-bit multilib directory (`<version>/64/crtbegin.o`) and a
+  32-bit gcc with one newer than the gcc clang would otherwise take, which clang reads and forge
+  does not; and a clang with its GNU driver for any target but Linux (Windows's MSVC or MinGW,
+  macOS, bare metal), whose system directories forge does not derive, unless `-nostdlibinc`. clang only skips a directory that is not there; forge says so,
+  since every header of the compiler's would then be missing.
+- An option that changes where headers are searched for and that forge does not follow is an
+  option the unit's command has that forge does not read (named, the first of its command): from
+  clang 23.1.1's options `-I-`, `-ibuiltininc`, `-nostdsysteminc`, `-cxx-isystem`, `-iprefix`,
+  `-iwithprefix`, `-iwithprefixbefore`, `-iwithsysroot`, `-isysroot`, `-isystem-after`,
+  `-stdlib++-isystem`, `-iframework`, `-iframeworkwithsysroot`, `-ivfsoverlay`, `-F`, `-m32`,
+  `-mx32` (another target, with a gcc installation of its own),
+  `--gcc-toolchain=`, `--gcc-install-dir=`, `--gcc-triple=` and clang-cl's `/external:env:`;
+  `--sysroot` for any compiler but a clang for Linux; and `-nostdlibinc`, `-nobuiltininc` and
+  `-resource-dir` for gcc, which has none of them.
+- MSVC's and the Windows SDK's directories are those clang-cl 23.1.1 derives from a clang-cl
+  command's `/winsysroot`, `/vctoolsdir`, `/vctoolsversion`, `/winsdkdir`, `/winsdkversion` and
+  `/diasdkdir` (or `-winsysroot` and so on), in its order: the DIA SDK's include, MSVC's include and
+  atlmfc/include, the SDK's ucrt (when MSVC's include has no stdlib.h), shared, um, winrt and, from
+  10.0.17134, cppwinrt. A version not named is the newest by its numbers (14.100 after 14.44), as
+  clang reads them. `/X` leaves out all but the DIA SDK's (and keeps clang's own), `-nostdinc` those and `/imsvc`'s. A
+  directory the options name, or a version under it, that is not there is a problem of the unit;
+  clang-cl only skips it.
+- Without `/winsysroot` or `/vctoolsdir`, a clang-cl command searches what clang-cl 23.1.1 finds
+  installed (llvm's `MSVCPaths.cpp`), read once a run from the environment forge was started
+  with, each list from the environment checked against `clang-cl -v`:
+  after the DIA SDK's, the directories of INCLUDE, then of EXTERNAL_INCLUDE, as written but for one
+  separator at the end, when they name any and no option names MSVC, the SDK or a version of either
+  (`/vctoolsversion` and `/winsdkversion` keep them out too); else MSVC from `VCToolsInstallDir`,
+  else `VCINSTALLDIR`, else the first directory of PATH with `cl.exe` beside `link.exe` that is a
+  toolchain's bin (`VC\Tools\MSVC\<version>\bin\Host<arch>\<arch>`, `VC\bin`, `VC\bin\<arch>`, and
+  Microsoft's internal `<arch>ret` layout, whose include directory is `inc`). Where clang-cl asks
+  the Visual Studio setup API and the registry, which forge does not, forge scans ProgramFiles and
+  ProgramFiles(x86): MSVC is the newest version with an include directory under any
+  `Microsoft Visual Studio\<year>\<edition>\VC\Tools\MSVC` (`/vctoolsversion` names another under
+  that edition), and the SDK, unless `/winsdkdir` names one, the newest under the `Windows Kits\10`
+  whose Include has the newest version with a ucrt directory (`/winsdkversion` names another, as
+  written). The order and spelling are then `/winsysroot`'s: `<MSVC>\include`,
+  `<MSVC>\atlmfc\include`, `<SDK>\Include\<version>\ucrt`, `shared`, `um`, `winrt` and, from
+  10.0.17134, `cppwinrt`, each from the Program Files directory as the environment spells it. The
+  scan stands in for clang's query, which by llvm's source (`findVCToolChainViaSetupConfig`, not
+  run against a Visual Studio) takes the newest Visual Studio installation and its default MSVC
+  (`Microsoft.VCToolsVersion.default.txt`), and the registry's `KitsRoot10`, and can differ from it: a run that used it says so once on stderr (`MSVC and the Windows SDK found by
+  scanning ProgramFiles and ProgramFiles(x86), ...`). No MSVC found, no SDK found, and an INCLUDE
+  and EXTERNAL_INCLUDE of no directory that is there are problems of the unit. On Windows forge
+  sets INCLUDE, when it is not set, to the fetched MSVC in the toolchain cache
+  (`adoptFetchedMsvc`) for the compilers it runs; a compile command never reads that INCLUDE, as
+  the fetched MSVC is not one clang-cl would find installed (a unit without a command does).
+- The first directory that has the file ends the search, and the file is read there, inside the
+  repository or outside it (a compiler's or a library's header is read as the repository's are). One
+  that cannot be read (its bytes are not UTF-8) is refused: a problem of the unit, named, and no
+  later directory's file is taken in its place.
+- A header found nowhere is the one file of the repository whose path ends with its name: a build
+  may generate the directory a command names. Two such files are not chosen between: the include
+  counts as unresolved and is named on stderr.
+- A file is one file under every name: named through `./`, `..`, a link or, on a disk that ignores
+  case, another case, it is read once under `#pragma once` and has one include guard.
+- `__FILE__` is spelled as clang spells it: the unit's name as its command has it, and for a header
+  the directory it was found in as the command or the including file names it, the machine's
+  separator (`\` on Windows) and the name as the `#include` has it (`src\sub/d.h`). For a header
+  found as the repository's one file of its name it is the path from the repository's top.
+  `__FILE_NAME__` is what follows the last separator.
+- An `#include` line names one header: one that names none (`#include`, `#include 42`, `<a.h`
+  without its `>`, `""`) is a problem and includes nothing; tokens after the name are a problem and
+  the header is read all the same, as in clang. A name a macro gives in angle brackets is joined
+  from its tokens with a blank wherever one stood.
+- An included file is read in place, tokens and all, with the macros of that place: a header gives
+  each unit what that unit's macros make of it, and an X-macro list included twice gives two
+  different expansions. Nothing of a header is kept from one unit to the next but its text and its
+  scanned tokens. A header with an include guard or `#pragma once` is read once a unit; the
+  summary says how many includes were read and how many were skipped that way.
+- An `#error` or `#warning` in an active branch is a problem of the unit, named on stderr with its
+  place and its message; the file is read to its end all the same.
+- Conditionals are checked where they are obeyed: a second `#else`, an `#elif` after the `#else`, a
+  conditional its file does not close, an `#ifdef` (`#ifndef`, `#elifdef`, `#elifndef`) without a
+  macro name, which is then false, or with more than one, and tokens after an `#else` or `#endif`
+  are problems; so is a directive that is none of the language (`#assert`). In a branch that is not
+  read nothing is looked at.
+- `#line`, and the `# 12 "file"` a preprocessor writes, moves `__LINE__` and `__FILE__` as in clang.
+  A token's own position stays where it is written; `--json` gives each token read under a `#line`
+  its `presumedLine`, and its `presumedFile` when one was named, beside that.
+- `#include_next` goes on through the include directories after the one the file being read was
+  found in; in a file that was not found in one it is an `#include`, as in clang. `#import` is an
+  `#include` of a file that is read once, and reads nothing the unit has read already, by
+  `#include` too. For a Windows target it is Microsoft's import of a type library, a problem, as
+  clang refuses it.
+- A `#pragma` line, a `_Pragma("...")` and, for a Windows target, Microsoft's `__pragma(...)` is one
+  token of kind `pragma` where it stands, its spelling the pragma's text (`omp parallel for`).
+  Three are obeyed instead and leave no token: `once`, and `push_macro("X")` and `pop_macro("X")`,
+  which keep and bring back a macro's definition, a built-in one's too (`__LINE__`); one without
+  a plain string in parentheses is a problem and does nothing, as a `_Pragma` of a string with a
+  user-defined suffix is.
+- Limits, so that no input hangs or exhausts memory: 200 nested includes; macro calls 200 deep in
+  their arguments; macro replacements nested 65,536 deep; a unit's 4,194,304 tokens, also in every
+  buffer an expansion fills on the way; 4,194,304 macro calls, as many arguments of calls and as
+  many readings of files (a file without tokens included again and again);
+  16,777,216 bytes of text made by `#` and `##`. Each is checked before anything is written, so
+  nothing grows past it. A unit that reaches one is read up to there, named on stderr (`read in
+  part: ...`) and counted as `truncated`.
+- Adjacent strings are one token after expansion; the strings of the program join across the
+  tokens of an inactive branch between them, as the compiler has them.
+- A macro named `NULL` is one token of class `NULL` where its call stands, whatever its header
+  spells it as (`0`, `((void*)0)`, `__null`); `--reference` compares what it expands to. A `NULL`,
+  and in C before C23 a `true` or `false`, that no macro defines is a literal after an `#include`
+  forge did not find, whose header may define it, and a name before it and after its `#undef`
+  until the next such `#include`. Without `--expanded` no include is followed, and they are
+  literals.
+- From C++20 the header of an `import` that starts a line is one token also when a macro gives it
+  (`import HEADER;`, `HEADER` a `"name"` or a `<name`), in part or whole. The macros of an imported
+  header are not imported.
+- For a Windows target Microsoft's `#@x` in a macro's body makes a character of its argument, which
+  must be one character, as in clang.
+- A carriage return without a line feed after it ends a line, as in clang.
+- Not read: `#embed` (a problem where it is met), a forced include (a problem of the unit, see
+  above), trigraphs (a problem of a file that holds one where the unit has them: as the last of
+  `-trigraphs`, `-ftrigraphs` and `-fno-trigraphs` says, else C before C23 and C++ before C++17,
+  without gcc's or Microsoft's dialect).
+
+`--all` reads every C and C++ file git tracks (outside a repository, every one below the working
+directory that no `.gitignore` names) and prints only what that came to: `files`, `lines`, `tokens`
+and `seconds` with the time spent listing, reading and scanning; with `--expanded` each file is preprocessed
+as a unit of its own, and the summary adds `macros defined`, `macro expansions`, `includes resolved`
+(how many were read in place and how many skipped by a guard or `#pragma once`), `tokens from
+included files`, `includes unresolved`, `conditions`, `undefined macros in conditions`, `compiler
+queries`, `compiler queries without an answer` and `headers taken as present` (those with names
+show their `--top N`, default 10, most frequent), `defined from a macro's expansion`, `truncated`,
+`problems` (a call with the wrong number of arguments, a condition that cannot be evaluated, an
+`#error` reached: the first `--top` are named on stderr), and the time spent expanding. One file
+with `--expanded` says seven of the counts in one line on stderr: tokens, macro expansions, includes
+read and not found, undefined macros in conditions, headers taken as present and compiler queries
+without an answer.
+
+`--reference` checks the preprocessor against a compiler's, offline: the pinned clang (LLVM 23.1.1)
+preprocesses the file's unit (`clang -E -dD` with the arguments of its `compile_commands.json` entry,
+once for each entry the file has, `--all` for every entry; without a database plain
+`clang++ -std=gnu++23 -E`, `clang -std=gnu23 -E` for a `.c`). The lines its output has for the files of the repository are then read back
+by clang itself (`-fsyntax-only -Xclang -dump-tokens`, as text that is preprocessed already), so
+each token's bounds and kind are those of clang's lexer and not of forge's. Forge's scanner reads
+the output only to find its lines: a line marker, a `#define`, an `#undef` and a `#pragma` are told
+from the program's text by their tokens, so one inside a raw string is text, and a `#` of the
+program that is first on its line stays a token. Those tokens are set against forge's expanded
+tokens in the same files, a joined string piece by piece, by a longest common subsequence. A token
+is equal by its spelling and by its class: name, keyword, number, character, string, punctuator,
+header or other (`true`, `false` and `nullptr` are keywords to clang; a raw string's line end is one
+whether or not a carriage return stands before it). A unit gets one row, `<file>: equal, <n> tokens`
+or `<file>: <n> differences in <n> tokens: <n> system macro, <n> condition, <n> other` with the
+first `--top N` (default 10) differences under it: the line (after the file when that is not the
+unit's own), the cause, forge's tokens and clang's (16 of each at most; tokens spelled alike are
+shown with what each side calls them, `NULL (literal)` against `NULL (identifier)`). A file with
+several entries has `(entry <k>)` after its name. The causes:
+
+- `system macro N`: forge has the word N where clang has what it expands to, and before the place
+  of the difference clang's output has a `#define` of N in a file outside the repository or among
+  clang's own, with no `#undef` of N after it. Expected where forge did not find that file: in a
+  directory the command leaves to the compiler, which forge does not search. When a
+  parenthesis follows N, every difference up to the one that closes it is N's: clang has the call's
+  arguments inside the macro's body (reasoned from the call's extent; clang's output does not say
+  which tokens a call made).
+- `condition on N`: the difference is inside a conditional that asked forge for N, which no file
+  forge read defines, or at a macro whose `#define` stands inside one, in any file of the unit (the
+  innermost such conditional names it); and clang's output has N defined where that conditional
+  stands. Expected for a system header's macro.
+- `header name`: one string of forge's against one of clang's, in a header clang read through a
+  directory forge chose for it (below) or found beside such a header, where forge's is that
+  header's path from the repository's top, with either separator: `__FILE__`, which clang spells
+  through the directory it was given. No command names such a header, so neither spelling is a
+  compiler's. Counted in a unit's row and in the sums only when there is one.
+- `other`: none of these, so forge's to explain.
+
+clang is helped in two ways, and a unit whose clang used either is never `equal`: its row is
+`<file>: the same <n> tokens, compared with <k> headers stubbed and <m> found by forge's search`,
+and a row of differences ends with the same words. A header forge did not find is an empty file in
+a directory made for that unit alone, searched after every directory of clang's own: clang reads
+the stub only for a header it has nowhere (a library that is not installed), and no other unit's
+`__has_include` sees it. A stub clang did not read helped all the same when the unit's
+`__has_include` asked for its header in quotes, which forge answered 0 and the stub 1. A header
+forge found only as the one file ending with its name is given to
+clang by its directory, also searched last, unless the unit's command names that directory itself.
+Searched last, it loses to a system header of the same name: Ipopt's `IpTypes.h` is also a header
+of the Windows SDK, which clang then reads where forge reads the repository's, and the differences
+that follow are `other` (verified: clang's line markers name the SDK's file).
+A unit clang names an error in (it exits with anything but 0) is not compared and is named on
+stderr. More than one unit ends with the sums: units equal, the same with help, different and not
+compared, and the differences of each cause with their `--top N` most frequent macros.
+
+Not compared: white space and line starts, which clang's output has its own of, and where a token
+came from. The report is by unit, not by function body: it covers every token of the unit's
+repository files.
+
+Exit 0 when the files were read; 1 with `--expanded` when a unit has a problem or reached a limit
+(`--all` then ends stderr with `N files read in part, M problems`: its counts are of less than
+the repository); 2 for an argument, a file that cannot be read or a repository that cannot be
+listed (one named line on stderr). With `--reference` 0 when every unit is equal, 1 for a
+difference or a unit compared with help, 2 when one could not be compared; a unit forge read in
+part or names a problem in is never equal, and with the same tokens as clang's it is `not equal,
+the same N tokens of a unit ...`. Test selector: `bash toolkit/build.sh --source`.
+
+Measured (i5-1035G4, Windows 11, warm cache, one thread, 2026-12-14, the summary's own clock, the
+fastest of eight runs, alternating): this repository (147 files, 145,297 lines, 1,189,978 tokens as
+written) `--all` 0.202 s (listing the files with git 0.081, reading 0.037, scanning 0.076) and
+`--all --expanded` 0.272 s (listing 0.084, reading 0.038, scanning 0.079, expanding 0.072) for 2,855,818
+tokens, 1,614,407 of them from the 177 includes read in place (6 more skipped by `#pragma once`):
+expanding is the walk over every unit's own tokens and its headers' with that unit's macros, so
+its time follows the tokens of the headers a unit reads, not the size of the unit's file.
+`--reference --all` here (80 units, 441 s on 2026-12-13, two runs of clang a unit): 0 equal, 80
+different by 1,925 differences, every one a `system macro` (`SIZE_MAX` 172, `stderr` 111,
+`UINT64_MAX` 96 the first), none a `condition` or `other`; no unit is equal because `forge.h`, which
+every unit reads, uses system macros itself.
+
+## forge tokens --resolved
+
+What each token of C or C++ is, read without a compiler from the preprocessed tokens of `forge
+tokens --expanded`: the declarations of the repository and each function body as statements and
+expressions, a tree for each function; (to come) every name resolved and typed. `parse.cpp` holds
+it and reads each unit through `SourceSession` and `SourceUnit` (`forge.h`); `forge tokens` hands it
+the options.
+
+```
+forge tokens <file>[:<first>-<last>] --resolved   each token of the file with what it is
+forge tokens <file>[:<first>-<last>] --facts      the facts a compiler also knows, one a row
+forge tokens --all --resolved [--top N]           the summary of the repository
+forge tokens --all --facts                        every unit's facts, `== <file>` before each
+forge tokens --all --resolved --files             every unit's `--resolved` rows
+```
+
+Each C and C++ file of the repository is read as a unit (its own, then the headers it includes in
+place, with the macros of that place); the tokens of an inactive `#if` branch and pragmas are left
+out. Each unit is read as it reads alone ("Each unit read alone"). Pass 1 reads every declaration at namespace and class scope, with function
+bodies, initializers and default arguments passed by their brackets: namespaces (nested, inline, anonymous, `a::b`,
+aliases), classes, structs and unions with their bases (access and `virtual` kept), members of
+every kind, enums (scoped or not, underlying type) and enumerators, typedefs, `using` aliases and
+alias templates, templates with type, non-type and template parameters, packs and defaults,
+specializations, functions with their full declarators (pointers, references, arrays, function and
+member pointers, trailing return types, qualifiers, `noexcept`, attributes, `requires`), variables,
+using-declarations and directives, linkage specifications, structured bindings, and in C the tags in
+their own name space, K&R definitions and `typedef struct`. A declaration's name is looked up as the
+language says (template parameters, the class and its bases, the namespaces out to the global one
+with the `using namespace` read so far in the unit), and only among the declarations the unit has
+read before that place: what another unit declares is not seen. A constructor or deduction guide is
+not found by lookup; the class's name names the class.
+
+Where the index does not have a name, a token is not guessed. The two readings that decide a
+declaration are kept apart: `<` after a name the index does not have opens template arguments only
+when no `,` stands before its `>`; the parentheses after a declarator's name are a function's
+parameters when a type or nothing stands first (`f(int)`, `f()`, `g(std::string_view s)`, `h(FILE*)`)
+and an initializer when a value does (`x(4)`, `s("a")`). They are parameters too where no variable
+can stand: when anything but `,` or `;` follows them (a body, `noexcept`, `= delete`; a variable's
+parenthesized initializer ends its declarator), and when the declared type is `void`, which no
+variable has (`void f(Foo* x);`; `void q(n);` with `n` a variable is then not read). A declaration
+whose parentheses could still be either (`T x(y);`, `bool f(FILE* stream);` with `FILE` unknown) is
+not read. A function defined after a qualifier the index does not have (`int A::f() {...}`,
+`A::A() : m(0) {...}` where the class's header was not found) is read with its body, declared as
+`?::f` in the scope it stands in and entered nowhere, so no lookup finds it; without a body after
+its declarator (`int A::x = 3;`, `int A::y{3};`, a declaration, `= default`) such a declaration is
+not read. A using-declaration of a name the index does not have (`using std::unique_ptr;` where the
+standard library was not read) says nothing of what the name is: after it the name reads as one the
+index does not have. A template parameter
+with a constraint the index does not have (`std::integral T`) may be a type or a value, and the
+place it is used in decides. A declaration that cannot be read is named with its place and the
+construct, counted, and passed to its `;` or past its braces; the declarations of it read before the
+fault stay. A call of a macro the repository does not define, a name and its parentheses with a new
+line after them that cannot go on with the declaration, is passed alone.
+
+Function bodies are read in the same reading of the unit, so that what a body sees is what the
+unit has declared before it, and a member function's body (and a default member initializer) is
+read when its outermost class is complete, so that a member declared after it is found. A body is a
+tree of statements (compound, declaration, expression, `if` with an initializer, `constexpr` and
+`consteval`, `switch`, `case`, `default`, `for` and range-for with an initializer, `while`, `do`,
+`return`, `break`, `continue`, `goto` and labels, `try` and `catch`, `co_return`, `static_assert`,
+`using` in a block, local classes and enums, `asm`) and expressions with the language's precedence
+and associativity (every unary and binary operator, `.*` and `->*`, conditional, assignment and
+compound assignment, comma, calls, subscripts with several arguments, member access, `++` and `--`,
+C-style, functional and named casts, `sizeof` (also of a pack), `alignof`, `typeid`, `noexcept`, `new`
+and `delete` in all forms, `throw`, `co_await`, `co_yield`, lambdas with captures, template
+parameters and specifiers, braced and designated initializers, fold expressions, requires-expressions,
+GNU statement expressions, `_Generic`). Constructor initializer lists, variable initializers,
+default arguments, enumerator values, bit-field widths, array bounds, `requires` clauses and concept
+definitions are read as expressions too. A local is in scope from its declaration to the end of its
+block, a condition's and a `for`'s to the end of the statement. A using-declaration, alias, class or
+enum declared in a body (a lambda's too) is the function's, a local found the same way, a type's
+name included; read as one of the class or namespace around it, as before, MSVC's `queue::swap() {
+using _STD swap; ... }` made `std::swap` a member of `queue`, and `q.swap(r)` found both.
+
+What decides between two readings is the index and the locals in scope, never a guess. A statement
+is a declaration when it can only be one and an expression when it can only be one; when a name the
+index does not have leaves both open (`T * x;`, `T(y);`), its tokens are marked ambiguous and
+nothing is declared. `(x) - y` with x unknown is a cast or a difference: marked ambiguous. `f<a>(b)`
+with f unknown: read as template arguments and marked ambiguous, unless only one reading can stand
+(a type in the brackets, nothing after the `>` that template arguments have before). The
+parentheses after a local's name are an initializer when what is in them cannot be a parameter list
+(`.`, `->`, a literal, an operator, a name the body has as a value alone as an argument). A
+statement the parser cannot read is named on stderr and its tokens kept flat, marked fallback; the
+next statement is read.
+
+A standard name is what the declarations of the headers read say it is: forge tokens follows every
+`#include` the search finds, the compiler's and the platform's headers too (a unit without a
+compile command also searches the installed headers, see `--expanded`), and lookup finds
+`std::vector` there as it finds the repository's names.
+
+A token stands where clang's expansion location puts it: a token written in a file, also as a
+macro's argument, where it is written; a token of a macro's own text, and one `##`, `#` or the
+preprocessor made, at the call written in the file's text it came from, the outermost (in
+`WRAP(MAKE)` the tokens of MAKE's body stand at `WRAP`; the case `macroInsideMacroArgument` holds
+clang's answer).
+
+The two outputs have one source and two readers: `--resolved` is for a person and for the matchers
+that come after the parser, every token with what it is; `--facts` is the part of it a compiler
+also knows, in the rows the clang fixtures are written in, for the tests.
+
+Every row of `--facts` and `--resolved` is fields a tab apart, then a newline. A field holds
+spaces as they come (a path `my dir/a.cpp`, a name `(anonymous namespace)::f`, a type `const char*
+const`), and within a field nothing else changes. No name, type or spelling holds a tab (a
+spelling's tab and newline are written `\t` and `\n`); a path holding one is not handled. A place
+is `<line>:<column>`. The rows:
+
+| Row | Fields |
+|---|---|
+| `--facts` declaration | place, `decl`, kind, name |
+| `--facts` type | place, `type`, type |
+| `--facts` reference | place, `ref`, target |
+| `--facts` operator | place, `op`, role |
+| `--facts` span | place, `span`, kind, the place of its last token |
+| `--all --facts`, before each unit's rows | `==`, the unit's path |
+| `--resolved` | place, spelling, then `decl`, kind, name and type (`-` for a declaration that has none: a type, a namespace alias), or the role, or `inactive`, or `-`; then `ambiguous` or `fallback` when the token is: the only field a row leaves out is its last |
+
+`--facts` rows are sorted by place. What each field holds:
+
+- `decl`, kind, name: a declaration's name. kind: `namespace`, `namespaceAlias`, `class`,
+  `struct`, `union`, `enum`, `enumerator`, `typedef`, `alias`, `function`, `method`, `constructor`,
+  `destructor`, `conversion`, `field`, `variable`, `parameter`, `templateParameter`, `concept`,
+  `using`, `deductionGuide`. name: qualified from the global namespace (`a::b::S::f`,
+  `(anonymous namespace)::U`, an operator `S::operator->`, a conversion `S::operator bool`, `?::f`
+  for a function defined after a qualifier the index does not have); a parameter's or template
+  parameter's alone.
+- `type`, type: the type of the variable, field or parameter declared there, canonical (typedefs
+  and aliases looked through) and C-style: the scalar classes `i8` to `i64`, `u8` to `u64`, `long`
+  and `ulong` (their width is the platform's), `i128`, `u128`, `f16`, `f32`, `f64`, `longdouble`,
+  `bool`, `char`, `wchar`, `char8_t`, `char16_t`, `char32_t`, `void`, `nullptr_t`; a class or enum
+  by its qualified name with template arguments; `$D.I` for a template's type parameter (depth,
+  index); `?` for what the index does not have. `const char* const*`, `i32(*)(f64,char)`, `i32
+  S::*`, `i32(&)[4]`, `void(S::*)(i32) const`. In C, `f()` declares no parameters
+  before C23 (`i32()`) and none at all from C23 on (`i32(void)`), by the unit's standard.
+- `ref`, target: what a name that declares nothing names: where the entity lookup finds is first
+  declared in the unit (clang's canonical declaration, per translation unit, not over the run),
+  `<line>:<column>`, or `<file>:<line>:<column>` in a file other than the unit's. Every
+  name is looked up as clang looks it up: in expressions and types, each part of a qualified name, a
+  member after `.` or `->` in the class of what the object's tokens refer to (through a class's one
+  `operator->`), the class after `~`, a designator's member, a capture, a label, and an unqualified
+  call's name with argument-dependent lookup on its arguments' types (a friend declared only in a
+  class found through that class). `implicit`: a special member the class does not declare
+  (`a.operator=(b)`). `overloads:<qualified name>`, and ambiguous: lookup finds several functions,
+  an overload set forge does not choose among, named by the first it finds, which is in the first
+  scope it searches that has one (`overloads:touch` for `touch(item)` where ordinary lookup finds
+  `touch` and argument-dependent lookup `lib::touch`). `?`: lookup finds nothing in the index, or
+  a member of a class it cannot give (one whose type the
+  tables do not have, a base they do not have, a template-id that a partial specialization could
+  match, since choosing one takes deduction). A template-id matching an explicit specialization's
+  arguments exactly names that specialization's member.
+- `op`, role: an operator of an expression and what it does there: `mul`, `div`, `rem`, `add`,
+  `sub`, `shl`, `shr`, `lt`, `gt`, `le`, `ge`, `cmp`, `eq`, `ne`, `bitand`, `bitxor`, `bitor`, `and`,
+  `or`, `comma`, `assign` and the compound ones (`addAssign`, ...), `memberPointer`, `arrowPointer`,
+  `deref`, `addrof`, `plus`, `minus`, `not`, `compl`, `preinc`, `predec`, `postinc`, `postdec`,
+  `conditional` (both `?` and `:`). An operator in an ambiguous or fallback statement has none.
+- `span`, kind, last place: the shape of the tree, a row for each node clang's syntax tree has
+  one for, at its first token with the place of its last: each statement (`compound`, `declaration`,
+  `if`, `for`, `range-for`, `while`, `do`, `switch`, `case`, `default`, `return`, `break`,
+  `continue`, `goto`, `label`, `try`, `catch`, `null`) and each operator by its role, `conditional`,
+  `call`, `subscript`, `member`, `arrow`, `cast`, `functionalCast`, `namedCast`, `sizeof`, `alignof`,
+  `typeid`, `noexcept`, `new`, `delete`, `throw`, `lambda`, `parenthesised`. A statement ends where
+  clang's range ends it: before its `;`, but for a declaration's and a null statement's; one that
+  holds another (a label, `case`, `if`, a loop) where that one ends. Spans at one place are written
+  outermost first. `a - b - c` is `3:13 span sub 3:21` then `3:13 span sub 3:17` (tabs between the fields): which operands each
+  operator has, which the role rows alone do not say.
+
+A `--resolved` row's fields after the spelling say what the token is: `decl`, kind, name and type
+for the token that names a declaration, the token's role for one the parser gave a role (an
+operator's, or `call`, `subscript`, `member`, `arrow`, `cast`,
+`functionalCast`, `grouping`, `templateOpen`, `templateClose`, `lambdaIntroducer`,
+`structuredBinding`, `rangeForColon`, `labelColon`, `constructorInitializer`, `initializer`,
+`destructor`, `arrayDeclarator`), `inactive` for one of an inactive branch, `-` for any other; then
+`ambiguous` or `fallback` when the token is.
+
+The summary counts units, tokens (and those of inactive branches), the declarations of the index by
+kind and how many times units read them (a header once for each unit that includes it, one record
+for each place), the unread declarations by construct with the first `--top` places, the functions
+(and lambdas), statements and tree nodes read, the statements left ambiguous by kind, the statements
+and expressions not read by construct with places, the headers that read differently in two units
+(their tokens, with the macros of each, differ), the names taken as macros of headers forge does not
+read (a name where the grammar has no place for one: `class EXPORT C : B`, `EXPORT void f()`), the
+deepest nesting and the most parse work per token of any unit, the seconds of preprocessing and of
+parsing, and the most memory one unit's index and trees took.
+
+### Each unit read alone
+
+`--all` reads each unit as `forge tokens <unit>` reads it alone: with an index and a parser emptied
+for it, their memory kept for the next, so a run holds what its largest unit needs. The summary's
+declarations are still the repository's, each counted once (`DeclarationRecords`): a record of 20
+bytes for each place, kind, name and what the declaration belongs to, as many at one place as one
+unit reads there, a namespace's members belonging to its first declaration of the run.
+
+Removed 2026-12-19, with the numbers that removed them: one index kept for every unit, and with it
+a header read in one state replayed in a later unit in the same state when its lookups saw the same
+declarations there (the default then; an option read every header into the one index instead). Both grew
+with the units (folly passed 80 GB), and both made a unit's rows depend on the units read before
+it: fmt's `src/os.cc` read after `src/fmt.cc`, which includes it, found nothing for a class local
+to a lambda. `--all --facts` differed from each unit read alone in 2 units of fmt (196 rows; also
+`test/gtest/gmock-gtest-all.cc`) and 2 of re2 (12 rows; `re2/dfa.cc`, `re2/nfa.cc`). A stored
+reading pointed into the index it was made in, so none could outlive emptying it; most were never
+replayed (Ipopt 2,542 of 3,044, fmt 3,867 of 4,394), and each held a copy of every reading nested
+in it (Ipopt 25.1 million declaration records against 0.94 million made in their own files).
+Replaying saved parse time: folly 63.3 s against 101.8 s reading every header (2026-12-14), at
+14.42 GB against 8.54. Peak commit of the job in MiB, `--all --resolved` then `--all --facts`, one
+run each (2026-12-19):
+
+| tree (units) | replaying | one index, every header read | each unit alone |
+| --- | --- | --- | --- |
+| this repository (109) | 175 / 199 | 180 / 201 | 127 / 149 |
+| fmt (72) | 2,821 / 2,839 | 1,463 / 1,484 | 482 / 484 |
+| re2 (78) | 1,429 / 1,432 | 920 / 924 | 186 / 186 |
+| Ipopt (410) | 4,514 / 4,531 | 5,298 / 5,315 | 245 / 261 |
+
+`FunctionReader` (forge.h), what a matcher's workers read units with, reads units the same way.
+Kept, a worker holds what its largest unit needed: against an index and a parser made anew for each
+unit, the peak working set of `forge similar --source --all --jobs 8` rose by 12% at most on 20
+trees (Panda3DS 4,043 MB against 3,604; ROSPlan 1,558 against 1,401; one run each, 2026-12-18), and
+parsing allocates nearly nothing (forge.h). A reader for each worker that replayed headers as
+`--all` then did gave each unit the same functions, roles, blocks and statements, less parse time
+and much more memory: `forge similar --source --all --jobs 8` through a matcher build, 7
+interleaved rounds (2026-12-16), parse seconds fastest / median and peak MB, a reader for each unit
+against one for each worker: JarkViewer 4.76 / 4.88, 1,128 against 2.89 / 2.94, 3,241; ros2_medkit
+2.91 / 2.95, 543 against 1.30 / 2.45, 1,347; RocksDB 14.91 / 21.47, 2,482 against 31.83 / 53.67,
+15,549.
+
+A configuration reads one arm of each conditional, and a copy can stand in an arm it does not take
+(folly's `ChecksumDetail.cpp` holds its functions under `#if FOLLY_SSE_PREREQ(4, 2)` and the
+`#else`: 0 functions read, 27 with the passes). So `FunctionReader` reads a unit again for each arm
+number k from 0, with `SourceSession::preprocess(path, unit, k)`: every conditional of the unit's
+own file takes arm k (`#if` is 0, each `#elif` or `#else` one more), or its last when it has fewer,
+whatever its condition says; the files it includes keep the arms their macros give. A header's own
+arms are read when it is the unit, as the listing holds the repository's headers. Forcing every
+file of the repository instead read folly's headers again in nearly every unit: 2,198 of 2,408
+units gave functions from a pass, 1.98 M in all, and parse took 974.9 s against 210.2 without passes
+(`forge similar --source --all --jobs 8`, one run each, 2026-12-17). Arm k of a one-armed
+conditional such as an include guard is its only arm, which the configuration takes too. Of the arm
+numbers up to the most arms a conditional of the unit's file has, a pass reads only those that are
+the first to open an arm the configuration does not take and that holds code itself (a token outside
+a directive, an `#include` or a `#define`, outside the conditionals nested in it). An arm is open
+in pass k when it and every arm around it are each k or their conditional's last arm no greater
+than k. Counting only an arm with a `{` or an `#include` in it left functions out on 5 of 20 trees
+(2026-12-18): a body a macro writes, a function whose `{` follows the arm, and one a `#define` in
+another conditional's arm completes. With the rule above, `forge similar --source --all` gave the
+output of every pass on those 20 trees. A pass gives a function only when an
+arm around it, its own or one it stands in, was not taken by the configuration (matched by file and
+where the arm's `#` is), and only the first pass that has it. A unit is read once when no arm of
+its own file that its configuration does not take holds a `{` or an `#include`; a function made only
+by a macro called in such an arm is missed. `FORGE_CONFIGURED_ARMS` set reads only the
+configuration's arms. What `forge tokens` gives, `--resolved` and `--facts` with it, reads the
+configuration's arms only.
+
+Every reading passes over, unread, the body of a function defined in a file outside the repository's
+top, other than the unit's own file: such a body gives no function a matcher compares and no note a
+row of the repository's shows, and once every header the include search finds is read most bodies
+are the system headers' (RocksDB, `forge similar --source --all --jobs 8`, 2026-12-17: reading
+bodies took 56.6 of 284.2 s of parse CPU). A body that decides its function's type is read: a
+return type with `auto` or `decltype(auto)` in it, `auto*` and `const auto&` too (`decltype` of an
+expression decides nothing). A body a macro writes is in the file of the macro's call.
+`FORGE_ALL_BODIES` set reads every body, for comparison.
+
+No input hangs the parser or exhausts its stack. A construct nested deeper than 256 levels
+(statements, expressions, declarators, template arguments, classes, braced lists) is read as flat
+tokens and named: the deepest this repository, Ipopt and folly go is 47, and 1,000 nested
+parentheses still read where 3,000 overflowed the stack (clang's default bracket depth is 256 too).
+A unit whose reading takes more work than 64 per token and 2^20 more (scopes searched by lookup,
+tokens read again after a rewind or scanned ahead for a bracket's end, items passed to add one to
+the end of a list, entries of the index a lookup walks, declarations at one place that declaring
+passes) is cut short and named as truncated, exit 1: the most any unit of the three took is 7.933
+per token (folly, 2,408 units, 303 million tokens), 2.364 here, 2.531 in Ipopt. A list (a
+braced list, a call's arguments, a block's statements, constructor initializers) is built in time
+proportional to its length: built by walking it for each item, a generated table of 219,000 values
+(Panda3DS `country_list.hpp`, 1.3 MB) took 33.0 s, and now 0.23 s, of which 0.17 s is reading its
+tokens. Exit 0 when the files were read, 1 when a unit reached a limit of
+the preprocessor, 2 for an argument or a file that cannot be read.
+
+Test selector: `bash toolkit/build.sh --parse`.
+
+Measured (AMD Ryzen AI Max+ PRO 395, Windows 11, warm cache, 2026-12-13, the fastest of three
+runs, the machine shared with other work): this repository (149 units, 2,854,107 tokens read after
+preprocessing, 78,651 more in inactive branches) `--all --resolved` 1.59 s for the process, 1.110 s
+by the summary's clock: preprocessing 0.627, parsing 0.483; peak working set 170 MB, the index and
+the trees 90 MiB. `toolkit/source.cpp --facts` 0.47 s. 44,095 declarations (read 277,082 times),
+21,672 of them locals; 9,132 functions (1,746 of them lambdas), 111,308 statements, 922,239 tree
+nodes. Ambiguous: 2,731 statements (declaration or expression), 27 casts, 654 `<` (the standard
+library's names are not in the index yet: `std::vector<int> v;` is one). Not read: 14 statements (13
+in the token-pasting macros of `cacheRuntime.c`), and 74 declarations: 54 parentheses that could be
+parameters or an initializer (a type the index does not have, `FILE* stream`), 13 a name after the
+declarator, 4 a name in a declarator and 2 aliases (Windows' `WINAPI`, `CALLBACK`, `NTAPI`, macros of
+headers forge does not read), 1 a fixture written not to parse. Since parentheses where only a
+function stands are parameters (later the same day, counted by `--all --resolved`): 19 declarations
+not read, 1 of them parentheses that could be either; Ipopt 44 to 12; folly 11,925 to 11,370, its
+functions 17,247 to 17,543 and its variables 9,125 to 9,040: of `--all --facts`' variable rows 98
+went, each a type, a function or a constructor read as a variable before (`string
+IPAddressV4::toJson() const {` declared a variable `string`), and 13 came (`vector<int> v;` after
+`using std::vector;`). One header reads differently in two
+units: `tests.h` read alone and read in `benchTests.cpp`.
+
+`fixtures/parse/cases.txt` holds 64 cases, each with what the pinned clang knows of it (2,070 facts),
+written by `fixtures/parse/cases.py` from libclang, clang's JSON syntax tree and its tokens, and
+sharing no code with forge; `--facts` prints the same rows, and the tests compare the two as
+strings. forge agrees with clang on every `decl`, `type`, `ref`, `op` and `span` row of the 64 cases but those
+at 24 places the tests name: a type that comes from an initializer (`auto`, structured bindings, a
+lambda's closure, a generic lambda's `auto` parameter, `int a[] = {...}`) or a class's size. A
+`/*?*/` written before a token of a case marks a name forge must leave `?` where clang knows the
+answer (a member of `Traits<int*>` where a partial specialization `Traits<T*>` could match), so
+the fact is `ref ?` and not clang's; `/*overloads:<qualified name>*/` marks a call of an overload
+set, so the fact is `ref overloads:<qualified name>` and its value `?`.
 
 ## forge keys
 

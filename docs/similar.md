@@ -1,5 +1,139 @@
 # Finding and reviewing duplicate code
 
+## Find copied C and C++ code: `forge similar --source`
+
+Run one command at the top of any C or C++ repository. Nothing is built and no
+compile database is needed: forge reads every C and C++ file, headers too, with
+its own preprocessor and parser, and lists the code that was copied, best first.
+Copies are found when they are identical, when only names differ (renamed), and
+when statements were added, removed or changed (edited).
+
+```
+cd your-repository
+forge similar --source --all --text            # the 20 best entries
+forge similar --source --all --text --top 0    # every entry
+forge similar --source --all --no-tests --text # leave out copies only in tests
+forge similar --source --changed --text        # copies touching your uncommitted edits
+forge similar --source --base origin/main --text   # copies touching your branch
+forge similar --source --all                   # the same as JSON, for scripts
+```
+
+With a `compile_commands.json` at the top, each file is read with its entry's
+include directories, macros and language, and the compiler's own headers are
+searched as that compiler searches them (clang-cl, clang or gcc). Without one,
+forge reads each file with the headers installed on the machine.
+
+### What it finds in real projects
+
+From the top 5 entries of each, run on the projects' upstream trees (micropython
+`0fd6c57`, folly `5b47ae4`, libgit2 `49e408b`, 2026-12-20):
+
+| Project | Copy found |
+|---|---|
+| micropython | `ports/renesas-ra` and `ports/stm32` hold the same `timer.c`, `storage.c` and `pybthread.c` code; `extmod/network_ppp_lwip.c` and `ports/esp32/network_ppp.c` share nine groups, the largest edited (311 tokens) |
+| folly | `hash/detail/ChecksumDetail.cpp` repeats a 626-token checksum block; `SpookyHashV1.h` and `SpookyHashV2.h` share six groups |
+| libgit2 | `commit_graph.c` and `midx.c` are one reader written twice: 16 groups, the largest 338 tokens, most edited |
+
+The micropython output, as printed (`forge similar --source --all --text --top 5`,
+the first two entries):
+
+```
+forge similar: 2330 units (1485 with a header not found, 0 cut short, 1 unreadable), 11963 functions (0 vendored and 50 generated left out), 4131 units read from text, 11334 classes, 8983900 hits, 126995 pairs, 4046 groups, 4046 listed in 18.4 s
+forge similar: 7312349 pairs of places of one fingerprint not formed: each place pairs with at most the 256 after it
+1. identical, 2 copies, 214 tokens, 100% spelled alike
+   ports/renesas-ra/timer.c:235-285  keep
+   ports/stm32/timer.c:1215-1265
+   + edited, 2 copies, 131 tokens, 100% spelled alike
+     ports/renesas-ra/timer.c:159-179  keep
+     ports/stm32/timer.c:1069-1094
+   + edited, 3 copies, 40 tokens, 90% spelled alike
+     ports/stm32/timer.c:890-897  keep
+     ports/renesas-ra/timer.c:139-145
+     ports/stm32/timer.c:1325-1329
+2. identical, 2 copies, 195 tokens, 100% spelled alike
+   ports/mimxrt/network_lan.c:236-278  keep
+   ports/stm32/network_lan.c:130-172
+   + renamed, 2 copies, 85 tokens, 99% spelled alike
+     ports/mimxrt/network_lan.c:186-202  keep
+     ports/stm32/network_lan.c:78-96
+   + identical, 2 copies, 37 tokens, 100% spelled alike
+     ports/mimxrt/network_lan.c:223-233  keep
+     ports/stm32/network_lan.c:117-127
+```
+
+An edited copy, further down the same list (`--top 0`, entry 179 of 4,046): two
+boards' clock setup, 330 lines each, and a 5-board family inside it.
+
+```
+179. edited, 2 copies, 1166 tokens, 100% spelled alike
+   ports/mimxrt/boards/MIMXRT1062_clock_config.c:162-491  keep
+   ports/mimxrt/boards/MIMXRT1064_clock_config.c:162-491
+   + edited, 5 copies, 662 tokens, 97% spelled alike
+     ports/mimxrt/boards/MIMXRT1021_clock_config.c:161-372  keep
+     ports/mimxrt/boards/MIMXRT1011_clock_config.c:147-335
+     ports/mimxrt/boards/MIMXRT1052_clock_config.c:170-405
+     ports/mimxrt/boards/MIMXRT1062_clock_config.c:164-408
+     ports/mimxrt/boards/MIMXRT1064_clock_config.c:164-408
+```
+
+### Reading an entry
+
+- The kind compares each copy with the group's centre: **identical**;
+  **renamed**, the names mapped one to one and nothing else different; or
+  **edited**, statements added, removed or changed. "spelled alike" is the share
+  of the matched tokens spelled the same, so an edited copy can be 100% spelled
+  alike: what matches is unchanged, and the rest was added or removed.
+- Tokens are those written inside the copy; a macro's definition is not counted.
+- `keep` marks the copy to keep if you merge them: production code before tests,
+  examples and other projects' code.
+- A `+` entry is listed under the one above it: it lies between the same files,
+  or overlaps one of its copies.
+- Entries are ranked by lane (production code first, then copies only in tests,
+  examples, other projects' code or separate programs, then small copies), then
+  kind, then share, then size. Vendored and generated files are left out and
+  named in the JSON summary.
+- The first stderr line counts what was read. "with a header not found" means
+  an include forge could not find; such a header's code is not read. The second
+  line says how many pairs a cap left unformed: a place is paired with at most
+  the 256 places after it that share its fingerprint.
+- Two expansions of one macro, or one call site read twice, are not copies. A
+  comment that admits a copy ("copied from", "keep in sync") marks the entry
+  "acknowledged in a comment"; it keeps its place.
+
+The JSON has the same entries with every field; `forge similar --help` and [the
+command reference](../toolkit/README.md#forge-similar) define them all.
+
+### How well it finds copies, and what it costs
+
+On 20 open-source C and C++ trees with 240 copies labelled by hand, forge finds
+198. jscpd, in its rename-tolerant mode, finds 198, PMD CPD in its rename-tolerant
+mode 181 (it failed on 10 of the 20 trees), and Duplo 124 to 129.
+
+Wall time and peak memory, `--all --jobs 8`, minimum wall and maximum peak of 3
+interleaved runs (AMD Ryzen AI Max+ PRO 395, 16 cores, no other work, 2026-12-20):
+
+| Tree | Wall | Peak |
+|---|---|---|
+| JarkViewer | 17.9 s | 5.8 GB |
+| ros2_medkit | 18.4 s | 4.1 GB |
+| Panda3DS | 20.9 s | 4.6 GB |
+| libgit2 | 22.4 s | 3.4 GB |
+| cpython | 17.4 s | 4.4 GB |
+| Forge | 3.3 s | 2.9 GB |
+
+Memory grows with `--jobs`, one reading per thread: lower it on a small machine.
+The output does not depend on it.
+
+### What it does not do
+
+It finds code that was copied. The same work written another way is not a copy
+here; for that, see the IR modes below. Code under `#if` arms the configuration
+does not take is read too, but only in the file the arm is in, not in the
+headers it includes. An entry's rank comes from its best group, so a small group
+elsewhere in the tree can move a copy's rank.
+
+## Search before writing a helper: `forge similar --find`
+
 Use `forge similar --find "intent"` before writing a helper. This is a local
 source search across C/C++, Python, and JavaScript/TypeScript: functions whose
 name the query matches (exactly, as a prefix, substring or abbreviation, or
@@ -30,11 +164,16 @@ example `forge similar --find "parse duration" --exclude "vendor/" --exclude "de
 The patterns use `.gitignore` syntax without negation and are evaluated relative
 to the search root. A basename pattern such as `vendor/` matches at any depth.
 
+## IR modes: compiled code with a compile database
+
 After making an edit, run `forge similar --changed` to inspect repeated C/C++
 code on working-tree changes, or `forge similar --like path.cpp:10-40` to look
 for functions with related IR even when their exact token runs differ.
 `forge similar --all` audits the whole compilation database, including existing
 clones unrelated to any branch.
+
+Add `--source` to any of these forms to read the parser's trees instead, with
+nothing compiled (the first section).
 
 ## Review a committed branch
 

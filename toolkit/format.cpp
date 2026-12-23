@@ -301,17 +301,20 @@ std::pair<std::vector<bool>, std::vector<bool>> unmatchedLines(std::span<const s
                                                                std::span<const std::string_view> current)
 {
     auto [baseIds, currentIds] = internLines(base, current);
-    std::pair<std::vector<bool>, std::vector<bool>> unmatched{ std::vector<bool>(baseIds.size(), false),
-                                                               std::vector<bool>(currentIds.size(), false) };
-    DiffScratch scratch;
-    std::size_t bufferSize = 2 * (baseIds.size() + currentIds.size()) + 1;
-    scratch.forward.assign(bufferSize, 0);
-    scratch.backward.assign(bufferSize, 0);
-    diffRecurse(baseIds, 0, baseIds.size(), currentIds, 0, currentIds.size(), scratch, unmatched.first,
-                unmatched.second);
-    return unmatched;
+    return unmatchedElements(baseIds, currentIds);
 }
 } // namespace
+
+std::pair<std::vector<bool>, std::vector<bool>> unmatchedElements(const std::vector<int>& a, const std::vector<int>& b)
+{
+    std::pair<std::vector<bool>, std::vector<bool>> unmatched{ std::vector<bool>(a.size(), false), std::vector<bool>(b.size(), false) };
+    DiffScratch scratch;
+    std::size_t bufferSize = 2 * (a.size() + b.size()) + 1;
+    scratch.forward.assign(bufferSize, 0);
+    scratch.backward.assign(bufferSize, 0);
+    diffRecurse(a, 0, a.size(), b, 0, b.size(), scratch, unmatched.first, unmatched.second);
+    return unmatched;
+}
 
 std::vector<LineRange> changedLines(std::string_view base, std::string_view current)
 {

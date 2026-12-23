@@ -130,6 +130,14 @@ void check(bool ok, const char* expression, const char* file, int line)
     std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", file, line, expression);
 }
 
+int skips = 0;
+
+void skip(std::string_view why)
+{
+    ++skips;
+    std::fprintf(stderr, "skipped: %.*s\n", static_cast<int>(why.size()), why.data());
+}
+
 // Appends written text to the std::string passed as context.
 void writeString(void* context, std::string_view text)
 {
@@ -353,6 +361,23 @@ int runChildMode(const std::vector<std::string>& args)
         // file" 2).
         std::fputs("fail: pretend clang-format failure\n", stderr);
         return 3;
+    }
+    if (mode == "compiler") {
+        // Stands in for a gcc asked `-x <language> -E -v -` (`fakeCompiler`): args[2..] are its own
+        // arguments.
+        const std::string self = testExecutablePath();
+        std::string line, language;
+        for (std::size_t i = 2; i < args.size(); ++i) {
+            line += (i == 2 ? "" : " ") + args[i];
+            if (args[i] == "-x" && i + 1 < args.size())
+                language = args[i + 1];
+        }
+        std::ofstream(pathFromUtf8(self + ".runs"), std::ios::binary | std::ios::app) << line << '\n';
+        const std::expected<std::string, std::string> said = readFile(self + "." + language);
+        if (!said)
+            return 1;
+        std::fwrite(said->data(), 1, said->size(), stderr);
+        return 0;
     }
     if (mode == "shrink-bug") {
         std::string input;
@@ -588,31 +613,42 @@ int runChildMode(const std::vector<std::string>& args)
     return 1;
 }
 
-// Name of the environment variable that selects a "drift" or "fail" clang-format-substitute
-// behavior for this binary when it runs as formatText's clangFormat. formatText's clangFormat
-// argument is one program-path token, not a token plus its own arguments, so it cannot carry
-// "--child <mode>" on top of formatText's fixed --style/--assume-filename arguments; the mode
-// travels through the child's inherited environment instead of argv. Only the drift/fail tests set
-// it, and only for the duration of their own call.
-constexpr const char* childModeEnvVar = "FORGE_FORMAT_TEST_CHILD_MODE";
 } // namespace
 
 // The value of environment variable name, or nothing if unset.
 std::optional<std::string> getEnvVar(const char* name)
 {
 #ifdef _WIN32
-    // std::getenv is deprecated by the MSVC CRT under /W4 /WX; _dupenv_s is the replacement it
-    // points to.
-    char* value = nullptr;
-    std::size_t length = 0;
-    if (_dupenv_s(&value, &length, name) != 0 || value == nullptr)
-        return std::nullopt;
-    std::string result(value);
-    std::free(value);
-    return result;
+    // The process's environment, which child processes inherit, not the CRT's copy of it
+    // (`_dupenv_s`): the CRT takes its copy at startup and does not see a variable set later
+    // through `SetEnvironmentVariableW`, as `adoptFetchedMsvc` sets INCLUDE and LIB.
+    const std::wstring wide = utf8ToUtf16(name);
+    const DWORD needed = GetEnvironmentVariableW(wide.c_str(), nullptr, 0);
+    if (needed == 0)
+        return GetLastError() == ERROR_ENVVAR_NOT_FOUND ? std::nullopt : std::optional<std::string>(std::string());
+    std::wstring value(needed, L'\0');
+    value.resize(GetEnvironmentVariableW(wide.c_str(), value.data(), needed));
+    return utf16ToUtf8(value);
 #else
     const char* value = std::getenv(name);
     return value ? std::optional<std::string>(value) : std::nullopt;
+#endif
+}
+
+// Sets environment variable name to value, or unsets it for none. On Windows both in the CRT's copy
+// (`_putenv_s`), which `getenv` reads, and in the process's environment, which child processes
+// inherit: `_putenv_s` unsetting a variable its copy does not have leaves the process's one set, so
+// a LIB `adoptFetchedMsvc` set outlived the test that unset it.
+void setEnvVar(const char* name, const std::optional<std::string>& value)
+{
+#ifdef _WIN32
+    _putenv_s(name, value ? value->c_str() : "");
+    SetEnvironmentVariableW(utf8ToUtf16(name).c_str(), value ? utf8ToUtf16(*value).c_str() : nullptr);
+#else
+    if (value)
+        setenv(name, value->c_str(), 1);
+    else
+        unsetenv(name);
 #endif
 }
 
@@ -857,6 +893,47 @@ void writeFixture(const std::string& path, std::string_view bytes)
     close(fd);
 }
 #endif
+
+std::string testCompiler(std::string_view name)
+{
+    // Removed when the run ends.
+    static const struct Llvm {
+        std::string root = slashes(makeTempDir());
+        Llvm()
+        {
+            std::error_code error;
+            std::filesystem::create_directories(pathFromUtf8(root + "lib/clang/23/include"), error);
+            std::filesystem::create_directories(pathFromUtf8(root + "bin"), error);
+            std::filesystem::create_directories(pathFromUtf8(root + "sysroot"), error);
+            for (std::string_view file : { "clang", "clang++", "clang-cl" })
+                writeFixture(root + "bin/" + std::string(file) + ".exe", "");
+        }
+        ~Llvm() { removeAll(root); }
+    } llvm;
+    return llvm.root + "bin/" + std::string(name) + ".exe";
+}
+
+std::string testSysroot()
+{
+    const std::string clang = testCompiler("clang");
+    return clang.substr(0, clang.rfind("bin/")) + "sysroot";
+}
+
+std::string fakeCompiler(const std::string& directory, std::string_view name)
+{
+#ifdef _WIN32
+    const std::string path = joinPath(directory, std::string(name) + ".exe");
+#else
+    const std::string path = joinPath(directory, name);
+#endif
+    std::error_code error;
+    std::filesystem::create_directories(pathFromUtf8(directory), error);
+    // A copy, not a link: the fake finds its configuration by its own path, which a link resolves
+    // to this binary's.
+    CHECK(std::filesystem::copy_file(pathFromUtf8(testExecutablePath()), pathFromUtf8(path), std::filesystem::copy_options::overwrite_existing, error));
+    std::filesystem::permissions(pathFromUtf8(path), std::filesystem::perms::owner_all, std::filesystem::perm_options::add, error);
+    return path;
+}
 
 // Creates a subdirectory under a makeTempDir directory, for a test fixture that needs one.
 #ifdef _WIN32
@@ -1205,6 +1282,9 @@ int runAllTests()
     runPackTests();
     runEvalTests();
     runShrinkTests();
+    runSourceTests();
+    runParseTests();
+    runMatchTests();
     runShakeTests();
     runWatchTests();
     runBenchTests();
@@ -1300,7 +1380,7 @@ int runAllTests()
         std::fprintf(stderr, "%d of %d checks failed\n", failures, checks);
         return 1;
     }
-    std::fprintf(stderr, "%d checks passed\n", checks);
+    std::fprintf(stderr, "%d checks passed, %d tests skipped\n", checks, skips);
     return 0;
 }
 
@@ -1314,6 +1394,7 @@ int wmain(int argc, wchar_t** argv)
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
     _setmode(_fileno(stderr), _O_BINARY);
+    startingEnvironment(); // before adoptFetchedMsvc, as forge's own wmain reads it
     adoptFetchedMsvc();
 
     std::vector<std::string> args;
@@ -1344,6 +1425,9 @@ int wmain(int argc, wchar_t** argv)
     if (args == std::vector<std::string>{ "--bench" }) return runBenchTests();
     if (args == std::vector<std::string>{ "--grep" }) return runGrepTests();
     if (args == std::vector<std::string>{ "--similar" }) return runSimilarTests();
+    if (args == std::vector<std::string>{ "--source" }) return runSourceTests();
+    if (args == std::vector<std::string>{ "--parse" }) return runParseTests();
+    if (args == std::vector<std::string>{ "--match" }) return runMatchTests();
     if (args == std::vector<std::string>{ "--keys" }) return runKeysTests();
     if (args == std::vector<std::string>{ "--tidy" }) return runLlvmCommandTests("tidy");
     if (args == std::vector<std::string>{ "--opt" }) return runLlvmCommandTests("opt");
@@ -1359,8 +1443,10 @@ int wmain(int argc, wchar_t** argv)
     if (args == std::vector<std::string>{ "--file" }) return runFileTests() == 0 ? 0 : 1;
     if (args == std::vector<std::string>{ "--lines" }) return runLinesTests() == 0 ? 0 : 1;
     if (args == std::vector<std::string>{ "--seek-benchmark" }) return benchmarkSeek();
-    if (auto childMode = getEnvVar(childModeEnvVar))
-        return runChildMode(std::vector<std::string>{ "--child", *childMode });
+    if (auto childMode = getEnvVar(childModeEnvVar)) {
+        args.insert(args.begin(), { "--child", *childMode });
+        return runChildMode(args);
+    }
     return runAllTests();
 }
 #else
@@ -1368,6 +1454,7 @@ int wmain(int argc, wchar_t** argv)
 int main(int argc, char** argv)
 {
     std::signal(SIGPIPE, SIG_IGN); // as forge's own main does; see its comment for why
+    startingEnvironment();         // before any test changes the environment
     std::vector<std::string> args(argv + 1, argv + argc);
     if (!args.empty() && args[0] == "--child")
         return runChildMode(args);
@@ -1394,6 +1481,9 @@ int main(int argc, char** argv)
     if (args == std::vector<std::string>{ "--bench" }) return runBenchTests();
     if (args == std::vector<std::string>{ "--grep" }) return runGrepTests();
     if (args == std::vector<std::string>{ "--similar" }) return runSimilarTests();
+    if (args == std::vector<std::string>{ "--source" }) return runSourceTests();
+    if (args == std::vector<std::string>{ "--parse" }) return runParseTests();
+    if (args == std::vector<std::string>{ "--match" }) return runMatchTests();
     if (args == std::vector<std::string>{ "--keys" }) return runKeysTests();
     if (args == std::vector<std::string>{ "--tidy" }) return runLlvmCommandTests("tidy");
     if (args == std::vector<std::string>{ "--opt" }) return runLlvmCommandTests("opt");
@@ -1409,8 +1499,10 @@ int main(int argc, char** argv)
     if (args == std::vector<std::string>{ "--file" }) return runFileTests() == 0 ? 0 : 1;
     if (args == std::vector<std::string>{ "--lines" }) return runLinesTests() == 0 ? 0 : 1;
     if (args == std::vector<std::string>{ "--seek-benchmark" }) return benchmarkSeek();
-    if (auto childMode = getEnvVar(childModeEnvVar))
-        return runChildMode(std::vector<std::string>{ "--child", *childMode });
+    if (auto childMode = getEnvVar(childModeEnvVar)) {
+        args.insert(args.begin(), { "--child", *childMode });
+        return runChildMode(args);
+    }
     return runAllTests();
 }
 #endif

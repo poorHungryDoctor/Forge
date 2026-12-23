@@ -36,6 +36,9 @@
     X(clang_getDiagnosticSeverity)               \
     X(clang_getDiagnosticLocation)               \
     X(clang_getDiagnosticSpelling)               \
+    X(clang_getChildDiagnostics)                 \
+    X(clang_getNumDiagnosticsInSet)              \
+    X(clang_getDiagnosticInSet)                  \
     X(clang_getSpellingLocation)                 \
     X(clang_getExpansionLocation)                \
     X(clang_getLocationForOffset)                \
@@ -97,6 +100,7 @@
     X(clang_Cursor_getVarDeclInitializer)        \
     X(clang_isDeclaration)                       \
     X(clang_isExpression)                        \
+    X(clang_isInvalidDeclaration)                \
     X(clang_isStatement)                         \
     X(clang_Cursor_getStorageClass)              \
     X(clang_getCursorTLSKind)                    \
@@ -135,7 +139,18 @@
     X(clang_getCursorPrintingPolicy)             \
     X(clang_PrintingPolicy_setProperty)          \
     X(clang_PrintingPolicy_dispose)              \
-    X(clang_getCursorPrettyPrinted)
+    X(clang_getCursorPrettyPrinted)              \
+    X(clang_isFunctionTypeVariadic)              \
+    X(clang_CXXMethod_isStatic)                  \
+    X(clang_CXXMethod_isConst)                   \
+    X(clang_EnumDecl_isScoped)                   \
+    X(clang_Type_getModifiedType)                \
+    X(clang_getArraySize)                        \
+    X(clang_getNumElements)                      \
+    X(clang_getElementType)                      \
+    X(clang_Type_getClassType)                   \
+    X(clang_isVolatileQualifiedType)             \
+    X(clang_getEnumDeclIntegerType)
 
 // The libclang functions shared by forge's compiler analysis commands, resolved at run time.
 struct LibClangApi {

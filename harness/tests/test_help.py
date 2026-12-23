@@ -157,8 +157,10 @@ def versionBuild(tmp_path):
     toolkit.mkdir(parents=True)
     shutil.copy2(Path(__file__).parents[2] / "toolkit/build.sh", toolkit / "build.sh")
     (toolkit / "forge.h").write_text('inline constexpr auto clangFormatVersion = "23.1.1";\n')
-    for name in ("english.txt", "words.txt", "synonyms.txt", "cacheRuntime.c"):
+    for name in ("english.txt", "words.txt", "synonyms.txt", "cacheRuntime.c", "predefines.txt", "unicode.txt", "standard/head.txt"):
+        (toolkit / name).parent.mkdir(exist_ok=True)
         (toolkit / name).write_text("fixture\n")
+    (toolkit / "unicode.txt").write_text("fixture\n[names]\n")
     (root / ".gitignore").write_text("build/\n")
     compiler = root / "cache/toolchains/llvm-23.1.1/bin/clang++"
     compiler.parent.mkdir(parents=True)
@@ -214,6 +216,15 @@ def test_build_embeds_git_identity(versionBuild, state):
         assert expected.startswith("v1.2.3-1-g")
     elif state == "dirty":
         assert expected == "v1.2.3-dirty"
+
+
+def test_build_stops_at_unicode_data_without_its_names(versionBuild):
+    root, _, build = versionBuild
+    (root / "toolkit/unicode.txt").write_text("[ranges]\n")
+    result, _ = build()
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert result.stderr == "build.sh: unicode.txt has no [names] section: unicode.py writes the whole file\n"
+    assert not (root / "toolkit/build/embedded.cpp").exists()
 
 
 def test_sanitized_build_leaves_normal_outputs_alone(versionBuild):

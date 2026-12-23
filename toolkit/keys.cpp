@@ -483,9 +483,7 @@ std::expected<LibClangModuleHandle, std::string> openLibClangModule(std::string_
     LibClangModuleHandle module(new LibClangModule);
     std::string name(path);
     // The library is bin/libclang.dll or lib/libclang.so.<version>, two levels below the LLVM root.
-    std::u8string root = pathFromUtf8(name).parent_path().parent_path().generic_u8string();
-    module->resourceDirectory = std::string(root.begin(), root.end()) + "/lib/clang/" +
-                                std::string(version.substr(0, version.find('.')));
+    module->resourceDirectory = clangResourceDirectory(pathToUtf8(pathFromUtf8(name).parent_path()));
 #ifdef _WIN32
     module->handle = LoadLibraryW(utf8ToUtf16(name).c_str());
     std::string reason = "Windows error " + std::to_string(GetLastError());
@@ -536,6 +534,8 @@ std::expected<LibClangModuleHandle, std::string> openLibClangModule(std::string_
     std::string reported = takeModuleString(*module, module->clang_getClangVersion());
     if (auto checked = checkLibClangVersion(reported, version); !checked)
         return std::unexpected(name + ": " + checked.error());
+    if (module->resourceDirectory.empty())
+        return std::unexpected(name + ": no lib/clang/<version>/include beside it, where clang's own headers are");
     return module;
 }
 

@@ -1403,29 +1403,6 @@ void aUnitKeyFollowsEveryInputItIsMadeOf()
     removeAll(dir);
 }
 
-// Sets the environment variable name to value, or unsets it for nothing, until the end of the
-// scope.
-struct ScopedVariable {
-    std::string name;
-    std::optional<std::string> saved;
-    ScopedVariable(std::string variable, const std::optional<std::string>& value) : name(std::move(variable)), saved(getEnvVar(name.c_str()))
-    {
-        set(value);
-    }
-    ~ScopedVariable() { set(saved); }
-    void set(const std::optional<std::string>& value)
-    {
-#ifdef _WIN32
-        _putenv_s(name.c_str(), value ? value->c_str() : "");
-#else
-        if (value)
-            setenv(name.c_str(), value->c_str(), 1);
-        else
-            unsetenv(name.c_str());
-#endif
-    }
-};
-
 // What every unit of a run shares changes with each of its inputs: forge's identity, the command,
 // the root, libclang, the keyed options and each variable clang's include search reads.
 void aRunContextFollowsEveryInputItIsMadeOf()

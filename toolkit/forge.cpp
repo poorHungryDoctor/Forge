@@ -805,6 +805,7 @@ constexpr std::string_view usage =
     "  claims      explain conditional claims in comments or plain text\n"
     "  similar     find code that resembles given lines, or every repeated region\n"
     "  keys        check annotated string arguments against a JSON Schema\n"
+    "  tokens      print the tokens of a C/C++ file as forge reads them\n"
     "\n"
     "C/C++ analysis:\n"
     "  tidy        clang-tidy checks: performance, bugprone, analyzer\n"
@@ -1321,6 +1322,8 @@ int runSpell(std::span<const std::string_view> rest, Sink out, Sink err)
 
 } // namespace
 
+bool processEndsAfterRun = false;
+
 int run(std::span<const std::string_view> args, Sink out, Sink err)
 {
     if (args.empty())
@@ -1409,6 +1412,8 @@ int run(std::span<const std::string_view> args, Sink out, Sink err)
         return keysCommand(args.subspan(1), out, err);
     if (args[0] == "similar")
         return similarCommand(args.subspan(1), out, err);
+    if (args[0] == "tokens")
+        return tokensCommand(args.subspan(1), out, err);
     if (args[0] == "tidy")
         return tidyCommand(args.subspan(1), out, err);
     if (args[0] == "opt")
@@ -2759,6 +2764,13 @@ std::string environmentValue(std::string_view name)
 #endif
 }
 
+StartingEnvironment& startingEnvironment()
+{
+    static StartingEnvironment start{ environmentValue("INCLUDE"), environmentValue("EXTERNAL_INCLUDE"), environmentValue("VCToolsInstallDir"),
+                                      environmentValue("VCINSTALLDIR") };
+    return start;
+}
+
 std::string toolchainDirectory(std::string_view cacheRoot)
 {
     if (cacheRoot.empty())
@@ -2987,7 +2999,7 @@ std::expected<std::string, std::string> styleForDirectory(std::string_view direc
     return styleForRoot(trim(result->out));
 }
 
-std::expected<std::vector<FormatTarget>, std::string> listTrackedFiles(std::string_view directory)
+std::expected<std::vector<FormatTarget>, std::string> listTrackedFiles(std::string_view directory, bool (*wanted)(std::string_view))
 {
     auto root = repoRoot(directory);
     if (!root)
@@ -3000,7 +3012,7 @@ std::expected<std::vector<FormatTarget>, std::string> listTrackedFiles(std::stri
     std::string style = styleForRoot(*root);
     std::vector<FormatTarget> targets;
     for (std::string_view entry : splitNulSeparated(*listing))
-        if (hasFormatExtension(entry))
+        if (wanted(entry))
             targets.push_back(FormatTarget{*root + "/" + std::string(entry), std::string(), style});
     return targets;
 }
@@ -3233,7 +3245,7 @@ std::expected<std::vector<FormatTarget>, std::string> listChangedTargetsForPaths
 }
 } // namespace
 
-std::expected<std::vector<FormatTarget>, std::string> listChangedFiles(std::string_view directory)
+std::expected<std::vector<FormatTarget>, std::string> listChangedFiles(std::string_view directory, bool (*wanted)(std::string_view))
 {
     auto root = repoRoot(directory);
     if (!root)
@@ -3258,7 +3270,7 @@ std::expected<std::vector<FormatTarget>, std::string> listChangedFiles(std::stri
     std::vector<Pending> pending;
 
     for (DiffEntry& entry : *entries) {
-        if (!hasFormatExtension(entry.path))
+        if (!wanted(entry.path))
             continue;
         if (unmergedKeys->contains(pathKey(entry.path)))
             return std::unexpected(entry.path + ": unresolved merge conflict; resolve it first");
@@ -3281,7 +3293,7 @@ std::expected<std::vector<FormatTarget>, std::string> listChangedFiles(std::stri
         return std::unexpected(untrackedListing.error());
     std::vector<std::string> untracked;
     for (std::string_view entry : splitNulSeparated(*untrackedListing))
-        if (hasFormatExtension(entry))
+        if (wanted(entry))
             untracked.push_back(std::string(entry));
 
     std::vector<std::string> requests;
@@ -3364,15 +3376,19 @@ std::expected<std::string, std::string> readFile(std::string_view path)
     std::string contents;
     if (ok)
     {
-        contents.resize(static_cast<std::size_t>(size.QuadPart));
-        std::size_t totalRead = 0;
-        while (ok && totalRead < contents.size())
-        {
-            DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(contents.size() - totalRead, 1u << 20));
-            DWORD bytesRead = 0;
-            ok = ReadFile(handle, contents.data() + totalRead, chunk, &bytesRead, nullptr) != 0 && bytesRead > 0;
-            totalRead += bytesRead;
-        }
+        // resize_and_overwrite: the bytes are read straight into the string, never zero-filled
+        // first (a zero-filling resize was a pass over every byte of every file before the read
+        // wrote them).
+        contents.resize_and_overwrite(static_cast<std::size_t>(size.QuadPart), [&](char* data, std::size_t length) {
+            std::size_t totalRead = 0;
+            while (ok && totalRead < length) {
+                DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(length - totalRead, 1u << 30));
+                DWORD bytesRead = 0;
+                ok = ReadFile(handle, data + totalRead, chunk, &bytesRead, nullptr) != 0 && bytesRead > 0;
+                totalRead += bytesRead;
+            }
+            return totalRead;
+        });
     }
     DWORD error = ok ? 0 : GetLastError();
     CloseHandle(handle);
@@ -4255,6 +4271,7 @@ int wmain(int argc, wchar_t** argv)
     // Binary mode: stdout carries file paths for other tools, so "\n" must not become "\r\n".
     _setmode(_fileno(stdout), _O_BINARY);
     _setmode(_fileno(stderr), _O_BINARY);
+    startingEnvironment();
     adoptFetchedMsvc();
     if (argc >= 2 && (std::wstring_view(argv[1]) == L"claims" || std::wstring_view(argv[1]) == L"json" || std::wstring_view(argv[1]) == L"plan" || std::wstring_view(argv[1]) == L"deps" || std::wstring_view(argv[1]) == L"impact" || std::wstring_view(argv[1]) == L"sort" || std::wstring_view(argv[1]) == L"table" || std::wstring_view(argv[1]) == L"grep" || std::wstring_view(argv[1]) == L"pack" || std::wstring_view(argv[1]) == L"eval" || std::wstring_view(argv[1]) == L"lines"))
         _setmode(_fileno(stdin), _O_BINARY);
@@ -4265,6 +4282,7 @@ int wmain(int argc, wchar_t** argv)
     for (int i = 1; i < argc; ++i)
         owned.push_back(utf16ToUtf8(argv[i]));
     std::vector<std::string_view> args(owned.begin(), owned.end());
+    processEndsAfterRun = true;
     return run(args, Sink{ stdout, writeStream, terminalHelpColor(stdout), flushStream },
                Sink{ stderr, writeStream, terminalHelpColor(stderr) });
 }
@@ -4276,7 +4294,9 @@ int main(int argc, char** argv)
     // otherwise kill forge with SIGPIPE instead of letting that write fail with errno set, for
     // writeAllThenClose to handle.
     std::signal(SIGPIPE, SIG_IGN);
+    startingEnvironment();
     std::vector<std::string_view> args(argv + 1, argv + argc);
+    processEndsAfterRun = true;
     return run(args, Sink{ stdout, writeStream, terminalHelpColor(stdout), flushStream },
                Sink{ stderr, writeStream, terminalHelpColor(stderr) });
 }

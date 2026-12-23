@@ -1,0 +1,6872 @@
+== nameThenDirective
+-- file main.cpp
+#define F(x) [x]
+#define ON 1
+int a = 0; F
+#if ON
+int x;
+#endif
+F
+#if ON
+(2)
+#endif
+;
+F
+#define G 1
+(2) G;
+-- clang 0
+keyword int
+name a
+operator =
+literal 0
+operator ;
+name F
+keyword int
+name x
+operator ;
+name F
+operator (
+literal 2
+operator )
+operator ;
+name F
+operator (
+literal 2
+operator )
+literal 1
+operator ;
+-- forge 0
+== conditionalsInArguments
+-- file main.cpp
+#define F(x) [x]
+#define ON 1
+F(
+#if ON
+1
+#else
+2
+#endif
+);
+F(
+#ifdef NOPE
+1
+#elif ON
+2
+#endif
+);
+-- clang 0
+operator [
+literal 1
+operator ]
+operator ;
+operator [
+literal 2
+operator ]
+operator ;
+-- forge 0
+== otherDirectivesInArguments
+-- file main.cpp
+#define F(x) [x]
+F(
+#define Z 3
+Z);
+F(
+#undef Z
+Z);
+F(
+#include "h.h"
+);
+F(1
+#pragma once
+);
+-- file h.h
+int inc;
+-- clang 1
+operator [
+literal 3
+operator ]
+operator ;
+operator [
+name Z
+operator ]
+operator ;
+operator [
+operator ]
+operator ;
+operator [
+literal 1
+operator ]
+operator ;
+! 9:2: error: embedding a #include directive within macro arguments is not supported
+! 12:2: error: embedding a #pragma directive within macro arguments is not supported
+-- forge 1
+forge tokens: main.cpp:3: directive inside the arguments of macro F
+forge tokens: main.cpp:6: directive inside the arguments of macro F
+forge tokens: main.cpp:9: directive inside the arguments of macro F
+forge tokens: main.cpp:12: directive inside the arguments of macro F
+== shiftIsOneToken
+-- file main.cpp
+#define CAT(a,b) a##b
+#define STR(x) #x
+#define ID(x) x
+int s = 8 CAT(>,>) 1;
+int t = ID(8 >> 1) >>= 2;
+STR(a >> b) STR(a > > b)
+#if (16 >> 2) == 4 && (1 << 4 >> 2) == 4
+shifted
+#endif
+#if 16 > > 2
+apart
+#endif
+x CAT(>>, =) CAT(-, >) CAT(<, <=) y
+vector<vector<int>> v;
+-- clang 1
+keyword int
+name s
+operator =
+literal 8
+operator >>
+literal 1
+operator ;
+keyword int
+name t
+operator =
+literal 8
+operator >>
+literal 1
+operator >>=
+literal 2
+operator ;
+literal "a >> b" "a > > b"
+name shifted
+name x
+operator >>=
+operator ->
+operator <<=
+name y
+name vector
+operator <
+name vector
+operator <
+keyword int
+operator >>
+name v
+operator ;
+! 10:10: error: invalid token at start of a preprocessor expression
+-- forge 1
+forge tokens: main.cpp:10: condition that cannot be evaluated
+== vaOpt
+-- file main.cpp
+#define EMPTY
+#define V(...) [__VA_OPT__(yes)]
+V(EMPTY) V() V(1) V(,) V(EMPTY EMPTY)
+#define P(...) a ## __VA_OPT__(b) c
+P() P(1)
+#define Q(...) __VA_OPT__(x) ## y
+Q() Q(1)
+#define S(...) #__VA_OPT__(x __VA_ARGS__)
+S() S(q) S( a ,  "b" )
+#define C(...) __VA_OPT__(__COUNTER__) __COUNTER__
+C() C(1) C()
+#define M(x, ...) __VA_OPT__(x) __COUNTER__
+M(__COUNTER__) M(__COUNTER__, 1)
+#define W(...) __VA_OPT__(w) __COUNTER__
+W(__COUNTER__)
+#define F(a, ...) f(a __VA_OPT__(,) __VA_ARGS__)
+F(1) F(1,) F(1, 2) F(1, EMPTY)
+#define G(a, ...) g(a, ## __VA_ARGS__)
+G(1) G(1,) G(1, 2)
+#define L(...) l(x, ## __VA_ARGS__)
+L() L(1)
+#define H(...) __VA_OPT__(a ## __VA_ARGS__ ## b)
+H() H(1) H(x y)
+#define N(...) __VA_OPT__((__VA_ARGS__)) end
+N() N(1, (2))
+#define K(x, ...) __VA_OPT__(x ## x x)
+K(1, 2) K(, 2)
+#define ID(x) x
+#define CALL(...) __VA_OPT__(ID)(__VA_ARGS__)
+CALL(1) CALL()
+-- clang 0
+operator [
+operator ]
+operator [
+operator ]
+operator [
+name yes
+operator ]
+operator [
+name yes
+operator ]
+operator [
+operator ]
+name a
+name c
+name ab
+name c
+name y
+name xy
+literal "" "x q" "x a , \"b\""
+literal 0
+literal 1
+literal 2
+literal 3
+literal 4
+literal 5
+literal 6
+name w
+literal 8
+name f
+operator (
+literal 1
+operator )
+name f
+operator (
+literal 1
+operator )
+name f
+operator (
+literal 1
+operator ,
+literal 2
+operator )
+name f
+operator (
+literal 1
+operator )
+name g
+operator (
+literal 1
+operator )
+name g
+operator (
+literal 1
+operator ,
+operator )
+name g
+operator (
+literal 1
+operator ,
+literal 2
+operator )
+name l
+operator (
+name x
+operator )
+name l
+operator (
+name x
+operator ,
+literal 1
+operator )
+name a1b
+name ax
+name yb
+name end
+operator (
+literal 1
+operator ,
+operator (
+literal 2
+operator )
+operator )
+name end
+literal 11
+literal 1
+literal 1
+operator (
+operator )
+-- forge 0
+== vaOptPlacemarkers
+-- file main.cpp
+#define E1(X, ...) a ## __VA_OPT__(X y)
+p1 E1(, 1) E1(z, 1)
+#define E2(X, ...) a ## __VA_OPT__(X ## X y) ## b
+p2 E2(, 1)
+#define E3(X, ...) __VA_OPT__(a X) ## b
+p3 E3(,1) E3(z,1)
+#define E4(...) a ## __VA_OPT__(b) ## c
+p4 E4() E4(1)
+#define E5(...) a ## __VA_OPT__() ## c
+p5 E5(1) E5()
+#define E6(X, ...) __VA_OPT__(X ## X) ## b
+p6 E6(,1) E6(,)
+#define E7(X, ...) a ## __VA_OPT__(X ## X)
+p7 E7(,1)
+#define E8(X,...) a ## __VA_OPT__(X) ## b
+p8 E8(,1) E8(m,1)
+#define E9(X,...) __VA_OPT__(X) ## b ## c
+p9 E9(,1)
+#define E10(...) #__VA_OPT__(a ## __VA_ARGS__) x
+p10 E10(1) E10()
+#define E12(X, ...) __VA_OPT__(X ## __VA_ARGS__ X)
+p12 E12(a, b c)
+#define E15(X, ...) a ## __VA_OPT__(X Y z)
+p15 E15(,1)
+#define E16(X, ...) a ## __VA_OPT__(b X) ## c
+p16 E16(,1)
+#define E17(X, ...) a ## __VA_OPT__(X ## X y)
+p17 E17(,1)
+#define E18(X, ...) q __VA_OPT__(X y) ## b
+p18 E18(,1)
+#define E19(...) a ## __VA_OPT__(__VA_ARGS__) ## b
+p19 E19(1 2) E19() E19(1)
+#define E20(X, ...) a ## X ## __VA_OPT__(c)
+p20 E20(,1) E20(,) E20(b,1)
+#define E21(X, ...) __VA_OPT__(a) ## X ## c
+p21 E21(,1) E21(,) E21(b,)
+#define E23(X, ...) #__VA_OPT__(X y) #__VA_OPT__(  X   y  X ) #__VA_OPT__()
+p23 E23(,1) E23(  k  l ,1)
+-- clang 0
+name p1
+name a
+name y
+name az
+name y
+name p2
+name a
+name yb
+name p3
+name a
+name b
+name a
+name zb
+name p4
+name ac
+name abc
+name p5
+name ac
+name ac
+name p6
+name b
+name b
+name p7
+name a
+name p8
+name ab
+name amb
+name p9
+name bc
+name p10
+literal "a1"
+name x
+literal ""
+name x
+name p12
+name ab
+name c
+name a
+name p15
+name a
+name Y
+name z
+name p16
+name ab
+name c
+name p17
+name a
+name y
+name p18
+name q
+name yb
+name p19
+name a1
+literal 2b
+name ab
+name a1b
+name p20
+name ac
+name a
+name abc
+name p21
+name ac
+name c
+name bc
+name p23
+literal "y" "y" "" "k l y" "k l y k l" ""
+-- forge 1
+forge tokens: main.cpp:32: literal the language does not take: 2b
+== vaOptOfTheStandard
+-- file main.cpp
+#define F(...) f(0 __VA_OPT__(,) __VA_ARGS__)
+#define G(X, ...) f(0, X __VA_OPT__(,) __VA_ARGS__)
+#define SDEF(sname, ...) S sname __VA_OPT__(= { __VA_ARGS__ })
+#define EMP
+F(a, b, c) F() F(EMP) G(a, b, c) G(a, ) G(a) SDEF(foo); SDEF(bar, 1, 2);
+#define H3(X, ...) #__VA_OPT__(X##X X##X)
+H3(, 0)
+#define H4(X, ...) __VA_OPT__(a X ## X) ## b
+H4(, 1)
+#define H5A(...) __VA_OPT__()/**/__VA_OPT__()
+#define H5B(X) a ## X ## b
+#define H5C(X) H5B(X)
+H5C(H5A())
+-- clang 0
+name f
+operator (
+literal 0
+operator ,
+name a
+operator ,
+name b
+operator ,
+name c
+operator )
+name f
+operator (
+literal 0
+operator )
+name f
+operator (
+literal 0
+operator )
+name f
+operator (
+literal 0
+operator ,
+name a
+operator ,
+name b
+operator ,
+name c
+operator )
+name f
+operator (
+literal 0
+operator ,
+name a
+operator )
+name f
+operator (
+literal 0
+operator ,
+name a
+operator )
+name S
+name foo
+operator ;
+name S
+name bar
+operator =
+operator {
+literal 1
+operator ,
+literal 2
+operator }
+operator ;
+literal ""
+name a
+name b
+name ab
+-- forge 0
+== commaBeforeOmittedArguments --target=x86_64-pc-windows-msvc
+-- file main.cpp
+#define T(a, ...) t(a, __VA_ARGS__)
+T(1) T(1,) T(1, 2)
+#define U(a, ...) u(a, ## __VA_ARGS__)
+U(1) U(1,) U(1, 2)
+-- clang 0
+name t
+operator (
+literal 1
+operator )
+name t
+operator (
+literal 1
+operator ,
+operator )
+name t
+operator (
+literal 1
+operator ,
+literal 2
+operator )
+name u
+operator (
+literal 1
+operator )
+name u
+operator (
+literal 1
+operator ,
+operator )
+name u
+operator (
+literal 1
+operator ,
+literal 2
+operator )
+-- forge 0
+== commaBeforeOmittedArgumentsElsewhere
+-- file main.cpp
+#define T(a, ...) t(a, __VA_ARGS__)
+T(1) T(1,) T(1, 2)
+#define U(a, ...) u(a, ## __VA_ARGS__)
+U(1) U(1,) U(1, 2)
+-- clang 0
+name t
+operator (
+literal 1
+operator ,
+operator )
+name t
+operator (
+literal 1
+operator ,
+operator )
+name t
+operator (
+literal 1
+operator ,
+literal 2
+operator )
+name u
+operator (
+literal 1
+operator )
+name u
+operator (
+literal 1
+operator ,
+operator )
+name u
+operator (
+literal 1
+operator ,
+literal 2
+operator )
+-- forge 0
+== commaInStrictC -std=c99
+-- file main.c
+#define L(...) l(x, ## __VA_ARGS__)
+L() L(1)
+#define G(a, ...) g(a, ## __VA_ARGS__)
+G(1) G(1,) G(1, 2)
+-- clang 0
+name l
+operator (
+name x
+operator ,
+operator )
+name l
+operator (
+name x
+operator ,
+literal 1
+operator )
+name g
+operator (
+literal 1
+operator )
+name g
+operator (
+literal 1
+operator ,
+operator )
+name g
+operator (
+literal 1
+operator ,
+literal 2
+operator )
+-- forge 0
+== definitionsTheLanguageDoesNotAllow
+-- file main.cpp
+#define BAD(a,a) a
+#define BAD2(a b
+#define BAD3(..., a) a
+#define LEAD ## x
+#define TRAIL x ##
+#define HASH(a) # b
+#define
+#define 1
+#define defined
+#undef defined
+#undef
+#define VO(...) __VA_OPT__(__VA_OPT__(a))
+#define UN(...) __VA_OPT__(a
+#define V1(...) __VA_OPT__ x
+#define V3(...) __VA_OPT__(## a)
+#define V4(...) __VA_OPT__(a ##)
+#define OBJ(a) a ##
+#define PAR(a,) a
+#define PAR2(,a) a
+#define PAR3(a..) a
+#define PAR4(1) a
+#define P3(a, ...b) x
+#define P5(a, b..., c) x
+#define P6(...
+#define P7(a
+#define P8(a,
+BAD(1,2) BAD2(1) BAD3(1,2) LEAD TRAIL HASH(1) defined VO(1) UN(1) V1(1) V3(1) V4(1) OBJ(1) PAR(1) PAR2(1) PAR3(1) PAR4(1) P3(1) P5(1) P6(1) P7(1) P8(1)
+#if 0
+#define SKIPPED(a,a) a
+#endif
+-- clang 1
+name BAD
+operator (
+literal 1
+operator ,
+literal 2
+operator )
+name BAD2
+operator (
+literal 1
+operator )
+name BAD3
+operator (
+literal 1
+operator ,
+literal 2
+operator )
+name LEAD
+name TRAIL
+name HASH
+operator (
+literal 1
+operator )
+name defined
+name VO
+operator (
+literal 1
+operator )
+name UN
+operator (
+literal 1
+operator )
+name V1
+operator (
+literal 1
+operator )
+name V3
+operator (
+literal 1
+operator )
+name V4
+operator (
+literal 1
+operator )
+name OBJ
+operator (
+literal 1
+operator )
+name PAR
+operator (
+literal 1
+operator )
+name PAR2
+operator (
+literal 1
+operator )
+name PAR3
+operator (
+literal 1
+operator )
+name PAR4
+operator (
+literal 1
+operator )
+name P3
+operator (
+literal 1
+operator )
+name P5
+operator (
+literal 1
+operator )
+name P6
+operator (
+literal 1
+operator )
+name P7
+operator (
+literal 1
+operator )
+name P8
+operator (
+literal 1
+operator )
+! 1:15: error: duplicate macro parameter name 'a'
+! 2:16: error: expected comma in macro parameter list
+! 3:17: error: missing ')' in macro parameter list
+! 4:14: error: '##' cannot appear at start of macro expansion
+! 5:17: error: '##' cannot appear at end of macro expansion
+! 6:19: error: '#' is not followed by a macro parameter
+! 7:8: error: macro name missing
+! 8:9: error: macro name must be an identifier
+! 9:9: error: 'defined' cannot be used as a macro name
+! 10:8: error: 'defined' cannot be used as a macro name
+! 11:7: error: macro name missing
+! 12:28: error: __VA_OPT__ cannot be nested within its own replacement tokens
+! 13:29: error: missing ')' after identifier
+! 14:28: error: missing '(' following __VA_OPT__
+! 15:28: error: '##' cannot appear at start of __VA_OPT__ argument
+! 16:32: error: '##' cannot appear at end of __VA_OPT__ argument
+! 17:18: error: '##' cannot appear at end of macro expansion
+! 18:15: error: expected identifier in macro parameter list
+! 19:14: error: invalid token in macro parameter list
+! 20:15: error: expected comma in macro parameter list
+! 21:14: error: invalid token in macro parameter list
+! 22:18: error: missing ')' in macro parameter list
+! 23:19: error: missing ')' in macro parameter list
+! 24:15: error: missing ')' in macro parameter list
+! 25:13: error: expected comma in macro parameter list
+! 26:14: error: missing ')' in macro parameter list
+-- forge 1
+forge tokens: main.cpp:1: a parameter name twice in macro BAD
+forge tokens: main.cpp:2: parameters that are not names with commas between them in macro BAD2
+forge tokens: main.cpp:3: `...` that is not the last parameter of macro BAD3
+forge tokens: main.cpp:4: ## at an end of the body of macro LEAD
+forge tokens: main.cpp:5: ## at an end of the body of macro TRAIL
+forge tokens: main.cpp:6: # without a parameter after it in the body of macro HASH
+forge tokens: main.cpp:7: #define without a macro name
+forge tokens: main.cpp:8: #define without a macro name
+forge tokens: main.cpp:9: the operator that cannot be a macro name: defined
+forge tokens: main.cpp:10: the operator that cannot be a macro name: defined
+forge tokens: main.cpp:11: #undef without a macro name
+forge tokens: main.cpp:12: __VA_OPT__ inside a __VA_OPT__ in the body of macro VO
+forge tokens: main.cpp:13: __VA_OPT__ without its closing parenthesis in the body of macro UN
+forge tokens: main.cpp:14: __VA_OPT__ without a parenthesis after it in the body of macro V1
+forge tokens: main.cpp:15: ## at an end of what a __VA_OPT__ holds in the body of macro V3
+forge tokens: main.cpp:16: ## at an end of what a __VA_OPT__ holds in the body of macro V4
+forge tokens: main.cpp:17: ## at an end of the body of macro OBJ
+forge tokens: main.cpp:18: parameters that are not names with commas between them in macro PAR
+forge tokens: main.cpp:19: parameters that are not names with commas between them in macro PAR2
+forge tokens: main.cpp:20: parameters that are not names with commas between them in macro PAR3
+forge tokens: main.cpp:21: parameters that are not names with commas between them in macro PAR4
+forge tokens: main.cpp:22: `...` that is not the last parameter of macro P3
+forge tokens: main.cpp:23: `...` that is not the last parameter of macro P5
+forge tokens: main.cpp:24: no closing parenthesis after the parameters of macro P6
+forge tokens: main.cpp:25: no closing parenthesis after the parameters of macro P7
+forge tokens: main.cpp:26: no closing parenthesis after the parameters of macro P8
+== definitionsTheLanguageAllows
+-- file main.cpp
+#define STR2 #x
+#define SP(a)x
+#define FL(a, b...) b
+#define NONE() none
+#define OBJ __VA_OPT__(x) y
+#define NV(a) a __VA_OPT__(a) z
+#define NV2(a) # __VA_OPT__(a) z
+#define V2(a, ...) # a ## __VA_OPT__(b)
+#define P1(__VA_ARGS__) x
+#define P9(defined) defined
+STR2 SP(1) FL(1,2) NONE() OBJ NV(1) NV2(1) V2(1) P1(1) P9(1)
+-- clang 0
+operator #
+name x
+name x
+literal 2
+name none
+name __VA_OPT__
+operator (
+name x
+operator )
+name y
+literal 1
+name z
+literal ""
+name z
+literal "1"
+name x
+literal 1
+! 5:13: warning: __VA_OPT__ can only appear in the expansion of a variadic macro [-Wvariadic-macros]
+! 6:17: warning: __VA_OPT__ can only appear in the expansion of a variadic macro [-Wvariadic-macros]
+! 7:18: warning: __VA_OPT__ can only appear in the expansion of a variadic macro [-Wvariadic-macros]
+-- forge 0
+== definedAgain
+-- file main.cpp
+#define X1 1
+#define X1  1
+#define X2(a) a  +  1
+#define X2(a) a + 1
+#define X2(a) a+1
+#define X3 (1)
+#define X3(a) (1)
+#define X4() 1
+#define X4 1
+#undef X4
+#define X4 2
+#define FN(a) a
+#define FN(b) b
+#include "again.h"
+X1 X2(2) X3(3) X4 FN(4) X5
+#define __LINE__ 7
+#define __FILE__ "f"
+#undef __COUNTER__
+#undef __DATE__
+#define __cplusplus 1
+__LINE__ __FILE__ __COUNTER__ __DATE__ __cplusplus
+-- file again.h
+#define X5 5
+#define X5 6
+#define X1 0
+-- clang 0
+literal 0
+literal 2
+operator +
+literal 1
+operator (
+literal 1
+operator )
+literal 2
+literal 4
+literal 6
+literal 7
+literal "f"
+name __COUNTER__
+name __DATE__
+literal 1
+! 5:9: warning: 'X2' macro redefined [-Wmacro-redefined]
+! 7:9: warning: 'X3' macro redefined [-Wmacro-redefined]
+! 9:9: warning: 'X4' macro redefined [-Wmacro-redefined]
+! 13:9: warning: 'FN' macro redefined [-Wmacro-redefined]
+! 2:9: warning: 'X5' macro redefined [-Wmacro-redefined]
+! 3:9: warning: 'X1' macro redefined [-Wmacro-redefined]
+! 16:9: warning: redefining builtin macro [-Wbuiltin-macro-redefined]
+! 17:9: warning: redefining builtin macro [-Wbuiltin-macro-redefined]
+! 18:8: warning: undefining builtin macro [-Wbuiltin-macro-redefined]
+! 19:8: warning: undefining builtin macro [-Wbuiltin-macro-redefined]
+! 20:9: warning: redefining builtin macro [-Wbuiltin-macro-redefined]
+-- forge 1
+forge tokens: main.cpp:5: another definition of macro X2 than the one at main.cpp:4
+forge tokens: main.cpp:7: another definition of macro X3 than the one at main.cpp:6
+forge tokens: main.cpp:9: another definition of macro X4 than the one at main.cpp:8
+forge tokens: main.cpp:13: another definition of macro FN than the one at main.cpp:12
+forge tokens: again.h:2: another definition of macro X5 than the one at again.h:1
+forge tokens: again.h:3: another definition of macro X1 than the one at main.cpp:2
+forge tokens: main.cpp:16: #define of the built-in macro __LINE__
+forge tokens: main.cpp:17: #define of the built-in macro __FILE__
+forge tokens: main.cpp:18: #undef of the built-in macro __COUNTER__
+forge tokens: main.cpp:19: #undef of the built-in macro __DATE__
+forge tokens: main.cpp:20: #define of the built-in macro __cplusplus
+== conditionsClangRejects
+-- file main.cpp
+#if UNKNOWN(1,2)
+a1
+#else
+b1
+#endif
+#if 1.0
+a3
+#else
+b3
+#endif
+#if "s"
+a4
+#else
+b4
+#endif
+#if 12u8z
+a5
+#else
+b5
+#endif
+#if 0 && UNKNOWN(1)
+a6
+#else
+b6
+#endif
+#if 1 || UNKNOWN(1)
+a7
+#else
+b7
+#endif
+#if __has_feature
+a8
+#else
+b8
+#endif
+#if __has_feature(
+a9
+#else
+b9
+#endif
+#if __has_feature()
+a10
+#else
+b10
+#endif
+#if __has_feature(cxx_rtti) && __has_include
+a11
+#else
+b11
+#endif
+#if 18446744073709551616
+a12
+#else
+b12
+#endif
+#if 1 / 0
+a13
+#else
+b13
+#endif
+#if __has_c_attribute(nodiscard)
+a15
+#else
+b15
+#endif
+#if __has_cpp_attribute(a::b::c)
+a16
+#else
+b16
+#endif
+#if __has_attribute(1)
+a17
+#else
+b17
+#endif
+#if
+a18
+#else
+b18
+#endif
+#if (1
+a19
+#else
+b19
+#endif
+#if 1 ? 2
+a20
+#else
+b20
+#endif
+#if 1 +
+a21
+#else
+b21
+#endif
+#if 1 2
+a22
+#else
+b22
+#endif
+#if defined
+a23
+#else
+b23
+#endif
+#if defined(
+a24
+#else
+b24
+#endif
+#if defined(X
+a25
+#else
+b25
+#endif
+#if defined 1
+a26
+#else
+b26
+#endif
+int t = __has_feature(cxx_rtti) + __has_cpp_attribute(nodiscard) + __is_identifier(int) + __has_builtin(__builtin_expect);
+int u = __has_include(<stddef.h>);
+#undef __has_feature
+#if __has_feature(cxx_rtti)
+a27
+#else
+b27
+#endif
+end
+-- clang 1
+name b1
+name b3
+name b4
+name b5
+name b6
+name b7
+name b8
+name b9
+name b10
+name b11
+name b12
+name b13
+name b15
+name b16
+name b17
+name b18
+name b19
+name b20
+name b21
+name b22
+name b23
+name b24
+name b25
+name b26
+keyword int
+name t
+operator =
+literal 1
+operator +
+literal 201907L
+operator +
+literal 0
+operator +
+literal 1
+operator ;
+keyword int
+name u
+operator =
+name __has_include
+operator (
+operator <
+name stddef
+operator .
+name h
+operator >
+operator )
+operator ;
+name b27
+name end
+! 1:5: error: function-like macro 'UNKNOWN' is not defined
+! 6:5: error: floating point literal in preprocessor expression
+! 11:5: error: invalid token at start of a preprocessor expression
+! 16:7: error: invalid suffix 'u8z' on integer constant
+! 21:10: error: function-like macro 'UNKNOWN' is not defined
+! 26:10: error: function-like macro 'UNKNOWN' is not defined
+! 31:18: error: missing '(' after '__has_feature'
+! 31:5: error: expected value in expression
+! 36:19: error: unterminated function-like macro invocation
+! 36:5: error: expected value in expression
+! 41:19: error: too few arguments provided to function-like macro invocation
+! 46:45: error: missing '(' after '__has_include'
+! 46:45: error: expected value in expression
+! 51:5: error: integer literal is too large to be represented in any integer type
+! 56:7: error: division by zero in preprocessor expression
+! 61:5: error: function-like macro '__has_c_attribute' is not defined
+! 66:29: error: missing ')' after 'b'
+! 71:21: error: builtin feature check macro requires a parenthesized identifier
+! 76:4: error: expected value in expression
+! 81:7: error: expected ')' in preprocessor expression
+! 86:10: error: expected ':'
+! 91:8: error: expected value in expression
+! 96:7: error: token is not a valid binary operator in a preprocessor subexpression
+! 101:12: error: macro name missing
+! 106:13: error: macro name missing
+! 111:14: error: missing ')' after 'defined'
+! 116:13: error: macro name must be an identifier
+! 122:9: error: '__has_include' must be used within a preprocessing directive
+! 123:8: warning: undefining builtin macro [-Wbuiltin-macro-redefined]
+! 124:5: error: function-like macro '__has_feature' is not defined
+-- forge 1
+forge tokens: main.cpp:1: call in a condition of a macro that is not defined: UNKNOWN
+forge tokens: main.cpp:6: condition that cannot be evaluated
+forge tokens: main.cpp:11: condition that cannot be evaluated
+forge tokens: main.cpp:16: literal the language does not take: 12u8z
+forge tokens: main.cpp:21: call in a condition of a macro that is not defined: UNKNOWN
+forge tokens: main.cpp:26: call in a condition of a macro that is not defined: UNKNOWN
+forge tokens: main.cpp:31: no parenthesis in a condition after __has_feature
+forge tokens: main.cpp:36: no closing parenthesis for __has_feature
+forge tokens: main.cpp:41: operand that cannot be read of __has_feature
+forge tokens: main.cpp:46: no parenthesis in a condition after __has_include
+forge tokens: main.cpp:51: literal the language does not take: 18446744073709551616
+forge tokens: main.cpp:56: condition that cannot be evaluated
+forge tokens: main.cpp:61: call in a condition of a macro that is not defined: __has_c_attribute
+forge tokens: main.cpp:66: operand that cannot be read of __has_cpp_attribute
+forge tokens: main.cpp:71: operand that cannot be read of __has_attribute
+forge tokens: main.cpp:76: condition that cannot be evaluated
+forge tokens: main.cpp:81: condition that cannot be evaluated
+forge tokens: main.cpp:86: condition that cannot be evaluated
+forge tokens: main.cpp:91: condition that cannot be evaluated
+forge tokens: main.cpp:96: condition that cannot be evaluated
+forge tokens: main.cpp:101: condition that cannot be evaluated
+forge tokens: main.cpp:106: condition that cannot be evaluated
+forge tokens: main.cpp:111: condition that cannot be evaluated
+forge tokens: main.cpp:116: condition that cannot be evaluated
+forge tokens: main.cpp:122: question outside a directive: __has_include
+forge tokens: main.cpp:123: #undef of the built-in macro __has_feature
+forge tokens: main.cpp:124: call in a condition of a macro that is not defined: __has_feature
+== conditionArithmetic
+-- file main.cpp
+#define T(n, e) n e
+#if 9223372036854775808 > 0
+T(1, yes)
+#endif
+#if -9223372036854775808 < 0
+T(2, yes)
+#endif
+#if 18446744073709551615 == -1
+T(3, yes)
+#endif
+#if 0 && 9223372036854775808
+#else
+T(4, no)
+#endif
+#if 0x8000000000000000 > 0
+T(5, yes)
+#endif
+#if (1 << 63) < 0
+T(6, yes)
+#endif
+#if (1 << 64) == 0
+T(7, yes)
+#endif
+#if (1 >> 64) == 0
+T(8, yes)
+#endif
+#if (-1 >> 70) == -1
+T(9, yes)
+#endif
+#if (1 << -1) == 0
+T(10, yes)
+#endif
+#if 0x7fffffffffffffff + 1 < 0
+T(11, yes)
+#endif
+#if -9223372036854775807 - 2 > 0
+T(12, yes)
+#endif
+#if 9223372036854775807 * 2 == -2
+T(13, yes)
+#endif
+#if (-9223372036854775807 - 1) / -1 < 0
+T(14, yes)
+#endif
+#if 0 && (1 << 64)
+#else
+T(15, no)
+#endif
+#if 1 || (1 << 64)
+T(16, yes)
+#endif
+#if 0 && 1 / 0
+#else
+T(17, no)
+#endif
+#if 1 ? 2 : (1 / 0)
+T(18, yes)
+#endif
+#if (2 << 62) == 0
+#else
+T(19, no)
+#endif
+#if (-1 << 1) == -2
+T(20, yes)
+#endif
+#if (1u << 64) == 0
+T(21, yes)
+#endif
+#if (3u << 63) == 0x8000000000000000
+T(22, yes)
+#endif
+#if -(-9223372036854775807 - 1) < 0
+T(23, yes)
+#endif
+#if (-9223372036854775807 - 1) % -1 == 0
+T(24, yes)
+#endif
+#if (1 >> -1) == 0
+T(25, yes)
+#endif
+#if 0xffffffffffffffff == -1
+T(26, yes)
+#endif
+#if 1 ? -1 : 0u
+T(27, yes)
+#endif
+#if (0 ? 1u : -1) > 0
+T(28, yes)
+#endif
+#if 01777777777777777777777 == -1
+T(29, yes)
+#endif
+#if 9223372036854775808u > 0
+T(30, yes)
+#endif
+#if (4 << 62) == 0
+T(31, yes)
+#endif
+#if 1 == 1L && 2 == 2LL && 3 == 3ull && 0x10 == 16 && 0b101 == 5 && 010 == 8 && 1'000 == 1000
+T(32, yes)
+#endif
+#if 0 ? (1 << 64) : 1
+T(33, yes)
+#endif
+#if 1 ? (1 << 64) : 1
+#else
+T(34, no)
+#endif
+#if (1u << 63) > 0 && (-1 >> 1) == -1 && (-8 >> 1) == -4 && (1 << 62) > 0
+T(35, yes)
+#endif
+#if -1 < 0u
+#else
+T(36, no)
+#endif
+#if (-7 / 2 == -3) && (-7 % 2 == -1) && (7u / 2 == 3) && (-1 / 2u > 0)
+T(37, yes)
+#endif
+#if (2 - 3u > 0) && (2 - 3 < 0) && (~0 == -1) && (~0u > 0) && !0 == 1 && -(-1) == 1
+T(38, yes)
+#endif
+-- clang 0
+literal 1
+name yes
+literal 3
+name yes
+literal 4
+name no
+literal 5
+name yes
+literal 6
+name yes
+literal 7
+name yes
+literal 8
+name yes
+literal 9
+name yes
+literal 10
+name yes
+literal 11
+name yes
+literal 12
+name yes
+literal 13
+name yes
+literal 14
+name yes
+literal 15
+name no
+literal 16
+name yes
+literal 17
+name no
+literal 18
+name yes
+literal 19
+name no
+literal 20
+name yes
+literal 21
+name yes
+literal 22
+name yes
+literal 23
+name yes
+literal 24
+name yes
+literal 25
+name yes
+literal 26
+name yes
+literal 27
+name yes
+literal 28
+name yes
+literal 29
+name yes
+literal 30
+name yes
+literal 31
+name yes
+literal 32
+name yes
+literal 33
+name yes
+literal 34
+name no
+literal 35
+name yes
+literal 36
+name no
+literal 37
+name yes
+literal 38
+name yes
+! 2:5: warning: integer literal is too large to be represented in a signed integer type, interpreting as unsigned [-Wimplicitly-unsigned-literal]
+! 5:6: warning: integer literal is too large to be represented in a signed integer type, interpreting as unsigned [-Wimplicitly-unsigned-literal]
+! 8:5: warning: integer literal is too large to be represented in a signed integer type, interpreting as unsigned [-Wimplicitly-unsigned-literal]
+! 8:26: warning: right side of operator converted from negative value to unsigned: -1 to 18446744073709551615
+! 18:8: warning: integer overflow in preprocessor expression
+! 21:8: warning: integer overflow in preprocessor expression
+! 24:8: warning: integer overflow in preprocessor expression
+! 27:9: warning: integer overflow in preprocessor expression
+! 30:8: warning: integer overflow in preprocessor expression
+! 33:24: warning: integer overflow in preprocessor expression
+! 36:26: warning: integer overflow in preprocessor expression
+! 39:25: warning: integer overflow in preprocessor expression
+! 42:32: warning: integer overflow in preprocessor expression
+! 59:8: warning: integer overflow in preprocessor expression
+! 66:9: warning: integer overflow in preprocessor expression
+! 69:9: warning: integer overflow in preprocessor expression
+! 72:5: warning: integer overflow in preprocessor expression
+! 78:8: warning: integer overflow in preprocessor expression
+! 81:24: warning: right side of operator converted from negative value to unsigned: -1 to 18446744073709551615
+! 90:29: warning: right side of operator converted from negative value to unsigned: -1 to 18446744073709551615
+! 96:8: warning: integer overflow in preprocessor expression
+! 105:12: warning: integer overflow in preprocessor expression
+! 112:8: warning: left side of operator converted from negative value to unsigned: -1 to 18446744073709551615
+! 116:62: warning: left side of operator converted from negative value to unsigned: -1 to 18446744073709551615
+-- forge 1
+forge tokens: main.cpp:2: number in a condition too large for a signed type, read as unsigned: 9223372036854775808
+forge tokens: main.cpp:5: number in a condition too large for a signed type, read as unsigned: 9223372036854775808
+forge tokens: main.cpp:8: number in a condition too large for a signed type, read as unsigned: 18446744073709551615
+forge tokens: main.cpp:18: integer overflow in a condition
+forge tokens: main.cpp:21: integer overflow in a condition
+forge tokens: main.cpp:24: integer overflow in a condition
+forge tokens: main.cpp:27: integer overflow in a condition
+forge tokens: main.cpp:30: integer overflow in a condition
+forge tokens: main.cpp:33: integer overflow in a condition
+forge tokens: main.cpp:36: integer overflow in a condition
+forge tokens: main.cpp:39: integer overflow in a condition
+forge tokens: main.cpp:42: integer overflow in a condition
+forge tokens: main.cpp:59: integer overflow in a condition
+forge tokens: main.cpp:66: integer overflow in a condition
+forge tokens: main.cpp:69: integer overflow in a condition
+forge tokens: main.cpp:72: integer overflow in a condition
+forge tokens: main.cpp:78: integer overflow in a condition
+forge tokens: main.cpp:96: integer overflow in a condition
+forge tokens: main.cpp:105: integer overflow in a condition
+== conditionCharacters
+-- file main.cpp
+#define T(n, e) n e
+#if '\xff' < 0
+T(1, yes)
+#endif
+#if 'ab' == 24930
+T(2, yes)
+#endif
+#if L'\xffff' > 0
+T(3, yes)
+#endif
+#if L'\xffffffff' < 0
+T(4, yes)
+#endif
+#if u8'\xff' < 0
+T(5, yes)
+#endif
+#if u'\xffff' > 0
+T(6, yes)
+#endif
+#if U'\xffffffff' > 0
+T(7, yes)
+#endif
+#if '\377' == -1
+T(8, yes)
+#endif
+#if 'abcd' == 0x61626364
+T(9, yes)
+#endif
+#if '\xff\xff' == 0xffff
+T(10, yes)
+#endif
+#if '\0' == 0 && '\n' == 10 && 'a' == 97
+T(11, yes)
+#endif
+#if '\0a' == 97 && 'a\0' == 24832
+T(12, yes)
+#endif
+#if '\xff\0' > 0 && '\0\xff' == 255
+T(13, yes)
+#endif
+#if '\xff\xff\xff\xff' == -1
+T(14, yes)
+#endif
+#if true
+T(15, yes)
+#endif
+#if false
+#else
+T(16, no)
+#endif
+#if 'a' - 98 < 0
+T(14, yes)
+#endif
+#if U'A' - 66 < 0
+T(15, yes)
+#endif
+#if u'A' - 66 < 0
+T(16, yes)
+#endif
+#if L'A' - 66 < 0
+T(17, yes)
+#endif
+#if u8'a' - 98 < 0
+T(18, yes)
+#endif
+-- clang 0
+literal 1
+name yes
+literal 2
+name yes
+literal 3
+name yes
+literal 4
+name yes
+literal 5
+name yes
+literal 6
+name yes
+literal 7
+name yes
+literal 8
+name yes
+literal 9
+name yes
+literal 10
+name yes
+literal 11
+name yes
+literal 12
+name yes
+literal 13
+name yes
+literal 14
+name yes
+literal 15
+name yes
+literal 16
+name no
+literal 14
+name yes
+literal 17
+name yes
+literal 18
+name yes
+! 5:5: warning: multi-character character constant [-Wmultichar]
+! 29:5: warning: multi-character character constant [-Wmultichar]
+! 35:5: warning: multi-character character constant [-Wmultichar]
+! 35:20: warning: multi-character character constant [-Wmultichar]
+! 38:5: warning: multi-character character constant [-Wmultichar]
+! 38:21: warning: multi-character character constant [-Wmultichar]
+-- forge 0
+== conditionCharactersOfCxx20 -std=c++20
+-- file main.cpp
+#if u8'\xff' > 0
+yes1
+#endif
+#if '\xff' < 0
+yes2
+#endif
+#if u8'a' - 98 < 0
+yes3
+#endif
+-- clang 0
+name yes1
+name yes2
+-- forge 0
+== conditionCharactersOfArm --target=aarch64-unknown-linux-gnu
+-- file main.cpp
+#if '\xff' < 0
+yes1
+#else
+no1
+#endif
+#if '\xff' == 255 && u8'\xff' == 255
+yes2
+#endif
+#if L'\xffffffff' > 0
+yes3
+#endif
+#if 'a' - 98 < 0
+yes4
+#endif
+#if u8'a' - 98 < 0
+yes5
+#endif
+#if L'A' - 66 < 0
+yes6
+#endif
+-- clang 0
+name no1
+name yes2
+name yes3
+-- forge 0
+== conditionCharactersOfC23 -std=c23
+-- file main.c
+#if u8'a' - 98 < 0
+yes1
+#endif
+#if 'a' - 98 < 0
+yes2
+#endif
+#if u'A' - 66 < 0
+yes3
+#endif
+-- clang 0
+name yes2
+-- forge 0
+== optionalContentTakesTheBlankBefore -std=c++20
+-- file main.cpp
+#define Q(x) #x
+#define V(...) Q(X __VA_OPT__(Y))
+#define W(...) Q(X __VA_OPT__(Y)Z)
+#define U(...) Q(X__VA_OPT__(Y))
+#define P(...) [__VA_OPT__( Y)]
+V(1) V() W(1) U(1) P(1)
+-- clang 0
+literal "X Y" "X" "X YZ" "X__VA_OPT__(Y)"
+operator [
+name Y
+operator ]
+-- forge 0
+== pragmaMacroStackOfBuiltins
+-- file main.cpp
+a __LINE__
+#pragma push_macro("__LINE__")
+#undef __LINE__
+#pragma pop_macro("__LINE__")
+b __LINE__
+#define X 1
+#pragma push_macro + "X" -
+#undef X
+#pragma pop_macro("X")
+c X
+#define Y 2
+#pragma push_macro("Y"_s)
+#undef Y
+d Y
+_Pragma("message(\"hi\")"_x) e
+-- clang 1
+name a
+literal 1
+name b
+literal 5
+name c
+name X
+name d
+name Y
+name e
+! 3:8: warning: undefining builtin macro [-Wbuiltin-macro-redefined]
+! 7:9: error: pragma push_macro requires a parenthesized string
+! 9:9: warning: pragma pop_macro could not pop 'X', no matching push_macro [-Wignored-pragmas]
+! 12:20: error: string literal with user-defined suffix cannot be used here
+! 15:9: error: string literal with user-defined suffix cannot be used here
+-- forge 1
+forge tokens: main.cpp:3: #undef of the built-in macro __LINE__
+forge tokens: main.cpp:7: no string in parentheses after the pragma push_macro
+forge tokens: main.cpp:9: pop_macro without a push_macro of X
+forge tokens: main.cpp:12: no string in parentheses after the pragma push_macro
+forge tokens: main.cpp:15: no pragma in parentheses after _Pragma
+== importAfterInclude
+-- file main.cpp
+#include "plain.h"
+#import "plain.h"
+#include "plain.h"
+end
+-- file plain.h
+int i;
+-- clang 0
+keyword int
+name i
+operator ;
+name end
+-- forge 0
+== importOfMicrosoft --target=x86_64-pc-windows-msvc
+-- file main.cpp
+#import "plain.h"
+end
+-- file plain.h
+int i;
+-- clang 1
+name end
+! 1:2: error: #import of type library is an unsupported Microsoft feature
+-- forge 1
+forge tokens: main.cpp:1: #import of a type library, Microsoft's, which clang does not read
+== namesWithASuffixOrAnEscape
+-- file main.cpp
+#define H "x.h"_s
+#include H
+#line 10 "f"_s
+l __LINE__
+#line 20 "e\tf"
+__FILE__
+#line 30 "a\101b"
+m __LINE__
+#error abc de\
+f
+end
+-- file x.h
+int x;
+-- clang 1
+name l
+literal 4
+literal "e\tf"
+name m
+literal 22
+name end
+! 2:10: error: expected "FILENAME" or <FILENAME>
+! 3:10: error: string literal with user-defined suffix cannot be used here
+! 21:12: error: invalid escape sequence '\101' in an unevaluated string literal
+! 23:2: error: abc def
+-- forge 1
+forge tokens: main.cpp:2: #include of what is no header's name: "x.h"_s
+forge tokens: main.cpp:3: #line without a line number and then nothing or a file name in quotes
+forge tokens: main.cpp:7: #line without a line number and then nothing or a file name in quotes
+forge tokens: main.cpp:9: #error: abc def
+== charizeOfMicrosoft --target=x86_64-pc-windows-msvc
+-- file main.cpp
+#define S(x) #@x
+S(q) S(\n) S(ab) S()
+#if S(a) == 97
+yes
+#endif
+#define T(x) # @x
+-- clang 1
+literal 'q'
+literal '\n'
+literal ' '
+literal ' '
+name yes
+! 2:14: error: invalid argument to convert to character
+! 2:20: error: invalid argument to convert to character
+! 6:16: error: '#' is not followed by a macro parameter
+-- forge 1
+forge tokens: main.cpp:2: #@ of what is not one character in macro S
+forge tokens: main.cpp:2: #@ of what is not one character in macro S
+forge tokens: main.cpp:6: # without a parameter after it in the body of macro T
+== conditionCharactersOfWindows --target=x86_64-pc-windows-msvc
+-- file main.cpp
+#if '\xff' < 0
+yes1
+#endif
+#if L'\xffff' > 0
+yes2
+#endif
+#if 'ab' == 24930
+yes3
+#endif
+#if L'A' - 66 < 0
+yes4
+#endif
+#if 'a' - 98 < 0
+yes5
+#endif
+-- clang 0
+name yes1
+name yes2
+name yes3
+name yes5
+! 7:5: warning: multi-character character constant [-Wmultichar]
+-- forge 0
+== trueIsANameInC17 -std=c17
+-- file main.c
+#if true
+yes1
+#else
+no1
+#endif
+#if false
+yes2
+#else
+no2
+#endif
+#if defined(true)
+yes3
+#endif
+-- clang 0
+name no1
+name no2
+! 1:5: warning: 'true' is not defined, evaluates to 0 [-Wundef-true]
+-- forge 0
+== trueIsTrueInC23 -std=c23
+-- file main.c
+#if true
+yes1
+#else
+no1
+#endif
+#if false
+yes2
+#else
+no2
+#endif
+#if u8'\xff' > 0
+yes3
+#endif
+-- clang 0
+name yes1
+name no2
+name yes3
+-- forge 0
+== definedOutOfAMacro
+-- file main.cpp
+#define X 1
+#define D defined(X)
+#define E defined X && defined(Y)
+#define F(a) defined(a)
+#if D
+yes1
+#endif
+#if E
+yes2
+#else
+no2
+#endif
+#if F(X)
+yes3
+#else
+no3
+#endif
+#if defined(X) && D
+yes4
+#endif
+#if F(Y)
+yes5
+#else
+no5
+#endif
+-- clang 1
+name yes1
+name no2
+name no3
+name yes4
+name no5
+! 5:5: warning: macro expansion producing 'defined' has undefined behavior [-Wexpansion-to-defined]
+! 8:5: warning: macro expansion producing 'defined' has undefined behavior [-Wexpansion-to-defined]
+! 8:5: warning: macro expansion producing 'defined' has undefined behavior [-Wexpansion-to-defined]
+! 13:7: error: macro name must be an identifier
+! 18:19: warning: macro expansion producing 'defined' has undefined behavior [-Wexpansion-to-defined]
+-- forge 1
+forge tokens: main.cpp:13: condition that cannot be evaluated
+== filesAsked -I.
+-- file main.cpp
+#define T(n, e) n e
+#define H <there/it.h>
+#define Q "there/it.h"
+#define HAS(x) __has_include(<there/x.h>)
+#if __has_include(H)
+T(1, yes)
+#endif
+#if __has_include(Q)
+T(2, yes)
+#endif
+#if __has_include(<there/it.h>)
+T(4, yes)
+#endif
+#if __has_include("there/it.h") && !__has_include("no/such.h")
+T(5, yes)
+#endif
+#if __has_include(<stddef.h>) && __has_include(<stdarg.h>)
+T(6, yes)
+#endif
+#if __has_include(there/it.h)
+T(7, yes)
+#else
+T(7, no)
+#endif
+#if __has_include(<there/it.h> extra)
+T(8, yes)
+#else
+T(8, no)
+#endif
+#if __has_include("there/it.h" "x")
+T(9, yes)
+#else
+T(9, no)
+#endif
+#if defined(__has_include) && defined __has_feature && defined(__has_cpp_attribute)
+T(10, yes)
+#endif
+#if __has_include()
+T(12, yes)
+#else
+T(12, no)
+#endif
+#if __has_include(<there/it.h>
+T(13, yes)
+#else
+T(13, no)
+#endif
+#if __has_embed("there/it.h") == 1 && __has_embed("there/empty.h") == 2 && __has_embed("no/such.h") == 0
+T(14, yes)
+#endif
+#if __has_embed("there/it.h" limit(0)) == 2 && __has_embed("there/it.h" limit(1) prefix(1,) suffix() if_empty(0)) == 1
+T(15, yes)
+#endif
+#if __has_embed("there/it.h" __limit__(1 - 1) __prefix__(x)) == 2 && __has_embed("there/it.h" nosuch(1)) == 0
+T(16, yes)
+#endif
+#ifdef __has_include
+T(17, yes)
+#endif
+#if HAS(it)
+T(18, yes)
+#endif
+#include "there/it.h"
+-- file there/it.h
+#if __has_include("it.h") && __has_include("empty.h") && !__has_include("nothing.h")
+T(20, yes)
+#endif
+-- file there/empty.h
+-- clang 1
+literal 1
+name yes
+literal 2
+name yes
+literal 4
+name yes
+literal 5
+name yes
+literal 6
+name yes
+literal 7
+name no
+literal 8
+name no
+literal 9
+name no
+literal 10
+name yes
+literal 12
+name no
+literal 13
+name no
+literal 14
+name yes
+literal 15
+name yes
+literal 16
+name yes
+literal 17
+name yes
+literal 18
+name yes
+literal 20
+name yes
+! 20:19: error: expected "FILENAME" or <FILENAME>
+! 20:27: error: token is not a valid binary operator in a preprocessor subexpression
+! 25:20: error: missing ')' after '__has_include'
+! 25:37: error: expected end of line in preprocessor expression
+! 30:31: error: missing ')' after '__has_include'
+! 30:32: error: invalid token at start of a preprocessor expression
+! 38:19: error: expected "FILENAME" or <FILENAME>
+! 43:20: error: missing ')' after '__has_include'
+! 43:31: error: expected value in expression
+-- forge 1
+forge tokens: main.cpp:20: operand that cannot be read of __has_include
+forge tokens: main.cpp:25: operand that cannot be read of __has_include
+forge tokens: main.cpp:30: operand that cannot be read of __has_include
+forge tokens: main.cpp:38: operand that cannot be read of __has_include
+forge tokens: main.cpp:43: no closing parenthesis for __has_include
+== compilerAnswers
+-- file main.cpp
+#define T(n, e) n e
+#define ATTR nodiscard
+#define FEAT cxx_rtti
+#define SCOPED gnu::unused
+#if __has_cpp_attribute(ATTR) == 201907
+T(1, yes)
+#endif
+#if __has_feature(FEAT)
+T(2, yes)
+#else
+T(2, no)
+#endif
+#if __has_attribute(ATTR) && __has_declspec_attribute(ATTR) == 0
+T(3, yes)
+#endif
+#if __has_cpp_attribute(SCOPED) && __has_cpp_attribute(gnu::unused) && __has_cpp_attribute(__gnu__::__unused__) && __has_cpp_attribute(gnu :: unused)
+T(4, yes)
+#endif
+#if __has_attribute(__unused__) && __has_attribute(unused) && !__has_attribute(__unused) && !__has_attribute(no_such_attribute)
+T(5, yes)
+#endif
+#if __has_builtin(__builtin_expect) && !__has_builtin(FEAT) && __has_builtin(__builtin_trap)
+T(6, yes)
+#endif
+#if __is_identifier(foo) && !__is_identifier(int) && !__is_identifier(co_await) && __is_identifier(restrict) && !__is_identifier(__restrict)
+T(7, yes)
+#endif
+#if __has_extension(cxx_rtti) && __has_extension(c_atomic) && !__has_feature(c_atomic)
+T(8, yes)
+#endif
+#if __has_warning("-Wall") && !__has_warning("-Wno-such-warning")
+T(9, yes)
+#endif
+#if __is_target_os(linux) && __is_target_arch(x86_64) && !__is_target_os(windows) && __is_target_vendor(unknown) && __is_target_environment(gnu)
+T(10, yes)
+#endif
+#if __has_constexpr_builtin(__builtin_expect) && !__has_constexpr_builtin(__builtin_trap)
+T(11, yes)
+#endif
+#if __has_cpp_attribute(clang::fallthrough) && __has_cpp_attribute(fallthrough) == 201603 && __has_cpp_attribute(likely) == 201803 && !__has_cpp_attribute(nope::x)
+T(12, yes)
+#endif
+#if __has_feature(__cxx_rtti__) && __has_feature(cxx_exceptions) && __has_feature(nope) == 0
+T(13, yes)
+#endif
+#if __has_cpp_attribute(nodiscard) > 1L && __has_feature(cxx_rtti) + 0 == 1
+T(14, yes)
+#endif
+int v = __has_cpp_attribute(ATTR) + __has_feature(FEAT) + __has_attribute(unused) + __is_target_os(linux) + __has_warning("-Wall");
+#if __has_attribute(__always_inline__) && __has_cpp_attribute(clang::__always_inline__) && __has_cpp_attribute(_Clang::always_inline) && __has_cpp_attribute(__gnu__::always_inline)
+T(15, yes)
+#else
+T(15, no)
+#endif
+#if __has_cpp_attribute(assume) + 0 && __has_cpp_attribute(deprecated) == 201309 && __has_cpp_attribute(noreturn) == 200809 && __has_cpp_attribute(carries_dependency)
+T(16, yes)
+#else
+T(16, no)
+#endif
+#if __has_cpp_attribute(_Gnu::always_inline) || __has_attribute(___unused___)
+T(17, yes)
+#else
+T(17, no)
+#endif
+-- clang 0
+literal 1
+name yes
+literal 2
+name no
+literal 4
+name yes
+literal 5
+name yes
+literal 6
+name yes
+literal 8
+name yes
+literal 9
+name yes
+literal 10
+name yes
+literal 11
+name yes
+literal 12
+name yes
+literal 13
+name yes
+literal 14
+name yes
+keyword int
+name v
+operator =
+literal 201907L
+operator +
+literal 0
+operator +
+literal 1
+operator +
+literal 1
+operator +
+literal 1
+operator ;
+literal 15
+name yes
+literal 16
+name yes
+literal 17
+name no
+-- forge 0
+== compilerAnswersOfWindows --target=x86_64-pc-windows-msvc
+-- file main.cpp
+#define T(n, e) n e
+#if __has_declspec_attribute(dllexport) && __has_declspec_attribute(__dllexport__) && __is_target_os(windows) && __is_target_environment(msvc)
+T(1, yes)
+#endif
+#if __has_cpp_attribute(msvc::no_unique_address) && __has_cpp_attribute(no_unique_address) == 0 && __has_feature(cxx_rtti)
+T(2, yes)
+#else
+T(2, no)
+#endif
+#if __is_identifier(__int64) == 0 && __is_identifier(__declspec) == 0 && __has_builtin(_InterlockedIncrement)
+T(3, yes)
+#else
+T(3, no)
+#endif
+-- clang 0
+literal 1
+name yes
+literal 2
+name yes
+literal 3
+name yes
+-- forge 0
+== compilerAnswersOfC23 -std=c23
+-- file main.c
+#if __has_c_attribute(nodiscard) == 202311
+yes1
+#else
+no1
+#endif
+#if __has_c_attribute(gnu::unused) && __has_c_attribute(__nodiscard__)
+yes2
+#else
+no2
+#endif
+#if !__has_feature(cxx_rtti) && __has_feature(c_static_assert) && __has_extension(c_generic_selections)
+yes3
+#else
+no3
+#endif
+#if __is_identifier(class) && !__is_identifier(restrict) && !__is_identifier(bool) && !__is_identifier(_Bool) && !__is_identifier(typeof)
+yes4
+#else
+no4
+#endif
+#if __has_cpp_attribute(nodiscard)
+yes5
+#else
+no5
+#endif
+-- clang 1
+name no1
+name yes2
+name yes3
+name yes4
+name no5
+! 21:5: error: function-like macro '__has_cpp_attribute' is not defined
+-- forge 1
+forge tokens: main.c:21: call in a condition of a macro that is not defined: __has_cpp_attribute
+== conditionalsThatDoNotClose
+-- file main.cpp
+#if 1
+a
+#else
+b
+#else
+c
+#endif
+#if 0
+d
+#else
+e
+#elif 1
+f
+#endif
+#ifdef
+g
+#endif
+#ifdef A B
+h
+#endif
+#ifndef
+i
+#endif
+#if 1
+j
+#else junk
+k
+#endif junk
+#if 0
+#elifdef
+l
+#endif
+#ifdef 1
+m
+#endif
+#if 0
+#elif
+n
+#endif
+#if 1
+#elif
+o
+#endif
+#if 0
+#if garbage (
+#else junk
+#endif junk
+#ifdef
+#endif
+#unknown
+#endif
+#else
+p
+#endif
+q
+#elif 1
+r
+#include "open.h"
+#if 1
+s
+#if 0
+t
+-- file open.h
+#ifndef OPEN
+in_open
+-- clang 1
+name a
+name e
+name j
+name p
+name q
+name r
+name in_open
+name s
+! 5:2: error: #else after #else
+! 12:2: error: #elif after #else
+! 15:7: error: macro name missing
+! 18:10: warning: extra tokens at end of #ifdef directive [-Wextra-tokens]
+! 21:8: error: macro name missing
+! 26:7: warning: extra tokens at end of #else directive [-Wextra-tokens]
+! 28:8: warning: extra tokens at end of #endif directive [-Wextra-tokens]
+! 30:2: warning: use of a '#elifdef' directive is a C++23 extension [-Wc++23-extensions]
+! 30:9: error: macro name missing
+! 33:8: error: macro name must be an identifier
+! 37:6: error: expected value in expression
+! 52:2: error: #else without #if
+! 54:2: error: #endif without #if
+! 56:2: error: #elif without #if
+! 1:2: error: unterminated conditional directive
+! 61:2: error: unterminated conditional directive
+! 59:2: error: unterminated conditional directive
+-- forge 1
+forge tokens: main.cpp:5: #else after #else
+forge tokens: main.cpp:12: #elif after #else
+forge tokens: main.cpp:15: condition on a macro without the macro's name
+forge tokens: main.cpp:18: more than a macro name in the condition on A
+forge tokens: main.cpp:21: condition on a macro without the macro's name
+forge tokens: main.cpp:26: tokens after an #else or #endif
+forge tokens: main.cpp:28: tokens after an #else or #endif
+forge tokens: main.cpp:30: condition on a macro without the macro's name
+forge tokens: main.cpp:33: condition on a macro without the macro's name
+forge tokens: main.cpp:37: condition that cannot be evaluated
+forge tokens: main.cpp:52: #elif or #else without #if
+forge tokens: main.cpp:54: #endif without #if
+forge tokens: main.cpp:56: #elif or #else without #if
+forge tokens: open.h:1: conditional without its #endif
+forge tokens: main.cpp:61: conditional without its #endif
+forge tokens: main.cpp:59: conditional without its #endif
+== lineDirectives
+-- file main.cpp
+__LINE__ __FILE__
+#line 100
+__LINE__ __FILE__
+#line 200 "other.cpp"
+__LINE__ __FILE__
+# 300 "third.cpp"
+__LINE__ __FILE__
+#define L 400
+#line L
+__LINE__
+#define LF 500 "fifth.cpp"
+#line LF
+__LINE__ __FILE__
+#line 0
+__LINE__
+#line x
+__LINE__
+#line 10 20
+__LINE__
+#line 4294967296
+__LINE__
+#line 4294967295
+__LINE__
+#line 77
+#line "a"
+__LINE__
+#line 5 "a" extra
+__LINE__ __FILE__
+#line 010
+__LINE__
+#line 0x10
+__LINE__
+#line 7 L"wide.cpp"
+__LINE__ __FILE__
+#line 8 "a\\b\"c.cpp"
+__LINE__ __FILE__
+#line
+__LINE__
+#line 20u
+__LINE__
+#line 1'000
+__LINE__
+#define F(x) x __LINE__
+#line 30 "sixth.cpp"
+F(
+a
+) __LINE__
+#line 40 \
+  "spliced.cpp"
+__LINE__ __FILE__
+#include "h.h"
+__LINE__ __FILE__
+# 9 "marked.cpp" 3
+#include "h.h"
+__LINE__ __FILE__ __BASE_FILE__ __FILE_NAME__ __INCLUDE_LEVEL__
+-- file h.h
+__LINE__ __INCLUDE_LEVEL__
+#line 50
+__LINE__ __BASE_FILE__ __FILE_NAME__
+#line 60 "dir/inner.h"
+__LINE__ __FILE__ __FILE_NAME__
+-- clang 1
+literal 1
+literal "main.cpp"
+literal 100
+literal "main.cpp"
+literal 200
+literal "other.cpp"
+literal 300
+literal "third.cpp"
+literal 400
+literal 500
+literal "fifth.cpp"
+literal 0
+literal 2
+literal 4
+literal 6
+literal 4294967295
+literal 78
+literal 5
+literal "a"
+literal 10
+literal 12
+literal 14
+literal "a"
+literal 8
+literal "a\\b\"c.cpp"
+literal 10
+literal 12
+literal 1000
+name a
+literal 32
+literal 32
+literal 41
+literal "spliced.cpp"
+literal 1
+literal 1
+literal 50
+literal "spliced.cpp" "h.h"
+literal 60
+literal "dir/inner.h" "inner.h"
+literal 43
+literal "spliced.cpp"
+literal 1
+literal 1
+literal 50
+literal "marked.cpp" "h.h"
+literal 60
+literal "dir/inner.h" "inner.h"
+literal 10
+literal "marked.cpp" "marked.cpp" "marked.cpp"
+literal 0
+! 1:7: error: #line directive requires a positive integer argument
+! 3:10: error: invalid filename for #line directive
+! 5:7: error: #line directive requires a positive integer argument
+! 77:7: error: #line directive requires a positive integer argument
+! 79:13: warning: extra tokens at end of #line directive [-Wextra-tokens]
+! 6:7: warning: #line directive interprets number as decimal, not octal
+! 11:8: error: #line directive requires a simple digit sequence
+! 13:9: error: invalid filename for #line directive
+! 9:6: error: #line directive requires a positive integer argument
+! 11:9: error: #line directive requires a simple digit sequence
+-- forge 1
+forge tokens: main.cpp:16: #line without a line number and then nothing or a file name in quotes
+forge tokens: main.cpp:18: #line without a line number and then nothing or a file name in quotes
+forge tokens: main.cpp:20: #line without a line number and then nothing or a file name in quotes
+forge tokens: main.cpp:25: #line without a line number and then nothing or a file name in quotes
+forge tokens: main.cpp:27: tokens after the file name of a #line
+forge tokens: main.cpp:31: #line without a line number and then nothing or a file name in quotes
+forge tokens: main.cpp:33: #line without a line number and then nothing or a file name in quotes
+forge tokens: main.cpp:37: #line without a line number and then nothing or a file name in quotes
+forge tokens: main.cpp:39: #line without a line number and then nothing or a file name in quotes
+== directivesOfAllKinds
+-- file main.cpp
+#warning this is "a warning
+#error the message 'here
+#pragma once
+#pragma omp parallel for
+#pragma STDC FP_CONTRACT ON
+a _Pragma("once") b
+c _Pragma("omp parallel") d
+#ident "x"
+#sccs "x"
+#assert x(y)
+#unassert x
+#unknown
+#
+#   
+#import "h.h"
+#import "h.h"
+#pragma message("x")
+#pragma clang diagnostic push
+#pragma pack(push, 1)
+#pragma comment(lib, "x")
+#pragma region R
+#define X 1
+#pragma push_macro("X")
+#undef X
+#define X 2
+X
+#pragma pop_macro("X")
+X
+#pragma push_macro("Y")
+#define Y 3
+Y
+#pragma pop_macro("Y")
+Y
+#pragma pop_macro("Z")
+#define P _Pragma("omp x") after
+P
+#define STR(x) #x
+#define PR(x) _Pragma(STR(x))
+PR(omp y) e
+_Pragma(L"wide") f
+_Pragma("a\\b\"c") g
+_Pragma(1) h
+_Pragma i
+#if 0
+#unknown
+#error not reached
+#warning not reached
+#embed "h.h"
+#endif
+#error
+#warning
+#pragma
+#42
+#42 "x.cpp" 3
+k __LINE__ __FILE__
+#if defined(_Pragma) && !defined(__pragma)
+l
+#endif
+#include "twice.h"
+#include "twice.h"
+-- file h.h
+imported
+-- file twice.h
+_Pragma("once") twice
+-- clang 1
+name a
+name b
+name c
+name d
+name imported
+literal 2
+literal 1
+literal 3
+name Y
+name after
+name e
+name f
+name g
+name h
+name i
+name k
+literal 42
+literal "x.cpp"
+name l
+name twice
+! 1:2: warning: this is "a warning [-W#warnings]
+! 2:2: error: the message 'here
+! 3:9: warning: #pragma once in main file [-Wpragma-once-outside-header]
+! 6:3: warning: #pragma once in main file [-Wpragma-once-outside-header]
+! 10:2: error: invalid preprocessing directive
+! 11:2: error: invalid preprocessing directive
+! 12:2: error: invalid preprocessing directive
+! 17:9: warning: x [-W#pragma-messages]
+! 34:9: warning: pragma pop_macro could not pop 'Z', no matching push_macro [-Wignored-pragmas]
+! 41:1: warning: missing terminating '"' character [-Winvalid-pp-token]
+! 42:1: error: _Pragma takes a parenthesized string literal
+! 43:1: error: _Pragma takes a parenthesized string literal
+! 50:2: error: 
+! 51:2: warning:  [-W#warnings]
+-- forge 1
+forge tokens: main.cpp:1: #warning: this is "a warning
+forge tokens: main.cpp:2: #error: the message 'here
+forge tokens: main.cpp:10: directive that is none of the language: assert
+forge tokens: main.cpp:11: directive that is none of the language: unassert
+forge tokens: main.cpp:12: directive that is none of the language: unknown
+forge tokens: main.cpp:34: pop_macro without a push_macro of Z
+forge tokens: main.cpp:42: no pragma in parentheses after _Pragma
+forge tokens: main.cpp:43: no pragma in parentheses after _Pragma
+forge tokens: main.cpp:50: #error:
+forge tokens: main.cpp:51: #warning:
+== includeNext -Ia -Ib -Ic
+-- file main.cpp
+#include <h.h>
+#include <only.h>
+#include_next <h.h>
+#if __has_include_next(<h.h>)
+yes1
+#endif
+#include_next <nowhere.h>
+-- file a/h.h
+a_h
+#include_next <h.h>
+#if __has_include_next(<h.h>)
+a_has_next
+#endif
+#if __has_include_next(<only.h>)
+a_has_only
+#endif
+#if __has_include_next("only.h")
+a_has_only_quoted
+#endif
+-- file b/h.h
+b_h
+#include_next "h.h"
+#if __has_include_next(<h.h>)
+b_has_next
+#else
+b_has_no_next
+#endif
+#define NEXT <h.h>
+-- file c/h.h
+c_h
+#if __has_include_next(<h.h>)
+c_has_next
+#else
+c_has_no_next
+#endif
+#ifdef NEXT
+#include_next NEXT
+#endif
+-- file b/only.h
+b_only
+#include_next <only.h>
+-- clang 1
+name a_h
+name b_h
+name c_h
+name c_has_no_next
+name b_has_next
+name a_has_next
+name a_has_only
+name a_has_only_quoted
+name b_only
+name a_h
+name b_h
+name c_h
+name c_has_no_next
+name b_has_next
+name a_has_next
+name a_has_only
+name a_has_only_quoted
+name yes1
+-- forge 0
+== microsoftPragma --target=x86_64-pc-windows-msvc
+-- file main.cpp
+a __pragma(warning(push)) b
+#define DISABLE(n) __pragma(warning(disable : n))
+DISABLE(4996) c
+#if defined(__pragma)
+d
+#endif
+__pragma(once) e
+__pragma f
+-- clang 1
+name a
+name b
+name c
+name d
+name e
+name f
+! 7:10: warning: #pragma once in main file [-Wpragma-once-outside-header]
+! 8:1: error: _Pragma takes a parenthesized string literal
+-- forge 1
+forge tokens: main.cpp:8: no pragma in parentheses after __pragma
+== splices
+-- file main.cpp
+a\ 
+b
+"x\	
+y"
+u8\
+R"(r1)"
+L\
+"w"
+"s"_s\
+uf
+R"(k)"_a\
+b
+R"(one\
+two)" c
+#define TWO 1 \   
++ 1
+TWO
+// comment \ 
+still comment
+1'0\
+00 d
+last
+-- clang 0
+name ab
+literal "xy" u8R"(r1)" L"w" "s"_suf R"(k)"_ab R"(one\\ntwo)"
+name c
+literal 1
+operator +
+literal 1
+literal 1'000
+name d
+name last
+! 1:3: warning: backslash and newline separated by space [-Wbackslash-newline-escape]
+! 3:4: warning: backslash and newline separated by space [-Wbackslash-newline-escape]
+! 15:16: warning: backslash and newline separated by space [-Wbackslash-newline-escape]
+! 18:12: warning: backslash and newline separated by space [-Wbackslash-newline-escape]
+-- forge 1
+forge tokens: main.cpp:3: strings joined across two prefixes or two suffixes: "xy" u8R"(r1)" L"w" "s"_suf R"(k)"_ab R"(one\
+two)"
+== spliceInARawDelimiter
+-- file main.cpp
+R"d\
+e(body)d\
+e" after
+next
+-- clang 1
+other R"d\\ne(body)d\\ne"
+name after
+name next
+! 1:4: error: invalid character '\' in raw string delimiter; use PREFIX( )PREFIX to delimit raw string
+-- forge 1
+forge tokens: main.cpp:1: raw string with a delimiter the language does not take
+== quotesWithoutEnd
+-- file main.cpp
+a "abc
+b 'c
+#if 0
+"inactive 'x
+#endif
+#define Q "open
+d Q
+#error don't stop
+e ' f
+g
+-- clang 1
+name a
+other "abc
+name b
+other 'c
+name d
+other "open
+name e
+other ' f
+name g
+! 1:3: warning: missing terminating '"' character [-Winvalid-pp-token]
+! 2:3: warning: missing terminating ' character [-Winvalid-pp-token]
+! 6:11: warning: missing terminating '"' character [-Winvalid-pp-token]
+! 8:2: error: don't stop
+! 9:3: warning: missing terminating ' character [-Winvalid-pp-token]
+-- forge 1
+forge tokens: main.cpp:8: #error: don't stop
+forge tokens: main.cpp:1: string without its closing quote
+forge tokens: main.cpp:2: character literal without its closing quote
+forge tokens: main.cpp:7: string without its closing quote
+forge tokens: main.cpp:9: character literal without its closing quote
+== rawWithoutEnd
+-- file main.cpp
+a R"x(abc
+)y"
+b
+-- clang 1
+name a
+other R"x(abc\n)y"\nb\n
+! 1:3: error: raw string missing terminating delimiter )x"
+-- forge 1
+forge tokens: main.cpp:1: raw string that never closes
+== commentWithoutEnd
+-- file main.cpp
+a /* never
+b
+-- clang 1
+name a
+! 1:3: error: unterminated /* comment
+-- forge 1
+forge tokens: main.cpp:1: block comment that never closes
+== commentWithoutEndInAnInactiveBranch
+-- file main.cpp
+a
+#if 0
+b /* never
+c
+-- clang 1
+name a
+! 2:2: error: unterminated conditional directive
+-- forge 1
+forge tokens: main.cpp:2: conditional without its #endif
+== rawInAnInactiveBranch
+-- file main.cpp
+#if 0
+R"x(
+#endif
+)x" a
+#endif
+b
+-- clang 0
+name b
+-- forge 0
+== rawDelimiters
+-- file main.cpp
+R"0123456789abcdef(ok16)0123456789abcdef" a
+R"0123456789abcdefg(bad17)0123456789abcdefg" b
+R"a b(x)a b" c
+R"a\b(x)a\b" d
+R"a)b(x)a)b" e
+R"<>[]{}#%^&*+=|~/(y)<>[]{}#%^&*+=|~/" f
+R"-_.,;:!?'(z)-_.,;:!?'" g
+R"$@`(z)$@`" h
+R"a	b(x)a	b" i
+R"(x)" j
+-- clang 1
+literal R"0123456789abcdef(ok16)0123456789abcdef"
+name a
+other R"0123456789abcdefg(bad17)0123456789abcdefg"
+name b
+other R"a b(x)a b"
+name c
+other R"a\b(x)a\b"
+name d
+other R"a)b(x)a)b"
+name e
+literal R"<>[]{}#%^&*+=|~/(y)<>[]{}#%^&*+=|~/"
+name f
+literal R"-_.,;:!?'(z)-_.,;:!?'"
+name g
+literal R"$@`(z)$@`"
+name h
+other R"a\tb(x)a\tb"
+name i
+literal R"(x)"
+name j
+! 2:19: error: raw string delimiter longer than 16 characters; use PREFIX( )PREFIX to delimit raw string
+! 3:4: error: invalid character ' ' in raw string delimiter; use PREFIX( )PREFIX to delimit raw string
+! 4:4: error: invalid character '\' in raw string delimiter; use PREFIX( )PREFIX to delimit raw string
+! 5:4: error: invalid character ')' in raw string delimiter; use PREFIX( )PREFIX to delimit raw string
+! 9:4: error: invalid character '	' in raw string delimiter; use PREFIX( )PREFIX to delimit raw string
+-- forge 1
+forge tokens: main.cpp:2: raw string with a delimiter the language does not take
+forge tokens: main.cpp:3: raw string with a delimiter the language does not take
+forge tokens: main.cpp:4: raw string with a delimiter the language does not take
+forge tokens: main.cpp:5: raw string with a delimiter the language does not take
+forge tokens: main.cpp:9: raw string with a delimiter the language does not take
+== lexedAsCxx03 -std=c++03
+-- file main.cpp
+R"(x)" a
+u8"s" b
+u"t" c
+u8'c' d
+u'e' e
+1'000 f
+"x"_s g
+"y"sv h
+h<::i> j
+1 <=> 2 k
+0x1p+3 l
+1p+3 m
+0xe+1 n
+1e+1 o
+p::q r
+s // t
+u
+x and y
+"%"PRIu64 v
+'c'_w w
+0x1_a.p+3 z
+-- clang 0
+name R
+literal "(x)"
+name a
+name u8
+literal "s"
+name b
+name u
+literal "t"
+name c
+name u8
+literal 'c'
+name d
+name u
+literal 'e'
+name e
+literal 1
+other '000 f
+literal "x"
+name _s
+name g
+literal "y"
+name sv
+name h
+name h
+operator <:
+operator :
+name i
+operator >
+name j
+literal 1
+operator <=
+operator >
+literal 2
+name k
+literal 0x1p+3
+name l
+literal 1p
+operator +
+literal 3
+name m
+literal 0xe+1
+name n
+literal 1e+1
+name o
+name p
+operator ::
+name q
+name r
+name s
+name u
+name x
+operator and
+name y
+literal "%"
+name PRIu64
+name v
+literal 'c'
+name _w
+name w
+literal 0x1_a.p
+operator +
+literal 3
+name z
+! 6:2: warning: missing terminating ' character [-Winvalid-pp-token]
+! 10:3: warning: '<=>' is a single token in C++20; add a space to avoid a change in behavior [-Wc++20-compat]
+-- forge 1
+forge tokens: main.cpp:6: character literal without its closing quote
+forge tokens: main.cpp:12: literal the language does not take: 1p
+forge tokens: main.cpp:13: literal the language does not take: 0xe+1
+forge tokens: main.cpp:21: literal the language does not take: 0x1_a.p
+== lexedAsCxx11 -std=c++11
+-- file main.cpp
+R"(x)" a
+u8"s" b
+u"t" c
+u8'c' d
+u'e' e
+1'000 f
+"x"_s g
+"y"sv h
+h<::i> j
+1 <=> 2 k
+0x1p+3 l
+1p+3 m
+0xe+1 n
+1e+1 o
+p::q r
+s // t
+u
+x and y
+"%"PRIu64 v
+'c'_w w
+0x1_a.p+3 z
+-- clang 1
+literal R"(x)"
+name a
+literal u8"s"
+name b
+literal u"t"
+name c
+name u8
+literal 'c'
+name d
+literal u'e'
+name e
+literal 1
+other '000 f
+literal "x"_s
+name g
+literal "y"
+name sv
+name h
+name h
+operator <
+operator ::
+name i
+operator >
+name j
+literal 1
+operator <=
+operator >
+literal 2
+name k
+literal 0x1p+3
+name l
+literal 1p
+operator +
+literal 3
+name m
+literal 0xe+1
+name n
+literal 1e+1
+name o
+name p
+operator ::
+name q
+name r
+name s
+name u
+name x
+operator and
+name y
+literal "%"
+name PRIu64
+name v
+literal 'c'_w
+name w
+literal 0x1_a.p
+operator +
+literal 3
+name z
+! 6:2: warning: missing terminating ' character [-Winvalid-pp-token]
+! 8:4: error: invalid suffix on literal; C++11 requires a space between literal and identifier [-Wreserved-user-defined-literal]
+! 10:3: warning: '<=>' is a single token in C++20; add a space to avoid a change in behavior [-Wc++20-compat]
+! 19:4: error: invalid suffix on literal; C++11 requires a space between literal and identifier [-Wreserved-user-defined-literal]
+-- forge 1
+forge tokens: main.cpp:6: character literal without its closing quote
+forge tokens: main.cpp:12: literal the language does not take: 1p
+forge tokens: main.cpp:13: literal the language does not take: 0xe+1
+forge tokens: main.cpp:21: literal the language does not take: 0x1_a.p
+== lexedAsCxx14 -std=c++14
+-- file main.cpp
+R"(x)" a
+u8"s" b
+u"t" c
+u8'c' d
+u'e' e
+1'000 f
+"x"_s g
+"y"sv h
+h<::i> j
+1 <=> 2 k
+0x1p+3 l
+1p+3 m
+0xe+1 n
+1e+1 o
+p::q r
+s // t
+u
+x and y
+"%"PRIu64 v
+'c'_w w
+0x1_a.p+3 z
+-- clang 1
+literal R"(x)"
+name a
+literal u8"s"
+name b
+literal u"t"
+name c
+name u8
+literal 'c'
+name d
+literal u'e'
+name e
+literal 1'000
+name f
+literal "x"_s
+name g
+literal "y"sv
+name h
+name h
+operator <
+operator ::
+name i
+operator >
+name j
+literal 1
+operator <=
+operator >
+literal 2
+name k
+literal 0x1p+3
+name l
+literal 1p
+operator +
+literal 3
+name m
+literal 0xe+1
+name n
+literal 1e+1
+name o
+name p
+operator ::
+name q
+name r
+name s
+name u
+name x
+operator and
+name y
+literal "%"
+name PRIu64
+name v
+literal 'c'_w
+name w
+literal 0x1_a.p
+operator +
+literal 3
+name z
+! 10:3: warning: '<=>' is a single token in C++20; add a space to avoid a change in behavior [-Wc++20-compat]
+! 19:4: error: invalid suffix on literal; C++11 requires a space between literal and identifier [-Wreserved-user-defined-literal]
+-- forge 1
+forge tokens: main.cpp:12: literal the language does not take: 1p
+forge tokens: main.cpp:13: literal the language does not take: 0xe+1
+forge tokens: main.cpp:21: literal the language does not take: 0x1_a.p
+== lexedAsCxx17 -std=c++17
+-- file main.cpp
+R"(x)" a
+u8"s" b
+u"t" c
+u8'c' d
+u'e' e
+1'000 f
+"x"_s g
+"y"sv h
+h<::i> j
+1 <=> 2 k
+0x1p+3 l
+1p+3 m
+0xe+1 n
+1e+1 o
+p::q r
+s // t
+u
+x and y
+"%"PRIu64 v
+'c'_w w
+0x1_a.p+3 z
+-- clang 1
+literal R"(x)"
+name a
+literal u8"s"
+name b
+literal u"t"
+name c
+literal u8'c'
+name d
+literal u'e'
+name e
+literal 1'000
+name f
+literal "x"_s
+name g
+literal "y"sv
+name h
+name h
+operator <
+operator ::
+name i
+operator >
+name j
+literal 1
+operator <=
+operator >
+literal 2
+name k
+literal 0x1p+3
+name l
+literal 1p
+operator +
+literal 3
+name m
+literal 0xe+1
+name n
+literal 1e+1
+name o
+name p
+operator ::
+name q
+name r
+name s
+name u
+name x
+operator and
+name y
+literal "%"
+name PRIu64
+name v
+literal 'c'_w
+name w
+literal 0x1_a.p+3
+name z
+! 10:3: warning: '<=>' is a single token in C++20; add a space to avoid a change in behavior [-Wc++20-compat]
+! 19:4: error: invalid suffix on literal; C++11 requires a space between literal and identifier [-Wreserved-user-defined-literal]
+-- forge 1
+forge tokens: main.cpp:12: literal the language does not take: 1p
+forge tokens: main.cpp:13: literal the language does not take: 0xe+1
+forge tokens: main.cpp:21: literal the language does not take: 0x1_a.p+3
+== lexedAsCxx20 -std=c++20
+-- file main.cpp
+R"(x)" a
+u8"s" b
+u"t" c
+u8'c' d
+u'e' e
+1'000 f
+"x"_s g
+"y"sv h
+h<::i> j
+1 <=> 2 k
+0x1p+3 l
+1p+3 m
+0xe+1 n
+1e+1 o
+p::q r
+s // t
+u
+x and y
+"%"PRIu64 v
+'c'_w w
+0x1_a.p+3 z
+-- clang 1
+literal R"(x)"
+name a
+literal u8"s"
+name b
+literal u"t"
+name c
+literal u8'c'
+name d
+literal u'e'
+name e
+literal 1'000
+name f
+literal "x"_s
+name g
+literal "y"sv
+name h
+name h
+operator <
+operator ::
+name i
+operator >
+name j
+literal 1
+operator <=>
+literal 2
+name k
+literal 0x1p+3
+name l
+literal 1p
+operator +
+literal 3
+name m
+literal 0xe+1
+name n
+literal 1e+1
+name o
+name p
+operator ::
+name q
+name r
+name s
+name u
+name x
+operator and
+name y
+literal "%"
+name PRIu64
+name v
+literal 'c'_w
+name w
+literal 0x1_a.p+3
+name z
+! 19:4: error: invalid suffix on literal; C++11 requires a space between literal and identifier [-Wreserved-user-defined-literal]
+-- forge 1
+forge tokens: main.cpp:12: literal the language does not take: 1p
+forge tokens: main.cpp:13: literal the language does not take: 0xe+1
+forge tokens: main.cpp:21: literal the language does not take: 0x1_a.p+3
+== lexedAsCxx23 -std=c++23
+-- file main.cpp
+R"(x)" a
+u8"s" b
+u"t" c
+u8'c' d
+u'e' e
+1'000 f
+"x"_s g
+"y"sv h
+h<::i> j
+1 <=> 2 k
+0x1p+3 l
+1p+3 m
+0xe+1 n
+1e+1 o
+p::q r
+s // t
+u
+x and y
+"%"PRIu64 v
+'c'_w w
+0x1_a.p+3 z
+-- clang 1
+literal R"(x)"
+name a
+literal u8"s"
+name b
+literal u"t"
+name c
+literal u8'c'
+name d
+literal u'e'
+name e
+literal 1'000
+name f
+literal "x"_s
+name g
+literal "y"sv
+name h
+name h
+operator <
+operator ::
+name i
+operator >
+name j
+literal 1
+operator <=>
+literal 2
+name k
+literal 0x1p+3
+name l
+literal 1p
+operator +
+literal 3
+name m
+literal 0xe+1
+name n
+literal 1e+1
+name o
+name p
+operator ::
+name q
+name r
+name s
+name u
+name x
+operator and
+name y
+literal "%"
+name PRIu64
+name v
+literal 'c'_w
+name w
+literal 0x1_a.p+3
+name z
+! 19:4: error: invalid suffix on literal; C++11 requires a space between literal and identifier [-Wreserved-user-defined-literal]
+-- forge 1
+forge tokens: main.cpp:12: literal the language does not take: 1p
+forge tokens: main.cpp:13: literal the language does not take: 0xe+1
+forge tokens: main.cpp:21: literal the language does not take: 0x1_a.p+3
+== lexedAsgnuxx03 -std=gnu++03
+-- file main.cpp
+R"(x)" a
+u8"s" b
+u"t" c
+u8'c' d
+u'e' e
+1'000 f
+"x"_s g
+"y"sv h
+h<::i> j
+1 <=> 2 k
+0x1p+3 l
+1p+3 m
+0xe+1 n
+1e+1 o
+p::q r
+s // t
+u
+x and y
+"%"PRIu64 v
+'c'_w w
+0x1_a.p+3 z
+-- clang 0
+name R
+literal "(x)"
+name a
+name u8
+literal "s"
+name b
+name u
+literal "t"
+name c
+name u8
+literal 'c'
+name d
+name u
+literal 'e'
+name e
+literal 1
+other '000 f
+literal "x"
+name _s
+name g
+literal "y"
+name sv
+name h
+name h
+operator <:
+operator :
+name i
+operator >
+name j
+literal 1
+operator <=
+operator >
+literal 2
+name k
+literal 0x1p+3
+name l
+literal 1p
+operator +
+literal 3
+name m
+literal 0xe+1
+name n
+literal 1e+1
+name o
+name p
+operator ::
+name q
+name r
+name s
+name u
+name x
+operator and
+name y
+literal "%"
+name PRIu64
+name v
+literal 'c'
+name _w
+name w
+literal 0x1_a.p
+operator +
+literal 3
+name z
+! 6:2: warning: missing terminating ' character [-Winvalid-pp-token]
+! 10:3: warning: '<=>' is a single token in C++20; add a space to avoid a change in behavior [-Wc++20-compat]
+-- forge 1
+forge tokens: main.cpp:6: character literal without its closing quote
+forge tokens: main.cpp:12: literal the language does not take: 1p
+forge tokens: main.cpp:13: literal the language does not take: 0xe+1
+forge tokens: main.cpp:21: literal the language does not take: 0x1_a.p
+== lexedAsC89 -std=c89
+-- file main.c
+R"(x)" a
+u8"s" b
+u"t" c
+u8'c' d
+u'e' e
+1'000 f
+"x"_s g
+"y"sv h
+h<::i> j
+1 <=> 2 k
+0x1p+3 l
+1p+3 m
+0xe+1 n
+1e+1 o
+p::q r
+s // t
+u
+x and y
+"%"PRIu64 v
+'c'_w w
+0x1_a.p+3 z
+-- clang 0
+name R
+literal "(x)"
+name a
+name u8
+literal "s"
+name b
+name u
+literal "t"
+name c
+name u8
+literal 'c'
+name d
+name u
+literal 'e'
+name e
+literal 1
+other '000 f
+literal "x"
+name _s
+name g
+literal "y"
+name sv
+name h
+name h
+operator <
+operator ::
+name i
+operator >
+name j
+literal 1
+operator <=
+operator >
+literal 2
+name k
+literal 0x1p+3
+name l
+literal 1p
+operator +
+literal 3
+name m
+literal 0xe+1
+name n
+literal 1e+1
+name o
+name p
+operator ::
+name q
+name r
+name s
+operator /
+operator /
+name t
+name u
+name x
+name and
+name y
+literal "%"
+name PRIu64
+name v
+literal 'c'
+name _w
+name w
+literal 0x1_a.p
+operator +
+literal 3
+name z
+! 6:2: warning: missing terminating ' character [-Winvalid-pp-token]
+-- forge 1
+forge tokens: main.c:6: character literal without its closing quote
+forge tokens: main.c:12: literal the language does not take: 1p
+forge tokens: main.c:13: literal the language does not take: 0xe+1
+forge tokens: main.c:21: literal the language does not take: 0x1_a.p
+== lexedAsGnu89 -std=gnu89
+-- file main.c
+R"(x)" a
+u8"s" b
+u"t" c
+u8'c' d
+u'e' e
+1'000 f
+"x"_s g
+"y"sv h
+h<::i> j
+1 <=> 2 k
+0x1p+3 l
+1p+3 m
+0xe+1 n
+1e+1 o
+p::q r
+s // t
+u
+x and y
+"%"PRIu64 v
+'c'_w w
+0x1_a.p+3 z
+-- clang 0
+name R
+literal "(x)"
+name a
+name u8
+literal "s"
+name b
+name u
+literal "t"
+name c
+name u8
+literal 'c'
+name d
+name u
+literal 'e'
+name e
+literal 1
+other '000 f
+literal "x"
+name _s
+name g
+literal "y"
+name sv
+name h
+name h
+operator <:
+operator :
+name i
+operator >
+name j
+literal 1
+operator <=
+operator >
+literal 2
+name k
+literal 0x1p+3
+name l
+literal 1p
+operator +
+literal 3
+name m
+literal 0xe+1
+name n
+literal 1e+1
+name o
+name p
+operator ::
+name q
+name r
+name s
+name u
+name x
+name and
+name y
+literal "%"
+name PRIu64
+name v
+literal 'c'
+name _w
+name w
+literal 0x1_a.p
+operator +
+literal 3
+name z
+! 6:2: warning: missing terminating ' character [-Winvalid-pp-token]
+-- forge 1
+forge tokens: main.c:6: character literal without its closing quote
+forge tokens: main.c:12: literal the language does not take: 1p
+forge tokens: main.c:13: literal the language does not take: 0xe+1
+forge tokens: main.c:21: literal the language does not take: 0x1_a.p
+== lexedAsC99 -std=c99
+-- file main.c
+R"(x)" a
+u8"s" b
+u"t" c
+u8'c' d
+u'e' e
+1'000 f
+"x"_s g
+"y"sv h
+h<::i> j
+1 <=> 2 k
+0x1p+3 l
+1p+3 m
+0xe+1 n
+1e+1 o
+p::q r
+s // t
+u
+x and y
+"%"PRIu64 v
+'c'_w w
+0x1_a.p+3 z
+-- clang 0
+name R
+literal "(x)"
+name a
+name u8
+literal "s"
+name b
+name u
+literal "t"
+name c
+name u8
+literal 'c'
+name d
+name u
+literal 'e'
+name e
+literal 1
+other '000 f
+literal "x"
+name _s
+name g
+literal "y"
+name sv
+name h
+name h
+operator <:
+operator :
+name i
+operator >
+name j
+literal 1
+operator <=
+operator >
+literal 2
+name k
+literal 0x1p+3
+name l
+literal 1p+3
+name m
+literal 0xe+1
+name n
+literal 1e+1
+name o
+name p
+operator ::
+name q
+name r
+name s
+name u
+name x
+name and
+name y
+literal "%"
+name PRIu64
+name v
+literal 'c'
+name _w
+name w
+literal 0x1_a.p+3
+name z
+! 6:2: warning: missing terminating ' character [-Winvalid-pp-token]
+-- forge 1
+forge tokens: main.c:6: character literal without its closing quote
+forge tokens: main.c:12: literal the language does not take: 1p+3
+forge tokens: main.c:13: literal the language does not take: 0xe+1
+forge tokens: main.c:21: literal the language does not take: 0x1_a.p+3
+== lexedAsGnu99 -std=gnu99
+-- file main.c
+R"(x)" a
+u8"s" b
+u"t" c
+u8'c' d
+u'e' e
+1'000 f
+"x"_s g
+"y"sv h
+h<::i> j
+1 <=> 2 k
+0x1p+3 l
+1p+3 m
+0xe+1 n
+1e+1 o
+p::q r
+s // t
+u
+x and y
+"%"PRIu64 v
+'c'_w w
+0x1_a.p+3 z
+-- clang 0
+literal R"(x)"
+name a
+name u8
+literal "s"
+name b
+name u
+literal "t"
+name c
+name u8
+literal 'c'
+name d
+name u
+literal 'e'
+name e
+literal 1
+other '000 f
+literal "x"
+name _s
+name g
+literal "y"
+name sv
+name h
+name h
+operator <:
+operator :
+name i
+operator >
+name j
+literal 1
+operator <=
+operator >
+literal 2
+name k
+literal 0x1p+3
+name l
+literal 1p+3
+name m
+literal 0xe+1
+name n
+literal 1e+1
+name o
+name p
+operator ::
+name q
+name r
+name s
+name u
+name x
+name and
+name y
+literal "%"
+name PRIu64
+name v
+literal 'c'
+name _w
+name w
+literal 0x1_a.p+3
+name z
+! 6:2: warning: missing terminating ' character [-Winvalid-pp-token]
+-- forge 1
+forge tokens: main.c:6: character literal without its closing quote
+forge tokens: main.c:12: literal the language does not take: 1p+3
+forge tokens: main.c:13: literal the language does not take: 0xe+1
+forge tokens: main.c:21: literal the language does not take: 0x1_a.p+3
+== lexedAsC11 -std=c11
+-- file main.c
+R"(x)" a
+u8"s" b
+u"t" c
+u8'c' d
+u'e' e
+1'000 f
+"x"_s g
+"y"sv h
+h<::i> j
+1 <=> 2 k
+0x1p+3 l
+1p+3 m
+0xe+1 n
+1e+1 o
+p::q r
+s // t
+u
+x and y
+"%"PRIu64 v
+'c'_w w
+0x1_a.p+3 z
+-- clang 0
+name R
+literal "(x)"
+name a
+literal u8"s"
+name b
+literal u"t"
+name c
+name u8
+literal 'c'
+name d
+literal u'e'
+name e
+literal 1
+other '000 f
+literal "x"
+name _s
+name g
+literal "y"
+name sv
+name h
+name h
+operator <:
+operator :
+name i
+operator >
+name j
+literal 1
+operator <=
+operator >
+literal 2
+name k
+literal 0x1p+3
+name l
+literal 1p+3
+name m
+literal 0xe+1
+name n
+literal 1e+1
+name o
+name p
+operator ::
+name q
+name r
+name s
+name u
+name x
+name and
+name y
+literal "%"
+name PRIu64
+name v
+literal 'c'
+name _w
+name w
+literal 0x1_a.p+3
+name z
+! 6:2: warning: missing terminating ' character [-Winvalid-pp-token]
+-- forge 1
+forge tokens: main.c:6: character literal without its closing quote
+forge tokens: main.c:12: literal the language does not take: 1p+3
+forge tokens: main.c:13: literal the language does not take: 0xe+1
+forge tokens: main.c:21: literal the language does not take: 0x1_a.p+3
+== lexedAsC17 -std=c17
+-- file main.c
+R"(x)" a
+u8"s" b
+u"t" c
+u8'c' d
+u'e' e
+1'000 f
+"x"_s g
+"y"sv h
+h<::i> j
+1 <=> 2 k
+0x1p+3 l
+1p+3 m
+0xe+1 n
+1e+1 o
+p::q r
+s // t
+u
+x and y
+"%"PRIu64 v
+'c'_w w
+0x1_a.p+3 z
+-- clang 0
+name R
+literal "(x)"
+name a
+literal u8"s"
+name b
+literal u"t"
+name c
+name u8
+literal 'c'
+name d
+literal u'e'
+name e
+literal 1
+other '000 f
+literal "x"
+name _s
+name g
+literal "y"
+name sv
+name h
+name h
+operator <:
+operator :
+name i
+operator >
+name j
+literal 1
+operator <=
+operator >
+literal 2
+name k
+literal 0x1p+3
+name l
+literal 1p+3
+name m
+literal 0xe+1
+name n
+literal 1e+1
+name o
+name p
+operator ::
+name q
+name r
+name s
+name u
+name x
+name and
+name y
+literal "%"
+name PRIu64
+name v
+literal 'c'
+name _w
+name w
+literal 0x1_a.p+3
+name z
+! 6:2: warning: missing terminating ' character [-Winvalid-pp-token]
+-- forge 1
+forge tokens: main.c:6: character literal without its closing quote
+forge tokens: main.c:12: literal the language does not take: 1p+3
+forge tokens: main.c:13: literal the language does not take: 0xe+1
+forge tokens: main.c:21: literal the language does not take: 0x1_a.p+3
+== lexedAsGnu17 -std=gnu17
+-- file main.c
+R"(x)" a
+u8"s" b
+u"t" c
+u8'c' d
+u'e' e
+1'000 f
+"x"_s g
+"y"sv h
+h<::i> j
+1 <=> 2 k
+0x1p+3 l
+1p+3 m
+0xe+1 n
+1e+1 o
+p::q r
+s // t
+u
+x and y
+"%"PRIu64 v
+'c'_w w
+0x1_a.p+3 z
+-- clang 0
+literal R"(x)"
+name a
+literal u8"s"
+name b
+literal u"t"
+name c
+name u8
+literal 'c'
+name d
+literal u'e'
+name e
+literal 1
+other '000 f
+literal "x"
+name _s
+name g
+literal "y"
+name sv
+name h
+name h
+operator <:
+operator :
+name i
+operator >
+name j
+literal 1
+operator <=
+operator >
+literal 2
+name k
+literal 0x1p+3
+name l
+literal 1p+3
+name m
+literal 0xe+1
+name n
+literal 1e+1
+name o
+name p
+operator ::
+name q
+name r
+name s
+name u
+name x
+name and
+name y
+literal "%"
+name PRIu64
+name v
+literal 'c'
+name _w
+name w
+literal 0x1_a.p+3
+name z
+! 6:2: warning: missing terminating ' character [-Winvalid-pp-token]
+-- forge 1
+forge tokens: main.c:6: character literal without its closing quote
+forge tokens: main.c:12: literal the language does not take: 1p+3
+forge tokens: main.c:13: literal the language does not take: 0xe+1
+forge tokens: main.c:21: literal the language does not take: 0x1_a.p+3
+== lexedAsC23 -std=c23
+-- file main.c
+R"(x)" a
+u8"s" b
+u"t" c
+u8'c' d
+u'e' e
+1'000 f
+"x"_s g
+"y"sv h
+h<::i> j
+1 <=> 2 k
+0x1p+3 l
+1p+3 m
+0xe+1 n
+1e+1 o
+p::q r
+s // t
+u
+x and y
+"%"PRIu64 v
+'c'_w w
+0x1_a.p+3 z
+-- clang 0
+name R
+literal "(x)"
+name a
+literal u8"s"
+name b
+literal u"t"
+name c
+literal u8'c'
+name d
+literal u'e'
+name e
+literal 1'000
+name f
+literal "x"
+name _s
+name g
+literal "y"
+name sv
+name h
+name h
+operator <:
+operator :
+name i
+operator >
+name j
+literal 1
+operator <=
+operator >
+literal 2
+name k
+literal 0x1p+3
+name l
+literal 1p+3
+name m
+literal 0xe+1
+name n
+literal 1e+1
+name o
+name p
+operator ::
+name q
+name r
+name s
+name u
+name x
+name and
+name y
+literal "%"
+name PRIu64
+name v
+literal 'c'
+name _w
+name w
+literal 0x1_a.p+3
+name z
+-- forge 1
+forge tokens: main.c:12: literal the language does not take: 1p+3
+forge tokens: main.c:13: literal the language does not take: 0xe+1
+forge tokens: main.c:21: literal the language does not take: 0x1_a.p+3
+== lexedAsCxxOfWindows --target=x86_64-pc-windows-msvc
+-- file main.cpp
+R"(x)" a
+u8"s" b
+u"t" c
+u8'c' d
+u'e' e
+1'000 f
+"x"_s g
+"y"sv h
+h<::i> j
+1 <=> 2 k
+0x1p+3 l
+1p+3 m
+0xe+1 n
+1e+1 o
+p::q r
+s // t
+u
+x and y
+"%"PRIu64 v
+'c'_w w
+0x1_a.p+3 z
+-- clang 0
+literal R"(x)"
+name a
+literal u8"s"
+name b
+literal u"t"
+name c
+name u8
+literal 'c'
+name d
+literal u'e'
+name e
+literal 1'000
+name f
+literal "x"_s
+name g
+literal "y"sv
+name h
+name h
+operator <
+operator ::
+name i
+operator >
+name j
+literal 1
+operator <=
+operator >
+literal 2
+name k
+literal 0x1p+3
+name l
+literal 1p
+operator +
+literal 3
+name m
+literal 0xe
+operator +
+literal 1
+name n
+literal 1e+1
+name o
+name p
+operator ::
+name q
+name r
+name s
+name u
+name x
+operator and
+name y
+literal "%"
+name PRIu64
+name v
+literal 'c'_w
+name w
+literal 0x1_a.p
+operator +
+literal 3
+name z
+! 10:3: warning: '<=>' is a single token in C++20; add a space to avoid a change in behavior [-Wc++20-compat]
+! 19:4: warning: invalid suffix on literal; C++11 requires a space between literal and identifier [-Wreserved-user-defined-literal]
+-- forge 1
+forge tokens: main.cpp:12: literal the language does not take: 1p
+forge tokens: main.cpp:21: literal the language does not take: 0x1_a.p
+== lexedAsCOfWindows --target=x86_64-pc-windows-msvc
+-- file main.c
+R"(x)" a
+u8"s" b
+u"t" c
+u8'c' d
+u'e' e
+1'000 f
+"x"_s g
+"y"sv h
+h<::i> j
+1 <=> 2 k
+0x1p+3 l
+1p+3 m
+0xe+1 n
+1e+1 o
+p::q r
+s // t
+u
+x and y
+"%"PRIu64 v
+'c'_w w
+0x1_a.p+3 z
+-- clang 0
+literal R"(x)"
+name a
+literal u8"s"
+name b
+literal u"t"
+name c
+name u8
+literal 'c'
+name d
+literal u'e'
+name e
+literal 1
+other '000 f
+literal "x"
+name _s
+name g
+literal "y"
+name sv
+name h
+name h
+operator <:
+operator :
+name i
+operator >
+name j
+literal 1
+operator <=
+operator >
+literal 2
+name k
+literal 0x1p+3
+name l
+literal 1p+3
+name m
+literal 0xe
+operator +
+literal 1
+name n
+literal 1e+1
+name o
+name p
+operator ::
+name q
+name r
+name s
+name u
+name x
+name and
+name y
+literal "%"
+name PRIu64
+name v
+literal 'c'
+name _w
+name w
+literal 0x1_a.p+3
+name z
+! 6:2: warning: missing terminating ' character [-Winvalid-pp-token]
+-- forge 1
+forge tokens: main.c:6: character literal without its closing quote
+forge tokens: main.c:12: literal the language does not take: 1p+3
+forge tokens: main.c:21: literal the language does not take: 0x1_a.p+3
+== numerals
+-- file main.cpp
+#if 0x'1
+#endif
+#if 1'
+#endif
+#if 1''0
+#endif
+#if 0b102
+#endif
+#if 08
+#endif
+#if 0b12
+#endif
+#if 1lL
+#endif
+#if 1LL
+#endif
+#if 1ll
+#endif
+#if 1Ll
+#endif
+#if 1uLL
+#endif
+#if 1llu
+#endif
+#if 1LLU
+#endif
+#if 1ul
+#endif
+#if 1lul
+#endif
+#if 1z
+#endif
+#if 1uz
+#endif
+#if 1Z
+#endif
+#if 1zu
+#endif
+#if 1wb
+#endif
+#if 1WB
+#endif
+#if 1uwb
+#endif
+#if 1wB
+#endif
+#if 1.0f16
+#endif
+#if 1.0F16
+#endif
+#if 1.0bf16
+#endif
+#if 1.0f17
+#endif
+#if 1i64
+#endif
+#if 1ui8
+#endif
+#if 1.5fl
+#endif
+#if 1.5lf
+#endif
+#if 1.5f
+#endif
+#if 1.5L
+#endif
+#if 0x1.0
+#endif
+#if 0x1p
+#endif
+#if 0x1p3
+#endif
+#if 1e+
+#endif
+#if 1e
+#endif
+#if 1_km
+#endif
+#if 1.0_km
+#endif
+#if 1.0i
+#endif
+#if 1if
+#endif
+#if 1j
+#endif
+#if 1.2.3
+#endif
+#if 0x
+#endif
+#if 0b
+#endif
+#if 1'000'000
+#endif
+#if 0b1'0
+#endif
+#if 0'17
+#endif
+#if 1.'5
+#endif
+#if 1'.5
+#endif
+#if 0x1'f
+#endif
+#if 1e1'0
+#endif
+#if 1e'10
+#endif
+#if 0xg
+#endif
+#if 09.5
+#endif
+#if 08e1
+#endif
+#if 1df
+#endif
+#if 1.0dd
+#endif
+#if 1.0DL
+#endif
+#if 1.0df
+#endif
+#if 1u8
+#endif
+#if 007
+#endif
+#if 0o17
+#endif
+#if 0O17
+#endif
+#if 1e5f
+#endif
+#if 1.f
+#endif
+#if .5e3L
+#endif
+#if 1.e3
+#endif
+#if 0X1P-2
+#endif
+#if 0B11
+#endif
+#if 1uu
+#endif
+#if 1lll
+#endif
+#if 0x1e+1
+#endif
+#if 1h
+#endif
+#if 1s
+#endif
+#if 1ms
+#endif
+#if 1min
+#endif
+#if 1.0s
+#endif
+#if 1il
+#endif
+#if 1y
+#endif
+#if 1d
+#endif
+#if 1_
+#endif
+#if 1__x
+#endif
+-- clang 1
+! 1:6: error: invalid suffix 'x'1' on integer constant
+! 3:6: warning: missing terminating ' character [-Winvalid-pp-token]
+! 3:6: error: token is not a valid binary operator in a preprocessor subexpression
+! 5:6: warning: empty character constant [-Winvalid-pp-token]
+! 5:6: error: token is not a valid binary operator in a preprocessor subexpression
+! 7:9: error: invalid digit '2' in binary constant
+! 9:6: error: invalid digit '8' in octal constant
+! 11:8: error: invalid digit '2' in binary constant
+! 13:6: error: invalid suffix 'lL' on integer constant
+! 19:6: error: invalid suffix 'Ll' on integer constant
+! 29:6: error: invalid suffix 'lul' on integer constant
+! 31:5: warning: 'size_t' suffix for literals is a C++23 extension [-Wc++23-extensions]
+! 33:5: warning: 'size_t' suffix for literals is a C++23 extension [-Wc++23-extensions]
+! 35:5: warning: 'size_t' suffix for literals is a C++23 extension [-Wc++23-extensions]
+! 37:5: warning: 'size_t' suffix for literals is a C++23 extension [-Wc++23-extensions]
+! 39:6: error: invalid suffix 'wb' on integer constant
+! 41:6: error: invalid suffix 'WB' on integer constant
+! 43:6: error: invalid suffix 'uwb' on integer constant
+! 45:6: error: invalid suffix 'wB' on integer constant
+! 47:5: error: floating point literal in preprocessor expression
+! 49:5: error: floating point literal in preprocessor expression
+! 51:8: error: invalid suffix 'bf16' on floating constant
+! 53:8: error: invalid suffix 'f17' on floating constant
+! 55:6: error: invalid suffix 'i64' on integer constant
+! 57:6: error: invalid suffix 'ui8' on integer constant
+! 59:8: error: invalid suffix 'fl' on floating constant
+! 61:8: error: invalid suffix 'lf' on floating constant
+! 63:5: error: floating point literal in preprocessor expression
+! 65:5: error: floating point literal in preprocessor expression
+! 67:10: error: hexadecimal floating literal requires an exponent
+! 69:8: error: exponent has no digits
+! 71:5: error: floating point literal in preprocessor expression
+! 73:6: error: exponent has no digits
+! 75:6: error: exponent has no digits
+! 77:5: error: integer literal with user-defined suffix cannot be used in preprocessor constant expression
+! 79:5: error: floating point literal in preprocessor expression
+! 81:5: error: floating point literal in preprocessor expression
+! 83:5: error: floating point literal in preprocessor expression
+! 85:5: error: floating point literal in preprocessor expression
+! 87:8: error: invalid suffix '.3' on floating constant
+! 89:6: error: invalid suffix 'x' on integer constant
+! 91:6: error: invalid digit 'b' in octal constant
+! 99:7: error: digit separator cannot appear at start of digit sequence
+! 101:6: warning: missing terminating ' character [-Winvalid-pp-token]
+! 101:6: error: token is not a valid binary operator in a preprocessor subexpression
+! 105:5: error: floating point literal in preprocessor expression
+! 107:7: error: digit separator cannot appear at start of digit sequence
+! 109:6: error: invalid suffix 'xg' on integer constant
+! 111:5: error: floating point literal in preprocessor expression
+! 113:5: error: floating point literal in preprocessor expression
+! 115:6: error: invalid digit 'd' in decimal constant
+! 117:8: error: invalid suffix 'dd' on floating constant
+! 119:8: error: invalid suffix 'DL' on floating constant
+! 121:8: error: invalid suffix 'df' on floating constant
+! 123:6: error: invalid suffix 'u8' on integer constant
+! 131:5: error: floating point literal in preprocessor expression
+! 133:5: error: floating point literal in preprocessor expression
+! 135:5: error: floating point literal in preprocessor expression
+! 137:5: error: floating point literal in preprocessor expression
+! 139:5: error: floating point literal in preprocessor expression
+! 143:6: error: invalid suffix 'uu' on integer constant
+! 145:6: error: invalid suffix 'lll' on integer constant
+! 147:9: error: invalid suffix '+1' on integer constant
+! 149:5: error: integer literal with user-defined suffix cannot be used in preprocessor constant expression
+! 151:5: error: integer literal with user-defined suffix cannot be used in preprocessor constant expression
+! 153:5: error: integer literal with user-defined suffix cannot be used in preprocessor constant expression
+! 155:5: error: integer literal with user-defined suffix cannot be used in preprocessor constant expression
+! 157:5: error: floating point literal in preprocessor expression
+! 159:5: error: floating point literal in preprocessor expression
+! 161:6: error: invalid suffix 'y' on integer constant
+! 163:6: error: invalid digit 'd' in decimal constant
+! 165:5: error: integer literal with user-defined suffix cannot be used in preprocessor constant expression
+! 167:6: error: invalid suffix '__x' on integer constant
+-- forge 1
+forge tokens: main.cpp:1: literal the language does not take: 0x'1
+forge tokens: main.cpp:3: condition that cannot be evaluated
+forge tokens: main.cpp:5: condition that cannot be evaluated
+forge tokens: main.cpp:7: literal the language does not take: 0b102
+forge tokens: main.cpp:9: literal the language does not take: 08
+forge tokens: main.cpp:11: literal the language does not take: 0b12
+forge tokens: main.cpp:13: literal the language does not take: 1lL
+forge tokens: main.cpp:19: literal the language does not take: 1Ll
+forge tokens: main.cpp:29: literal the language does not take: 1lul
+forge tokens: main.cpp:39: literal the language does not take: 1wb
+forge tokens: main.cpp:41: literal the language does not take: 1WB
+forge tokens: main.cpp:43: literal the language does not take: 1uwb
+forge tokens: main.cpp:45: literal the language does not take: 1wB
+forge tokens: main.cpp:47: condition that cannot be evaluated
+forge tokens: main.cpp:49: condition that cannot be evaluated
+forge tokens: main.cpp:51: literal the language does not take: 1.0bf16
+forge tokens: main.cpp:53: literal the language does not take: 1.0f17
+forge tokens: main.cpp:55: literal the language does not take: 1i64
+forge tokens: main.cpp:57: literal the language does not take: 1ui8
+forge tokens: main.cpp:59: literal the language does not take: 1.5fl
+forge tokens: main.cpp:61: literal the language does not take: 1.5lf
+forge tokens: main.cpp:63: condition that cannot be evaluated
+forge tokens: main.cpp:65: condition that cannot be evaluated
+forge tokens: main.cpp:67: literal the language does not take: 0x1.0
+forge tokens: main.cpp:69: literal the language does not take: 0x1p
+forge tokens: main.cpp:71: condition that cannot be evaluated
+forge tokens: main.cpp:73: literal the language does not take: 1e+
+forge tokens: main.cpp:75: literal the language does not take: 1e
+forge tokens: main.cpp:77: number in a condition with the suffix _km
+forge tokens: main.cpp:79: condition that cannot be evaluated
+forge tokens: main.cpp:81: condition that cannot be evaluated
+forge tokens: main.cpp:83: number in a condition with the suffix if
+forge tokens: main.cpp:87: literal the language does not take: 1.2.3
+forge tokens: main.cpp:89: literal the language does not take: 0x
+forge tokens: main.cpp:91: literal the language does not take: 0b
+forge tokens: main.cpp:99: literal the language does not take: 1.'5
+forge tokens: main.cpp:101: condition that cannot be evaluated
+forge tokens: main.cpp:105: condition that cannot be evaluated
+forge tokens: main.cpp:107: literal the language does not take: 1e'10
+forge tokens: main.cpp:109: literal the language does not take: 0xg
+forge tokens: main.cpp:111: condition that cannot be evaluated
+forge tokens: main.cpp:113: condition that cannot be evaluated
+forge tokens: main.cpp:115: literal the language does not take: 1df
+forge tokens: main.cpp:117: literal the language does not take: 1.0dd
+forge tokens: main.cpp:119: literal the language does not take: 1.0DL
+forge tokens: main.cpp:121: literal the language does not take: 1.0df
+forge tokens: main.cpp:123: literal the language does not take: 1u8
+forge tokens: main.cpp:131: condition that cannot be evaluated
+forge tokens: main.cpp:133: condition that cannot be evaluated
+forge tokens: main.cpp:135: condition that cannot be evaluated
+forge tokens: main.cpp:137: condition that cannot be evaluated
+forge tokens: main.cpp:139: condition that cannot be evaluated
+forge tokens: main.cpp:143: literal the language does not take: 1uu
+forge tokens: main.cpp:145: literal the language does not take: 1lll
+forge tokens: main.cpp:147: literal the language does not take: 0x1e+1
+forge tokens: main.cpp:149: number in a condition with the suffix h
+forge tokens: main.cpp:151: number in a condition with the suffix s
+forge tokens: main.cpp:153: number in a condition with the suffix ms
+forge tokens: main.cpp:155: number in a condition with the suffix min
+forge tokens: main.cpp:157: condition that cannot be evaluated
+forge tokens: main.cpp:161: literal the language does not take: 1y
+forge tokens: main.cpp:163: literal the language does not take: 1d
+forge tokens: main.cpp:165: number in a condition with the suffix _
+forge tokens: main.cpp:167: literal the language does not take: 1__x
+== numeralsOfC
+-- file main.c
+#if 0x'1
+#endif
+#if 1'
+#endif
+#if 1''0
+#endif
+#if 0b102
+#endif
+#if 08
+#endif
+#if 0b12
+#endif
+#if 1lL
+#endif
+#if 1LL
+#endif
+#if 1ll
+#endif
+#if 1Ll
+#endif
+#if 1uLL
+#endif
+#if 1llu
+#endif
+#if 1LLU
+#endif
+#if 1ul
+#endif
+#if 1lul
+#endif
+#if 1z
+#endif
+#if 1uz
+#endif
+#if 1Z
+#endif
+#if 1zu
+#endif
+#if 1wb
+#endif
+#if 1WB
+#endif
+#if 1uwb
+#endif
+#if 1wB
+#endif
+#if 1.0f16
+#endif
+#if 1.0F16
+#endif
+#if 1.0bf16
+#endif
+#if 1.0f17
+#endif
+#if 1i64
+#endif
+#if 1ui8
+#endif
+#if 1.5fl
+#endif
+#if 1.5lf
+#endif
+#if 1.5f
+#endif
+#if 1.5L
+#endif
+#if 0x1.0
+#endif
+#if 0x1p
+#endif
+#if 0x1p3
+#endif
+#if 1e+
+#endif
+#if 1e
+#endif
+#if 1_km
+#endif
+#if 1.0_km
+#endif
+#if 1.0i
+#endif
+#if 1if
+#endif
+#if 1j
+#endif
+#if 1.2.3
+#endif
+#if 0x
+#endif
+#if 0b
+#endif
+#if 1'000'000
+#endif
+#if 0b1'0
+#endif
+#if 0'17
+#endif
+#if 1.'5
+#endif
+#if 1'.5
+#endif
+#if 0x1'f
+#endif
+#if 1e1'0
+#endif
+#if 1e'10
+#endif
+#if 0xg
+#endif
+#if 09.5
+#endif
+#if 08e1
+#endif
+#if 1df
+#endif
+#if 1.0dd
+#endif
+#if 1.0DL
+#endif
+#if 1.0df
+#endif
+#if 1u8
+#endif
+#if 007
+#endif
+#if 0o17
+#endif
+#if 0O17
+#endif
+#if 1e5f
+#endif
+#if 1.f
+#endif
+#if .5e3L
+#endif
+#if 1.e3
+#endif
+#if 0X1P-2
+#endif
+#if 0B11
+#endif
+#if 1uu
+#endif
+#if 1lll
+#endif
+#if 0x1e+1
+#endif
+#if 1h
+#endif
+#if 1s
+#endif
+#if 1ms
+#endif
+#if 1min
+#endif
+#if 1.0s
+#endif
+#if 1il
+#endif
+#if 1y
+#endif
+#if 1d
+#endif
+#if 1_
+#endif
+#if 1__x
+#endif
+-- clang 1
+! 1:6: error: invalid suffix 'x' on integer constant
+! 1:7: warning: missing terminating ' character [-Winvalid-pp-token]
+! 3:6: warning: missing terminating ' character [-Winvalid-pp-token]
+! 3:6: error: token is not a valid binary operator in a preprocessor subexpression
+! 5:6: warning: empty character constant [-Winvalid-pp-token]
+! 5:6: error: token is not a valid binary operator in a preprocessor subexpression
+! 7:9: error: invalid digit '2' in binary constant
+! 9:6: error: invalid digit '8' in octal constant
+! 11:8: error: invalid digit '2' in binary constant
+! 13:6: error: invalid suffix 'lL' on integer constant
+! 19:6: error: invalid suffix 'Ll' on integer constant
+! 29:6: error: invalid suffix 'lul' on integer constant
+! 31:5: error: 'size_t' suffix for literals is a C++23 feature
+! 33:5: error: 'size_t' suffix for literals is a C++23 feature
+! 35:5: error: 'size_t' suffix for literals is a C++23 feature
+! 37:5: error: 'size_t' suffix for literals is a C++23 feature
+! 39:5: warning: '_BitInt' suffix for literals is a C23 extension [-Wc23-extensions]
+! 41:5: warning: '_BitInt' suffix for literals is a C23 extension [-Wc23-extensions]
+! 43:5: warning: '_BitInt' suffix for literals is a C23 extension [-Wc23-extensions]
+! 45:6: error: invalid suffix 'wB' on integer constant
+! 47:5: error: floating point literal in preprocessor expression
+! 49:5: error: floating point literal in preprocessor expression
+! 51:8: error: invalid suffix 'bf16' on floating constant
+! 53:8: error: invalid suffix 'f17' on floating constant
+! 55:6: error: invalid suffix 'i64' on integer constant
+! 57:6: error: invalid suffix 'ui8' on integer constant
+! 59:8: error: invalid suffix 'fl' on floating constant
+! 61:8: error: invalid suffix 'lf' on floating constant
+! 63:5: error: floating point literal in preprocessor expression
+! 65:5: error: floating point literal in preprocessor expression
+! 67:10: error: hexadecimal floating constant requires an exponent
+! 69:8: error: exponent has no digits
+! 71:5: error: floating point literal in preprocessor expression
+! 73:6: error: exponent has no digits
+! 75:6: error: exponent has no digits
+! 77:6: error: invalid suffix '_km' on integer constant
+! 79:8: error: invalid suffix '_km' on floating constant
+! 81:5: error: floating point literal in preprocessor expression
+! 83:6: error: invalid suffix 'if' on integer constant
+! 85:5: error: floating point literal in preprocessor expression
+! 87:8: error: invalid suffix '.3' on floating constant
+! 89:6: error: invalid suffix 'x' on integer constant
+! 91:6: error: invalid digit 'b' in octal constant
+! 93:6: error: token is not a valid binary operator in a preprocessor subexpression
+! 95:8: warning: missing terminating ' character [-Winvalid-pp-token]
+! 95:8: error: token is not a valid binary operator in a preprocessor subexpression
+! 97:6: warning: missing terminating ' character [-Winvalid-pp-token]
+! 97:6: error: token is not a valid binary operator in a preprocessor subexpression
+! 99:5: error: floating point literal in preprocessor expression
+! 99:7: warning: missing terminating ' character [-Winvalid-pp-token]
+! 101:6: warning: missing terminating ' character [-Winvalid-pp-token]
+! 101:6: error: token is not a valid binary operator in a preprocessor subexpression
+! 103:8: warning: missing terminating ' character [-Winvalid-pp-token]
+! 103:8: error: token is not a valid binary operator in a preprocessor subexpression
+! 105:5: error: floating point literal in preprocessor expression
+! 105:8: warning: missing terminating ' character [-Winvalid-pp-token]
+! 107:6: error: exponent has no digits
+! 107:7: warning: missing terminating ' character [-Winvalid-pp-token]
+! 109:6: error: invalid suffix 'xg' on integer constant
+! 111:5: error: floating point literal in preprocessor expression
+! 113:5: error: floating point literal in preprocessor expression
+! 115:6: error: invalid digit 'd' in decimal constant
+! 117:8: error: invalid suffix 'dd' on floating constant
+! 119:8: error: invalid suffix 'DL' on floating constant
+! 121:8: error: invalid suffix 'df' on floating constant
+! 123:6: error: invalid suffix 'u8' on integer constant
+! 131:5: error: floating point literal in preprocessor expression
+! 133:5: error: floating point literal in preprocessor expression
+! 135:5: error: floating point literal in preprocessor expression
+! 137:5: error: floating point literal in preprocessor expression
+! 139:5: error: floating point literal in preprocessor expression
+! 143:6: error: invalid suffix 'uu' on integer constant
+! 145:6: error: invalid suffix 'lll' on integer constant
+! 147:9: error: invalid suffix '+1' on integer constant
+! 149:6: error: invalid suffix 'h' on integer constant
+! 151:6: error: invalid suffix 's' on integer constant
+! 153:6: error: invalid suffix 'ms' on integer constant
+! 155:6: error: invalid suffix 'min' on integer constant
+! 157:8: error: invalid suffix 's' on floating constant
+! 159:5: error: floating point literal in preprocessor expression
+! 161:6: error: invalid suffix 'y' on integer constant
+! 163:6: error: invalid digit 'd' in decimal constant
+! 165:6: error: invalid suffix '_' on integer constant
+! 167:6: error: invalid suffix '__x' on integer constant
+-- forge 1
+forge tokens: main.c:1: literal the language does not take: 0x
+forge tokens: main.c:3: condition that cannot be evaluated
+forge tokens: main.c:5: condition that cannot be evaluated
+forge tokens: main.c:7: literal the language does not take: 0b102
+forge tokens: main.c:9: literal the language does not take: 08
+forge tokens: main.c:11: literal the language does not take: 0b12
+forge tokens: main.c:13: literal the language does not take: 1lL
+forge tokens: main.c:19: literal the language does not take: 1Ll
+forge tokens: main.c:29: literal the language does not take: 1lul
+forge tokens: main.c:31: literal the language does not take: 1z
+forge tokens: main.c:33: literal the language does not take: 1uz
+forge tokens: main.c:35: literal the language does not take: 1Z
+forge tokens: main.c:37: literal the language does not take: 1zu
+forge tokens: main.c:45: literal the language does not take: 1wB
+forge tokens: main.c:47: condition that cannot be evaluated
+forge tokens: main.c:49: condition that cannot be evaluated
+forge tokens: main.c:51: literal the language does not take: 1.0bf16
+forge tokens: main.c:53: literal the language does not take: 1.0f17
+forge tokens: main.c:55: literal the language does not take: 1i64
+forge tokens: main.c:57: literal the language does not take: 1ui8
+forge tokens: main.c:59: literal the language does not take: 1.5fl
+forge tokens: main.c:61: literal the language does not take: 1.5lf
+forge tokens: main.c:63: condition that cannot be evaluated
+forge tokens: main.c:65: condition that cannot be evaluated
+forge tokens: main.c:67: literal the language does not take: 0x1.0
+forge tokens: main.c:69: literal the language does not take: 0x1p
+forge tokens: main.c:71: condition that cannot be evaluated
+forge tokens: main.c:73: literal the language does not take: 1e+
+forge tokens: main.c:75: literal the language does not take: 1e
+forge tokens: main.c:77: literal the language does not take: 1_km
+forge tokens: main.c:79: literal the language does not take: 1.0_km
+forge tokens: main.c:81: condition that cannot be evaluated
+forge tokens: main.c:83: literal the language does not take: 1if
+forge tokens: main.c:87: literal the language does not take: 1.2.3
+forge tokens: main.c:89: literal the language does not take: 0x
+forge tokens: main.c:91: literal the language does not take: 0b
+forge tokens: main.c:93: condition that cannot be evaluated
+forge tokens: main.c:95: condition that cannot be evaluated
+forge tokens: main.c:97: condition that cannot be evaluated
+forge tokens: main.c:99: condition that cannot be evaluated
+forge tokens: main.c:101: condition that cannot be evaluated
+forge tokens: main.c:103: condition that cannot be evaluated
+forge tokens: main.c:105: condition that cannot be evaluated
+forge tokens: main.c:107: literal the language does not take: 1e
+forge tokens: main.c:109: literal the language does not take: 0xg
+forge tokens: main.c:111: condition that cannot be evaluated
+forge tokens: main.c:113: condition that cannot be evaluated
+forge tokens: main.c:115: literal the language does not take: 1df
+forge tokens: main.c:117: literal the language does not take: 1.0dd
+forge tokens: main.c:119: literal the language does not take: 1.0DL
+forge tokens: main.c:121: literal the language does not take: 1.0df
+forge tokens: main.c:123: literal the language does not take: 1u8
+forge tokens: main.c:131: condition that cannot be evaluated
+forge tokens: main.c:133: condition that cannot be evaluated
+forge tokens: main.c:135: condition that cannot be evaluated
+forge tokens: main.c:137: condition that cannot be evaluated
+forge tokens: main.c:139: condition that cannot be evaluated
+forge tokens: main.c:143: literal the language does not take: 1uu
+forge tokens: main.c:145: literal the language does not take: 1lll
+forge tokens: main.c:147: literal the language does not take: 0x1e+1
+forge tokens: main.c:149: literal the language does not take: 1h
+forge tokens: main.c:151: literal the language does not take: 1s
+forge tokens: main.c:153: literal the language does not take: 1ms
+forge tokens: main.c:155: literal the language does not take: 1min
+forge tokens: main.c:157: literal the language does not take: 1.0s
+forge tokens: main.c:161: literal the language does not take: 1y
+forge tokens: main.c:163: literal the language does not take: 1d
+forge tokens: main.c:165: literal the language does not take: 1_
+forge tokens: main.c:167: literal the language does not take: 1__x
+== numeralsOfWindows --target=x86_64-pc-windows-msvc
+-- file main.cpp
+#if 0x'1
+#endif
+#if 1'
+#endif
+#if 1''0
+#endif
+#if 0b102
+#endif
+#if 08
+#endif
+#if 0b12
+#endif
+#if 1lL
+#endif
+#if 1LL
+#endif
+#if 1ll
+#endif
+#if 1Ll
+#endif
+#if 1uLL
+#endif
+#if 1llu
+#endif
+#if 1LLU
+#endif
+#if 1ul
+#endif
+#if 1lul
+#endif
+#if 1z
+#endif
+#if 1uz
+#endif
+#if 1Z
+#endif
+#if 1zu
+#endif
+#if 1wb
+#endif
+#if 1WB
+#endif
+#if 1uwb
+#endif
+#if 1wB
+#endif
+#if 1.0f16
+#endif
+#if 1.0F16
+#endif
+#if 1.0bf16
+#endif
+#if 1.0f17
+#endif
+#if 1i64
+#endif
+#if 1ui8
+#endif
+#if 1.5fl
+#endif
+#if 1.5lf
+#endif
+#if 1.5f
+#endif
+#if 1.5L
+#endif
+#if 0x1.0
+#endif
+#if 0x1p
+#endif
+#if 0x1p3
+#endif
+#if 1e+
+#endif
+#if 1e
+#endif
+#if 1_km
+#endif
+#if 1.0_km
+#endif
+#if 1.0i
+#endif
+#if 1if
+#endif
+#if 1j
+#endif
+#if 1.2.3
+#endif
+#if 0x
+#endif
+#if 0b
+#endif
+#if 1'000'000
+#endif
+#if 0b1'0
+#endif
+#if 0'17
+#endif
+#if 1.'5
+#endif
+#if 1'.5
+#endif
+#if 0x1'f
+#endif
+#if 1e1'0
+#endif
+#if 1e'10
+#endif
+#if 0xg
+#endif
+#if 09.5
+#endif
+#if 08e1
+#endif
+#if 1df
+#endif
+#if 1.0dd
+#endif
+#if 1.0DL
+#endif
+#if 1.0df
+#endif
+#if 1u8
+#endif
+#if 007
+#endif
+#if 0o17
+#endif
+#if 0O17
+#endif
+#if 1e5f
+#endif
+#if 1.f
+#endif
+#if .5e3L
+#endif
+#if 1.e3
+#endif
+#if 0X1P-2
+#endif
+#if 0B11
+#endif
+#if 1uu
+#endif
+#if 1lll
+#endif
+#if 0x1e+1
+#endif
+#if 1h
+#endif
+#if 1s
+#endif
+#if 1ms
+#endif
+#if 1min
+#endif
+#if 1.0s
+#endif
+#if 1il
+#endif
+#if 1y
+#endif
+#if 1d
+#endif
+#if 1_
+#endif
+#if 1__x
+#endif
+-- clang 1
+! 1:6: error: invalid suffix 'x'1' on integer constant
+! 3:6: warning: missing terminating ' character [-Winvalid-pp-token]
+! 3:6: error: token is not a valid binary operator in a preprocessor subexpression
+! 5:6: warning: empty character constant [-Winvalid-pp-token]
+! 5:6: error: token is not a valid binary operator in a preprocessor subexpression
+! 7:9: error: invalid digit '2' in binary constant
+! 9:6: error: invalid digit '8' in octal constant
+! 11:8: error: invalid digit '2' in binary constant
+! 13:6: error: invalid suffix 'lL' on integer constant
+! 19:6: error: invalid suffix 'Ll' on integer constant
+! 29:6: error: invalid suffix 'lul' on integer constant
+! 31:5: warning: 'size_t' suffix for literals is a C++23 extension [-Wc++23-extensions]
+! 33:5: warning: 'size_t' suffix for literals is a C++23 extension [-Wc++23-extensions]
+! 35:5: warning: 'size_t' suffix for literals is a C++23 extension [-Wc++23-extensions]
+! 37:5: warning: 'size_t' suffix for literals is a C++23 extension [-Wc++23-extensions]
+! 39:6: error: invalid suffix 'wb' on integer constant
+! 41:6: error: invalid suffix 'WB' on integer constant
+! 43:6: error: invalid suffix 'uwb' on integer constant
+! 45:6: error: invalid suffix 'wB' on integer constant
+! 47:5: error: floating point literal in preprocessor expression
+! 49:5: error: floating point literal in preprocessor expression
+! 51:8: error: invalid suffix 'bf16' on floating constant
+! 53:8: error: invalid suffix 'f17' on floating constant
+! 59:8: error: invalid suffix 'fl' on floating constant
+! 61:8: error: invalid suffix 'lf' on floating constant
+! 63:5: error: floating point literal in preprocessor expression
+! 65:5: error: floating point literal in preprocessor expression
+! 67:10: error: hexadecimal floating literal requires an exponent
+! 69:8: error: exponent has no digits
+! 71:5: error: floating point literal in preprocessor expression
+! 73:6: error: exponent has no digits
+! 75:6: error: exponent has no digits
+! 77:5: error: integer literal with user-defined suffix cannot be used in preprocessor constant expression
+! 79:5: error: floating point literal in preprocessor expression
+! 81:5: error: floating point literal in preprocessor expression
+! 83:5: error: floating point literal in preprocessor expression
+! 85:5: error: floating point literal in preprocessor expression
+! 87:8: error: invalid suffix '.3' on floating constant
+! 89:6: error: invalid suffix 'x' on integer constant
+! 91:6: error: invalid digit 'b' in octal constant
+! 99:7: error: digit separator cannot appear at start of digit sequence
+! 101:6: warning: missing terminating ' character [-Winvalid-pp-token]
+! 101:6: error: token is not a valid binary operator in a preprocessor subexpression
+! 105:5: error: floating point literal in preprocessor expression
+! 107:7: error: digit separator cannot appear at start of digit sequence
+! 109:6: error: invalid suffix 'xg' on integer constant
+! 111:5: error: floating point literal in preprocessor expression
+! 113:5: error: floating point literal in preprocessor expression
+! 115:6: error: invalid digit 'd' in decimal constant
+! 117:8: error: invalid suffix 'dd' on floating constant
+! 119:8: error: invalid suffix 'DL' on floating constant
+! 121:8: error: invalid suffix 'df' on floating constant
+! 123:6: error: invalid suffix 'u8' on integer constant
+! 131:5: error: floating point literal in preprocessor expression
+! 133:5: error: floating point literal in preprocessor expression
+! 135:5: error: floating point literal in preprocessor expression
+! 137:5: error: floating point literal in preprocessor expression
+! 139:5: error: floating point literal in preprocessor expression
+! 143:6: error: invalid suffix 'uu' on integer constant
+! 145:6: error: invalid suffix 'lll' on integer constant
+! 149:5: error: integer literal with user-defined suffix cannot be used in preprocessor constant expression
+! 151:5: error: integer literal with user-defined suffix cannot be used in preprocessor constant expression
+! 153:5: error: integer literal with user-defined suffix cannot be used in preprocessor constant expression
+! 155:5: error: integer literal with user-defined suffix cannot be used in preprocessor constant expression
+! 157:5: error: floating point literal in preprocessor expression
+! 159:5: error: floating point literal in preprocessor expression
+! 161:6: error: invalid suffix 'y' on integer constant
+! 163:6: error: invalid digit 'd' in decimal constant
+! 165:5: error: integer literal with user-defined suffix cannot be used in preprocessor constant expression
+! 167:6: error: invalid suffix '__x' on integer constant
+-- forge 1
+forge tokens: main.cpp:1: literal the language does not take: 0x'1
+forge tokens: main.cpp:3: condition that cannot be evaluated
+forge tokens: main.cpp:5: condition that cannot be evaluated
+forge tokens: main.cpp:7: literal the language does not take: 0b102
+forge tokens: main.cpp:9: literal the language does not take: 08
+forge tokens: main.cpp:11: literal the language does not take: 0b12
+forge tokens: main.cpp:13: literal the language does not take: 1lL
+forge tokens: main.cpp:19: literal the language does not take: 1Ll
+forge tokens: main.cpp:29: literal the language does not take: 1lul
+forge tokens: main.cpp:39: literal the language does not take: 1wb
+forge tokens: main.cpp:41: literal the language does not take: 1WB
+forge tokens: main.cpp:43: literal the language does not take: 1uwb
+forge tokens: main.cpp:45: literal the language does not take: 1wB
+forge tokens: main.cpp:47: condition that cannot be evaluated
+forge tokens: main.cpp:49: condition that cannot be evaluated
+forge tokens: main.cpp:51: literal the language does not take: 1.0bf16
+forge tokens: main.cpp:53: literal the language does not take: 1.0f17
+forge tokens: main.cpp:59: literal the language does not take: 1.5fl
+forge tokens: main.cpp:61: literal the language does not take: 1.5lf
+forge tokens: main.cpp:63: condition that cannot be evaluated
+forge tokens: main.cpp:65: condition that cannot be evaluated
+forge tokens: main.cpp:67: literal the language does not take: 0x1.0
+forge tokens: main.cpp:69: literal the language does not take: 0x1p
+forge tokens: main.cpp:71: condition that cannot be evaluated
+forge tokens: main.cpp:73: literal the language does not take: 1e+
+forge tokens: main.cpp:75: literal the language does not take: 1e
+forge tokens: main.cpp:77: number in a condition with the suffix _km
+forge tokens: main.cpp:79: condition that cannot be evaluated
+forge tokens: main.cpp:81: condition that cannot be evaluated
+forge tokens: main.cpp:83: number in a condition with the suffix if
+forge tokens: main.cpp:87: literal the language does not take: 1.2.3
+forge tokens: main.cpp:89: literal the language does not take: 0x
+forge tokens: main.cpp:91: literal the language does not take: 0b
+forge tokens: main.cpp:99: literal the language does not take: 1.'5
+forge tokens: main.cpp:101: condition that cannot be evaluated
+forge tokens: main.cpp:105: condition that cannot be evaluated
+forge tokens: main.cpp:107: literal the language does not take: 1e'10
+forge tokens: main.cpp:109: literal the language does not take: 0xg
+forge tokens: main.cpp:111: condition that cannot be evaluated
+forge tokens: main.cpp:113: condition that cannot be evaluated
+forge tokens: main.cpp:115: literal the language does not take: 1df
+forge tokens: main.cpp:117: literal the language does not take: 1.0dd
+forge tokens: main.cpp:119: literal the language does not take: 1.0DL
+forge tokens: main.cpp:121: literal the language does not take: 1.0df
+forge tokens: main.cpp:123: literal the language does not take: 1u8
+forge tokens: main.cpp:131: condition that cannot be evaluated
+forge tokens: main.cpp:133: condition that cannot be evaluated
+forge tokens: main.cpp:135: condition that cannot be evaluated
+forge tokens: main.cpp:137: condition that cannot be evaluated
+forge tokens: main.cpp:139: condition that cannot be evaluated
+forge tokens: main.cpp:143: literal the language does not take: 1uu
+forge tokens: main.cpp:145: literal the language does not take: 1lll
+forge tokens: main.cpp:149: number in a condition with the suffix h
+forge tokens: main.cpp:151: number in a condition with the suffix s
+forge tokens: main.cpp:153: number in a condition with the suffix ms
+forge tokens: main.cpp:155: number in a condition with the suffix min
+forge tokens: main.cpp:157: condition that cannot be evaluated
+forge tokens: main.cpp:161: literal the language does not take: 1y
+forge tokens: main.cpp:163: literal the language does not take: 1d
+forge tokens: main.cpp:165: number in a condition with the suffix _
+forge tokens: main.cpp:167: literal the language does not take: 1__x
+== characters
+-- file main.cpp
+#if '\x{41}' == 65
+yes1
+#else
+no1
+#endif
+#if U'\u{e9}' == 0xe9
+yes2
+#else
+no2
+#endif
+#if U'\N{LATIN SMALL LETTER E WITH ACUTE}' == 0xe9
+yes3
+#else
+no3
+#endif
+#if '\o{101}' == 65
+yes4
+#else
+no4
+#endif
+#if '\x{00000000000000000041}' == 65
+yes5
+#else
+no5
+#endif
+#if U'\x{10FFFF}' == 0x10ffff
+yes6
+#else
+no6
+#endif
+#if '\x41' == 65
+yes7
+#else
+no7
+#endif
+#if U'\x00000000000000041' == 65
+yes8
+#else
+no8
+#endif
+#if U'\N{NULL}' == 0
+yes9
+#else
+no9
+#endif
+#if '\x{}' == 0
+yes10
+#else
+no10
+#endif
+#if '\o{9}' == 0
+yes11
+#else
+no11
+#endif
+#if U'\u{110000}' == 0
+yes12
+#else
+no12
+#endif
+#if U'\N{NOT A NAME}' == 0
+yes13
+#else
+no13
+#endif
+#if '\x' == 99
+yes14
+#else
+no14
+#endif
+#if U'\u12' == 0
+yes15
+#else
+no15
+#endif
+#if '\x100' == 0
+yes16
+#else
+no16
+#endif
+#if '\400' == 99
+yes17
+#else
+no17
+#endif
+#if 'é' == 0
+yes18
+#else
+no18
+#endif
+#if u8'é' == 0
+yes19
+#else
+no19
+#endif
+#if u'\U0001F600' == 0
+yes20
+#else
+no20
+#endif
+#if U'\ud800' == 0
+yes21
+#else
+no21
+#endif
+#if '' == 0
+yes22
+#else
+no22
+#endif
+#if 'abcde' == 0
+yes23
+#else
+no23
+#endif
+#if '\q' == 'q'
+yes24
+#else
+no24
+#endif
+#if U'\U0001F600' == 0x1f600
+yes25
+#else
+no25
+#endif
+#if L'\u00e9' == 0xe9
+yes26
+#else
+no26
+#endif
+#if u'\u00e9' == 0xe9
+yes27
+#else
+no27
+#endif
+#if u8'a' == 97
+yes28
+#else
+no28
+#endif
+#if '\377' == -1
+yes29
+#else
+no29
+#endif
+#if '\0' == 0
+yes30
+#else
+no30
+#endif
+#if '\e' == 27
+yes31
+#else
+no31
+#endif
+#if '\N{NULL}' == 0
+yes32
+#else
+no32
+#endif
+#if U'\u{0}' == 0
+yes33
+#else
+no33
+#endif
+#if '\o{}' == 0
+yes34
+#else
+no34
+#endif
+#if '\x{41' == 0
+yes35
+#else
+no35
+#endif
+#if '\N{LATIN SMALL LETTER A}' == 97
+yes36
+#else
+no36
+#endif
+#if U'\N{latin small letter a}' == 97
+yes37
+#else
+no37
+#endif
+#if U'\N{LATIN SMALL LETTER  A}' == 97
+yes38
+#else
+no38
+#endif
+#if '\N' == 78
+yes39
+#else
+no39
+#endif
+#if '\u0041' == 65
+yes40
+#else
+no40
+#endif
+#if '\u{41}' == 65
+yes41
+#else
+no41
+#endif
+#if U'\U00110000' == 0
+yes42
+#else
+no42
+#endif
+#if u'\ud800' == 0
+yes43
+#else
+no43
+#endif
+#if '\777' == 0
+yes44
+#else
+no44
+#endif
+#if L'ab' == 0
+yes45
+#else
+no45
+#endif
+#if u8'ab' == 0
+yes46
+#else
+no46
+#endif
+#if '\\' == 92
+yes47
+#else
+no47
+#endif
+#if '\'' == 39
+yes48
+#else
+no48
+#endif
+-- clang 1
+name yes1
+name yes2
+name yes3
+name yes4
+name yes5
+name yes6
+name yes7
+name yes8
+name yes9
+name no10
+name no11
+name no12
+name no13
+name no14
+name no15
+name no16
+name no17
+name no18
+name no19
+name no20
+name no21
+name no22
+name no23
+name yes24
+name yes25
+name yes26
+name yes27
+name yes28
+name yes29
+name yes30
+name yes31
+name yes32
+name yes33
+name no34
+name no35
+name yes36
+name no37
+name no38
+name no39
+name yes40
+name yes41
+name no42
+name no43
+name no44
+name no45
+name no46
+name yes47
+name yes48
+! 46:6: error: delimited escape sequence cannot be empty
+! 51:6: error: invalid digit '9' in escape sequence
+! 56:7: error: invalid universal character
+! 61:10: error: 'NOT A NAME' is not a valid Unicode character name
+! 66:6: error: \x used with no following hex digits
+! 71:7: error: incomplete universal character name
+! 76:6: error: hex escape sequence out of range
+! 81:6: error: octal escape sequence out of range
+! 86:5: error: character too large for enclosing character literal type
+! 91:5: error: character too large for enclosing character literal type
+! 96:5: error: character too large for enclosing character literal type
+! 101:7: error: invalid universal character
+! 106:5: warning: empty character constant [-Winvalid-pp-token]
+! 106:5: error: invalid token at start of a preprocessor expression
+! 111:5: warning: multi-character character constant [-Wmultichar]
+! 111:5: warning: character constant too long for its type
+! 116:6: warning: unknown escape sequence '\q' [-Wunknown-escape-sequence]
+! 166:6: error: delimited escape sequence cannot be empty
+! 171:6: error: expected '}'
+! 181:10: error: 'latin small letter a' is not a valid Unicode character name
+! 186:10: error: 'LATIN SMALL LETTER  A' is not a valid Unicode character name
+! 191:6: error: expected '{' after '\N' escape sequence
+! 206:7: error: invalid universal character
+! 211:7: error: invalid universal character
+! 216:6: error: octal escape sequence out of range
+! 221:5: error: wide character literals may not contain multiple characters
+! 226:5: error: Unicode character literals may not contain multiple characters
+-- forge 1
+forge tokens: main.cpp:46: literal the language does not take: '\x{}'
+forge tokens: main.cpp:51: literal the language does not take: '\o{9}'
+forge tokens: main.cpp:56: literal the language does not take: U'\u{110000}'
+forge tokens: main.cpp:61: literal the language does not take: U'\N{NOT A NAME}'
+forge tokens: main.cpp:66: literal the language does not take: '\x'
+forge tokens: main.cpp:71: literal the language does not take: U'\u12'
+forge tokens: main.cpp:76: literal the language does not take: '\x100'
+forge tokens: main.cpp:81: literal the language does not take: '\400'
+forge tokens: main.cpp:86: literal the language does not take: 'é'
+forge tokens: main.cpp:91: literal the language does not take: u8'é'
+forge tokens: main.cpp:96: literal the language does not take: u'\U0001F600'
+forge tokens: main.cpp:101: literal the language does not take: U'\ud800'
+forge tokens: main.cpp:106: condition that cannot be evaluated
+forge tokens: main.cpp:166: literal the language does not take: '\o{}'
+forge tokens: main.cpp:171: literal the language does not take: '\x{41'
+forge tokens: main.cpp:181: literal the language does not take: U'\N{latin small letter a}'
+forge tokens: main.cpp:186: literal the language does not take: U'\N{LATIN SMALL LETTER  A}'
+forge tokens: main.cpp:191: literal the language does not take: '\N'
+forge tokens: main.cpp:206: literal the language does not take: U'\U00110000'
+forge tokens: main.cpp:211: literal the language does not take: u'\ud800'
+forge tokens: main.cpp:216: literal the language does not take: '\777'
+forge tokens: main.cpp:221: literal the language does not take: L'ab'
+forge tokens: main.cpp:226: literal the language does not take: u8'ab'
+== charactersOfC
+-- file main.c
+#if '\x{41}' == 65
+yes1
+#else
+no1
+#endif
+#if U'\u{e9}' == 0xe9
+yes2
+#else
+no2
+#endif
+#if U'\N{LATIN SMALL LETTER E WITH ACUTE}' == 0xe9
+yes3
+#else
+no3
+#endif
+#if '\o{101}' == 65
+yes4
+#else
+no4
+#endif
+#if '\x{00000000000000000041}' == 65
+yes5
+#else
+no5
+#endif
+#if U'\x{10FFFF}' == 0x10ffff
+yes6
+#else
+no6
+#endif
+#if '\x41' == 65
+yes7
+#else
+no7
+#endif
+#if U'\x00000000000000041' == 65
+yes8
+#else
+no8
+#endif
+#if U'\N{NULL}' == 0
+yes9
+#else
+no9
+#endif
+#if '\x{}' == 0
+yes10
+#else
+no10
+#endif
+#if '\o{9}' == 0
+yes11
+#else
+no11
+#endif
+#if U'\u{110000}' == 0
+yes12
+#else
+no12
+#endif
+#if U'\N{NOT A NAME}' == 0
+yes13
+#else
+no13
+#endif
+#if '\x' == 99
+yes14
+#else
+no14
+#endif
+#if U'\u12' == 0
+yes15
+#else
+no15
+#endif
+#if '\x100' == 0
+yes16
+#else
+no16
+#endif
+#if '\400' == 99
+yes17
+#else
+no17
+#endif
+#if 'é' == 0
+yes18
+#else
+no18
+#endif
+#if u8'é' == 0
+yes19
+#else
+no19
+#endif
+#if u'\U0001F600' == 0
+yes20
+#else
+no20
+#endif
+#if U'\ud800' == 0
+yes21
+#else
+no21
+#endif
+#if '' == 0
+yes22
+#else
+no22
+#endif
+#if 'abcde' == 0
+yes23
+#else
+no23
+#endif
+#if '\q' == 'q'
+yes24
+#else
+no24
+#endif
+#if U'\U0001F600' == 0x1f600
+yes25
+#else
+no25
+#endif
+#if L'\u00e9' == 0xe9
+yes26
+#else
+no26
+#endif
+#if u'\u00e9' == 0xe9
+yes27
+#else
+no27
+#endif
+#if u8'a' == 97
+yes28
+#else
+no28
+#endif
+#if '\377' == -1
+yes29
+#else
+no29
+#endif
+#if '\0' == 0
+yes30
+#else
+no30
+#endif
+#if '\e' == 27
+yes31
+#else
+no31
+#endif
+#if '\N{NULL}' == 0
+yes32
+#else
+no32
+#endif
+#if U'\u{0}' == 0
+yes33
+#else
+no33
+#endif
+#if '\o{}' == 0
+yes34
+#else
+no34
+#endif
+#if '\x{41' == 0
+yes35
+#else
+no35
+#endif
+#if '\N{LATIN SMALL LETTER A}' == 97
+yes36
+#else
+no36
+#endif
+#if U'\N{latin small letter a}' == 97
+yes37
+#else
+no37
+#endif
+#if U'\N{LATIN SMALL LETTER  A}' == 97
+yes38
+#else
+no38
+#endif
+#if '\N' == 78
+yes39
+#else
+no39
+#endif
+#if '\u0041' == 65
+yes40
+#else
+no40
+#endif
+#if '\u{41}' == 65
+yes41
+#else
+no41
+#endif
+#if U'\U00110000' == 0
+yes42
+#else
+no42
+#endif
+#if u'\ud800' == 0
+yes43
+#else
+no43
+#endif
+#if '\777' == 0
+yes44
+#else
+no44
+#endif
+#if L'ab' == 0
+yes45
+#else
+no45
+#endif
+#if u8'ab' == 0
+yes46
+#else
+no46
+#endif
+#if '\\' == 92
+yes47
+#else
+no47
+#endif
+#if '\'' == 39
+yes48
+#else
+no48
+#endif
+-- clang 1
+name yes1
+name yes2
+name yes3
+name yes4
+name yes5
+name yes6
+name yes7
+name yes8
+name no9
+name no10
+name no11
+name no12
+name no13
+name no14
+name no15
+name no16
+name no17
+name no18
+name no19
+name no20
+name no21
+name no22
+name no23
+name yes24
+name yes25
+name yes26
+name yes27
+name no28
+name yes29
+name yes30
+name yes31
+name no32
+name no33
+name no34
+name no35
+name no36
+name no37
+name no38
+name no39
+name no40
+name no41
+name no42
+name no43
+name no44
+name no45
+name no46
+name yes47
+name yes48
+! 41:7: error: universal character name refers to a control character
+! 46:6: error: delimited escape sequence cannot be empty
+! 51:6: error: invalid digit '9' in escape sequence
+! 56:7: error: invalid universal character
+! 61:10: error: 'NOT A NAME' is not a valid Unicode character name
+! 66:6: error: \x used with no following hex digits
+! 71:7: error: incomplete universal character name
+! 76:6: error: hex escape sequence out of range
+! 81:6: error: octal escape sequence out of range
+! 86:5: error: character too large for enclosing character literal type
+! 91:7: error: token is not a valid binary operator in a preprocessor subexpression
+! 96:5: error: character too large for enclosing character literal type
+! 101:7: error: invalid universal character
+! 106:5: warning: empty character constant [-Winvalid-pp-token]
+! 106:5: error: invalid token at start of a preprocessor expression
+! 111:5: warning: multi-character character constant [-Wmultichar]
+! 111:5: warning: character constant too long for its type
+! 116:6: warning: unknown escape sequence '\q' [-Wunknown-escape-sequence]
+! 136:7: error: token is not a valid binary operator in a preprocessor subexpression
+! 156:6: error: universal character name refers to a control character
+! 161:7: error: universal character name refers to a control character
+! 166:6: error: delimited escape sequence cannot be empty
+! 171:6: error: expected '}'
+! 176:6: error: character 'a' cannot be specified by a universal character name
+! 181:10: error: 'latin small letter a' is not a valid Unicode character name
+! 186:10: error: 'LATIN SMALL LETTER  A' is not a valid Unicode character name
+! 191:6: error: expected '{' after '\N' escape sequence
+! 196:6: error: character 'A' cannot be specified by a universal character name
+! 201:6: error: character 'A' cannot be specified by a universal character name
+! 206:7: error: invalid universal character
+! 211:7: error: invalid universal character
+! 216:6: error: octal escape sequence out of range
+! 221:5: error: wide character literals may not contain multiple characters
+! 226:7: error: token is not a valid binary operator in a preprocessor subexpression
+-- forge 1
+forge tokens: main.c:41: literal the language does not take: U'\N{NULL}'
+forge tokens: main.c:46: literal the language does not take: '\x{}'
+forge tokens: main.c:51: literal the language does not take: '\o{9}'
+forge tokens: main.c:56: literal the language does not take: U'\u{110000}'
+forge tokens: main.c:61: literal the language does not take: U'\N{NOT A NAME}'
+forge tokens: main.c:66: literal the language does not take: '\x'
+forge tokens: main.c:71: literal the language does not take: U'\u12'
+forge tokens: main.c:76: literal the language does not take: '\x100'
+forge tokens: main.c:81: literal the language does not take: '\400'
+forge tokens: main.c:86: literal the language does not take: 'é'
+forge tokens: main.c:91: condition that cannot be evaluated
+forge tokens: main.c:96: literal the language does not take: u'\U0001F600'
+forge tokens: main.c:101: literal the language does not take: U'\ud800'
+forge tokens: main.c:106: condition that cannot be evaluated
+forge tokens: main.c:136: condition that cannot be evaluated
+forge tokens: main.c:156: literal the language does not take: '\N{NULL}'
+forge tokens: main.c:161: literal the language does not take: U'\u{0}'
+forge tokens: main.c:166: literal the language does not take: '\o{}'
+forge tokens: main.c:171: literal the language does not take: '\x{41'
+forge tokens: main.c:176: literal the language does not take: '\N{LATIN SMALL LETTER A}'
+forge tokens: main.c:181: literal the language does not take: U'\N{latin small letter a}'
+forge tokens: main.c:186: literal the language does not take: U'\N{LATIN SMALL LETTER  A}'
+forge tokens: main.c:191: literal the language does not take: '\N'
+forge tokens: main.c:196: literal the language does not take: '\u0041'
+forge tokens: main.c:201: literal the language does not take: '\u{41}'
+forge tokens: main.c:206: literal the language does not take: U'\U00110000'
+forge tokens: main.c:211: literal the language does not take: u'\ud800'
+forge tokens: main.c:216: literal the language does not take: '\777'
+forge tokens: main.c:221: literal the language does not take: L'ab'
+forge tokens: main.c:226: condition that cannot be evaluated
+== strings
+-- file main.cpp
+"\x{41}\o{101}\u{e9}\N{LATIN SMALL LETTER A}" s1
+"\x" s2
+"\u12" s3
+"\q" s4
+"\x100" s5
+"\400" s6
+L"\x100" s7
+"\N{NOT A NAME}" s8
+"\x{}" s9
+u8"\xff" s10
+"\ud800" s11
+u"\U0001F600" s12
+"\U00110000" s13
+"tab\there\"" s14
+"\777" s15
+-- clang 0
+literal "\x{41}\o{101}\u{e9}\N{LATIN SMALL LETTER A}"
+name s1
+literal "\x"
+name s2
+literal "\u12"
+name s3
+literal "\q"
+name s4
+literal "\x100"
+name s5
+literal "\400"
+name s6
+literal L"\x100"
+name s7
+literal "\N{NOT A NAME}"
+name s8
+literal "\x{}"
+name s9
+literal u8"\xff"
+name s10
+literal "\ud800"
+name s11
+literal u"\U0001F600"
+name s12
+literal "\U00110000"
+name s13
+literal "tab\there\""
+name s14
+literal "\777"
+name s15
+-- forge 1
+forge tokens: main.cpp:2: literal the language does not take: "\x"
+forge tokens: main.cpp:3: literal the language does not take: "\u12"
+forge tokens: main.cpp:5: literal the language does not take: "\x100"
+forge tokens: main.cpp:6: literal the language does not take: "\400"
+forge tokens: main.cpp:8: literal the language does not take: "\N{NOT A NAME}"
+forge tokens: main.cpp:9: literal the language does not take: "\x{}"
+forge tokens: main.cpp:11: literal the language does not take: "\ud800"
+forge tokens: main.cpp:13: literal the language does not take: "\U00110000"
+forge tokens: main.cpp:15: literal the language does not take: "\777"
+== identifiers
+-- file main.cpp
+#define \u00e9 1
+é
+#define ü 2
+\u00fc \U000000fc \u{fc} \N{LATIN SMALL LETTER U WITH DIAERESIS}
+#define à 4
+a\u0300 b
+×c d
+\u0041 e
+x\u00d7y f
+😀g h
+$dollar i
+a‍b j
+µ k
+ⅷ l
+٣ m
+x٣ n
+\u0300a o
+a\u p
+a\u12 q
+\N{NOT A NAME}r s
+中文 t
+#define 中文 3
+\u4e2d文 u
+\u4e2d\u6587 v
+¨w x
+℘y z
+-- clang 1
+literal 1
+literal 2
+literal 2
+literal 2
+literal 2
+literal 4
+name b
+other ×
+name c
+name d
+other \u0041
+name e
+name x
+other \u00d7
+name y
+name f
+other 😀
+name g
+name h
+name $dollar
+name i
+name a‍b
+name j
+name µ
+name k
+name ⅷ
+name l
+other ٣
+name m
+name x٣
+name n
+other \u0300
+name a
+name o
+name a
+other \
+name u
+name p
+name a
+other \
+name u12
+name q
+other \N{NOT A NAME}
+name r
+name s
+name 中文
+name t
+literal 3
+name u
+literal 3
+name v
+other ¨
+name w
+name x
+name ℘y
+name z
+! 8:1: error: character 'A' cannot be specified by a universal character name
+! 12:2: warning: identifier contains Unicode character <U+200D> that is invisible in some environments [-Wunicode-zero-width]
+! 18:2: warning: \u used with no following hex digits; treating as '\' followed by identifier [-Wunicode]
+! 19:2: warning: incomplete universal character name; treating as '\' followed by identifier [-Wunicode]
+! 20:4: error: 'NOT A NAME' is not a valid Unicode character name
+-- forge 1
+forge tokens: main.cpp:7: character that starts no token: ×
+forge tokens: main.cpp:8: character that starts no token: \u0041
+forge tokens: main.cpp:9: character that starts no token: \u00d7
+forge tokens: main.cpp:10: character that starts no token: 😀
+forge tokens: main.cpp:15: character that starts no token: ٣
+forge tokens: main.cpp:17: character that starts no token: \u0300
+forge tokens: main.cpp:18: character that starts no token: \
+forge tokens: main.cpp:19: character that starts no token: \
+forge tokens: main.cpp:20: character that starts no token: \N{NOT A NAME}
+forge tokens: main.cpp:25: character that starts no token: ¨
+== identifiersOfC17 -std=c17
+-- file main.c
+#define \u00e9 1
+é
+#define à 4
+a\u0300 b
+×c d
+x\u00d7y f
+😀g h
+µ k
+ⅷ l
+٣ m
+x٣ n
+¨w x
+℘y z
+-- clang 0
+literal 1
+literal 4
+name b
+other ×
+name c
+name d
+name x
+other \u00d7
+name y
+name f
+name 😀g
+name h
+name µ
+name k
+name ⅷ
+name l
+name ٣
+name m
+name x٣
+name n
+name ¨w
+name x
+name ℘y
+name z
+-- forge 1
+forge tokens: main.c:5: character that starts no token: ×
+forge tokens: main.c:6: character that starts no token: \u00d7
+== identifiersOfC99 -std=c99
+-- file main.c
+#define \u00e9 1
+é
+#define à 4
+a\u0300 b
+×c d
+x\u00d7y f
+😀g h
+µ k
+ⅷ l
+٣ m
+x٣ n
+¨w x
+℘y z
+-- clang 0
+literal 1
+other ̀
+literal 4
+other \u0300
+name b
+other ×
+name c
+name d
+name x
+other \u00d7
+name y
+name f
+other 😀
+name g
+name h
+name µ
+name k
+name ⅷ
+name l
+other ٣
+name m
+name x٣
+name n
+other ¨
+name w
+name x
+name ℘y
+name z
+! 3:10: warning: ISO C99 requires whitespace after the macro name [-Wc99-extensions]
+-- forge 1
+forge tokens: main.c:4: character that starts no token: ̀
+forge tokens: main.c:4: character that starts no token: \u0300
+forge tokens: main.c:5: character that starts no token: ×
+forge tokens: main.c:6: character that starts no token: \u00d7
+forge tokens: main.c:7: character that starts no token: 😀
+forge tokens: main.c:10: character that starts no token: ٣
+forge tokens: main.c:12: character that starts no token: ¨
+== importedHeaders -std=c++20
+-- file main.cpp
+import <vector>;
+import "local.h";
+export import <map>;
+int import = 1;
+x import <y>;
+#define HEADER <array>
+import HEADER;
+module;
+import
+<set>;
+import = 3;
+import (y);
+module = 1;
+export int import;
+#define I import
+I <map>;
+import;
+-- file local.h
+local
+-- clang 1
+keyword import
+header <vector>
+operator ;
+keyword import
+header "local.h"
+operator ;
+keyword export
+keyword import
+header <map>
+operator ;
+keyword int
+name import
+operator =
+literal 1
+operator ;
+name x
+name import
+operator <
+name y
+operator >
+operator ;
+keyword import
+header <array>
+operator ;
+keyword module
+operator ;
+name import
+operator <
+name set
+operator >
+operator ;
+name import
+operator =
+literal 3
+operator ;
+name import
+operator (
+name y
+operator )
+operator ;
+name module
+operator =
+literal 1
+operator ;
+keyword export
+keyword int
+name import
+operator ;
+name import
+operator <
+name map
+operator >
+operator ;
+name import
+operator ;
+-- forge 0
+== importedHeadersOfMacros -std=c++20
+-- file main.cpp
+#define Q "local.h"
+import Q;
+#define A <map
+import A>;
+#define E
+import E <set>;
+import E;
+-- file local.h
+local
+-- clang 1
+keyword import
+header "local.h"
+operator ;
+keyword import
+header <map>
+operator ;
+keyword import
+header <set>
+operator ;
+keyword import
+operator ;
+! 2:8: error: header file "local.h" (aka '.\local.h') cannot be imported because it is not known to be a header unit
+-- forge 0
+== importedHeaderInAnIncludedFile -std=c++20
+-- file main.cpp
+#include "m.h"
+int x;
+-- file m.h
+#define HEADER <array>
+import HEADER;
+-- clang 1
+keyword import
+header <array>
+operator ;
+keyword int
+name x
+operator ;
+-- forge 0
+== scopeInC23 -std=c23
+-- file main.c
+[[gnu::unused]] int a;
+b ? c : ::d;
+<::e
+-- clang 0
+operator [
+operator [
+name gnu
+operator ::
+name unused
+operator ]
+operator ]
+keyword int
+name a
+operator ;
+name b
+operator ?
+name c
+operator :
+operator ::
+name d
+operator ;
+operator <:
+operator :
+name e
+-- forge 0
+== lineOfCalls
+-- file main.c
+#define G(x) __LINE__ x
+#define F G
+#define OBJ __LINE__
+#define ID(x) x
+#define H() G(\
+2)
+int a = F
+(1
+);
+int b = OB\
+J;
+int c = ID(
+G(3
+)
+);
+int d = __LI\
+NE__;
+int e = ID(
+__LINE__
+);
+int f = H(
+);
+-- clang 0
+keyword int
+name a
+operator =
+literal 9
+literal 1
+operator ;
+keyword int
+name b
+operator =
+literal 10
+operator ;
+keyword int
+name c
+operator =
+literal 14
+literal 3
+operator ;
+keyword int
+name d
+operator =
+literal 16
+operator ;
+keyword int
+name e
+operator =
+literal 19
+operator ;
+keyword int
+name f
+operator =
+literal 22
+literal 2
+operator ;
+-- forge 0
+== includeOrder -iquote q -iquote i -I i -I both -I i2 -I i -I u1 -isystem s -isystem both -idirafter a -idirafter u1
+-- file main.c
+#include "x.h"
+#include <x.h>
+#include <y.h>
+#include <z.h>
+#include "w.h"
+#include <o.h>
+#include <p.h>
+#include <n.h>
+mark
+#include "n.h"
+#include "h.h"
+#include "./h.h"
+#include "sub/../h.h"
+#include <h.h>
+end
+-- file q/x.h
+q_x
+-- file i/x.h
+i_x
+-- file s/x.h
+s_x
+-- file a/x.h
+a_x
+-- file s/y.h
+s_y
+-- file a/y.h
+a_y
+-- file a/z.h
+a_z
+-- file w.h
+here_w
+-- file q/w.h
+q_w
+-- file both/o.h
+both_o
+-- file i2/o.h
+i2_o
+-- file u1/p.h
+u1_p
+-- file a/p.h
+a_p
+-- file i/n.h
+i_n
+#include_next <n.h>
+-- file s/n.h
+s_n
+#include_next <n.h>
+-- file a/n.h
+a_n
+-- file q/n.h
+q_n
+#include_next "n.h"
+-- file h.h
+#pragma once
+once_h
+-- file i2/h.h
+#include "../h.h"
+-- file sub/keep.h
+kept
+-- clang 0
+name q_x
+name i_x
+name s_y
+name a_z
+name here_w
+name i2_o
+name a_p
+name i_n
+name s_n
+name a_n
+name mark
+name q_n
+name i_n
+name i_n
+name s_n
+name a_n
+name once_h
+name end
+-- forge 0
+== includeOperands -I .
+-- file main.c
+#define STR "a.h" junk
+#define ANG <a.h>
+#define OPEN <a.h
+#define EMPTY
+#include <a.h
+r1
+#include "a.h
+r2
+#include "a.h" junk
+r3
+#include
+r4
+#include ""
+r5
+#include <>
+r6
+#include STR
+r7
+#include ANG
+r8
+#include OPEN
+r9
+#include L"a.h"
+r10
+#include 42
+r11
+#include "a.h"x
+r12
+#include <a.h> /* c */ more
+r13
+#include_next <a.h> more
+r14
+#import "b.h" more
+r15
+#include EMPTY
+r16
+#include ANG ANG
+r17
+-- file a.h
+A
+-- file b.h
+B
+-- clang 1
+name r1
+name r2
+name A
+name r3
+name r4
+name r5
+name r6
+name A
+name r7
+name A
+name r8
+name r9
+name r10
+name r11
+name A
+name r12
+name A
+name r13
+name A
+name r14
+name B
+name r15
+name r16
+name A
+name r17
+! 5:14: error: expected '>'
+! 7:10: warning: missing terminating '"' character [-Winvalid-pp-token]
+! 7:10: error: expected "FILENAME" or <FILENAME>
+! 9:16: warning: extra tokens at end of #include directive [-Wextra-tokens]
+! 11:9: error: expected "FILENAME" or <FILENAME>
+! 13:10: error: empty filename
+! 15:10: error: empty filename
+! 17:10: warning: extra tokens at end of #include directive [-Wextra-tokens]
+! 21:14: error: expected '>'
+! 23:10: error: expected "FILENAME" or <FILENAME>
+! 25:10: error: expected "FILENAME" or <FILENAME>
+! 27:15: warning: extra tokens at end of #include directive [-Wextra-tokens]
+! 29:24: warning: extra tokens at end of #include directive [-Wextra-tokens]
+! 31:2: warning: #include_next in primary source file; will search from start of include path [-Winclude-next-outside-header]
+! 31:21: warning: extra tokens at end of #include_next directive [-Wextra-tokens]
+! 33:15: warning: extra tokens at end of #import directive [-Wextra-tokens]
+! 35:15: error: expected "FILENAME" or <FILENAME>
+! 37:14: warning: extra tokens at end of #include directive [-Wextra-tokens]
+-- forge 1
+forge tokens: main.c:5: #include of a header's name without the > that ends it
+forge tokens: main.c:7: #include of what is no header's name: "a.h
+forge tokens: main.c:9: tokens after the header's name of an #include, from: junk
+forge tokens: main.c:11: #include without a header's name
+forge tokens: main.c:13: #include of an empty name
+forge tokens: main.c:15: #include of an empty name
+forge tokens: main.c:17: tokens after the header's name of an #include, from: junk
+forge tokens: main.c:21: #include of a header's name without the > that ends it
+forge tokens: main.c:23: #include of what is no header's name: L"a.h"
+forge tokens: main.c:25: #include of what is no header's name: 42
+forge tokens: main.c:27: tokens after the header's name of an #include, from: x
+forge tokens: main.c:29: tokens after the header's name of an #include, from: more
+forge tokens: main.c:31: tokens after the header's name of an #include, from: more
+forge tokens: main.c:33: tokens after the header's name of an #include, from: more
+forge tokens: main.c:35: #include without a header's name
+forge tokens: main.c:37: tokens after the header's name of an #include, from: <
+== includeStackOfWindows --target=x86_64-pc-windows-msvc
+-- file main.c
+#include "d/a.h"
+end
+-- file d/a.h
+da
+#include "e/b.h"
+-- file d/e/b.h
+deb
+#if __has_include("c.h")
+#include "c.h"
+#else
+none
+#endif
+-- file d/c.h
+dc
+-- file z/c.h
+zc
+-- clang 0
+name da
+name deb
+name dc
+name end
+! 2:19: warning: #include resolved using non-portable Microsoft search rules as: .\d\c.h [-Wmicrosoft-include]
+! 3:10: warning: #include resolved using non-portable Microsoft search rules as: .\d\c.h [-Wmicrosoft-include]
+-- forge 0
+== includeStackSearchedAgain --target=x86_64-pc-windows-msvc
+-- file main.cpp
+#include "sub/h.h"
+#include "d/k.h"
+-- file sub/h.h
+#include "q.h"
+-- file d/k.h
+#include "sub/h.h"
+-- file q.h
+root
+-- file d/q.h
+ind
+-- clang 0
+name root
+name ind
+! 1:10: warning: #include resolved using non-portable Microsoft search rules as: .\q.h [-Wmicrosoft-include]
+! 1:10: warning: #include resolved using non-portable Microsoft search rules as: .\sub/h.h [-Wmicrosoft-include]
+! 1:10: warning: #include resolved using non-portable Microsoft search rules as: .\d\q.h [-Wmicrosoft-include]
+-- forge 0
+== includeStackElsewhere
+-- file main.c
+#include "d/a.h"
+end
+-- file d/a.h
+da
+#include "e/b.h"
+-- file d/e/b.h
+deb
+#if __has_include("c.h")
+#include "c.h"
+#else
+none
+#endif
+-- file d/c.h
+dc
+-- file z/c.h
+zc
+-- clang 0
+name da
+name deb
+name none
+name end
+-- forge 0
+== fileNames
+-- file main.c
+const char* a = __FILE__;
+#line 7 "we\"ird\\x/name.c"
+const char* b = __FILE__;
+const char* c = __FILE_NAME__;
+#include "h.h"
+-- file h.h
+const char* d = __BASE_FILE__;
+int level = __INCLUDE_LEVEL__;
+-- clang 0
+keyword const
+keyword char
+operator *
+name a
+operator =
+literal "main.c"
+operator ;
+keyword const
+keyword char
+operator *
+name b
+operator =
+literal "we\"ird\\x/name.c"
+operator ;
+keyword const
+keyword char
+operator *
+name c
+operator =
+literal "name.c"
+operator ;
+keyword const
+keyword char
+operator *
+name d
+operator =
+literal "we\"ird\\x/name.c"
+operator ;
+keyword int
+name level
+operator =
+literal 1
+operator ;
+-- forge 0
+== standardRescan
+-- file main.cpp
+// The example of [cpp.rescan] (C17 6.10.3.5 example 3).
+#define x 3
+#define f(a) f(x * (a))
+#undef x
+#define x 2
+#define g f
+#define z z[0]
+#define h g(~
+#define m(a) a(w)
+#define w 0,1
+#define t(a) a
+#define p() int
+#define q(x) x
+#define r(x,y) x ## y
+#define str(x) # x
+f(y+1) + f(f(z)) % t(t(g)(0) + t)(1);
+g(x+(3,4)-w) | h 5) & m
+(f)^m(m);
+p() i[q()] = { q(1), r(2,3), r(4,), r(,5), r(,) };
+char c[2][6] = { str(hello), str() };
+-- clang 0
+name f
+operator (
+literal 2
+operator *
+operator (
+name y
+operator +
+literal 1
+operator )
+operator )
+operator +
+name f
+operator (
+literal 2
+operator *
+operator (
+name f
+operator (
+literal 2
+operator *
+operator (
+name z
+operator [
+literal 0
+operator ]
+operator )
+operator )
+operator )
+operator )
+operator %
+name f
+operator (
+literal 2
+operator *
+operator (
+literal 0
+operator )
+operator )
+operator +
+name t
+operator (
+literal 1
+operator )
+operator ;
+name f
+operator (
+literal 2
+operator *
+operator (
+literal 2
+operator +
+operator (
+literal 3
+operator ,
+literal 4
+operator )
+operator -
+literal 0
+operator ,
+literal 1
+operator )
+operator )
+operator |
+name f
+operator (
+literal 2
+operator *
+operator (
+operator ~
+literal 5
+operator )
+operator )
+operator &
+name f
+operator (
+literal 2
+operator *
+operator (
+literal 0
+operator ,
+literal 1
+operator )
+operator )
+operator ^
+name m
+operator (
+literal 0
+operator ,
+literal 1
+operator )
+operator ;
+keyword int
+name i
+operator [
+operator ]
+operator =
+operator {
+literal 1
+operator ,
+literal 23
+operator ,
+literal 4
+operator ,
+literal 5
+operator ,
+operator }
+operator ;
+keyword char
+name c
+operator [
+literal 2
+operator ]
+operator [
+literal 6
+operator ]
+operator =
+operator {
+literal "hello"
+operator ,
+literal ""
+operator }
+operator ;
+-- forge 0
+== standardStringizeAndConcatenate -I.
+-- file main.cpp
+// The example of [cpp.stringize] and [cpp.concat] (C17 6.10.3.5 example 4).
+#define str(s) # s
+#define xstr(s) str(s)
+#define debug(s, t) printf("x" # s "= %d, x" # t "= %s", \
+ x ## s, x ## t)
+#define INCFILE(n) vers ## n
+#define glue(a, b) a ## b
+#define xglue(a, b) glue(a, b)
+#define HIGHLOW "hello"
+#define LOW LOW ", world"
+debug(1, 2);
+fputs(str(strncmp("abc\0d", "abc", '\4') // this goes away
+ == 0) str(: @\n), s);
+#include xstr(INCFILE(2).h)
+glue(HIGH, LOW);
+xglue(HIGH, LOW)
+-- file vers2.h
+int vers2;
+-- clang 0
+name printf
+operator (
+literal "x" "1" "= %d, x" "2" "= %s"
+operator ,
+name x1
+operator ,
+name x2
+operator )
+operator ;
+name fputs
+operator (
+literal "strncmp(\"abc\\0d\", \"abc\", '\\4') == 0" ": @\n"
+operator ,
+name s
+operator )
+operator ;
+keyword int
+name vers2
+operator ;
+literal "hello"
+operator ;
+literal "hello" ", world"
+-- forge 0
+== standardPlacemarkers
+-- file main.cpp
+// The example of [cpp.concat] with empty arguments (C17 6.10.3.5 example 5).
+#define t(x,y,z) x ## y ## z
+int j[] = { t(1,2,3), t(,4,5), t(6,,7), t(8,9,),
+ t(10,,), t(,11,), t(,,12), t(,,) };
+-- clang 0
+keyword int
+name j
+operator [
+operator ]
+operator =
+operator {
+literal 123
+operator ,
+literal 45
+operator ,
+literal 67
+operator ,
+literal 89
+operator ,
+literal 10
+operator ,
+literal 11
+operator ,
+literal 12
+operator ,
+operator }
+operator ;
+-- forge 0
+== standardRedefinitions
+-- file main.cpp
+// The example of [cpp.replace] on defining a macro again (C17 6.10.3.5 example 6): the first
+// four are valid, the last four are not.
+#define OBJ_LIKE (1-1)
+#define OBJ_LIKE /* white space */ (1-1) /* other */
+#define FUNC_LIKE(a) ( a )
+#define FUNC_LIKE( a )( /* note the white space */ \
+ a /* other stuff on this line
+ */ )
+#define OBJ_LIKE (0)
+#define OBJ_LIKE (1 - 1)
+#define FUNC_LIKE(b) ( a )
+#define FUNC_LIKE(b) ( b )
+OBJ_LIKE FUNC_LIKE(2)
+-- clang 0
+operator (
+literal 1
+operator -
+literal 1
+operator )
+operator (
+literal 2
+operator )
+! 9:9: warning: 'OBJ_LIKE' macro redefined [-Wmacro-redefined]
+! 10:9: warning: 'OBJ_LIKE' macro redefined [-Wmacro-redefined]
+! 11:9: warning: 'FUNC_LIKE' macro redefined [-Wmacro-redefined]
+! 12:9: warning: 'FUNC_LIKE' macro redefined [-Wmacro-redefined]
+-- forge 1
+forge tokens: main.cpp:9: another definition of macro OBJ_LIKE than the one at main.cpp:4
+forge tokens: main.cpp:10: another definition of macro OBJ_LIKE than the one at main.cpp:9
+forge tokens: main.cpp:11: another definition of macro FUNC_LIKE than the one at main.cpp:6
+forge tokens: main.cpp:12: another definition of macro FUNC_LIKE than the one at main.cpp:11
+== standardVariableArguments
+-- file main.cpp
+// The example of [cpp.replace] with variable arguments (C17 6.10.3.5 example 7).
+#define debug(...) fprintf(stderr, __VA_ARGS__)
+#define showlist(...) puts(#__VA_ARGS__)
+#define report(test, ...) ((test) ? puts(#test) : printf(__VA_ARGS__))
+debug("Flag");
+debug("X = %d\n", x);
+showlist(The first, second, and third items.);
+report(x>y, "x is %d but y is %d", x, y);
+-- clang 0
+name fprintf
+operator (
+name stderr
+operator ,
+literal "Flag"
+operator )
+operator ;
+name fprintf
+operator (
+name stderr
+operator ,
+literal "X = %d\n"
+operator ,
+name x
+operator )
+operator ;
+name puts
+operator (
+literal "The first, second, and third items."
+operator )
+operator ;
+operator (
+operator (
+name x
+operator >
+name y
+operator )
+operator ?
+name puts
+operator (
+literal "x>y"
+operator )
+operator :
+name printf
+operator (
+literal "x is %d but y is %d"
+operator ,
+name x
+operator ,
+name y
+operator )
+operator )
+operator ;
+-- forge 0
+== standardHashHash
+-- file main.cpp
+// The example of [cpp.concat]: a ## that a ## makes is no operator.
+#define hash_hash # ## #
+#define mkstr(a) # a
+#define in_between(a) mkstr(a)
+#define join(c, d) in_between(c hash_hash d)
+char p[] = join(x, y);
+-- clang 0
+keyword char
+name p
+operator [
+operator ]
+operator =
+literal "x ## y"
+operator ;
+-- forge 0
+== standardNestedReplacement
+-- file main.cpp
+// The example of [cpp.rescan] the standard leaves open: 2*9*g or 2*f(9).
+#define f(a) a*g
+#define g(a) f(a)
+f(2)(9)
+-- clang 0
+literal 2
+operator *
+literal 9
+operator *
+name g
+-- forge 0
+== builtInUndefined
+-- file main.cpp
+#undef __LINE__
+#undef __FILE__
+int a = __LINE__; const char* b = __FILE__;
+-- clang 0
+keyword int
+name a
+operator =
+name __LINE__
+operator ;
+keyword const
+keyword char
+operator *
+name b
+operator =
+name __FILE__
+operator ;
+! 1:8: warning: undefining builtin macro [-Wbuiltin-macro-redefined]
+! 2:8: warning: undefining builtin macro [-Wbuiltin-macro-redefined]
+-- forge 1
+forge tokens: main.cpp:1: #undef of the built-in macro __LINE__
+forge tokens: main.cpp:2: #undef of the built-in macro __FILE__

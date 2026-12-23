@@ -18,7 +18,7 @@
 #else
 #include <dirent.h>
 #include <sys/mman.h> // mmap/mprotect: the guarded buffer below
-#include <sys/resource.h> // getrusage
+#include <sys/resource.h> // `getrusage`
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -68,6 +68,10 @@ int seekNativeTests(Sink err);
 extern int checks;
 extern int failures;
 void check(bool ok, const char* expression, const char* file, int line);
+// Says on stderr that a test did not run and why (`skipped: <why>`), and counts it in skips: a test
+// that cannot run on this machine neither passes nor fails.
+extern int skips;
+void skip(std::string_view why);
 
 #define CHECK(expression) check(static_cast<bool>(expression), #expression, __FILE__, __LINE__)
 
@@ -144,8 +148,16 @@ private:
     std::size_t size_ = 0;
 };
 
+// Name of the environment variable that makes this binary a child of a mode (`runChildMode`) when
+// it runs as a program forge starts: a "drift" or "fail" clang-format for formatText, or a gcc for
+// `fakeCompiler`. Such a program gets forge's arguments and no "--child <mode>", so the mode
+// travels through the child's inherited environment instead of argv; the child gets its own
+// arguments after "--child <mode>". Set only for the duration of a test's own call.
+constexpr const char* childModeEnvVar = "FORGE_TEST_CHILD_MODE";
+
 // tests.cpp
 std::optional<std::string> getEnvVar(const char* name);
+void setEnvVar(const char* name, const std::optional<std::string>& value);
 void setChildMode(const char* value);
 ProcessResult runSelfChild(std::vector<std::string> arguments);
 std::string runGit(const std::string& directory, std::vector<std::string> args, int line);
@@ -174,12 +186,39 @@ void withCurrentDirectory(const std::string& dir, Body body)
 #endif
 }
 
+// Sets the environment variable name to value, or unsets it for nothing, until the end of the
+// scope.
+struct ScopedVariable {
+    std::string name;
+    std::optional<std::string> saved;
+    ScopedVariable(std::string variable, const std::optional<std::string>& value) : name(std::move(variable)), saved(getEnvVar(name.c_str()))
+    {
+        set(value);
+    }
+    ~ScopedVariable() { set(saved); }
+    void set(const std::optional<std::string>& value) { setEnvVar(name.c_str(), value); }
+};
+
 // tests.cpp
 std::string makeTempDir();
 std::vector<std::string> filesInDir(const std::string& dir);
 void removeAll(const std::string& dir);
 void writeFixture(const std::string& path, std::string_view bytes);
 void makeDirectory(const std::string& path);
+// A compiler for a test's compile command, as forge finds one: the file name (clang, clang++,
+// clang-cl) in the bin directory of an LLVM made once a run, whose lib/clang/23/include is empty. A
+// unit then reads no compiler's own headers, whatever is on the machine's PATH.
+std::string testCompiler(std::string_view name);
+// A gcc that answers forge's query of its include directories as a test says, whatever gcc the
+// machine has: a copy of this test binary at directory/name (name.exe on Windows), returned. Run
+// while `childModeEnvVar` is "compiler", it appends its arguments as a line to <path>.runs, then
+// writes the file <path>.<language> (the value of its -x: c, c++) to stderr and exits 0; without
+// that file it exits 1.
+std::string fakeCompiler(const std::string& directory, std::string_view name);
+
+// An empty directory beside testCompiler's clang, the --sysroot of a test's command for a Linux
+// target, so that no test reads the gcc installation or the headers of the machine it runs on.
+std::string testSysroot();
 
 using Strings = std::vector<std::string>;
 
@@ -513,10 +552,24 @@ void aRenamedFunctionHasTheSameTokensAndTheCacheFollowsItsFiles();
 void aHeaderThatShadowsAnIncludedOneIsACacheMissForSimilar();
 void repeatsOfAKnownSequenceAreTheLeftMaximalOnes();
 void repeatsMatchABruteForceReferenceOnRandomSequences();
+JsonValue parseOutput(const Result& result);
+// Writes text to the file name, which may have directories, under dir, which ends with a separator:
+// the directories that are not there are made.
+void writeSourceFile(const std::string& dir, std::string_view name, std::string_view text);
+std::string makeSourceTree(std::initializer_list<std::pair<std::string_view, std::string_view>> files, bool plain = false);
 int runSimilarTests();
 
 // sortTests.cpp
 int runSortTests();
+
+// sourceTests.cpp
+int runSourceTests();
+
+// parseTests.cpp
+int runParseTests();
+
+// matchTests.cpp
+int runMatchTests();
 
 // spellTests.cpp
 void spellWordListSkipsHeaderCommentsAndBlanks();

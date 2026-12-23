@@ -1,0 +1,1560 @@
+// Tests of parse.cpp, run by tests.cpp.
+#include "tests.h"
+
+#include <cstdlib>
+#include <new>
+
+// The heap allocations made on each thread, counted by the global operator new below, which
+// replaces the library's in the tests' program, so that a test can see that code allocates nothing.
+static thread_local std::size_t heapAllocations = 0;
+// The largest of those, in bytes, since a test last set it to 0.
+static thread_local std::size_t largestAllocation = 0;
+
+void* operator new(std::size_t size)
+{
+    ++heapAllocations;
+    largestAllocation = size > largestAllocation ? size : largestAllocation;
+    if (void* made = std::malloc(size == 0 ? 1 : size))
+        return made;
+    throw std::bad_alloc();
+}
+
+void operator delete(void* made) noexcept
+{
+    std::free(made);
+}
+
+void operator delete(void* made, std::size_t) noexcept
+{
+    std::free(made);
+}
+
+namespace {
+
+// The rows and the stderr of `forge tokens <name> --facts` on a tree that holds the file alone,
+// with a compile command of the newest standard of its language and one target, so that every
+// machine reads it in one dialect.
+Result factsOfText(std::string_view name, std::string_view text, std::string_view standard = {})
+{
+    const std::string tree = makeSourceTree({ { name, text } }, true);
+    const std::string file(name);
+    const std::string option(!standard.empty() ? standard : isCSource(name) ? "-std=c23"
+                                                                            : "-std=c++23");
+    writeFixture(tree + "compile_commands.json",
+                 "[{\"directory\":\".\",\"file\":\"" + file + "\",\"arguments\":[\"" + testCompiler("clang") + "\",\"--target=x86_64-unknown-linux-gnu\",\"--sysroot=" + testSysroot() + "\",\"" + option + "\",\"-c\",\"" + file + "\"]}]");
+    Result result;
+    withCurrentDirectory(tree, [&] { result = runForge({ "tokens", name, "--facts" }); });
+    removeAll(tree);
+    return result;
+}
+
+// Whether the rows printed are the expected ones; prints both when not. A test that expects no span
+// row (the shape of the trees, which the clang cases check) is not given them.
+bool sameFacts(const Result& run, const Strings& expected)
+{
+    // Span and ref rows are compared only by a test that expects some.
+    const bool spans = std::ranges::any_of(expected, [](const std::string& row) { return row.find("\tspan\t") != std::string::npos; });
+    const bool refs = std::ranges::any_of(expected, [](const std::string& row) { return row.find("\tref\t") != std::string::npos; });
+    Strings rows;
+    for (std::string_view row : splitLines(run.out))
+        if ((spans || row.find("\tspan\t") == std::string_view::npos) && (refs || row.find("\tref\t") == std::string_view::npos))
+            rows.emplace_back(row);
+    if (rows == expected)
+        return true;
+    const Strings& printed = rows;
+    for (const auto& [title, list] : { std::pair{ "expected", &expected }, std::pair{ "printed", &printed } }) {
+        std::fprintf(stderr, "%s:\n", title);
+        for (const std::string& row : *list)
+            std::fprintf(stderr, "  %s\n", row.c_str());
+    }
+    if (!run.err.empty())
+        std::fprintf(stderr, "stderr:\n%s", run.err.c_str());
+    return false;
+}
+
+// Namespaces (nested, inline, anonymous, the `a::b` form, an alias), classes with members of each
+// kind, enums and their enumerators: each declares its name, qualified as clang qualifies it (an
+// inline namespace left out), with the kind it is; a reopened namespace declares again.
+void declarationsHaveTheirKindAndQualifiedName()
+{
+    const Result run = factsOfText("decls.cpp",
+                                   "namespace a { namespace b { struct S { int x; static int y; void f() const; S(); ~S(); operator bool() const; }; } }\n"
+                                   "namespace a::c { inline namespace v1 { enum class E : unsigned char { one, two }; } }\n"
+                                   "namespace { union U { float f; int i; }; }\n"
+                                   "namespace a { typedef int I; using J = I*; namespace d = a::b; }\n");
+    CHECK(run.code == 0 && run.err.empty());
+    CHECK(sameFacts(run, { "1:11\tdecl\tnamespace\ta", "1:25\tdecl\tnamespace\ta::b", "1:36\tdecl\tstruct\ta::b::S", "1:44\tdecl\tfield\ta::b::S::x", "1:44\ttype\ti32",
+                           "1:58\tdecl\tvariable\ta::b::S::y", "1:58\ttype\ti32", "1:66\tdecl\tmethod\ta::b::S::f", "1:77\tdecl\tconstructor\ta::b::S::S",
+                           "1:82\tdecl\tdestructor\ta::b::S::~S", "1:88\tdecl\tconversion\ta::b::S::operator bool", "2:11\tdecl\tnamespace\ta",
+                           "2:14\tdecl\tnamespace\ta::c", "2:35\tdecl\tnamespace\ta::c::v1", "2:51\tdecl\tenum\ta::c::E", "2:71\tdecl\tenumerator\ta::c::E::one",
+                           "2:76\tdecl\tenumerator\ta::c::E::two", "3:19\tdecl\tunion\t(anonymous namespace)::U", "3:29\tdecl\tfield\t(anonymous namespace)::U::f",
+                           "3:29\ttype\tf32", "3:36\tdecl\tfield\t(anonymous namespace)::U::i", "3:36\ttype\ti32", "4:11\tdecl\tnamespace\ta", "4:27\tdecl\ttypedef\ta::I",
+                           "4:36\tdecl\talias\ta::J", "4:54\tdecl\tnamespaceAlias\ta::d" }));
+}
+
+// A declaration forge cannot read is named on stderr with its place and passed: the declarations
+// after it are read, and those of it read before the fault stay, as a compiler keeps them. A call
+// of a macro no file defines, on a line of its own, is passed alone.
+void anUnreadDeclarationIsNamedAndTheFileGoesOn()
+{
+    const Result run = factsOfText("unread.cpp", "int a;\nint b c d;\nUNKNOWN_MACRO(x)\nint e;\n");
+    CHECK(run.code == 0);
+    CHECK(sameFacts(run, { "1:5\tdecl\tvariable\ta", "1:5\ttype\ti32", "2:5\tdecl\tvariable\tb", "2:5\ttype\ti32", "4:5\tdecl\tvariable\te", "4:5\ttype\ti32" }));
+    CHECK(run.err.find("unread.cpp") == std::string::npos); // places in the file itself are line:column
+    CHECK(run.err.find("2:1: declaration not read") != std::string::npos);
+    CHECK(run.err.find("3:1: declaration not read") != std::string::npos);
+    CHECK(run.err.find("4:") == std::string::npos);
+}
+
+// C: a tag and a typedef of one name are two declarations, a K&R definition's parameters are
+// declared by the declarations after the identifier list, a typedef of an unnamed struct names it.
+void cTagsKnRDefinitionsAndTypedefStructs()
+{
+    const Result run = factsOfText("c.c",
+                                   "struct S { long n; };\ntypedef struct S S;\ntypedef struct { char c; } T;\n"
+                                   "int add(a, b) int a; char *b; { return a; }\nT t;\n",
+                                   "-std=c17");
+    CHECK(run.code == 0 && run.err.empty());
+    CHECK(sameFacts(run, { "1:8\tdecl\tstruct\tS", "1:17\tdecl\tfield\tS::n", "1:17\ttype\tlong", "2:18\tdecl\ttypedef\tS", "3:23\tdecl\tfield\tT::c", "3:23\ttype\tchar",
+                           "3:28\tdecl\ttypedef\tT", "4:5\tdecl\tfunction\tadd", "4:19\tdecl\tparameter\ta", "4:19\ttype\ti32", "4:28\tdecl\tparameter\tb", "4:28\ttype\tchar*",
+                           "5:3\tdecl\tvariable\tt", "5:3\ttype\tT" }));
+}
+
+// Declarators in full: pointers with qualifiers at each level, references, arrays, function
+// pointers, member pointers, trailing return types, parameters with defaults.
+void declaratorsGiveTheTypeInFull()
+{
+    const Result run = factsOfText("declarators.cpp",
+                                   "struct S { int m; };\nconst char* const* p;\nint (*fp)(double, char);\nint S::*mp;\nint a[2][3];\n"
+                                   "auto g(int x = 1) -> long;\nint (&r)[4] = a[0][0] ? *(int(*)[4])nullptr : *(int(*)[4])nullptr;\nvoid (S::*mf)(int) const;\n");
+    CHECK(run.code == 0 && run.err.empty());
+    CHECK(sameFacts(run, { "1:8\tdecl\tstruct\tS", "1:16\tdecl\tfield\tS::m", "1:16\ttype\ti32", "2:20\tdecl\tvariable\tp", "2:20\ttype\tconst char* const*",
+                           "3:7\tdecl\tvariable\tfp", "3:7\ttype\ti32(*)(f64,char)", "4:9\tdecl\tvariable\tmp", "4:9\ttype\ti32 S::*", "5:5\tdecl\tvariable\ta",
+                           "5:5\ttype\ti32[2][3]", "6:6\tdecl\tfunction\tg", "6:12\tdecl\tparameter\tx", "6:12\ttype\ti32", "7:7\tdecl\tvariable\tr", "7:7\ttype\ti32(&)[4]", "7:23\top\tconditional", "7:25\top\tderef", "7:45\top\tconditional", "7:47\top\tderef",
+                           "8:11\tdecl\tvariable\tmf", "8:11\ttype\tvoid(S::*)(i32) const" }));
+}
+
+// The GNU spellings of a member function's qualifiers are its qualifiers. Clang gives p, q, r and s
+// the types expected here, spelled `int (S::*)() const` and so on, with `__restrict` for restrict
+// (cases.py cannot write a member pointer's facts).
+void gnuSpellingsOfMemberFunctionQualifiers()
+{
+    const Result run = factsOfText("qualifiers.cpp",
+                                   "struct S { int a() __const; int d() __volatile__; int e() __restrict; int f() __restrict__ __const__; };\n"
+                                   "int (S::*p)() __const = &S::a;\nint (S::*q)() __volatile__ = &S::d;\nint (S::*r)() __restrict = &S::e;\n"
+                                   "int (S::*s)() __restrict__ __const = &S::f;\n");
+    CHECK(run.code == 0 && run.err.empty());
+    CHECK(sameFacts(run, { "1:8\tdecl\tstruct\tS", "1:16\tdecl\tmethod\tS::a", "1:33\tdecl\tmethod\tS::d", "1:55\tdecl\tmethod\tS::e", "1:75\tdecl\tmethod\tS::f",
+                           "2:10\tdecl\tvariable\tp", "2:10\ttype\ti32(S::*)() const", "2:25\top\taddrof", "3:10\tdecl\tvariable\tq", "3:10\ttype\ti32(S::*)() volatile",
+                           "3:30\top\taddrof", "4:10\tdecl\tvariable\tr", "4:10\ttype\ti32(S::*)() restrict", "4:28\top\taddrof", "5:10\tdecl\tvariable\ts",
+                           "5:10\ttype\ti32(S::*)() const restrict", "5:38\top\taddrof" }));
+}
+
+// A constructor is no name lookup finds: after it, the class's name still names the class. A
+// return type with a qualifier the index does not have is a type, and the operator after it the
+// declarator's name.
+void aClassNameAfterItsConstructorIsTheClass()
+{
+    const Result run = factsOfText("operators.cpp", "struct J {\n    J() = default;\n    const J* operator->() const { return this; }\n    J operator*() const;\n};\n"
+                                                    "struct H { std::size_t operator()(int text) const; };\n");
+    CHECK(sameFacts(run, { "1:8\tdecl\tstruct\tJ", "2:5\tdecl\tconstructor\tJ::J", "3:14\tdecl\tmethod\tJ::operator->", "4:7\tdecl\tmethod\tJ::operator*", "6:8\tdecl\tstruct\tH",
+                           "6:24\tdecl\tmethod\tH::operator()", "6:39\tdecl\tparameter\ttext", "6:39\ttype\ti32" }));
+    CHECK(run.code == 0 && run.err.empty());
+}
+
+// The parentheses after a declarator's name are a function's parameters when a type or nothing
+// stands first in them, an initializer when a value does; with a name the index does not have first
+// they could be either, and the declaration is not read. A template parameter whose constraint the
+// index does not have (`std::integral T`) is a type where it is used as one.
+void parenthesesAfterANameAreParametersOrAnInitializer()
+{
+    const Result run = factsOfText("parentheses.cpp", "template <std::integral T> T twice(T value);\nconst std::string name(\"fast\");\nint count(4), f(int), g();\n"
+                                                      "Widget w(unknownThing);\nint after;\n");
+    CHECK(sameFacts(run, { "1:25\tdecl\ttemplateParameter\tT", "1:30\tdecl\tfunction\ttwice", "1:38\tdecl\tparameter\tvalue", "1:38\ttype\t$0.0", "2:19\tdecl\tvariable\tname",
+                           "2:19\ttype\tconst ?", "3:5\tdecl\tvariable\tcount", "3:5\ttype\ti32", "3:15\tdecl\tfunction\tf", "3:23\tdecl\tfunction\tg", "5:5\tdecl\tvariable\tafter",
+                           "5:5\ttype\ti32" }));
+    CHECK(run.code == 0);
+    CHECK(run.err == "forge tokens: 4:1: declaration not read (variable or function: a name the index does not have in parentheses)\n");
+}
+
+// `--resolved` prints each token of the file, two spaces between place, spelling and what it is:
+// the declaration a token declares with its type, `inactive` in a branch that is not part of the
+// program, `-` otherwise.
+// `--all --facts` writes each unit's rows when the unit ends, from a buffer that holds one unit's
+// rows at a time: no allocation of the run comes near the rows of all its units, only about the
+// largest unit's (the buffer's capacity, which grows to at most twice what it holds). Eight units
+// alike, each 3,000 variables with long qualified names, so that a unit's rows outweigh what else a
+// unit allocates (its tokens, its index); the sink keeps only the size of each write, each of which
+// is one unit's rows.
+void factsOfAllAreWrittenUnitByUnit()
+{
+    std::string body = "namespace a_namespace_whose_name_is_long_enough_to_make_rows_long {\n"
+                       "namespace and_another_one_inside_it_to_make_them_longer_still {\n";
+    for (int i = 0; i < 3000; ++i)
+        body += "int variable" + std::to_string(i) + ";\n";
+    body += "}\n}\n";
+    const std::string tree = makeSourceTree({}, true);
+    for (int unit = 0; unit < 8; ++unit)
+        writeFixture(tree + "u" + std::to_string(unit) + ".cpp", body);
+    std::vector<std::size_t> writes;
+    writes.reserve(64);
+    std::string err;
+    int code = 0;
+    std::size_t largest = 0;
+    std::size_t unit = 0; // the bytes of one unit's rows: of u0.cpp alone, with the line naming it
+    withCurrentDirectory(tree, [&] {
+        unit = runForge({ "tokens", "u0.cpp", "--facts" }).out.size() + std::string_view("==\tu0.cpp\n").size();
+        const Sink out{ &writes, [](void* context, std::string_view text) { static_cast<std::vector<std::size_t>*>(context)->push_back(text.size()); } };
+        const std::string_view args[] = { "tokens", "--all", "--facts" };
+        largestAllocation = 0;
+        code = run(args, out, Sink{ &err, writeString });
+        largest = largestAllocation;
+    });
+    removeAll(tree);
+    const bool eachUnit = writes.size() == 8 && std::ranges::all_of(writes, [&](std::size_t written) { return written == unit; });
+    if (!eachUnit || largest >= 3 * unit) {
+        std::fprintf(stderr, "a unit's rows %zu bytes; the largest allocation %zu; writes:", unit, largest);
+        for (const std::size_t written : writes)
+            std::fprintf(stderr, " %zu", written);
+        std::fprintf(stderr, "\n");
+    }
+    CHECK(code == 0 && err.empty() && unit > 100000 && eachUnit);
+    CHECK(largest < 3 * unit);
+}
+
+// The fields of each row a text holds, split on tabs.
+std::vector<Strings> tabFields(std::string_view text)
+{
+    std::vector<Strings> rows;
+    for (std::string_view row : splitLines(text)) {
+        Strings& fields = rows.emplace_back();
+        for (std::size_t tab = row.find('\t'); tab != std::string_view::npos; tab = row.find('\t')) {
+            fields.emplace_back(row.substr(0, tab));
+            row.remove_prefix(tab + 1);
+        }
+        fields.emplace_back(row);
+    }
+    return rows;
+}
+
+// Every row `--facts` and `--resolved` print is fields a tab apart, and a field holds spaces as
+// they come: a path (`my dir/`), a qualified name (`(anonymous namespace)::label`), a type (`const
+// char* const`, a function's parameter list) and a token's spelling (`"a b"`). Each row split on
+// tabs gives exactly its fields; a declaration without a type has `-` for it (`struct Shape`), so
+// that the only field a row may leave out, `ambiguous` or `fallback`, is its last.
+void rowFieldsAreATabApart()
+{
+    const std::string tree = makeSourceTree({ { "my dir/h.h", "struct Base {};\n" },
+                                              { "my dir/a.cpp", "#include \"h.h\"\nnamespace { const char* const label = \"a b\"; int count(const char* text, long size); }\n"
+                                                                "struct Shape : Base {};\n" } },
+                                            true);
+    Result facts;
+    Result resolved;
+    withCurrentDirectory(tree, [&] {
+        facts = runForge({ "tokens", "--all", "--facts" });
+        resolved = runForge({ "tokens", "my dir/a.cpp", "--resolved" });
+    });
+    removeAll(tree);
+    const std::vector<Strings> factRows = tabFields(facts.out);
+    const std::vector<Strings> expected = {
+        { "==", "my dir/a.cpp" },
+        { "2:31", "decl", "variable", "(anonymous namespace)::label" },
+        { "2:31", "type", "const char* const" },
+        { "2:50", "decl", "function", "(anonymous namespace)::count" },
+        { "2:68", "decl", "parameter", "text" },
+        { "2:68", "type", "const char*" },
+        { "2:79", "decl", "parameter", "size" },
+        { "2:79", "type", "long" },
+        { "3:8", "decl", "struct", "Shape" },
+        { "3:16", "ref", "my dir/h.h:1:8" },
+        { "==", "my dir/h.h" },
+        { "1:8", "decl", "struct", "Base" },
+    };
+    CHECK(facts.code == 0 && factRows == expected);
+    const std::vector<Strings> tokenRows = tabFields(resolved.out);
+    // The row of the token at place.
+    auto at = [&](std::string_view place) {
+        for (const Strings& row : tokenRows)
+            if (!row.empty() && row[0] == place)
+                return row;
+        return Strings();
+    };
+    CHECK(resolved.code == 0);
+    CHECK(at("2:31") == Strings({ "2:31", "label", "decl", "variable", "(anonymous namespace)::label", "const char* const" }));
+    CHECK(at("2:39") == Strings({ "2:39", "\"a b\"", "-" }));
+    CHECK(at("3:16") == Strings({ "3:16", "Base", "-" }));
+    CHECK(at("3:8") == Strings({ "3:8", "Shape", "decl", "struct", "Shape", "-" }));
+    CHECK(at("2:50") == Strings({ "2:50", "count", "decl", "function", "(anonymous namespace)::count", "i32(const char*,long)" }));
+    if (factRows != expected || at("2:31").size() != 6) {
+        std::fprintf(stderr, "facts:\n%s\nresolved:\n%s\n", facts.out.c_str(), resolved.out.c_str());
+    }
+}
+
+void resolvedRowsSayWhatEachTokenDeclares()
+{
+    const std::string tree = makeSourceTree({ { "rows.cpp", "int x;\n#if 0\nint y;\n#endif\nstruct S;\n" } }, true);
+    Result run;
+    withCurrentDirectory(tree, [&] { run = runForge({ "tokens", "rows.cpp", "--resolved" }); });
+    removeAll(tree);
+    CHECK(sameFacts(run, { "1:1\tint\t-", "1:5\tx\tdecl\tvariable\tx\ti32", "1:6\t;\t-", "3:1\tint\tinactive", "3:5\ty\tinactive", "3:6\t;\tinactive", "5:1\tstruct\t-",
+                           "5:8\tS\tdecl\tstruct\tS\t-", "5:9\t;\t-" }));
+    CHECK(run.code == 0 && run.err.empty());
+}
+
+// `...` before a declarator's name makes a pack of a parameter pack's type; after a type that names
+// no pack it is C's `...` (`f(int...)` is `f(int, ...)`). clang's facts have no spelling for a
+// pack's type: forge writes `...` after it.
+void packsAndVariadicParameters()
+{
+    const Result run = factsOfText("packs.cpp", "template <class... Ts> void each(Ts&&... values);\nvoid old(int...);\n");
+    CHECK(sameFacts(run, { "1:20\tdecl\ttemplateParameter\tTs", "1:29\tdecl\tfunction\teach", "1:42\tdecl\tparameter\tvalues", "1:42\ttype\t$0.0&&...",
+                           "2:6\tdecl\tfunction\told" }));
+    CHECK(run.code == 0 && run.err.empty());
+}
+
+// A member of an inline namespace is one record found by both spellings, `ns::Box` and
+// `ns::v1::Box`, and named the shorter way, as clang names it; a member of a namespace that is not
+// inline is found only through it.
+void inlineNamespaceMembersHaveBothSpellings()
+{
+    const Result run = factsOfText("inline.cpp", "namespace ns { inline namespace v1 { struct Box {}; } namespace inner { struct Hidden {}; } }\n"
+                                                 "ns::Box a;\nns::v1::Box b;\nns::Hidden c;\nns::inner::Hidden d;\n");
+    CHECK(sameFacts(run, { "1:11\tdecl\tnamespace\tns", "1:33\tdecl\tnamespace\tns::v1", "1:45\tdecl\tstruct\tns::Box", "1:65\tdecl\tnamespace\tns::inner",
+                           "1:80\tdecl\tstruct\tns::inner::Hidden", "2:9\tdecl\tvariable\ta", "2:9\ttype\tns::Box", "3:13\tdecl\tvariable\tb", "3:13\ttype\tns::Box",
+                           "4:12\tdecl\tvariable\tc", "4:12\ttype\t?", "5:19\tdecl\tvariable\td", "5:19\ttype\tns::inner::Hidden" }));
+    CHECK(run.code == 0 && run.err.empty());
+}
+
+// A member function's body is read with its class complete: members declared after it are values
+// there, so the statement `later * factor;` is a product (an `op mul` fact), not a declaration of a
+// pointer named factor; read where it stands, before them, it would be ambiguous.
+void memberBodiesSeeMembersDeclaredLater()
+{
+    const Result run = factsOfText("complete.cpp", "struct S {\n    void use() { later * factor; }\n    int later = 1;\n    int factor = 2;\n};\n");
+    CHECK(sameFacts(run, { "1:8\tdecl\tstruct\tS", "2:10\tdecl\tmethod\tS::use", "2:24\top\tmul", "3:9\tdecl\tfield\tS::later", "3:9\ttype\ti32",
+                           "4:9\tdecl\tfield\tS::factor", "4:9\ttype\ti32" }));
+    CHECK(run.code == 0 && run.err.empty());
+}
+
+// In a body, a statement that a name the index does not have makes a declaration or an expression
+// (`T * x;`, `T(y);`) is neither: its tokens are marked ambiguous and nothing is declared; so is
+// `(U) - 1`, a cast or a difference, whose `-` gets no operator fact. A statement that cannot be
+// read is named on stderr, its tokens marked fallback, and the next statement is read.
+void bodiesMarkAmbiguityAndFallback()
+{
+    const std::string text = "void f() {\n    T * x;\n    T(y);\n    int z = (U) - 1;\n    z = 1 +;\n    int after = z;\n}\n";
+    const Result facts = factsOfText("ambiguous.cpp", text);
+    CHECK(sameFacts(facts, { "1:6\tdecl\tfunction\tf", "4:9\tdecl\tlocal\tz", "4:9\ttype\ti32", "6:9\tdecl\tlocal\tafter", "6:9\ttype\ti32" }));
+    CHECK(facts.err == "forge tokens: 5:5: statement not read (expression)\n");
+    CHECK(facts.code == 0);
+    const std::string tree = makeSourceTree({ { "ambiguous.cpp", text } }, true);
+    Result rows;
+    withCurrentDirectory(tree, [&] { rows = runForge({ "tokens", "ambiguous.cpp:2-5", "--resolved" }); });
+    removeAll(tree);
+    CHECK(sameFacts(rows, { "2:5\tT\t-\tambiguous", "2:7\t*\t-\tambiguous", "2:9\tx\t-\tambiguous", "2:10\t;\t-\tambiguous", "3:5\tT\t-\tambiguous",
+                            "3:6\t(\t-\tambiguous", "3:7\ty\t-\tambiguous", "3:8\t)\t-\tambiguous", "3:9\t;\t-\tambiguous", "4:5\tint\t-",
+                            "4:9\tz\tdecl\tlocal\tz\ti32", "4:11\t=\tinitializer", "4:13\t(\tgrouping\tambiguous", "4:14\tU\t-\tambiguous",
+                            "4:15\t)\t-\tambiguous", "4:17\t-\tsub\tambiguous", "4:19\t1\t-", "4:20\t;\t-", "5:5\tz\t-\tfallback",
+                            "5:7\t=\tassign\tfallback", "5:9\t1\t-\tfallback", "5:11\t+\tadd\tfallback", "5:12\t;\t-\tfallback" }));
+}
+
+// C's `f()` says nothing of the parameters before C23 and means `f(void)` from C23 on: the unit's
+// standard decides.
+void cEmptyParenthesesByTheStandard()
+{
+    const Result older = factsOfText("old.c", "int (*p)();\n", "-std=c17");
+    CHECK(sameFacts(older, { "1:7\tdecl\tvariable\tp", "1:7\ttype\ti32(*)()" }));
+    const Result newer = factsOfText("new.c", "int (*p)();\n", "-std=c23");
+    CHECK(sameFacts(newer, { "1:7\tdecl\tvariable\tp", "1:7\ttype\ti32(*)(void)" }));
+}
+
+// A name the index does not have where the grammar leaves no place for it, before a class's name or
+// before a type, is a macro of a header forge does not read (`class EXPORT C`, `EXPORT void f()`):
+// the declaration is read without it, and the summary counts such names. `final` after a class's
+// name is the `class-virt-specifier`, not its name: `class D final :` declares D, as `class EXPORT
+// F final` declares F.
+void anUnknownNameWhereNoneCanStandIsAMacro()
+{
+    const Result run = factsOfText("export.cpp", "struct B {};\nclass EXPORT C : public B {};\nEXPORT void f();\nEXPORT B g();\nclass D final : public B {};\nstruct E final {};\n"
+                                                 "class EXPORT F final {};\n");
+    CHECK(sameFacts(run, { "1:8\tdecl\tstruct\tB", "2:14\tdecl\tclass\tC", "3:13\tdecl\tfunction\tf", "4:10\tdecl\tfunction\tg", "5:7\tdecl\tclass\tD", "6:8\tdecl\tstruct\tE", "7:14\tdecl\tclass\tF" }));
+    CHECK(run.code == 0 && run.err.empty());
+    // Two names the index does not have before a declarator: either could be the macro.
+    const Result both = factsOfText("both.cpp", "BOOL WINAPI h();\n");
+    CHECK(sameFacts(both, {}));
+    CHECK(both.err == "forge tokens: 1:1: declaration not read (a name after the declarator)\n");
+}
+
+// A call of a name the index does not have, right before a body, at the start of a declaration
+// (`TEST_F(Fixture, name) {`, a test macro of a header forge does not read) is a function: its body
+// is read, the brace on the head's line or the next. Its name is the macro's and enters no scope:
+// a call of the name in a later body names nothing.
+void aMacroCallBeforeABodyIsAFunction()
+{
+    const Result run = factsOfText("macro.cpp", "struct Fixture { int base; };\nTEST_F(Fixture, first) {\n    int a = base;\n}\n"
+                                                "TEST_F(Fixture, second)\n{\n    int b = 2;\n}\n");
+    CHECK(run.code == 0 && run.err.empty());
+    CHECK(sameFacts(run, { "1:8\tdecl\tstruct\tFixture", "1:22\tdecl\tfield\tFixture::base", "1:22\ttype\ti32", "2:1\tdecl\tfunction\tTEST_F", "2:24\tspan\tcompound\t4:1",
+                           "3:5\tspan\tdeclaration\t3:17", "3:9\tdecl\tlocal\ta", "3:9\ttype\ti32", "5:1\tdecl\tfunction\tTEST_F", "6:1\tspan\tcompound\t8:1",
+                           "7:5\tspan\tdeclaration\t7:14", "7:9\tdecl\tlocal\tb", "7:9\ttype\ti32" }));
+    const Result call = factsOfText("call.cpp", "TEST(Suite, first) {}\nint use() { return TEST(1); }\n");
+    CHECK(sameFacts(call, { "1:1\tdecl\tfunction\tTEST", "1:20\tspan\tcompound\t1:21", "2:5\tdecl\tfunction\tuse", "2:11\tspan\tcompound\t2:29", "2:13\tspan\treturn\t2:26",
+                            "2:20\tref\t?", "2:20\tspan\tcall\t2:26" }));
+}
+
+// Where another reading of `NAME(args) {` stands, it is kept: a `;` after the braces ends a
+// variable with an initializer list (or a macro's struct), a name the index has is no macro (a
+// constructor), a call inside a declaration is no head (an initializer), a macro the file defines
+// is read through its expansion, `T(y);` with no body declares y, and C reads the head as a
+// definition with an identifier list.
+void aMacroCallBeforeABodyIsNoFunctionWhereAnotherReadingStands()
+{
+    const Result run = factsOfText("other.cpp", "UNKNOWN_TYPE(x) {1};\nPACKED(S) { int a; };\nstruct C {\n    C(int n) { int m = n; }\n};\n"
+                                                "auto v = MAKE(a) {1};\n#define DEFINE(n) int n() { return 1; }\nDEFINE(g)\nUNKNOWN_TYPE(y);\nint after() { return 0; }\n");
+    CHECK(sameFacts(run, { "1:14\tdecl\tvariable\tx", "1:14\ttype\t?", "2:8\tdecl\tvariable\tS", "2:8\ttype\t?", "3:8\tdecl\tstruct\tC", "4:5\tdecl\tconstructor\tC::C",
+                           "4:11\tdecl\tparameter\tn", "4:11\ttype\ti32", "4:14\tspan\tcompound\t4:27", "4:16\tspan\tdeclaration\t4:25", "4:20\tdecl\tlocal\tm",
+                           "4:20\ttype\ti32", "6:6\tdecl\tvariable\tv", "6:6\ttype\t?", "6:10\tspan\tcall\t6:16", "8:1\tspan\tcompound\t8:1", "8:1\tspan\treturn\t8:1",
+                           "8:8\tdecl\tfunction\tg", "9:14\tdecl\tvariable\ty", "9:14\ttype\t?", "10:5\tdecl\tfunction\tafter", "10:13\tspan\tcompound\t10:25",
+                           "10:15\tspan\treturn\t10:22" }));
+    CHECK(run.err == "forge tokens: 6:1: declaration not read (declaration end)\n");
+    const Result c = factsOfText("knr.c", "TEST(a, b) { return a; }\n", "-std=c17");
+    CHECK(sameFacts(c, { "1:1\tdecl\tfunction\tTEST", "1:6\tdecl\tparameter\ta", "1:6\ttype\ti32", "1:9\tdecl\tparameter\tb", "1:9\ttype\ti32", "1:12\tspan\tcompound\t1:24",
+                         "1:14\tspan\treturn\t1:21" }));
+    CHECK(c.code == 0 && c.err.empty());
+}
+
+// Parentheses after a declarator's name whose first name the index does not have (`f(Foo* x)`) open
+// parameters where no variable can stand: before what may follow only a function's parameters (a
+// body, `noexcept`, `= delete`: a variable's parenthesized initializer ends at `,` or `;`), and
+// after the type `void`, which no variable has. Otherwise either reading stands, and the
+// declaration is not read.
+void parenthesesWhereOnlyAFunctionStands()
+{
+    const Result run = factsOfText("only.cpp", "void f(Foo& x) {}\nBar g(Foo* x) noexcept;\nvoid h(Foo* x);\nconst void k(Foo& x);\n"
+                                               "Bar m(Foo* x) = delete;\nint y(Foo* x);\nvoid* p(Foo* x);\n");
+    CHECK(sameFacts(run, { "1:6\tdecl\tfunction\tf", "1:13\tdecl\tparameter\tx", "1:13\ttype\t?&", "2:5\tdecl\tfunction\tg", "2:12\tdecl\tparameter\tx",
+                           "2:12\ttype\t?*", "3:6\tdecl\tfunction\th", "3:13\tdecl\tparameter\tx", "3:13\ttype\t?*", "4:12\tdecl\tfunction\tk",
+                           "4:19\tdecl\tparameter\tx", "4:19\ttype\t?&", "5:5\tdecl\tfunction\tm", "5:12\tdecl\tparameter\tx", "5:12\ttype\t?*" }));
+    CHECK(run.err == "forge tokens: 6:1: declaration not read (variable or function: a name the index does not have in parentheses)\n"
+                     "forge tokens: 7:1: declaration not read (variable or function: a name the index does not have in parentheses)\n");
+    // Not even a value in the parentheses makes a variable of type `void`: no reading stands.
+    const Result value = factsOfText("value.cpp", "int n;\nvoid q(n);\n");
+    CHECK(sameFacts(value, { "1:5\tdecl\tvariable\tn", "1:5\ttype\ti32" }));
+    CHECK(value.err == "forge tokens: 2:1: declaration not read (declarator)\n");
+}
+
+// A using-declaration of a name the index does not have (`using std::unique_ptr;` where `std` was
+// not read) says nothing of what the name is: after it the name reads as one the index does not
+// have, not as a value.
+void aUsingOfAnUnknownNameNamesNothingKnown()
+{
+    const Result run = factsOfText("using.cpp", "using std::unique_ptr;\nstruct S;\nvoid a(unique_ptr<S>&& x) {}\nunique_ptr<S> p;\n");
+    CHECK(sameFacts(run, { "1:12\tdecl\tusing\tunique_ptr", "2:8\tdecl\tstruct\tS", "3:6\tdecl\tfunction\ta", "3:24\tdecl\tparameter\tx", "3:24\ttype\t?&&",
+                           "4:15\tdecl\tvariable\tp", "4:15\ttype\t?" }));
+    CHECK(run.code == 0 && run.err.empty());
+}
+
+// A member's class comes from what the object's tokens refer to, and argument-dependent lookup from
+// the arguments' types, both by the token's place in the unit: after an inactive arm, which the
+// parser does not read, that place is not its place among the tokens the parser reads.
+void membersAndCallsResolveAfterAnInactiveArm()
+{
+    const Result run = factsOfText("after.cpp", "#if 0\nint a b c d e f g h i j k l m;\n#endif\nstruct P { int x; };\nstruct Q { P* p; P get(); };\n"
+                                                "namespace n { struct T {}; void touch(T); }\nvoid f(Q q, n::T t) {\n    q.p->x = 1;\n"
+                                                "    q.get().x = 2;\n    touch(t);\n}\n");
+    Strings refs;
+    for (std::string_view row : splitLines(run.out))
+        if (row.find("\tref\t") != std::string_view::npos && row.size() > 2 && (row.starts_with("8:") || row.starts_with("9:") || row.starts_with("10:")))
+            refs.emplace_back(row);
+    CHECK(refs == Strings({ "8:5\tref\t7:10", "8:7\tref\t5:15", "8:10\tref\t4:16", "9:5\tref\t7:10", "9:7\tref\t5:20", "9:13\tref\t4:16", "10:5\tref\t6:33", "10:11\tref\t7:18" }));
+    CHECK(run.code == 0 && run.err.empty());
+}
+
+// A list of n items (a braced list, a call's arguments, a block's statements) is read in work
+// proportional to n: appending each item to the list walked the items before it, so a generated
+// table of a few hundred thousand values took minutes (Panda3DS, 146 s); with that walk counted as
+// work, such a list reaches the work limit instead of running on unseen.
+void aLongListIsReadInLinearWork()
+{
+    constexpr int items = 100000;
+    std::string text = "int table[] = {";
+    for (int i = 0; i < items; ++i)
+        text += "0,";
+    text += "};\nvoid f(...);\nvoid g(int x) {\n    f(";
+    for (int i = 0; i < items; ++i)
+        text += i == 0 ? "0" : ",0";
+    text += ");\n";
+    for (int i = 0; i < items; ++i)
+        text += "x;";
+    text += "\n}\n";
+    const Result run = factsOfText("long.cpp", text);
+    CHECK(run.code == 0);
+    CHECK(run.err.empty());
+    CHECK(run.out.find("3:6\tdecl\tfunction\tg") != std::string::npos);
+}
+
+// The most parse work per token of a tree of n units that each include one header (a namespace, a
+// class with an anonymous union, a lambda with a local) and look its names up, as `--all
+// --resolved` prints it.
+std::string worstWorkOfUnits(int units)
+{
+    const std::string tree = makeSourceTree({ { "h.h", "#pragma once\nnamespace a { void f(); }\nstruct S { union { int u; }; };\n"
+                                                       "inline int h() { return [] { int v = 1; return v; }(); }\n" } },
+                                            true);
+    std::string uses;
+    for (int i = 0; i < 20; ++i)
+        uses += "a::f(); k += s.u; ";
+    for (int i = 0; i < units; ++i)
+        writeSourceFile(tree, "u" + std::to_string(i) + ".cpp", "#include \"h.h\"\nvoid g" + std::to_string(i) + "(S s) {\n    int k = 0;\n    " + uses + "\n}\n");
+    Result run;
+    withCurrentDirectory(tree, [&] { run = runForge({ "tokens", "--all", "--resolved" }); });
+    removeAll(tree);
+    CHECK(run.code == 0);
+    const std::size_t at = run.out.find("parse work: at most ");
+    return at == std::string::npos ? std::string() : run.out.substr(at + 20, run.out.find(' ', at + 20) - at - 20);
+}
+
+// A unit's work does not depend on how many units read a header before it. With one index kept for
+// every unit, a namespace or an anonymous union's member was entered under its name again in each
+// unit: a lookup walked one entry per unit (folly: 937 entries for `folly`, 87% of all the entries
+// lookups walked). A local of a lambda was made anew in each unit, its lambda being made anew:
+// declaring it walked one declaration at its place per unit (folly: 1,233 at one place). Each entry
+// a lookup walks and each declaration at a place that declare passes is work, so such a walk is
+// seen.
+void aUnitsWorkIsTheSameHoweverManyUnitsReadItsHeader()
+{
+    const std::string few = worstWorkOfUnits(10);
+    CHECK(!few.empty());
+    CHECK(few == worstWorkOfUnits(60));
+}
+
+// No input exhausts the stack or hangs: nesting deeper than the parser's limit is read as flat
+// tokens and named, and a unit whose reading takes more work than its limit (here a chain of `<`
+// after names the index does not have, each of which looks ahead to the statement's end) is cut
+// short, named as truncated, and exits 1.
+void deepOrCostlyInputEndsNamed()
+{
+    const std::string deep = "int f() { return " + std::string(1000, '(') + "1" + std::string(1000, ')') + "; }\nint after;\n";
+    const Result nested = factsOfText("deep.cpp", deep);
+    CHECK(nested.code == 0);
+    CHECK(nested.err.find("statement not read") != std::string::npos);
+    CHECK(nested.out.find("2:5\tdecl\tvariable\tafter") != std::string::npos);
+    std::string chain = "int g() { return a";
+    for (int i = 0; i < 6000; ++i)
+        chain += " < a";
+    chain += "; }\n";
+    const Result costly = factsOfText("costly.cpp", chain);
+    CHECK(costly.code == 1);
+    CHECK(costly.err.find("costly.cpp: truncated at the parser's work limit") != std::string::npos);
+}
+
+// The rows of `forge tokens --all --facts` in a tree of files (`.inc` files are only included).
+Result factsOfTree(std::initializer_list<std::pair<std::string_view, std::string_view>> files)
+{
+    const std::string tree = makeSourceTree(files, true);
+    Result run;
+    withCurrentDirectory(tree, [&] { run = runForge({ "tokens", "--all", "--facts" }); });
+    removeAll(tree);
+    return run;
+}
+
+// What a FunctionReader gives for the units of the working directory's repository, by the unit's
+// path: each function's place, the roles of its tokens, its blocks and its statements. order: the
+// listing's indices of the units, in the order one session and one reader read them; alone: a new
+// session and reader for each unit instead.
+std::map<std::string, std::string> functionsRead(std::span<const std::uint32_t> order, bool alone)
+{
+    std::map<std::string, std::string> read;
+    std::unique_ptr<SourceSession> session;
+    std::optional<FunctionReader> reader;
+    SourceUnit unit;
+    for (const std::uint32_t number : order) {
+        if (session == nullptr || alone) {
+            reader.reset();
+            session = std::make_unique<SourceSession>();
+            CHECK(session->start().has_value());
+            reader.emplace(FunctionReader::open(*session));
+        }
+        const auto sources = session->sources();
+        CHECK(sources.has_value() && number < sources->size());
+        if (!sources || number >= sources->size())
+            return read;
+        const std::string path = (*sources)[number];
+        CHECK(session->preprocess(path, unit).has_value());
+        std::string& text = read[std::string(session->shown(path))];
+        CHECK(!reader->read(unit, number, 0, [&](const ParsedFunction& function) {
+            const auto blocks = [&](std::string_view label, std::span<const ParsedBlock> list) {
+                text += label;
+                for (const ParsedBlock& block : list)
+                    text += " " + std::to_string(block.first) + "-" + std::to_string(block.last) + "^" + std::to_string(block.parent) + (block.function ? "f" : "") +
+                            (block.compound ? "c" : "") + (block.label ? "l" : "") + (block.chained ? "e" : "");
+                text += '\n';
+            };
+            text += "function " + std::to_string(function.declared) + " " + std::to_string(function.number) + "\nroles";
+            for (std::uint32_t i = function.declared; i <= function.statements[0].last; ++i)
+                text += " " + std::to_string(function.roles[i]);
+            text += '\n';
+            blocks("blocks", function.blocks);
+            blocks("statements", function.statements);
+        }));
+    }
+    return read;
+}
+
+// A unit reads the same in `--all` as alone. Under Microsoft's rule a quoted `#include "u.h"` in
+// inc/s.h is searched in the directories of the files that include s.h: read for z/main.c, u.h is
+// z/u.h and T int. Read first as its own unit, s.h searched no including file, and z/main.c, read
+// after it, was given that search's answer: T unknown (a unit of a real tree read differently with
+// one job and with eight). z/main.c has a command for Microsoft's target, so that the rule holds on
+// every host (a unit without one is read for the host's).
+// And what a FunctionReader gives a unit (the functions, a header's too, their roles, blocks and
+// statements) is what a new reader gives it, whichever units it read before, in either order (a
+// reader that replayed headers left out a replayed header's functions and roles). The C++ units
+// have a compile command, so that a.cpp's stdio.h is not found (a unit without one also searches
+// the installed headers of the machine the test runs on).
+// A declaration another unit read is linked to the earlier declaration this unit reads: d.cpp
+// linked def.h's N to fwd1.h's, and e.cpp, which reads fwd2.h instead, kept that link, found two
+// entities named N, and read `N::make(2)` as a cast (a real tree: 6 of 175 units).
+// And a class local to a lambda is found in the unit after one that read it too: x.cpp includes
+// y.cpp, and with one index for both, y.cpp's `L()` found nothing (`ref ?`, a call), its L entered
+// under x.cpp's lambda (`src/os.cc` after `src/fmt.cc` in `fmt`, which includes it: 196 rows).
+void aUnitReadsTheSameInAllAsAlone()
+{
+    const std::string tree = makeSourceTree({ { "inc/s.h", "#include \"u.h\"\n" },
+                                              { "z/u.h", "#define T int\n" },
+                                              { "b/u.h", "#define T long\n" },
+                                              { "z/main.c", "#include <s.h>\nT x;\n" },
+                                              { "h.h", "#pragma once\ninline int twice(int x) {\n    if (x > 1) {\n        return x * 2;\n    } else if (x)\n        return 1;\n"
+                                                       "    return [](int y) { return y; }(0);\n}\nstruct S {\n    int get() const { return v < 3 ? v : 0; }\n    int v;\n};\n"
+                                                       "#include \"use.h\"\n" },
+                                              { "use.h", "inline void use() { FILE* f = 0; }\n" },
+                                              { "a.cpp", "#include <stdio.h>\n#include \"h.h\"\nint a() { return twice(1); }\n" },
+                                              { "b.cpp", "#include \"h.h\"\nint b() {\n    S s;\n    return s.get();\n}\n" },
+                                              { "c.cpp", "int before;\n#include \"h.h\"\nint c() { return twice(2); }\n" },
+                                              { "fwd1.h", "namespace n { struct N; }\n" },
+                                              { "fwd2.h", "namespace n { struct N; }\n" },
+                                              { "def.h", "namespace n { struct N { static int make(int); }; }\n" },
+                                              { "d.cpp", "#include \"fwd1.h\"\n#include \"def.h\"\nnamespace n { int d() { return N::make(1); } }\n" },
+                                              { "e.cpp", "#include \"fwd2.h\"\n#include \"def.h\"\nnamespace n { int e() { return N::make(2); } }\n" },
+                                              { "f.cpp", "#include \"def.h\"\nnamespace n { void f() { N* p = 0; } }\n" },
+                                              { "x.cpp", "#include \"y.cpp\"\n" },
+                                              { "y.cpp", "int g() {\n    return [] {\n        struct L {\n            int v;\n        };\n        return L();\n    }().v;\n}\n" } },
+                                            true);
+    std::string commands;
+    for (const std::string_view unit : { "a.cpp", "b.cpp", "c.cpp", "d.cpp", "e.cpp", "f.cpp", "x.cpp", "y.cpp" })
+        commands += std::string(commands.empty() ? "[" : ",") + "{\"directory\":\".\",\"file\":\"" + std::string(unit) +
+                    "\",\"arguments\":[\"" + testCompiler("clang") + "\",\"--target=x86_64-pc-windows-msvc\",\"-nostdlibinc\",\"-std=c++23\",\"-c\",\"" + std::string(unit) + "\"]}";
+    commands += ",{\"directory\":\".\",\"file\":\"z/main.c\",\"arguments\":[\"" + testCompiler("clang") + "\",\"--target=x86_64-pc-windows-msvc\",\"-nostdlibinc\",\"-c\",\"z/main.c\"]}";
+    writeFixture(tree + "compile_commands.json", commands + "]");
+    Result all;
+    Result alone;
+    std::map<std::string, std::string> factsAlone; // each unit's `forge tokens <unit> --facts`
+    std::map<std::string, std::string> each;
+    std::map<std::string, std::string> forward;
+    std::map<std::string, std::string> backward;
+    withCurrentDirectory(tree, [&] {
+        all = runForge({ "tokens", "--all", "--facts" });
+        alone = runForge({ "tokens", "z/main.c", "--facts" });
+        SourceSession listing;
+        CHECK(listing.start().has_value());
+        std::vector<std::uint32_t> order;
+        for (std::uint32_t i = 0; i < listing.sources().value_or(std::span<const std::string>()).size(); ++i) {
+            order.push_back(i);
+            const std::string shown((listing.shown((*listing.sources())[i])));
+            factsAlone[shown] = runForge({ "tokens", shown, "--facts" }).out;
+        }
+        each = functionsRead(order, true);
+        forward = functionsRead(order, false);
+        std::ranges::reverse(order);
+        backward = functionsRead(order, false);
+    });
+    removeAll(tree);
+    // Each of the three units that include h.h has its three functions (twice, S::get, use.h's use)
+    // and its own.
+    for (const std::string_view path : { "a.cpp", "b.cpp", "c.cpp" }) {
+        const std::string& text = each[std::string(path)];
+        std::size_t functions = 0;
+        for (std::size_t at = text.find("function "); at != std::string::npos; at = text.find("function ", at + 1))
+            ++functions;
+        CHECK(functions == 4);
+    }
+    CHECK(each == forward && each == backward);
+    for (const auto& [path, text] : forward)
+        if (text != each[path])
+            std::fprintf(stderr, "%s alone:\n%s%s after others:\n%s", path.c_str(), each[path].c_str(), path.c_str(), text.c_str());
+    CHECK(all.code == 0 && alone.code == 0);
+    CHECK(alone.out == "2:3\tdecl\tvariable\tx\n2:3\ttype\ti32\n");
+    // Every unit's facts in `--all` are its facts read alone (e.cpp's `N::make(2)` a call).
+    CHECK(factsAlone.size() == 17);
+    CHECK(factsAlone["y.cpp"].find("\n6:16\tref\t3:16\n6:16\tspan\tfunctionalCast\t6:18\n") != std::string::npos);
+    for (const auto& [path, facts] : factsAlone) {
+        const std::string head = "==\t" + path + "\n";
+        const std::size_t from = all.out.find(head);
+        const std::size_t begin = from == std::string::npos ? all.out.size() : from + head.size();
+        const std::size_t end = std::min(all.out.size(), all.out.find("==\t", begin));
+        if (all.out.substr(begin, end - begin) != facts) {
+            std::fprintf(stderr, "%s alone:\n%s%s in --all:\n%s", path.c_str(), facts.c_str(), path.c_str(), all.out.substr(begin, end - begin).c_str());
+            CHECK(false);
+        }
+    }
+}
+
+// `--all` reads each unit with an index emptied for it: the summary's index, the most one unit's
+// index and trees took, is the same for three units as for one of them (each 20,000 declarations: 3
+// MiB). One index kept for every unit held each unit's declarations and trees to the run's end, 8
+// MiB here (folly passed 80 GB). The declarations are still the repository's, each counted once, as
+// that index counted them: the headers' once for three units, A in namespace n's first declaration
+// of the run also where u1.cpp reads n2.inc first.
+void allReadsEachUnitWithAnIndexOfItsOwn()
+{
+    std::string large;
+    char digits[16];
+    for (int i = 0; i < 20000; ++i)
+        large.append("int v").append(digits, std::to_chars(digits, digits + sizeof digits, i).ptr).append(";\n");
+    // The summary's line that starts with label, of `--all --resolved` over two headers and units
+    // that include them, in either order, before large.
+    const auto summaryLine = [&](int units, std::string_view label) {
+        const std::string tree = makeSourceTree({ { "n1.inc", "namespace n {\nstruct A {\n    int f(int x);\n};\n}\n" }, { "n2.inc", "namespace n {\nstruct B;\n}\n" } }, true);
+        for (int i = 0; i < units; ++i)
+            writeSourceFile(tree, "u" + std::to_string(i) + ".cpp", (i % 2 == 0 ? "#include \"n1.inc\"\n#include \"n2.inc\"\n" : "#include \"n2.inc\"\n#include \"n1.inc\"\n") + large);
+        Result run;
+        withCurrentDirectory(tree, [&] { run = runForge({ "tokens", "--all", "--resolved" }); });
+        removeAll(tree);
+        CHECK(run.code == 0);
+        const std::size_t at = run.out.find("\n" + std::string(label));
+        return at == std::string::npos ? std::string() : run.out.substr(at + 1, run.out.find('\n', at + 1) - at - 1);
+    };
+    const std::string one = summaryLine(1, "index ");
+    CHECK(one == "index 3 MiB");
+    CHECK(summaryLine(3, "index ") == one);
+    CHECK(summaryLine(3, "declarations ") == "declarations 60006 (read 60018 times): namespace 2, struct 2, method 1, variable 60000, parameter 1");
+}
+
+// A FunctionReader keeps its reading's memory from one unit to the next instead of freeing it:
+// after a.cpp (20,000 declarations, more than one block of its index's arena, a declaration and a
+// statement not read), b.cpp's reading holds what a.cpp's held, and a.cpp read again fills it again
+// with no byte more. The arena not rewound, or the lists of declarations, entries, or what was not
+// read not emptied, held more for each unit.
+void aFunctionReaderKeepsItsMemoryFromUnitToUnit()
+{
+    std::string large = "int b c d;\nvoid f() {\n    int z;\n    z = 1 +;\n}\n";
+    char digits[16];
+    for (int i = 0; i < 20000; ++i)
+        large.append("int v").append(digits, std::to_chars(digits, digits + sizeof digits, i).ptr).append(";\n");
+    const std::string tree = makeSourceTree({ { "a.cpp", large }, { "b.cpp", "int b;\n" } }, true);
+    std::vector<std::size_t> held;
+    withCurrentDirectory(tree, [&] {
+        SourceSession session;
+        CHECK(session.start().has_value());
+        FunctionReader reader = FunctionReader::open(session);
+        SourceUnit unit;
+        const auto sources = session.sources();
+        CHECK(sources.has_value() && sources->size() == 2);
+        if (!sources || sources->size() != 2)
+            return;
+        for (const std::uint32_t number : { 0u, 1u, 0u }) {
+            CHECK(session.preprocess((*sources)[number], unit).has_value());
+            reader.read(unit, number, 0, [](const ParsedFunction&) {});
+            held.push_back(reader.heldBytes());
+        }
+    });
+    removeAll(tree);
+    CHECK(held.size() == 3 && held[0] > (std::size_t{ 1 } << 20) && held[1] == held[0] && held[2] == held[0]);
+}
+
+// A FunctionReader reading a unit again, after a smaller one, allocates nothing: what its parser
+// builds goes in the index's arena, and every list and table it fills, nested ones included, is one
+// it keeps from unit to unit at its largest. b.cpp is the smaller unit: a table emptied to the size
+// b.cpp needed grew again in a.cpp (11 allocations). a.cpp has what fills each: directives (n's
+// nominating m, the global one nominating n) and the lookups through them, bases, parameters of a
+// pointer to function among parameters, conversion operators (one to an alias template, whose
+// printing allocated for each name until its printer was kept), member bodies and an initializer
+// read after their class, template parameters and arguments, a concept's requires-expression, a
+// call found by argument-dependent lookup, structured bindings, a lambda's init-capture, template
+// parameters and parameters, a new-expression's pointer operators, and 1,000 declarations. The
+// first reading allocates, which shows that the count sees the reader's allocations.
+void aFunctionReaderReadsAUnitAgainWithNoAllocation()
+{
+    const std::string source = "namespace n {\nnamespace m {\nstruct S {\n    int v;\n};\nvoid g(S);\n}\nusing namespace m;\n}\nusing namespace n;\n"
+                               "struct B {\n    virtual ~B();\n};\n"
+                               "struct D : B, n::m::S {\n    int f(int (*p)(char, long), int q = 1);\n    operator const char*() const;\n"
+                               "    int k() { return v + z; }\n    int z = 3;\n};\n"
+                               "template <class T, int N>\nstruct A {\n    T t[N];\n};\nA<int, 3> a;\n"
+                               "template <class T>\nconcept C = requires(T t) { t + 1; };\n"
+                               "template <class T>\nusing Ptr = T*;\nstruct W {\n    operator Ptr<int>() const;\n};\n"
+                               "int D::f(int (*p)(char, long), int q) {\n    n::m::S s{ 1 };\n    g(s);\n    auto [u] = s;\n"
+                               "    auto l = [w = q]<class U>(U x) { return w + x; };\n    int** r = new int*[2];\n    return l(u) + (r != nullptr);\n}\n";
+    std::string large = source;
+    char digits[16];
+    for (int i = 0; i < 1000; ++i)
+        large.append("int v").append(digits, std::to_chars(digits, digits + sizeof digits, i).ptr).append(";\n");
+    const std::string tree = makeSourceTree({ { "a.cpp", large }, { "b.cpp", "int b;\n" } }, true);
+    std::size_t functions = 0;
+    std::size_t first = 0;
+    std::size_t again = 0;
+    withCurrentDirectory(tree, [&] {
+        SourceSession session;
+        CHECK(session.start().has_value());
+        FunctionReader reader = FunctionReader::open(session);
+        SourceUnit a;
+        SourceUnit b;
+        const auto sources = session.sources();
+        CHECK(sources.has_value() && sources->size() == 2);
+        if (!sources || sources->size() != 2)
+            return;
+        CHECK(session.preprocess((*sources)[0], a).has_value() && session.preprocess((*sources)[1], b).has_value());
+        const std::function<void(const ParsedFunction&)> visit = [&](const ParsedFunction&) { ++functions; };
+        std::size_t before = heapAllocations;
+        reader.read(a, 0, 0, visit);
+        first = heapAllocations - before;
+        reader.read(b, 1, 0, visit);
+        before = heapAllocations;
+        reader.read(a, 0, 0, visit);
+        again = heapAllocations - before;
+    });
+    removeAll(tree);
+    if (again != 0)
+        std::fprintf(stderr, "a.cpp read again made %zu allocations\n", again);
+    CHECK(functions == 4 && first > 0 && again == 0);
+}
+
+// A session preprocessing a unit again, after another, allocates nothing: what it reads a unit with
+// is kept from unit to unit (each command's configuration, the unit's path, the strings it joins,
+// the order of the unit's marks) and every file and include search it meets is known. a.cpp has
+// what reaches each: a compile command with -I and -isystem directories (its configuration:
+// `readCommand` normalizing each directory), an absolute path as `sources` gives it (`canonical`),
+// strings joined in the program and in an inactive arm, longer than a string holds in place, and
+// 2,000 macro calls, whose marks are more than `stable_sort` sorts in its buffer on the stack.
+// b.cpp has a command of its own. The first preprocessing allocates, which shows that the count
+// sees the session's allocations.
+void aSessionPreprocessesAUnitAgainWithNoAllocation()
+{
+    std::string source = "#include \"h.h\"\n#define CALL(x) (x)\n"
+                         "const char* joined = \"a joined string \" \"longer than a short string\";\n"
+                         "#if 0\nconst char* inactive = \"an inactive joined string \" \"longer than a short one\";\n#endif\n"
+                         "int line = __LINE__;\nint calls[] = {\n";
+    char digits[16];
+    for (int i = 0; i < 2000; ++i)
+        source.append("    CALL(").append(digits, std::to_chars(digits, digits + sizeof digits, i).ptr).append("),\n");
+    source += "};\n";
+    const std::string tree = makeSourceTree({ { "a.cpp", source }, { "b.cpp", "int b = V;\n" }, { "inc/h.h", "int fromHeader = V;\n" }, { "sys/s.h", "\n" } }, true);
+    auto entry = [](std::string_view file, std::string_view define) {
+        return "{\"directory\":\".\",\"file\":\"" + std::string(file) +
+               "\",\"arguments\":[\"clang\",\"--target=x86_64-unknown-linux-gnu\",\"-std=c++23\",\"-Iinc\",\"-isystem\",\"sys\",\"" + std::string(define) + "\",\"-c\",\"" +
+               std::string(file) + "\"]}";
+    };
+    writeFixture(tree + "compile_commands.json", "[" + entry("a.cpp", "-DV=1") + "," + entry("b.cpp", "-DV=2") + "]");
+    std::size_t first = 0;
+    std::size_t again = 0;
+    withCurrentDirectory(tree, [&] {
+        SourceSession session;
+        CHECK(session.start().has_value());
+        SourceUnit unit;
+        const auto sources = session.sources();
+        CHECK(sources.has_value());
+        if (!sources)
+            return;
+        std::string a;
+        std::string b;
+        for (const std::string& path : *sources) {
+            if (path.ends_with("/a.cpp"))
+                a = path;
+            else if (path.ends_with("/b.cpp"))
+                b = path;
+        }
+        CHECK(!a.empty() && !b.empty());
+        std::size_t before = heapAllocations;
+        CHECK(session.preprocess(a, unit).has_value());
+        first = heapAllocations - before;
+        CHECK(unit.unresolved.empty() && !unit.pieces.empty());
+        CHECK(session.preprocess(b, unit).has_value());
+        before = heapAllocations;
+        CHECK(session.preprocess(a, unit).has_value());
+        again = heapAllocations - before;
+    });
+    removeAll(tree);
+    if (again != 0)
+        std::fprintf(stderr, "a.cpp preprocessed again made %zu allocations\n", again);
+    CHECK(first > 0 && again == 0);
+}
+
+// A command is configured by what `readCommand` reads of it and by its compiler as written
+// (`Session::setConfigureKey`): commands that differ only in arguments it passes over share one
+// configuration, and a compiler written another way is another. a.cpp's, b.cpp's and c.cpp's
+// commands differ in their source file and -o, and c.cpp's in its compiler too, /usr/bin/clang for
+// clang. a.cpp includes b.cpp and c.cpp, so each file is read before it is a unit: b.cpp's first
+// preprocessing then allocates nothing, and c.cpp's allocates for its configuration.
+void aCommandIsConfiguredByWhatIsReadOfIt()
+{
+    const std::string tree = makeSourceTree({ { "a.cpp", "#include \"h.h\"\n#include \"b.cpp\"\n#include \"c.cpp\"\nint a = V;\n" },
+                                              { "b.cpp", "int b = V;\n" },
+                                              { "c.cpp", "int c = V;\n" },
+                                              { "inc/h.h", "int fromHeader = V;\n" } },
+                                            true);
+    auto entry = [](std::string_view compiler, std::string_view name) {
+        return "{\"directory\":\".\",\"file\":\"" + std::string(name) + ".cpp\",\"arguments\":[\"" + std::string(compiler) +
+               "\",\"--target=x86_64-unknown-linux-gnu\",\"-std=c++23\",\"-Iinc\",\"-DV=1\",\"-c\",\"" + std::string(name) + ".cpp\",\"-o\",\"" + std::string(name) +
+               ".o\"]}";
+    };
+    writeFixture(tree + "compile_commands.json", "[" + entry("clang", "a") + "," + entry("clang", "b") + "," + entry("/usr/bin/clang", "c") + "]");
+    std::size_t sameOptions = 0;
+    std::size_t otherCompiler = 0;
+    withCurrentDirectory(tree, [&] {
+        SourceSession session;
+        CHECK(session.start().has_value());
+        SourceUnit unit;
+        const auto sources = session.sources();
+        CHECK(sources.has_value());
+        if (!sources)
+            return;
+        std::string a;
+        std::string b;
+        std::string c;
+        for (const std::string& path : *sources) {
+            if (path.ends_with("/a.cpp"))
+                a = path;
+            else if (path.ends_with("/b.cpp"))
+                b = path;
+            else if (path.ends_with("/c.cpp"))
+                c = path;
+        }
+        CHECK(!a.empty() && !b.empty() && !c.empty());
+        CHECK(session.preprocess(a, unit).has_value() && unit.unresolved.empty());
+        std::size_t before = heapAllocations;
+        CHECK(session.preprocess(b, unit).has_value());
+        sameOptions = heapAllocations - before;
+        before = heapAllocations;
+        CHECK(session.preprocess(c, unit).has_value());
+        otherCompiler = heapAllocations - before;
+    });
+    removeAll(tree);
+    if (sameOptions != 0 || otherCompiler == 0)
+        std::fprintf(stderr, "b.cpp, of a.cpp's options, made %zu allocations; c.cpp, of another compiler, %zu\n", sameOptions, otherCompiler);
+    CHECK(sameOptions == 0 && otherCompiler > 0);
+}
+
+// Whether a path is below a root is told without a copy of either, as the preprocessor asks it of
+// each path it resolves: '\' as '/', a root's trailing separator left out, and on Windows case
+// ignored, as normalizedPath's forms compare.
+void aPathIsComparedWithItsRootWithoutCopies()
+{
+    const std::string root = "C:/A Long Enough Directory/For The Heap\\";
+    const std::size_t before = heapAllocations;
+    const bool below = isPathUnderRoot("C:\\A Long Enough Directory/For The Heap/sub/file.cpp", root);
+    const bool otherCase = isPathUnderRoot("c:/a long enough directory/for the heap/sub/file.cpp", root);
+    const bool beside = isPathUnderRoot("C:/A Long Enough Directory/For The Heapsake/file.cpp", root);
+    const bool itself = isPathUnderRoot("C:/A Long Enough Directory/For The Heap", root);
+    const std::size_t made = heapAllocations - before;
+    CHECK(made == 0 && below && !beside && itself);
+#ifdef _WIN32
+    CHECK(otherCase);
+#else
+    CHECK(!otherCase);
+#endif
+}
+
+// A reader asks a header outside the repository only its path, to skip the bodies it defines
+// (Reader::skipsBody): a table of the header's lines, made for that alone, allocated. a.cpp and
+// b.cpp are the same but for their header, h1.h and h2.h outside the repository, the same too, each
+// defining a function with a body. Read after b.cpp, a.cpp's reading has nothing new to allocate
+// for, h1.h's lines included.
+void aReaderAsksAHeaderOutsideTheRepositoryOnlyItsPath()
+{
+    const std::string header = "inline int outsideBody(int a) {\n    int b = a * 2;\n    return b + 1;\n}\n";
+    const std::string outside = makeSourceTree({ { "h1.h", header }, { "h2.h", header } }, true);
+    auto unit = [&](std::string_view name) { return "#include \"" + slashes(outside) + std::string(name) + "\"\nint value = outsideBody(1);\n"; };
+    const std::string tree = makeSourceTree({ { "a.cpp", unit("h1.h") }, { "b.cpp", unit("h2.h") } }, true);
+    std::size_t again = 0;
+    withCurrentDirectory(tree, [&] {
+        SourceSession session;
+        CHECK(session.start().has_value());
+        FunctionReader reader = FunctionReader::open(session);
+        SourceUnit a;
+        SourceUnit b;
+        const auto sources = session.sources();
+        CHECK(sources.has_value() && sources->size() == 2);
+        if (!sources || sources->size() != 2)
+            return;
+        CHECK(session.preprocess((*sources)[0], a).has_value() && session.preprocess((*sources)[1], b).has_value());
+        CHECK(a.unresolved.empty() && b.unresolved.empty());
+        const std::function<void(const ParsedFunction&)> visit = [](const ParsedFunction&) {};
+        reader.read(b, 1, 0, visit);
+        const std::size_t before = heapAllocations;
+        reader.read(a, 0, 0, visit);
+        again = heapAllocations - before;
+    });
+    removeAll(tree);
+    removeAll(outside);
+    if (again != 0)
+        std::fprintf(stderr, "a.cpp read after b.cpp made %zu allocations\n", again);
+    CHECK(again == 0);
+}
+
+// A FactReader reading a unit again, after a smaller one, allocates nothing: each row's text is a
+// stretch of one buffer it keeps, and what the facts are found and printed with (the tokens that
+// declare, each entity's first declaration, the trees' nodes, the printer's alias templates and
+// declarator texts) is kept from unit to unit at its largest. a.cpp has rows of each kind, with
+// names longer than a string holds without allocating: decl and type rows whose types print through
+// each declarator (a pointer to member, a function pointer, an array, an alias template, a pack),
+// ref rows to its own declarations and to a header's, op and span rows. The first reading
+// allocates, which shows that the count sees the reader's allocations.
+void aFactReaderReadsAUnitAgainWithNoAllocation()
+{
+    const std::string header = "struct ALongEnoughClassNameForTheHeap {\n    int member;\n    void method();\n};\n";
+    const std::string source = "#include \"h.h\"\n"
+                               "struct AnotherLongClassNameToo {\n    int field;\n};\n"
+                               "template <class T>\nusing PointerOfAlias = T*;\n"
+                               "int AnotherLongClassNameToo::*pointerToMember = &AnotherLongClassNameToo::field;\n"
+                               "ALongEnoughClassNameForTheHeap* (*functionPointer)(AnotherLongClassNameToo&, int[4]);\n"
+                               "PointerOfAlias<AnotherLongClassNameToo> aliased;\n"
+                               "ALongEnoughClassNameForTheHeap arrayOfThem[3][5];\n"
+                               "void overloaded(int);\nvoid overloaded(char);\n"
+                               "int (AnotherLongClassNameToo::*memberOfArrays)[3];\n"
+                               "template <class... Ts>\nvoid packed(Ts AnotherLongClassNameToo::*... members);\n"
+                               "int user(ALongEnoughClassNameForTheHeap& object) {\n"
+                               "    AnotherLongClassNameToo copy{ 1 };\n    AnotherLongClassNameToo other = copy;\n"
+                               "    object.method();\n    overloaded(unknownName);\n"
+                               "    for (int i = 0; i < 3; ++i)\n        if (object.member > i)\n            return object.member + copy.field * i + other.field;\n"
+                               "    return -1;\n}\n";
+    const std::string tree = makeSourceTree({ { "a.cpp", source }, { "b.cpp", "int b;\n" }, { "h.h", header } }, true);
+    std::string rows;
+    std::size_t first = 0;
+    std::size_t again = 0;
+    withCurrentDirectory(tree, [&] {
+        SourceSession session;
+        CHECK(session.start().has_value());
+        FactReader reader = FactReader::open(session);
+        SourceUnit a;
+        SourceUnit b;
+        const auto sources = session.sources();
+        CHECK(sources.has_value() && sources->size() == 3);
+        if (!sources || sources->size() != 3)
+            return;
+        const auto fileA = session.preprocess((*sources)[0], a);
+        const auto fileB = session.preprocess((*sources)[1], b);
+        CHECK(fileA.has_value() && fileB.has_value());
+        if (!fileA || !fileB)
+            return;
+        std::size_t before = heapAllocations;
+        reader.read(a, *fileA, 1, rows);
+        first = heapAllocations - before;
+        rows.clear();
+        reader.read(b, *fileB, 2, rows);
+        rows.clear();
+        before = heapAllocations;
+        reader.read(a, *fileA, 1, rows);
+        again = heapAllocations - before;
+    });
+    removeAll(tree);
+    if (again != 0)
+        std::fprintf(stderr, "a.cpp's facts read again made %zu allocations\n", again);
+    for (std::string_view kind : { "\tdecl\t", "\ttype\t", "\tref\t", "\tref\th.h:", "\top\t", "\tspan\t" })
+        CHECK(rows.find(kind) != std::string::npos);
+    CHECK(first > 0 && again == 0);
+}
+
+// A member's body is read after its class, in the scopes it stood in (Reader::Deferred), not those
+// of the class's end: a member template's body sees the template's parameters (U at 4:9).
+void aMemberBodyReadAfterItsClassIsReadInItsScopes()
+{
+    const Result run = factsOfText("late.cpp", "struct S {\n    template <class U>\n    U f(U a) {\n        U b = a;\n        return b;\n    }\n};\n");
+    CHECK(sameFacts(run, { "1:8\tdecl\tstruct\tS", "2:21\tdecl\ttemplateParameter\tU", "3:5\tref\t2:21", "3:7\tdecl\tmethod\tS::f", "3:9\tref\t2:21", "3:11\tdecl\tparameter\ta",
+                           "3:11\ttype\t$0.0", "4:9\tref\t2:21", "4:11\tdecl\tlocal\tb", "4:11\ttype\t$0.0", "4:15\tref\t3:11", "5:16\tref\t4:11" }));
+    CHECK(run.code == 0 && run.err.empty());
+}
+
+// A member defined out of a class the index does not have (`int A::f() {...}` where the class's
+// header was not found) is a function definition all the same: its body is read, under the name
+// `?::f`, and so are a constructor's with its initializers, a destructor's, an operator's, a
+// conversion's, one after a nested qualifier, one of a class template, a function-try-block. It is
+// entered nowhere: `f` after it names nothing. Without a body after a function's declarator (`int
+// A::x = 3;`, `int A::y{3};`, a declaration, `= default`) nothing is read, as before.
+void aMemberOfAClassTheIndexDoesNotHaveIsReadWithItsBody()
+{
+    const Result run = factsOfText("unknown.cpp", "int A::f(int n) { int a = n; return a; }\nA::A() : m(0) { int b = 0; }\nA::~A() { int c = 0; }\n"
+                                                  "bool A::operator==(const A& o) const { int d = 0; return true; }\nA::operator bool() const { int e = 0; return true; }\n"
+                                                  "namespace ns {}\nint ns::B::g() { int h = 0; return h; }\ntemplate <class T> void C<T>::t() { int i = 0; }\n"
+                                                  "int A::z() try { int j = 0; } catch (...) {}\nint A::x = 3;\nint A::y{3};\nint A::k();\nA::A() = default;\n");
+    CHECK(sameFacts(run, { "1:8\tdecl\tfunction\t?::f", "1:14\tdecl\tparameter\tn", "1:14\ttype\ti32", "1:23\tdecl\tlocal\ta", "1:23\ttype\ti32", "2:4\tdecl\tfunction\t?::A",
+                           "2:21\tdecl\tlocal\tb", "2:21\ttype\ti32", "3:4\tdecl\tdestructor\t?::~A", "3:15\tdecl\tlocal\tc", "3:15\ttype\ti32", "4:9\tdecl\tfunction\t?::operator==",
+                           "4:29\tdecl\tparameter\to", "4:29\ttype\tconst ?&", "4:44\tdecl\tlocal\td", "4:44\ttype\ti32", "5:4\tdecl\tconversion\t?::operator bool", "5:32\tdecl\tlocal\te",
+                           "5:32\ttype\ti32", "6:11\tdecl\tnamespace\tns", "7:12\tdecl\tfunction\t?::g", "7:22\tdecl\tlocal\th", "7:22\ttype\ti32", "8:17\tdecl\ttemplateParameter\tT",
+                           "8:31\tdecl\tfunction\t?::t", "8:41\tdecl\tlocal\ti", "8:41\ttype\ti32", "9:8\tdecl\tfunction\t?::z", "9:22\tdecl\tlocal\tj", "9:22\ttype\ti32" }));
+    CHECK(run.err == "forge tokens: 10:1: declaration not read (qualified name the index does not have)\n"
+                     "forge tokens: 11:1: declaration not read (qualified name the index does not have)\n"
+                     "forge tokens: 12:1: declaration not read (qualified name the index does not have)\n"
+                     "forge tokens: 13:1: declaration not read (qualified name the index does not have)\n");
+    const Result after = factsOfText("after.cpp", "int A::f() { return 0; }\nint g() { return f(); }\n");
+    CHECK(sameFacts(after, { "1:5\tref\t?", "1:8\tdecl\tfunction\t?::f", "2:5\tdecl\tfunction\tg", "2:18\tref\t?" }));
+}
+
+// An ambiguous name's row names the declaration lookup met first, so that order is the parser's
+// output: of the namespaces c's directives nominate, qualified lookup (`c::T`) searches a before b,
+// the order they were read in, and unqualified lookup (`T`, through the global directive) walks
+// them depth first, the last read first.
+void anAmbiguousNameNamesWhatLookupMetFirst()
+{
+    const Result run = factsOfText("order.cpp", "namespace a {\nstruct T {};\n}\nnamespace b {\nint T;\n}\nnamespace c {\nusing namespace a;\nusing namespace b;\n}\n"
+                                                "using namespace c;\nint f() { return sizeof(T); }\nint g() { return sizeof(c::T); }\n");
+    CHECK(sameFacts(run, { "1:11\tdecl\tnamespace\ta", "2:8\tdecl\tstruct\ta::T", "4:11\tdecl\tnamespace\tb", "5:5\tdecl\tvariable\tb::T", "5:5\ttype\ti32", "7:11\tdecl\tnamespace\tc",
+                           "8:17\tref\t1:11", "9:17\tref\t4:11", "11:17\tref\t7:11", "12:5\tdecl\tfunction\tf", "12:25\tref\toverloads:b::T", "13:5\tdecl\tfunction\tg", "13:25\tref\t7:11",
+                           "13:28\tref\toverloads:a::T" }));
+    CHECK(run.code == 0 && run.err.empty());
+}
+
+// A body read inside another, a local class's member's, does not see the locals of the body around
+// it (Reader::localsFloor): k0 at 5:33 refers to nothing, where C++'s lookup finds the k0 at 3:9.
+// The parser has read it so since bodies were read; seeing them is a change of output of its own.
+// After it, the body around sees its own again (7:12).
+void aBodyInsideABodyDoesNotSeeItsLocals()
+{
+    const Result run =
+        factsOfText("inner.cpp", "int t() {\n    { int k0; }\n    int k0 = 1;\n    struct L {\n        int f() { return sizeof(k0); }\n    };\n    return k0;\n}\n");
+    CHECK(sameFacts(run, { "1:5\tdecl\tfunction\tt", "2:11\tdecl\tlocal\tk0", "2:11\ttype\ti32", "3:9\tdecl\tlocal\tk0", "3:9\ttype\ti32", "4:12\tdecl\tstruct\tt::L",
+                           "5:13\tdecl\tmethod\tt::L::f", "7:12\tref\t3:9" }));
+    CHECK(run.code == 0 && run.err.empty());
+}
+
+// A FunctionReader gives also the functions in the arms of conditionals that the configuration does
+// not take, from readings of the unit with every conditional of its own file in arm k
+// (SourceSession::preprocess), k from 0 to the most arms one has: `#ifdef FOO`'s f1, `#if A`'s f2,
+// the `#elif` chain's f4 and f5, the nested f7 and f8. Each comes once, in the first pass that has
+// it, and a function the configuration reads (f3, f6, g1, f9) only from that reading: a pass keeps
+// a function only where an arm around it is one the configuration does not take. g.h, included
+// twice under its guard, gives g1 once. y.cpp's untaken arm holds only a conditional and an
+// `#include`: h.h, which y.cpp does not otherwise read, gives r and h in pass 1, read with the arms
+// its macros give; h.h's own q comes from h.h's unit. With FORGE_CONFIGURED_ARMS set, only the
+// configuration's. A pass is read when an arm it first opens holds code with no `{` written in it:
+// z.cpp's m1, a macro's body (pass 2); s with long, whose `{` is after the arm (pass 2); v, which a
+// `#define` in the third arm of another conditional completes (pass 3). Each was left out when only
+// an arm holding a `{` or an `#include` counted.
+void aFunctionInAnArmTheConfigurationDoesNotTakeIsRead()
+{
+    const std::string tree = makeSourceTree({ { "x.cpp", "#ifdef FOO\nint f1() { return 1; }\n#endif\n#if A\nint f2() { return 2; }\n#else\nint f3() { return 3; }\n#endif\n"
+                                                         "#if B == 1\nint f4() { return 4; }\n#elif B == 2\nint f5() { return 5; }\n#else\nint f6() { return 6; }\n#endif\n"
+                                                         "#if C\n#if D\nint f7() { return 7; }\n#else\nint f8() { return 8; }\n#endif\n#endif\n"
+                                                         "#include \"g.h\"\n#include \"g.h\"\nint f9() { return 9; }\n" },
+                                              { "g.h", "#ifndef G_H\n#define G_H\nint g1() { return 0; }\n#endif\n" },
+                                              { "y.cpp", "#ifdef H\n#ifdef I\n#endif\n#include \"h.h\"\n#endif\nint y() { return 13; }\n" },
+                                              { "h.h", "#ifndef H_H\n#define H_H\n#ifdef Q\nint q() { return 11; }\n#else\nint r() { return 14; }\n#endif\nint h() { return 12; }\n#endif\n" },
+                                              { "z.cpp", "#define MAKE(name) int name() { return 1; }\n#define FIVE { return 5; }\n#ifndef M\nint m0() { return 0; }\n#else\nMAKE(m1)\n#endif\nint one;\n"
+                                                         "#ifdef T\n#ifndef S\nint s0;\nint s(int a,\n#else\nlong s1;\nint s(long a,\n#endif\n       int b) { return b; }\n#endif\nint two;\n"
+                                                         "#if !defined(W)\n#define BODY\n#elif W == 2\n#else\n#define BODY FIVE\n#endif\n#ifdef V\nint v() BODY\n#endif\n" } },
+                                            true);
+    writeFixture(tree + "compile_commands.json",
+                 "[{\"directory\":\".\",\"file\":\"x.cpp\",\"arguments\":[\"" + testCompiler("clang") + "\",\"--target=x86_64-unknown-linux-gnu\",\"--sysroot=" + testSysroot() + "\",\"-std=c++23\",\"-c\",\"x.cpp\"]},"
+                                                                                                                                                                                  "{\"directory\":\".\",\"file\":\"y.cpp\",\"arguments\":[\"" +
+                     testCompiler("clang") + "\",\"--target=x86_64-unknown-linux-gnu\",\"--sysroot=" + testSysroot() + "\",\"-std=c++23\",\"-c\",\"y.cpp\"]}]");
+    // Each function the unit of file gives, `<file>:<line>/<pass>`, in the order given.
+    const auto functions = [&](std::string_view file) {
+        std::string given;
+        SourceSession session;
+        CHECK(session.start().has_value());
+        FunctionReader reader = FunctionReader::open(session);
+        SourceUnit unit;
+        const auto sources = session.sources();
+        CHECK(sources.has_value() && session.preprocess(file, unit).has_value());
+        if (!sources)
+            return given;
+        const auto number = std::ranges::find_if(*sources, [&](const std::string& path) { return path.ends_with("/" + std::string(file)); }) - sources->begin();
+        reader.read(unit, static_cast<std::uint32_t>(number), 0, [&](const ParsedFunction& function) {
+            const SourcePlace place = function.unit->place(function.unit->tokens[function.declared]);
+            const SourceText text = session.text(place.file);
+            given += std::string(session.shown(text.path)) + ":" + std::to_string(text.lines->line(place.begin)) + "/" + std::to_string(function.pass) + " ";
+        });
+        return given;
+    };
+    std::string all;
+    std::string fromInclude;
+    std::string header;
+    std::string configured;
+    std::string unbraced;
+    withCurrentDirectory(tree, [&] {
+        all = functions("x.cpp");
+        unbraced = functions("z.cpp");
+        fromInclude = functions("y.cpp");
+        header = functions("h.h");
+        const ScopedVariable off("FORGE_CONFIGURED_ARMS", "1");
+        configured = functions("x.cpp") + functions("y.cpp");
+    });
+    removeAll(tree);
+    CHECK(all == "x.cpp:7/0 x.cpp:14/0 g.h:3/0 x.cpp:25/0 x.cpp:2/1 x.cpp:5/1 x.cpp:10/1 x.cpp:18/1 x.cpp:12/2 x.cpp:20/2 ");
+    CHECK(fromInclude == "y.cpp:6/0 h.h:6/1 h.h:8/1 ");
+    CHECK(header == "h.h:6/0 h.h:8/0 h.h:4/1 ");
+    CHECK(configured == "x.cpp:7/0 x.cpp:14/0 g.h:3/0 x.cpp:25/0 y.cpp:6/0 ");
+    CHECK(unbraced == "z.cpp:4/0 z.cpp:12/1 z.cpp:6/2 z.cpp:15/2 z.cpp:27/3 ");
+}
+
+// A function's declaration starts in the file of its name: h.h ends in a pragma, not a `;` or a
+// brace, and f's declaration stopped inside h.h (the matcher then showed f from its `{`). A token a
+// macro made counts where the macro is called: k's starts at API, defined in m.h.
+void aDeclarationStartsInTheFileOfItsName()
+{
+    const std::string tree = makeSourceTree({ { "h.h", "int g();\n#pragma warning(pop)\n" },
+                                              { "m.h", "#define API static\n" },
+                                              { "x.cpp", "#include \"h.h\"\nint f() { return 1; }\n#include \"m.h\"\nAPI int k() { return 2; }\n" } },
+                                            true);
+    writeFixture(tree + "compile_commands.json",
+                 "[{\"directory\":\".\",\"file\":\"x.cpp\",\"arguments\":[\"" + testCompiler("clang") + "\",\"--target=x86_64-pc-windows-msvc\",\"-nostdlibinc\",\"-std=c++23\",\"-c\",\"x.cpp\"]}]");
+    std::string starts; // each function's first token, `<file>:<line> <spelling>`
+    withCurrentDirectory(tree, [&] {
+        SourceSession session;
+        CHECK(session.start().has_value());
+        FunctionReader reader = FunctionReader::open(session);
+        SourceUnit unit;
+        const auto sources = session.sources();
+        CHECK(sources.has_value() && session.preprocess("x.cpp", unit).has_value());
+        if (!sources)
+            return;
+        const auto number = std::ranges::find_if(*sources, [](const std::string& path) { return path.ends_with("/x.cpp"); }) - sources->begin();
+        reader.read(unit, static_cast<std::uint32_t>(number), 0, [&](const ParsedFunction& function) {
+            const SourceToken& first = function.unit->tokens[function.declared];
+            const SourcePlace place = function.unit->place(first);
+            const SourceText text = session.text(place.file);
+            starts += std::string(session.shown(text.path)) + ":" + std::to_string(text.lines->line(place.begin)) + " " + std::string(session.names().text(first.spelling)) + "\n";
+        });
+    });
+    removeAll(tree);
+    CHECK(starts == "x.cpp:2 int\nx.cpp:4 static\n");
+}
+
+// A using-declaration, an alias, a class or an enum declared in a function's body is the
+// function's, found in the body after it and not in the class or namespace around: Q::swap's `using
+// n::swap;` made n::swap a member of Q, so `a.swap(b)` found both (MSVC's queue::swap does so); f's
+// `using n::g;` made `g(1)` find n::g beside ::g; f's S, A and Q::m's U and L were found outside
+// them. A plain enum's enumerators are found in the body, an `enum class`'s not. A lambda's body is
+// a block too. A name declared in an inner block is not found after it (p's T, q's e). A local
+// class's member body in an out-of-class member function is read (R::m's L2::f: read when its class
+// ends, as the block is no class's member list). An enumerator is found in its own enum (s's s1).
+// In R2's member's body, `R2 (r);` declares r, no constructor.
+void aDeclarationInABodyIsTheFunctions()
+{
+    const Result run = factsOfText("x.cpp", "namespace n { void swap(int&, int&); int g(int); struct T {}; }\n"
+                                            "struct Q {\n"
+                                            "    void swap(Q&) { using n::swap; }\n"
+                                            "    void m() { using U = int; struct L {}; enum { e0 }; int k = e0; L* q; U v; }\n"
+                                            "};\n"
+                                            "void f() { using n::g; using A = n::T; struct S { int s; }; enum E { e1 }; E x = e1; S y; A z; }\n"
+                                            "int g(double);\n"
+                                            "struct S { int t; };\n"
+                                            "void use(Q& a, Q& b) { a.swap(b); g(1); S s; s.t = 0; A* p; Q::U* u; Q::L* l; }\n"
+                                            "int k0 = 1;\n"
+                                            "void h() { enum class K { k0 }; int r = k0; }\n"
+                                            "int lam = [] { using V = int; V v = 0; return v; }();\n"
+                                            "V* vv;\n"
+                                            "void p() { using T = int; { using T = long; } T y; }\n"
+                                            "void q() { enum { e = 1 }; { enum { e = 2 }; } int z = e; }\n"
+                                            "struct R { void m(); };\n"
+                                            "void R::m() { struct L2 { int f() { return k0; } }; }\n"
+                                            "void s() { enum { s1 = 1, s2 = s1 }; }\n"
+                                            "struct R2 { void m(); };\n"
+                                            "void R2::m() { R2 (r); r.m(); }\n");
+    CHECK(run.code == 0);
+    // Names found nowhere have no row; the rows outside the bodies that named their declarations.
+    for (const char* row : { "\n9:55\tref\t6:30\n", "\n9:64\tref\t4:22\n", "\n9:73\tref\t4:38\n", "\n13:1\tref\t12:22\n" }) {
+        const bool absent = run.out.find(row) == std::string::npos;
+        if (!absent)
+            std::fprintf(stderr, "row printed:%s", row);
+        CHECK(absent);
+    }
+    for (const char* row : { "\n9:26\tref\t3:10\n", "\n9:35\tref\t7:5\n", "\n9:41\tref\t8:8\n", "\n9:48\tref\t8:16\n", "\n4:65\tref\t4:51\n", "\n4:69\tref\t4:38\n", "\n4:75\tref\t4:22\n", "\n6:76\tref\t6:66\n", "\n6:82\tref\t6:70\n", "\n6:86\tref\t6:47\n",
+                             "\n6:91\tref\t6:30\n", "\n11:41\tref\t10:5\n", "\n12:31\tref\t12:22\n", "\n14:47\tref\t14:18\n", "\n15:56\tref\t15:19\n", "\n17:44\tref\t10:5\n", "\n18:32\tref\t18:19\n", "\n20:24\tref\t20:20\n" }) {
+        const bool found = run.out.find(row) != std::string::npos;
+        if (!found)
+            std::fprintf(stderr, "missing row:%s", row);
+        CHECK(found);
+    }
+}
+
+// A FunctionReader does not read the body of a function defined outside the repository: o.h, found
+// through `-I`, gives no g, no S::m (a member's body, read once its class is complete) and no j
+// (`decltype` of an expression is no placeholder). A body that decides its function's type is read:
+// h's `auto`, k's `decltype(auto)`, p's `auto*`. A body a macro of o.h writes in x.cpp is x.cpp's.
+// A unit's own file is read whole, o.h's too. With FORGE_ALL_BODIES set, every body is read.
+void aBodyOutsideTheRepositoryIsNotRead()
+{
+    const std::string outside = makeSourceTree({ { "o.h", "int g() { return 1; }\nauto h() { return 2; }\ndecltype(auto) k() { return 4; }\n"
+                                                          "struct S {\n    int m() { return 3; }\n};\n#define BODY { return 5; }\n"
+                                                          "decltype(1) j() { return 6; }\nauto* p() { return (int*)0; }\n" } },
+                                               true);
+    std::string include = outside; // JSON takes no backslash
+    std::ranges::replace(include, '\\', '/');
+    const std::string tree = makeSourceTree({ { "x.cpp", "#include <o.h>\nint f() { return g(); }\nint n() BODY\n" } }, true);
+    writeFixture(tree + "compile_commands.json", "[{\"directory\":\".\",\"file\":\"x.cpp\",\"arguments\":[\"" + testCompiler("clang") + "\",\"--target=x86_64-unknown-linux-gnu\",\"--sysroot=" + testSysroot() + "\",\"-std=c++23\",\"-I" +
+                                                     include + "\",\"-c\",\"x.cpp\"]}]");
+    // Each function the unit of path gives, `<file name>:<line>`, in the order given.
+    const auto functions = [&](const std::string& path) {
+        std::string given;
+        SourceSession session;
+        CHECK(session.start().has_value());
+        FunctionReader reader = FunctionReader::open(session);
+        SourceUnit unit;
+        CHECK(session.preprocess(path, unit).has_value());
+        reader.read(unit, 0, 0, [&](const ParsedFunction& function) {
+            const SourcePlace place = function.unit->place(function.unit->tokens[function.statements[0].first]);
+            const SourceText text = session.text(place.file);
+            given += text.path.substr(text.path.rfind('/') + 1);
+            given += ":" + std::to_string(text.lines->line(place.begin)) + " ";
+        });
+        return given;
+    };
+    std::string skipped;
+    std::string own;
+    std::string all;
+    withCurrentDirectory(tree, [&] {
+        skipped = functions("x.cpp");
+        own = functions(outside + "o.h");
+        const ScopedVariable every("FORGE_ALL_BODIES", "1");
+        all = functions("x.cpp");
+    });
+    removeAll(tree);
+    removeAll(outside);
+    CHECK(skipped == "o.h:2 o.h:3 o.h:9 x.cpp:2 x.cpp:3 ");
+    CHECK(own == "o.h:1 o.h:2 o.h:3 o.h:5 o.h:8 o.h:9 ");
+    CHECK(all == "o.h:1 o.h:2 o.h:3 o.h:5 o.h:8 o.h:9 x.cpp:2 x.cpp:3 ");
+}
+
+// The same file included inside two namespaces (the same depth) and at file scope is three
+// readings: its declarations are each namespace's and the global namespace's.
+void anInclusionIsReadInItsScope()
+{
+    const Result run = factsOfTree({ { "in.inc", "struct In {};\n" }, { "a.cpp", "#include \"in.inc\"\nIn x;\n" }, { "b.cpp", "namespace M {\n#include \"in.inc\"\n}\nM::In y;\n" }, { "c.cpp", "namespace N {\n#include \"in.inc\"\n}\nN::In z;\n" } });
+    CHECK(sameFacts(run, { "==\ta.cpp", "2:4\tdecl\tvariable\tx", "2:4\ttype\tIn", "==\tb.cpp", "1:11\tdecl\tnamespace\tM", "4:7\tdecl\tvariable\ty", "4:7\ttype\tM::In",
+                           "==\tc.cpp", "1:11\tdecl\tnamespace\tN", "4:7\tdecl\tvariable\tz", "4:7\ttype\tN::In" }));
+}
+
+// A header a C++ unit and a C unit include is read in each one's dialect: `typedef int new;`
+// declares a type in C, and in C++, where `new` is a keyword, nothing.
+void aHeaderIsReadInEachUnitsDialect()
+{
+    const Result run = factsOfTree({ { "n.inc", "typedef int new;\nstruct S { int x; };\n" }, { "a.cpp", "#include \"n.inc\"\nS w;\n" }, { "b.c", "#include \"n.inc\"\nnew v;\n" } });
+    CHECK(sameFacts(run, { "==\ta.cpp", "2:3\tdecl\tvariable\tw", "2:3\ttype\tS", "==\tb.c", "2:5\tdecl\tvariable\tv", "2:5\ttype\ti32" }));
+}
+
+// One case of fixtures/parse/cases.txt: its name, its compile command's options (with the target
+// and standard cases.py gives clang when the case names none), its files, the facts clang knows
+// (its diagnostics, `! ` lines, left out) and what forge is to exit with and name.
+struct FactsCase {
+    std::string name;
+    std::string options;
+    std::vector<std::pair<std::string, std::string>> files;
+    Strings clang;
+    std::string exitCode;
+    Strings problems;
+};
+
+std::vector<FactsCase> factsCases()
+{
+    const std::string text = readFile(fixturesDirectory() + "parse/cases.txt").value_or("");
+    const std::vector<std::string_view> lines = splitLines(text);
+    std::vector<FactsCase> cases;
+    for (std::size_t at = 0; at < lines.size();) {
+        if (!lines[at].starts_with("== ")) {
+            ++at;
+            continue;
+        }
+        FactsCase& made = cases.emplace_back();
+        std::string_view head = lines[at++].substr(3);
+        const std::size_t space = std::min(head.find(' '), head.size());
+        made.name = head.substr(0, space);
+        bool target = false;
+        bool standard = false;
+        for (std::string_view rest = head.substr(std::min(space + 1, head.size())); !rest.empty();) {
+            const std::size_t end = std::min(rest.find(' '), rest.size());
+            const std::string_view option = rest.substr(0, end);
+            rest.remove_prefix(std::min(end + 1, rest.size()));
+            if (option == "--expect-errors")
+                continue;
+            target = target || option.starts_with("--target=");
+            standard = standard || option.starts_with("-std=");
+            made.options += "\"" + std::string(option) + "\",";
+        }
+        if (!target)
+            made.options += "\"--target=x86_64-unknown-linux-gnu\",";
+        // A Linux target's system directories in a sysroot of nothing, another target's none, so
+        // that no machine's own are read.
+        made.options += made.options.find("linux") != std::string::npos ? "\"--sysroot=" + testSysroot() + "\"," : std::string("\"-nostdlibinc\",");
+        while (at < lines.size() && !lines[at].starts_with("== ")) {
+            const std::string_view section = lines[at++];
+            const std::size_t first = at;
+            while (at < lines.size() && !lines[at].starts_with("== ") && !lines[at].starts_with("-- "))
+                ++at;
+            if (section.starts_with("-- file ")) {
+                const char* end = at < lines.size() ? lines[at].data() : text.data() + text.size();
+                made.files.emplace_back(section.substr(8), first < at ? std::string(lines[first].data(), end) : std::string());
+            } else if (section.starts_with("-- clang ")) {
+                for (std::size_t i = first; i < at; ++i)
+                    if (!lines[i].starts_with("! "))
+                        made.clang.emplace_back(lines[i]);
+            } else if (section.starts_with("-- forge ")) {
+                made.exitCode = section.substr(9);
+                made.problems.assign(lines.begin() + first, lines.begin() + at);
+            }
+        }
+        if (!standard && !made.files.empty() && !isCSource(made.files.front().first))
+            made.options += "\"-std=c++23\",";
+    }
+    return cases;
+}
+
+// The places of facts forge does not read yet, by case, each left out of both sides until the
+// milestone that reads it (C: `auto`, structured bindings and array bounds from initializers).
+constexpr std::pair<std::string_view, std::string_view> pendingPlaces[] = {
+    // A type deduced from an initializer: `auto`, a structured binding, `int a[] = {...}`.
+    { "autoFromInitialiser", "1:6" },
+    { "autoFromInitialiser", "2:6" },
+    { "autoFromInitialiser", "3:7" },
+    { "autoFromInitialiser", "4:13" },
+    { "autoFromInitialiser", "5:6" },
+    { "autoFromInitialiser", "6:6" },
+    { "memberPointers", "2:6" },
+    { "memberPointers", "3:6" },
+    { "trailingAndDeducedReturns", "4:6" },
+    { "userDefinedLiterals", "2:6" },
+    { "initialisers", "5:5" },
+    { "structuredBindings", "3:7" },
+    { "structuredBindings", "3:12" },
+    { "lambdas", "3:10" },
+    { "lambdas", "4:10" },
+    { "lambdas", "5:14" },
+    { "lambdas", "8:10" },
+    { "nullPointers", "13:10" },
+    // A generic lambda's `auto` parameter: a template parameter the lambda invents.
+    { "lambdas", "8:28" },
+    { "precedenceAndBinding", "18:10" },
+    // An unqualified call that only argument-dependent lookup finds: the parser reads the statement
+    // as a declaration or a call until the lookup is done (C).
+    { "argumentDependentLookup", "4:5" },
+    // An array bound that is a class's size: its layout.
+    { "newAndDelete", "7:21" },
+    // A structured binding in a function body: its type comes from its initializer.
+    { "structuredBindings", "5:11" },
+    { "structuredBindings", "5:14" },
+};
+
+// The facts forge reads so far, each row's fields (tabFields): declarations, their types, the
+// references, the operators and the spans; the places of pendingPlaces are left out. A row of
+// clang's not left out must be forge's, field for field, and only those. rows: the facts, one a
+// row.
+std::vector<Strings> factsReadSoFar(std::string_view rows, std::string_view name)
+{
+    Strings bodyPlaces;
+    for (const auto& [pendingCase, place] : pendingPlaces)
+        if (pendingCase == name)
+            bodyPlaces.emplace_back(place);
+    std::vector<Strings> kept;
+    for (Strings& fields : tabFields(rows)) {
+        static constexpr std::string_view read[] = { "decl", "ref", "type", "op", "span" };
+        if (fields.size() >= 3 && std::ranges::find(read, fields[1]) != std::end(read) && std::ranges::find(bodyPlaces, fields[0]) == bodyPlaces.end())
+            kept.push_back(std::move(fields));
+    }
+    return kept;
+}
+
+// rows, each its fields a tab apart, as sameFacts takes them.
+Strings joinedRows(const std::vector<Strings>& rows)
+{
+    Strings joined;
+    for (const Strings& fields : rows) {
+        std::string& row = joined.emplace_back();
+        for (std::size_t i = 0; i < fields.size(); ++i)
+            row.append(i == 0 ? "" : "\t").append(fields[i]);
+    }
+    return joined;
+}
+
+std::string exitCodeText(int code)
+{
+    char digits[12];
+    return std::string(digits, std::to_chars(digits, digits + sizeof digits, code).ptr);
+}
+
+// Each case of fixtures/parse/cases.txt: the facts forge prints are clang's, as strings, and forge
+// exits with the code and names the problems the case's forge section gives.
+void factsAreClangsOnEachCase()
+{
+    const std::vector<FactsCase> cases = factsCases();
+    CHECK(cases.size() >= 60); // the file was read, not found empty
+    for (const FactsCase& made : cases) {
+        const std::string tree = makeSourceTree({}, true);
+        for (const auto& [path, text] : made.files) {
+            if (const std::size_t slash = path.rfind('/'); slash != std::string::npos)
+                makeDirectory(tree + path.substr(0, slash));
+            writeFixture(tree + path, text);
+        }
+        const std::string& unit = made.files.front().first;
+        writeFixture(tree + "compile_commands.json", "[{\"directory\":\".\",\"file\":\"" + unit + "\",\"arguments\":[\"" + testCompiler("clang") + "\"," + made.options + "\"-c\",\"" + unit + "\"]}]");
+        Result run;
+        withCurrentDirectory(tree, [&] { run = runForge({ "tokens", unit, "--facts" }); });
+        removeAll(tree);
+        std::string clangRows;
+        for (const std::string& row : made.clang)
+            clangRows += row + "\n";
+        const std::vector<Strings> printed = factsReadSoFar(run.out, made.name);
+        const std::vector<Strings> clang = factsReadSoFar(clangRows, made.name);
+        Strings named;
+        for (std::string_view line : splitLines(run.err))
+            named.emplace_back(line);
+        const bool same = printed == clang && named == made.problems && exitCodeText(run.code) == made.exitCode;
+        if (!same) {
+            std::fprintf(stderr, "case %s:\n", made.name.c_str());
+            std::string out;
+            for (const std::string& row : joinedRows(printed))
+                out += row + "\n";
+            sameFacts(Result{ run.code, out, run.err }, joinedRows(clang));
+        }
+        CHECK(same);
+    }
+}
+
+} // namespace
+
+int runParseTests()
+{
+    const int before = failures;
+    declarationsHaveTheirKindAndQualifiedName();
+    anUnreadDeclarationIsNamedAndTheFileGoesOn();
+    cTagsKnRDefinitionsAndTypedefStructs();
+    declaratorsGiveTheTypeInFull();
+    gnuSpellingsOfMemberFunctionQualifiers();
+    aClassNameAfterItsConstructorIsTheClass();
+    parenthesesAfterANameAreParametersOrAnInitializer();
+    resolvedRowsSayWhatEachTokenDeclares();
+    rowFieldsAreATabApart();
+    factsOfAllAreWrittenUnitByUnit();
+    packsAndVariadicParameters();
+    inlineNamespaceMembersHaveBothSpellings();
+    memberBodiesSeeMembersDeclaredLater();
+    bodiesMarkAmbiguityAndFallback();
+    cEmptyParenthesesByTheStandard();
+    anUnknownNameWhereNoneCanStandIsAMacro();
+    aMacroCallBeforeABodyIsAFunction();
+    aMacroCallBeforeABodyIsNoFunctionWhereAnotherReadingStands();
+    parenthesesWhereOnlyAFunctionStands();
+    aUsingOfAnUnknownNameNamesNothingKnown();
+    membersAndCallsResolveAfterAnInactiveArm();
+    aLongListIsReadInLinearWork();
+    aUnitsWorkIsTheSameHoweverManyUnitsReadItsHeader();
+    deepOrCostlyInputEndsNamed();
+    aUnitReadsTheSameInAllAsAlone();
+    allReadsEachUnitWithAnIndexOfItsOwn();
+    aFunctionReaderKeepsItsMemoryFromUnitToUnit();
+    aFunctionReaderReadsAUnitAgainWithNoAllocation();
+    aSessionPreprocessesAUnitAgainWithNoAllocation();
+    aCommandIsConfiguredByWhatIsReadOfIt();
+    aPathIsComparedWithItsRootWithoutCopies();
+    aReaderAsksAHeaderOutsideTheRepositoryOnlyItsPath();
+    aFactReaderReadsAUnitAgainWithNoAllocation();
+    aMemberBodyReadAfterItsClassIsReadInItsScopes();
+    aMemberOfAClassTheIndexDoesNotHaveIsReadWithItsBody();
+    anAmbiguousNameNamesWhatLookupMetFirst();
+    aBodyInsideABodyDoesNotSeeItsLocals();
+    anInclusionIsReadInItsScope();
+    aHeaderIsReadInEachUnitsDialect();
+    factsAreClangsOnEachCase();
+    aDeclarationStartsInTheFileOfItsName();
+    aFunctionInAnArmTheConfigurationDoesNotTakeIsRead();
+    aBodyOutsideTheRepositoryIsNotRead();
+    aDeclarationInABodyIsTheFunctions();
+    return failures == before ? 0 : 1;
+}

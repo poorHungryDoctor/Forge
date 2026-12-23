@@ -4,3 +4,5 @@
 toolkit/fixtures/*/executable binary
 toolkit/fixtures/*/noPieExecutable binary
 toolkit/fixtures/*.json text eol=lf
+toolkit/fixtures/tokens/cases.txt text eol=lf
+toolkit/fixtures/parse/cases.txt text eol=lf

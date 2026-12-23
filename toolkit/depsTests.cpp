@@ -1486,9 +1486,22 @@ void dsmCommandLine()
 }
 } // namespace
 
+// What isTestPath calls test code: test directories, and test files by their name's endings in
+// snake_case and camelCase, and not a name that merely ends in the letters (`latest.cpp`).
+void isTestPathKnowsTestFiles()
+{
+    const std::span<const GrepIgnoreRule> none;
+    for (std::string_view path : { "test/a.cpp", "src/tests/b.cc", "a/unittests/c.cpp", "folly/testing/d.h", "x/foo_test.cc", "x/foo_unittest.cc",
+                                   "toolkit/matchTests.cpp", "src/FooTest.cpp", "test_a.c" })
+        CHECK(isTestPath(path, none));
+    for (std::string_view path : { "src/latest.cpp", "src/contest.c", "toolkit/match.cpp", "src/attestation.c" })
+        CHECK(!isTestPath(path, none));
+}
+
 int runDepsTests()
 {
     int before = checks, failedBefore = failures;
+    isTestPathKnowsTestFiles();
     depsCppParserAndCompileCommands();
     depsJsTsParserAndTsconfig();
     depsPythonParserAndResolution();

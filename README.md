@@ -1,5 +1,26 @@
 # Forge
 
+**Find copied C and C++ code in any repository, without building it.**
+
+```
+cd your-repository
+forge similar --source --all --text
+```
+
+![forge similar --source on micropython: the same timer and network code in two ports](docs/similarSource.svg)
+
+`forge similar --source` reads every C and C++ file, headers too, with its own
+preprocessor and parser, and lists the code that was copied, best first:
+identical, renamed (only the names differ) or edited (statements added, removed
+or changed), with the copy to keep marked. It needs no compile database; with
+one, each file is read with its own flags. On micropython it finds
+`ports/renesas-ra` and `ports/stm32` holding the same timer, storage and thread
+code; on libgit2, `commit_graph.c` and `midx.c` as one reader written twice. On
+20 open-source trees with 240 copies labelled by hand it finds 198 (jscpd 198,
+PMD CPD 181, Duplo 124 to 129). Examples, how to read the output and what it
+costs: [docs/similar.md](docs/similar.md). Forge is built from source, on
+Windows and Linux: [Getting started](#getting-started).
+
 Forge combines a native, deterministic developer-tools CLI with reusable AI
 workflow skills for Claude Code and GitHub Copilot. Its VS Code extensions add
 native interfaces for process profiling and branch review. The CLI works
@@ -25,7 +46,7 @@ Toolkit behind `cpu`.
 
 | Area | Capabilities | Details |
 | --- | --- | --- |
-| Code quality | [Format changed or selected C/C++ files](toolkit/README.md#forge-format), [check comment spelling](toolkit/README.md#forge-spell), [explain conditional claims](toolkit/README.md#forge-claims), [review repeated code introduced on a branch](toolkit/README.md#forge-similar), [run clang-tidy checks](toolkit/README.md#forge-tidy), [check annotated string arguments against JSON Schema](toolkit/README.md#forge-keys), [search and safely replace text across files](toolkit/README.md#search-and-replace---replace), [minimize failing inputs](toolkit/README.md#forge-shrink), and [detect hidden nondeterminism](toolkit/README.md#forge-shake). | Native `forge` CLI |
+| Code quality | [Format changed or selected C/C++ files](toolkit/README.md#forge-format), [check comment spelling](toolkit/README.md#forge-spell), [explain conditional claims](toolkit/README.md#forge-claims), [find copied C/C++ code with nothing built](docs/similar.md), [review repeated code introduced on a branch](toolkit/README.md#forge-similar), [run clang-tidy checks](toolkit/README.md#forge-tidy), [check annotated string arguments against JSON Schema](toolkit/README.md#forge-keys), [search and safely replace text across files](toolkit/README.md#search-and-replace---replace), [minimize failing inputs](toolkit/README.md#forge-shrink), and [detect hidden nondeterminism](toolkit/README.md#forge-shake). | Native `forge` CLI |
 | Analysis | [Inspect PE/ELF binaries, loader search paths, and `PATH` shadowing](toolkit/README.md#forge-inspect), [identify files by their bytes: binary format, text encoding, BOM, and line endings](toolkit/README.md#forge-file), [slice, count and diff lines in files and stdin](toolkit/README.md#forge-lines), [analyze PE+PDB / ELF binary size, template bloat, duplicate statics, and diffs](toolkit/README.md#forge-bloat), [profile C/C++ compile times and template/header costs](toolkit/README.md#forge-buildtime), [detect cross-TU ODR and ABI layout drift](toolkit/README.md#forge-odr), [find C++ moves that copy or are not noexcept and fields left indeterminate](toolkit/README.md#forge-traits), [audit header weight, blast radius, and unused `#include`s](toolkit/README.md#forge-headers), [analyze DAGs and what-if bottlenecks, and run them with locks, timeouts and content-hash skips](toolkit/README.md#forge-plan), [report LLVM optimization remarks](toolkit/README.md#forge-opt), [analyze C/C++ struct padding and safe field reordering](toolkit/README.md#forge-layout), [bound floating-point roundoff from LLVM IR](toolkit/README.md#forge-bounds), [search filenames fuzzily](toolkit/README.md#forge-seek-windows), [clean](toolkit/README.md#forge-clean) or [split and pack](toolkit/README.md#forge-pack) AI training data, [query and aggregate JSONL/CSV/TSV streams](toolkit/README.md#forge-table), and [gate paired eval runs](toolkit/README.md#forge-eval). | Native `forge` CLI |
 | Scripts | [Run single-file C/C++23 scripts and inline snippets](toolkit/README.md#forge-run) from a content-addressed cache of compiled binaries, with `#!` support; `.py` through `uv run`. | Native `forge` CLI |
 | Hardware and profiling | Report [CPU, memory, NUMA, and GPU hardware](toolkit/README.md#forge-hardware-windows); [inspect or safely clear file/directory locks](toolkit/README.md#forge-locks); [sample CPU profiles](toolkit/README.md#forge-cpu); [simulate a run's caches: misses per access site, reuse distances and false sharing](toolkit/README.md#forge-cache); [monitor process memory or capture heap activity](toolkit/README.md#forge-memory-windows); [monitor long HPC/training runs](toolkit/README.md#forge-watch); and [benchmark A/B commands](toolkit/README.md#forge-bench). | Windows profiling commands; `locks`, `cpu --sample-child`, `cache`, `watch`, and `bench` are cross-platform |

@@ -34,11 +34,14 @@ bool isClStyle(const CompileCommand& command)
     if (command.arguments.empty())
         return false;
     std::string_view compiler = command.arguments.front();
-    std::size_t slash = compiler.find_last_of("/\\");
-    std::string name(slash == std::string_view::npos ? compiler : compiler.substr(slash + 1));
-    for (char& c : name)
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return name == "cl" || name == "cl.exe" || name == "clang-cl" || name == "clang-cl.exe";
+    if (const std::size_t slash = compiler.find_last_of("/\\"); slash != std::string_view::npos)
+        compiler.remove_prefix(slash + 1);
+    // Compared without a lower-case copy: `Session::configure` asks it for each unit, and a copy of
+    // a name longer than a string holds in place allocates.
+    for (const std::string_view name : { "cl", "cl.exe", "clang-cl", "clang-cl.exe" })
+        if (std::ranges::equal(compiler, name, [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == b; }))
+            return true;
+    return false;
 }
 
 std::string slashedOpenMp(std::string_view argument, bool clStyle)
@@ -50,15 +53,19 @@ std::string slashedOpenMp(std::string_view argument, bool clStyle)
     return std::string(argument);
 }
 
-// joined with exactly one separator between directory and name.
+void joinInto(std::string& into, std::string_view directory, std::string_view name)
+{
+    into.assign(directory);
+    if (!into.empty() && into.back() != '/' && into.back() != '\\')
+        into += '/';
+    into.append(name);
+}
+
 std::string joinPath(std::string_view directory, std::string_view name)
 {
-    if (directory.empty())
-        return std::string(name);
-    std::string joined(directory);
-    if (joined.back() != '/' && joined.back() != '\\')
-        joined += '/';
-    return joined + std::string(name);
+    std::string joined;
+    joinInto(joined, directory, name);
+    return joined;
 }
 
 bool isAbsolutePath(std::string_view path)
@@ -679,27 +686,43 @@ std::expected<std::vector<std::string_view>, std::string> readMetadataRecords(st
     return records;
 }
 
+// A character of a path in normalizedPath's form.
+static char normalizedPathChar(char c)
+{
+    if (c == '\\')
+        return '/';
+#ifdef _WIN32
+    return static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+#else
+    return c;
+#endif
+}
+
+void normalizePath(std::string& path)
+{
+    for (char& c : path)
+        c = normalizedPathChar(c);
+}
+
 std::string normalizedPath(std::string path)
 {
-    path = slashes(std::move(path));
-#ifdef _WIN32
-    for (char& c : path)
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-#endif
+    normalizePath(path);
     return path;
 }
 
 bool isPathUnderRoot(std::string_view path, std::string_view root)
 {
-    std::string normPath = normalizedPath(std::string(path));
-    std::string normRoot = normalizedPath(std::string(root));
-    while (normRoot.size() > 1 && normRoot.back() == '/')
-        normRoot.pop_back();
-#ifdef _WIN32
-    normPath = lowered(normPath);
-    normRoot = lowered(normRoot);
-#endif
-    return normPath == normRoot || (normPath.size() > normRoot.size() && normPath.starts_with(normRoot) && normPath[normRoot.size()] == '/');
+    // Compared character by character in normalizedPath's form, not copied into it: the copies
+    // allocated 4 times for each path the preprocessor resolved, 1,400 times in `Ipopt`'s 390 units
+    // after the first 20 (2026-12-19).
+    while (root.size() > 1 && normalizedPathChar(root.back()) == '/')
+        root.remove_suffix(1);
+    if (path.size() < root.size())
+        return false;
+    for (std::size_t i = 0; i < root.size(); ++i)
+        if (normalizedPathChar(path[i]) != normalizedPathChar(root[i]))
+            return false;
+    return path.size() == root.size() || normalizedPathChar(path[root.size()]) == '/';
 }
 
 std::expected<std::string_view, std::string> metadataRecord(const std::vector<std::string_view>& records, long id)
@@ -1273,14 +1296,38 @@ std::expected<std::vector<IrToken>, std::string> canonicalTokens(const UnitMetad
     return tokens;
 }
 
-// path with "." and ".." resolved, '/' separators.
+} // namespace
+
 std::string lexicallyNormal(std::string_view path)
 {
     std::u8string text = pathFromUtf8(path).lexically_normal().generic_u8string();
     return std::string(reinterpret_cast<const char*>(text.data()), text.size());
 }
 
-} // namespace
+std::string longPath(std::string path)
+{
+#ifdef _WIN32
+    if (path.find('~') == std::string::npos)
+        return path;
+    std::wstring wide = utf8ToUtf16(path);
+    std::ranges::replace(wide, L'/', L'\\');
+    // GetLongPathNameW fails on a path that does not exist: it is cut at each separator from the
+    // end until what is left exists, or has no `~` left to expand.
+    for (std::size_t end = wide.size(); end != std::wstring::npos && wide.find(L'~') < end; end = wide.find_last_of(L'\\', end - 1)) {
+        const wchar_t cut = wide[end]; // the terminator when end is the size
+        wide[end] = L'\0';
+        std::wstring expanded(GetLongPathNameW(wide.c_str(), nullptr, 0), L'\0');
+        const DWORD length = expanded.empty() ? 0 : GetLongPathNameW(wide.c_str(), expanded.data(), static_cast<DWORD>(expanded.size()));
+        wide[end] = cut;
+        if (length != 0 && length < expanded.size()) {
+            expanded.resize(length);
+            expanded.append(wide, end);
+            return slashes(utf16ToUtf8(expanded));
+        }
+    }
+#endif
+    return path;
+}
 
 std::vector<std::string> splitShellCommand(std::string_view cmd)
 {
@@ -1431,7 +1478,8 @@ std::expected<std::string, std::string> findPinnedClang(const CompileCommand& co
     auto driver = selectTool(tool, findToolCandidates(tool));
 #ifdef _WIN32
     // The pinned Windows archive ships clang.exe but not the clang++.exe alias.
-    // With -S and no link step, clang selects C++ from the input extension or the database's -x flag.
+    // With -S and no link step, clang selects C++ from the input extension or the database's -x
+    // flag.
     if (!driver && tool == "clang++")
         return selectTool("clang", findToolCandidates("clang"));
 #endif
@@ -2710,8 +2758,8 @@ std::vector<SimilarGroup> passGroups(std::span<const SimilarUnit> units, unsigne
                 located += w;
             }
             SimilarOccurrence occurrence{ units[unitOf[at]].file, 0, 0, dominantLineCluster(weightedLines) };
-            // Many instructions can come from one inlined expression. Keep that evidence, but
-            // don't let the number of lowered instructions stand in for repeated source.
+            // Many instructions can come from one inlined expression. Keep that evidence, but don't
+            // let the number of lowered instructions stand in for repeated source.
             if (occurrence.lines.size() == 1)
                 located /= std::sqrt(static_cast<double>(weightedLines.size()));
             group.bits = std::min(group.bits, located);
@@ -3228,6 +3276,8 @@ std::string similarHelp()
            "       forge similar --changed [triage options]\n"
            "       forge similar --base <rev> [triage options]\n"
            "       forge similar --all [triage options]\n"
+           "       forge similar --source <one of the four forms above>\n"
+           "                     [--top N] [--jobs N] [--no-tests] [--text] [--candidates]\n"
            "       forge similar --like <file>:<first>-<last> ... [--top N]\n"
            "       forge similar --explain <file>:<first>-<last> <file>:<first>-<last>\n"
            "       forge similar --find <query> [--top N] [--lang cpp|js|py]\n"
@@ -3261,6 +3311,9 @@ std::string similarHelp()
            "                         one local merge base; no fetch.\n"
            "  --all                  audit: every group, best first, except groups\n"
            "                         subsumed by a stronger group.\n"
+           "  --source               with a range, --changed, --base or --all: copies\n"
+           "                         on the parser's trees, with no compile and no\n"
+           "                         database (see \"--source\" below).\n"
            "  --like <range> ...     function-level IDF-weighted IR shingle similarity\n"
            "                         (catches edited, reordered, and loop-skeleton\n"
            "                         clones even when exact runs break).\n"
@@ -3325,6 +3378,104 @@ std::string similarHelp()
            "                  --text shows that place.\n"
            "  --text          show ranked rows with two locations each and a count summary.\n"
            "Triage reports total (after filters, before --top), returned, and truncated.\n"
+           "\n"
+           "--source finds duplicated code in the C and C++ files of the working directory's\n"
+           "repository on the parser's trees, with no compile, and writes it as groups of\n"
+           "copies (entries), best first.\n"
+           "\n"
+           "Files: every C and C++ file of the repository, headers too (.c .cc .cpp .cxx .h\n"
+           ".hh .hpp .hxx .inl; those git tracks, or outside git those below the top that no\n"
+           ".gitignore names), each a unit read with the files it includes, as forge tokens\n"
+           "reads it: with its entry's include directories, macros and language when a\n"
+           "compile_commands.json at the top lists it (a gcc command's gcc outside the\n"
+           "repository is run with -E -v on empty input to ask its include directories,\n"
+           "one inside it never; nothing is compiled). A function two units read is taken\n"
+           "once; one in a file outside the repository (a system header, a project beside\n"
+           "it) is left out. A unit is read again for the arms of its own file's #if\n"
+           "conditionals that the configuration does not take, so a copy in such an arm is\n"
+           "found; FORGE_CONFIGURED_ARMS set reads the configuration's arms only.\n"
+           "\n"
+           "Units: functions, lambdas, compound statements of 20 tokens or more and at most\n"
+           "85% of the block they lie in; and, read from each file's text as written\n"
+           "(nothing expanded, both sides of every #if), macro definitions, #if and #elif\n"
+           "conditions, and declarations with an initialiser at file scope (a namespace or\n"
+           "extern \"C\" block too) of at most 512 tokens (a longer one is an initialiser\n"
+           "table), each of 12 tokens or more and a statement at each ;.\n"
+           "Alphabets: shape (keywords, punctuators with the parser's roles, literal\n"
+           "classes, names numbered by first appearance) and exact (spellings); a macro call\n"
+           "that expands to nothing is one token of its name and arguments. Search: 12-token\n"
+           "windows winnowed over 5, in an inverted index, bodies equal in shape collapsed\n"
+           "first. Refine: anchors under one renaming, containment each way; a pair passes\n"
+           "at 30 anchored tokens or half of the smaller unit. Groups: around a medoid, each\n"
+           "copy compared with it: identical, renamed (names mapped one to one, nothing else\n"
+           "differs) or edited; a copy of another part of the medoid than the group shows is\n"
+           "edited. Two expansions of one macro, or one call site read twice, are not\n"
+           "copies.\n"
+           "\n"
+           "Copies: whole statements, balanced in brackets, on both sides. Code left out:\n"
+           "vendored (a directory named third_party, vendor, external, deps and the like, a\n"
+           "submodule .gitmodules declares, or a file whose head says it is a version or\n"
+           "copy of another file) and generated (a generator's mark naming the file in its\n"
+           "head); each such file is named in the JSON summary.\n"
+           "\n"
+           "Another project's code by its head comment is matched in a lane of its own (JSON\n"
+           "summary \"credited\", each file with its mark): origin, a \"taken from\", \"copied\n"
+           "from\", \"adapted from\", \"ported from\" or like phrase followed on its line by a\n"
+           "URL or a C or C++ file the repository does not hold; part of, \"this file is part\n"
+           "of X\" or \"license agreement for X\"; version, a first comment line \"X vN.N\" or \"X\n"
+           "version N.N\"; for X not the repository's folder name. holder, a license header\n"
+           "whose copyright holder heads two or more files in one directory below the top,\n"
+           "the only holder there, not named in the top's license file; named, every file\n"
+           "under a directory named as the project two or more marked files under it name\n"
+           "(opencv2 for OpenCV). These marks also mark some code a repository's own project\n"
+           "wrote, so such code is ranked lower, never left out.\n"
+           "\n"
+           "Ranking: lanes first (production; then copies only in tests, example programs,\n"
+           "other projects' code, or different programs, files that each define main; then\n"
+           "groups that save under 30 tokens, copies of fewer than 4 statements (counted by\n"
+           "where they end: a for or an if and the one statement it holds are one, a ;\n"
+           "inside parentheses ends none), or intended C++ pairs: a const and a non-const\n"
+           "accessor, the copy or move constructor and the copy or move assignment of one\n"
+           "class, or explicit specialisations of one template, never functions named as\n"
+           "twins such as _cpu and _gpu, 1D and 2D), then kind (identical, renamed, edited),\n"
+           "then the share of anchored tokens equal in spelling (of the bodies: a copy of a\n"
+           "whole function is shown from its declaration, and declarations spelled apart are\n"
+           "named after the share), then size (tokens written inside the function: a macro's\n"
+           "definition is not counted). An example program is a file under a directory named\n"
+           "example, sample, demo or tutorial (or a plural), or whose file name's stem holds\n"
+           "one of those words, split at other characters, between letters and digits and at\n"
+           "a capital that starts a word (imgui_demo.cpp, sample_1.cpp,\n"
+           "TinyAudioExample.cpp; not resample.c, but also sample.c that samples). A test,\n"
+           "example or other project's file is never the copy to keep when production code\n"
+           "holds one. Two copies in one function that together span one list, simple\n"
+           "sibling statements each the next written again with other names (a list of calls\n"
+           "on different fields, rows of a builder chain), are the list cut in two: the\n"
+           "later is left out and counted (JSON summary \"splitLists\"). A group whose copies\n"
+           "lie each inside a different copy of a larger group, or overlap different copies\n"
+           "of it, is left out. A group between the same files as a higher one (in one file,\n"
+           "the same functions), or with a copy that overlaps one of the higher one's by\n"
+           "half of each, is listed under it, marked +. A group whose copy a comment admits\n"
+           "to (\"copied from\", \"is a copy of\", \"duplicate of\", \"same code as\", \"keep in\n"
+           "sync\" and the like, in the comment block just above a copy or inside it) keeps\n"
+           "its place, marked \"acknowledged in a comment\" (JSON \"acknowledged\").\n"
+           "\n"
+           "--all lists every entry; a range, --changed (the lines changed since HEAD, and\n"
+           "untracked files whole) and --base <rev> (the lines <rev>...HEAD added or\n"
+           "modified; a clean checkout and one merge base) list the entries with a copy on\n"
+           "those lines, each with all its copies; with no such lines nothing is parsed.\n"
+           "Options:\n"
+           "  --top N       the entries written (default 20, 0 for all); \"total\" in the\n"
+           "                summary counts them before the cap, \"returned\" after\n"
+           "  --jobs N      threads, 1..256 (default: one per hardware thread); the output\n"
+           "                does not depend on it\n"
+           "  --no-tests    leave out entries whose copies are all in test files\n"
+           "  --text        lines for a reader instead of JSON: each entry numbered, its\n"
+           "                kind, copies, tokens and share spelled alike, then each copy's\n"
+           "                file and lines\n"
+           "  --candidates  with JSON, also every pair of whole bodies the search proposed\n"
+           "The JSON: \"groups\" (each \"lane\", \"kind\", \"share\", \"tokens\", \"saving\",\n"
+           "\"acknowledged\", \"members\" and \"related\") and \"summary\" (the counts and seconds\n"
+           "of each stage).\n"
            "\n"
            "IR modes need git, compile_commands.json at the repository root, and\n"
            "clang-cl / clang / clang++ " +
@@ -4329,20 +4480,86 @@ void writeOccurrences(JsonWriter& json, std::span<const SimilarOccurrence> occur
 
 } // namespace
 
+namespace {
+std::atomic<std::size_t> positionRuns = 0; // `repositoryPositionRuns`
+
+// What git answered for a working directory (`normalizedPath` of its `longPath`, spelled as git
+// spells the top, so that `positionHolds` meets it), kept for the process.
+struct KnownPosition {
+    std::string directory;
+    std::expected<RepositoryPosition, std::string> answer;
+};
+std::mutex knownPositionsLock;
+std::vector<KnownPosition> knownPositions;
+
+// Whether git finds the repository of directory (`normalizedPath` of a working directory) as it did
+// when it answered answer: the top it named still has a `.git` and no directory from directory up
+// to below the top has one; or, when it named none, no directory from directory up to the root of
+// the file system has one. A `.git` is how git finds a repository when no `GIT_` variable says
+// otherwise, so what it would find has not changed.
+bool positionHolds(std::string directory, const std::expected<RepositoryPosition, std::string>& answer)
+{
+    std::error_code error;
+    const std::string top = answer ? normalizedPath(answer->root) : std::string();
+    if (answer && !std::filesystem::exists(pathFromUtf8(answer->root + "/.git"), error))
+        return false;
+    for (;;) {
+        if (answer && directory == top)
+            return true;
+        if (std::filesystem::exists(pathFromUtf8(directory + "/.git"), error) || error)
+            return false;
+        const std::size_t slash = directory.rfind('/');
+        if (slash == std::string::npos)
+            return !answer;
+        directory.resize(slash);
+    }
+}
+} // namespace
+
+std::size_t repositoryPositionRuns()
+{
+    return positionRuns;
+}
+
 std::expected<RepositoryPosition, std::string> repositoryPosition()
 {
+    // A variable that tells git where the repository is, or how far up to look for it, makes the
+    // answer rest on more than the directories: git is asked each time.
+    bool keep = true;
+    for (const std::string_view variable : { "GIT_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_COMMON_DIR" })
+        keep = keep && environmentValue(variable).empty();
+    std::error_code error;
+    const std::string directory = normalizedPath(longPath(slashes(pathToUtf8(std::filesystem::current_path(error)))));
+    keep = keep && !error;
+    if (keep) {
+        std::lock_guard<std::mutex> hold(knownPositionsLock);
+        for (const KnownPosition& known : knownPositions)
+            if (known.directory == directory && positionHolds(directory, known.answer))
+                return known.answer;
+    }
+    ++positionRuns;
     auto top = runProcess("git", std::vector<std::string>{ "rev-parse", "--show-toplevel", "--show-prefix" }, "");
     if (!top)
         return std::unexpected(top.error());
-    if (top->exitCode != 0)
-        return std::unexpected("not in a git repository: " + std::string(trim(top->err)));
-    RepositoryPosition position;
-    std::string_view text = top->out;
-    std::size_t newline = text.find('\n');
-    position.root = std::string(trim(text.substr(0, newline)));
-    if (newline != std::string_view::npos)
-        position.prefix = std::string(trim(text.substr(newline + 1)));
-    return position;
+    std::expected<RepositoryPosition, std::string> answer;
+    if (top->exitCode != 0) {
+        answer = std::unexpected("not in a git repository: " + std::string(trim(top->err)));
+    } else {
+        std::string_view text = top->out;
+        std::size_t newline = text.find('\n');
+        answer->root = std::string(trim(text.substr(0, newline)));
+        if (newline != std::string_view::npos)
+            answer->prefix = std::string(trim(text.substr(newline + 1)));
+    }
+    if (keep) {
+        std::lock_guard<std::mutex> hold(knownPositionsLock);
+        auto known = std::ranges::find(knownPositions, directory, &KnownPosition::directory);
+        if (known == knownPositions.end())
+            knownPositions.push_back(KnownPosition{ directory, answer });
+        else
+            known->answer = answer;
+    }
+    return answer;
 }
 
 std::optional<std::string> underRoot(const std::string& path, std::string_view root)
@@ -4500,7 +4717,7 @@ std::expected<std::string, std::string> branchGit(const std::string& root, std::
                                                   bool strictStderr = true)
 {
     std::vector<std::string> command = { "--no-optional-locks", "--no-replace-objects", "-c", "protocol.allow=never",
-                                        "-c", "core.fsmonitor=false", "-C", root };
+                                         "-c", "core.fsmonitor=false", "-C", root };
     std::move(args.begin(), args.end(), std::back_inserter(command));
     auto result = runProcess("git", command, "");
     if (!result)
@@ -4582,10 +4799,15 @@ std::expected<std::vector<LineRange>, std::string> addedHunkLines(std::string_vi
     return ranges;
 }
 
+// What the branch from the one local merge base of rev and HEAD added or modified, for `--base`.
+// root: the repository's top level. inScope: whether a changed file, by its path below root, is one
+// the caller compares; it may say why not. Returns a named error for a checkout `--base` cannot
+// read (partial clone, no single merge base, tracked edits).
 std::expected<BranchScope, std::string> readBranchScope(const std::string& root, const std::string& rev,
-                                                       std::span<const DatabaseUnit> units, Sink err)
+                                                        const std::function<bool(const std::string&)>& inScope)
 {
-    // Older supported Git versions can fetch a missing promisor object even during a read-only diff.
+    // Older supported Git versions can fetch a missing promisor object even during a read-only
+    // diff.
     auto config = branchGit(root, { "config", "--list", "--name-only", "-z" });
     if (!config)
         return std::unexpected("cannot check local Git configuration: " + config.error());
@@ -4641,17 +4863,13 @@ std::expected<BranchScope, std::string> readBranchScope(const std::string& root,
         if (!status || status->empty() || !oldPath || !newPath || newPath->empty())
             return std::unexpected("invalid Git branch change record");
         std::string file = normalizedPath(std::string(*newPath));
-        if (!scope.tracked.contains(file))
+        if (!scope.tracked.contains(file) || !inScope(std::string(*newPath)))
             continue;
-        if (!findUnit(units, file)) {
-            if (hasFormatExtension(*newPath))
-                say(err, "forge similar: " + std::string(*newPath) + " is not a unit in compile_commands.json, skipped\n");
-            continue;
-        }
         if (*status == "A" || *status == "T") {
             scope.changed.emplace(std::move(file), std::vector<LineRange>{ { 1, INT_MAX } });
         } else {
-            // Diff the exact old and new blobs, so rename detection is not repeated on a pathspec subset.
+            // Diff the exact old and new blobs, so rename detection is not repeated on a pathspec
+            // subset.
             auto patch = branchGit(root, { "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-indent-heuristic",
                                            "--diff-algorithm=myers", "--inter-hunk-context=0", "--unified=0",
                                            "--output-indicator-new=+", "--output-indicator-old=-", "--output-indicator-context= ",
@@ -4866,14 +5084,28 @@ void writeBranchGroups(JsonWriter& json, const BranchScope& scope, std::span<con
 
 } // namespace
 
-std::expected<const DatabaseUnit*, std::string> unitForPath(std::span<const DatabaseUnit> units, std::string_view root, std::string_view prefix, const std::string& path)
+namespace {
+
+// path, as given on a command line, below the repository's top level with '/' separators, or a
+// named error when it is outside. root, prefix: as in `RepositoryPosition`.
+std::expected<std::string, std::string> pathBelowRoot(std::string_view root, std::string_view prefix, const std::string& path)
 {
     std::string file = isAbsolutePath(path) ? compilePathUnderRoot(lexicallyNormal(path), root).value_or("../")
                                             : std::string(prefix) + slashes(path);
     file = lexicallyNormal(file);
     if (file.starts_with("../") || file == "..")
         return std::unexpected(path + ": outside the repository " + std::string(root));
-    const DatabaseUnit* unit = findUnit(units, file);
+    return file;
+}
+
+} // namespace
+
+std::expected<const DatabaseUnit*, std::string> unitForPath(std::span<const DatabaseUnit> units, std::string_view root, std::string_view prefix, const std::string& path)
+{
+    auto file = pathBelowRoot(root, prefix, path);
+    if (!file)
+        return std::unexpected(file.error());
+    const DatabaseUnit* unit = findUnit(units, *file);
     if (unit == nullptr)
         return std::unexpected(path + ": not a unit in compile_commands.json");
     return unit;
@@ -5550,7 +5782,8 @@ void splitIdentifierTerms(std::string_view text, std::vector<std::string>& out)
         while (i < text.size() && (std::isalnum(static_cast<unsigned char>(text[i])) || text[i] == '_'))
             ++i;
         std::string_view token = text.substr(start, i - start);
-        // Emit full lowered token when it has no underscores and mixes letters/digits (e.g. uint64).
+        // Emit full lowered token when it has no underscores and mixes letters/digits (e.g.
+        // uint64).
         std::string full;
         bool hasSubsplit = false;
         std::string part;
@@ -6610,6 +6843,136 @@ std::vector<SimilarFunctionHit> findLikeFunctions(std::span<const SimilarUnit> u
         index, [&](std::uint32_t u) -> const std::string& { return units[u].file; }, file, first, last, limit);
 }
 
+// --- Copies on the parser's trees (`--source`): the engine is match.cpp's `sourceMatch`; this
+// reads the command line and the lines a range, --changed or --base selects.
+
+namespace {
+
+// Implements `forge similar --source`. args: every argument after "similar". Returns the engine's
+// code, or 2 after a named error.
+int similarSourceCommand(std::span<const std::string_view> args, Sink out, Sink err)
+{
+    const std::string name = "forge similar: ";
+    auto fail = [&](const std::string& message) {
+        say(err, name + message + "\n");
+        return 2;
+    };
+    SourceMatchRequest request;
+    request.jobs = std::max(1u, std::thread::hardware_concurrency());
+    bool all = false;
+    bool changed = false;
+    std::optional<std::string> baseRev;
+    std::vector<SimilarQuery> ranges;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string_view argument = args[i];
+        const std::string_view flag = argument.substr(0, argument.find('='));
+        if (argument == "--source")
+            continue;
+        if (argument == "--all")
+            all = true;
+        else if (argument == "--changed")
+            changed = true;
+        else if (argument == "--text")
+            request.text = true;
+        else if (argument == "--no-tests")
+            request.noTests = true;
+        else if (argument == "--candidates")
+            request.candidates = true;
+        else if (argument == "--base") {
+            if (baseRev || i + 1 >= args.size() || args[i + 1].empty() || args[i + 1].starts_with('-'))
+                return fail("--base requires exactly one local revision");
+            baseRev = std::string(args[++i]);
+        } else if (flag == "--top" || flag == "--jobs") {
+            const std::string_view value = flag.size() < argument.size() ? argument.substr(flag.size() + 1) : i + 1 < args.size() ? args[++i]
+                                                                                                                                  : std::string_view{};
+            // --jobs: 256 threads is past any machine this runs on; --top: a million entries is
+            // past any repository's list.
+            const unsigned high = flag == "--jobs" ? 256 : 1000000;
+            unsigned parsed = 0;
+            const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), parsed);
+            if (value.empty() || error != std::errc{} || end != value.data() + value.size() || parsed < (flag == "--jobs" ? 1u : 0u) || parsed > high)
+                return fail(std::string(flag) + " takes a number from " + (flag == "--jobs" ? "1 to 256" : "0 to 1000000") + ", not '" + std::string(value) + "'");
+            (flag == "--jobs" ? request.jobs : request.top) = parsed;
+        } else if (flag == "--min-tokens")
+            return fail("--min-tokens is gone from --source: a pair is a copy when its anchors hold 30 tokens or half of "
+                        "the smaller unit, a bar the engine fixes (see --help), not a knob");
+        else if (flag == "--like" || flag == "--find" || flag == "--explain" || flag == "--compile-commands" || flag == "--min-bits" ||
+                 flag == "--cross-file" || flag == "--lang" || flag == "--exclude")
+            return fail(std::string(flag) + " is for the IR modes and cannot be combined with --source");
+        else if (argument.starts_with("-"))
+            return fail("unknown option " + std::string(argument));
+        else {
+            auto query = parseQuery(argument);
+            if (!query)
+                return fail(query.error());
+            ranges.push_back(std::move(*query));
+        }
+    }
+    if (all + changed + baseRev.has_value() + !ranges.empty() != 1)
+        return fail("--source takes one of: ranges, --changed, --base <rev> or --all");
+    if (request.candidates && request.text)
+        return fail("--candidates is for the JSON output, not --text");
+
+    if (!all) {
+        // The lines selected, by file below the repository's top.
+        auto position = repositoryPosition();
+        if (!position)
+            return fail(position.error());
+        const std::string& root = position->root;
+        auto below = [&](const std::string& path) { return underRoot(path, root).value_or(slashes(path)); };
+        auto& selected = request.selected.emplace();
+        if (!ranges.empty()) {
+            auto tracked = listTrackedFiles(".", hasSourceExtension);
+            if (!tracked)
+                return fail(tracked.error());
+            std::unordered_set<std::string> known;
+            for (const FormatTarget& target : *tracked)
+                known.insert(normalizedPath(below(target.path)));
+            for (const SimilarQuery& range : ranges) {
+                auto file = pathBelowRoot(root, position->prefix, range.file);
+                if (!file)
+                    return fail(file.error());
+                if (!known.contains(normalizedPath(*file)))
+                    return fail(range.file + ": not a C or C++ source file that git tracks");
+                selected[normalizedPath(*file)].push_back(LineRange{ range.first, range.last });
+            }
+        } else if (changed) {
+            auto targets = listChangedFiles(".", hasSourceExtension);
+            if (!targets)
+                return fail(targets.error());
+            for (const FormatTarget& target : *targets) {
+                const std::string file = below(target.path);
+                auto bytes = readFile(joinPath(root, file));
+                auto now = bytes ? decodeSource(*bytes) : std::unexpected(bytes.error());
+                auto before = decodeSource(target.base);
+                if (!now || !before)
+                    return fail(file + ": " + (!now ? now.error() : "its HEAD version: " + before.error()));
+                if (auto lines = changedLines(before->text, now->text); !lines.empty())
+                    selected[normalizedPath(file)] = std::move(lines);
+            }
+        } else {
+            auto scope = readBranchScope(root, *baseRev, [](const std::string& file) { return hasSourceExtension(file); });
+            if (!scope)
+                return fail(scope.error());
+            if (auto clean = checkBranchCheckout(root, scope->head); !clean)
+                return fail(clean.error());
+            for (auto& [file, lines] : scope->changed)
+                if (!lines.empty())
+                    selected[normalizedPath(file)] = std::move(lines);
+        }
+        if (selected.empty() && ranges.empty()) {
+            // Nothing to list, so nothing is parsed.
+            say(err, name + (baseRev ? "no source file has added or modified lines in the branch\n" : "no source file has changed lines\n"));
+            if (!request.text)
+                say(out, "{\"groups\":[],\"summary\":{\"total\":0,\"returned\":0}}\n");
+            return 0;
+        }
+    }
+    return sourceMatch(request, out, err);
+}
+
+} // namespace
+
 int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
 {
     const std::string name = "forge similar: ";
@@ -6631,6 +6994,10 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
             return 0;
         }
     }
+    // --source runs the match engine; an option that steers the IR modes beside it is a mistake to
+    // name, not to ignore.
+    if (std::find(args.begin(), args.end(), "--source") != args.end())
+        return similarSourceCommand(args, out, err);
     if (!args.empty() && args.front() == "--explain")
         return similarExplainCommand(args.subspan(1), out, err);
     for (std::size_t i = 0; i < args.size(); ++i) {
@@ -6647,12 +7014,12 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
             triage.noTests = true;
         else if (argument == "--text")
             triage.text = true;
-        else if (argument == "--top" || argument.starts_with("--top=") ||
-                 argument == "--min-bits" || argument.starts_with("--min-bits=")) {
+        else if (argument == "--top" || argument.starts_with("--top=") || argument == "--min-bits" || argument.starts_with("--min-bits=")) {
             std::size_t equal = argument.find('=');
             std::string_view flag = argument.substr(0, equal);
             std::string_view value = equal != std::string_view::npos ? argument.substr(equal + 1)
-                                     : i + 1 < args.size() ? args[++i] : std::string_view{};
+                                     : i + 1 < args.size()           ? args[++i]
+                                                                     : std::string_view{};
             if (flag == "--top") {
                 top = parseUnsignedInt64(value);
                 if (!top || *top > SIZE_MAX) {
@@ -6672,15 +7039,13 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
                 }
                 triage.minBits = bits;
             }
-        }
-        else if (argument == "--base") {
+        } else if (argument == "--base") {
             if (baseRev || i + 1 >= args.size() || args[i + 1].empty() || args[i + 1].starts_with('-')) {
                 say(err, name + "--base requires exactly one local revision\n");
                 return 2;
             }
             baseRev = std::string(args[++i]);
-        }
-        else if (argument == "--find") {
+        } else if (argument == "--find") {
             if (i + 1 >= args.size()) {
                 say(err, name + "missing query after --find\n");
                 return 2;
@@ -6877,7 +7242,6 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
             return 2;
         }
     }
-
     auto position = repositoryPosition();
     if (!position) {
         say(err, name + position.error() + "\n");
@@ -6893,7 +7257,13 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
 
     std::optional<BranchScope> branch;
     if (baseRev) {
-        auto scope = readBranchScope(root, *baseRev, units, err);
+        auto scope = readBranchScope(root, *baseRev, [&](const std::string& file) {
+            if (findUnit(units, file) != nullptr)
+                return true;
+            if (hasFormatExtension(file))
+                say(err, name + file + " is not a unit in compile_commands.json, skipped\n");
+            return false;
+        });
         if (!scope) {
             say(err, name + scope.error() + "\n");
             return 2;
@@ -7065,8 +7435,8 @@ int similarCommand(std::span<const std::string_view> args, Sink out, Sink err)
         say(out, json.text() + "\n");
     };
 
-    // Prints the summary line and the groups for the manifest fast path and the compiling
-    // path alike; returns the exit code. deduped: groups already passed through dropNestedGroups.
+    // Prints the summary line and the groups for the manifest fast path and the compiling path
+    // alike; returns the exit code. deduped: groups already passed through dropNestedGroups.
     // failed: a unit did not compile.
     auto formatGroups = [&](std::vector<SimilarGroup> groups, bool deduped, std::size_t cachedCount,
                             std::uint64_t inlTokens, std::uint64_t sepTokens, bool indexHit, bool failed) {

@@ -1,5 +1,5 @@
-// forge deps & forge impact: deterministic polyglot dependency graph, cycle detection,
-// lock-group analysis, reverse-dependency blast radius, and forge-plan DAG emission.
+// forge deps & forge impact: deterministic polyglot dependency graph, cycle detection, lock-group
+// analysis, reverse-dependency blast radius, and forge-plan DAG emission.
 #include "forge.h"
 
 #include <algorithm>
@@ -60,7 +60,8 @@ bool isPyIdentCont(char c)
 }
 
 // Lexically normalizes a path with '/' separators, resolving '.' and '..' components without
-// touching the filesystem. Preserves leading drive letters ("C:/"), network paths ("//"), or POSIX "/".
+// touching the filesystem. Preserves leading drive letters ("C:/"), network paths ("//"), or POSIX
+// "/".
 std::string normalizeLexicalPath(std::string_view raw)
 {
     std::string s = slashes(std::string(raw));
@@ -283,7 +284,8 @@ bool isTestPath(std::string_view relPath, std::span<const GrepIgnoreRule> extraT
         if (slash == std::string::npos)
             break;
         std::string_view seg(lower.data() + start, slash - start);
-        if (seg == "test" || seg == "tests" || seg == "__tests__" || seg == "spec" || seg == "specs")
+        if (seg == "test" || seg == "tests" || seg == "__tests__" || seg == "spec" || seg == "specs" || seg == "unittest" || seg == "unittests" ||
+            seg == "testing")
             return true;
         start = slash + 1;
     }
@@ -296,9 +298,18 @@ bool isTestPath(std::string_view relPath, std::span<const GrepIgnoreRule> extraT
 
     std::size_t dot = fname.rfind('.');
     std::string_view stem = (dot == std::string_view::npos) ? fname : fname.substr(0, dot);
-    if (stem == "test" || stem == "tests" || stem.ends_with("_test") || stem.ends_with("_tests") ||
+    if (stem == "test" || stem == "tests" || stem.ends_with("_test") || stem.ends_with("_tests") || stem.ends_with("_unittest") ||
         stem.ends_with("_spec"))
         return true;
+    // camelCase: `matchTests.cpp`, `FooTest.cpp`, a capital T after a lower-case letter or digit,
+    // so that `latest.cpp` and `contest.c` stay code.
+    const std::string_view original = relPath.substr(start, stem.size());
+    for (std::string_view suffix : { "Test", "Tests" })
+        if (original.size() > suffix.size() && original.ends_with(suffix)) {
+            const char before = original[original.size() - suffix.size() - 1];
+            if ((before >= 'a' && before <= 'z') || (before >= '0' && before <= '9'))
+                return true;
+        }
     return false;
 }
 
@@ -719,8 +730,8 @@ ParseOutput parseCppImports(std::string_view src)
     int line = 1;
     bool atLineStart = true;
 
-    // Track whether the preceding character can be part of an identifier or numeric literal
-    // (needed to reject `FOOR"..."` as raw string and `1'000` as char literal).
+    // Track whether the preceding character can be part of an identifier or numeric literal (needed
+    // to reject `FOOR"..."` as raw string and `1'000` as char literal).
     bool prevWordOrDigit = false;
     bool prevDigitOrHex = false;
 
@@ -988,8 +999,8 @@ ParseOutput parseCppImports(std::string_view src)
     return out;
 }
 
-// JS/TS token-based parser: strips comments, strings, templates, and regular expressions; extracts ESM
-// import/export, CommonJS require(), and dynamic import().
+// JS/TS token-based parser: strips comments, strings, templates, and regular expressions; extracts
+// ESM import/export, CommonJS require(), and dynamic import().
 struct JsToken {
     enum class Kind {
         ident,
@@ -1295,8 +1306,8 @@ ParseOutput parseJsTsImports(std::string_view src)
                 i += 1;
                 continue;
             }
-            // Static import ... from 'spec' (including import type ...)
-            // Ignore property keys like `{ import: 1 }` or `import = ...`
+            // Static import ... from 'spec' (including import type ...) Ignore property keys like
+            // `{ import: 1 }` or `import = ...`
             if (isPunct(i + 1, ':') || isPunct(i + 1, '='))
                 continue;
             std::size_t j = i + 1;
@@ -1572,8 +1583,8 @@ ParseOutput parsePythonImports(std::string_view src)
         if (toks[i].kind != PyToken::Kind::ident)
             continue;
 
-        // Dynamic imports anywhere in expression position:
-        // importlib.import_module(...) or bare __import__(...)
+        // Dynamic imports anywhere in expression position: importlib.import_module(...) or bare
+        // __import__(...)
         if (toks[i].text == "__import__" && (i == 0 || toks[i - 1].kind != PyToken::Kind::dot) &&
             i + 1 < m && toks[i + 1].kind == PyToken::Kind::lparen) {
             ++out.dynamicImports;
@@ -1998,7 +2009,8 @@ std::expected<DepGraph, std::string> buildDependencyGraph(const ScanConfig& cfg)
         g.lookupIndex.emplace(pathLookupKey(discovered[i].relPath), static_cast<int>(i));
     }
 
-    // Read & parse files (optionally parallel when n >= 64; each index writes only to its own slot).
+    // Read & parse files (optionally parallel when n >= 64; each index writes only to its own
+    // slot).
     struct FileParseResult {
         bool readOk = false;
         ParseOutput parsed;
@@ -2344,7 +2356,8 @@ std::expected<DepGraph, std::string> buildDependencyGraph(const ScanConfig& cfg)
                             deps.push_back(baseHit);
                             anyResolved = true;
                         } else {
-                            // A named symbol could not resolve as a child module and base module doesn't exist.
+                            // A named symbol could not resolve as a child module and base module
+                            // doesn't exist.
                             unresolved.push_back({ imp.specifier, imp.line });
                             continue;
                         }
@@ -2557,7 +2570,8 @@ std::expected<std::string, std::string> emitForgePlanJson(const DepGraph& g, con
         unitDeps[static_cast<std::size_t>(uid)].assign(depSet.begin(), depSet.end());
     }
 
-    // Step 2: collapse SCCs so emitted plan is always a valid acyclic DAG (unless --strict-acyclic).
+    // Step 2: collapse SCCs so emitted plan is always a valid acyclic DAG (unless
+    // --strict-acyclic).
     auto sccs = computeTarjanSccs(U, unitDeps);
     std::size_t collapsedCycles = 0;
     for (const auto& scc : sccs) {
@@ -2689,18 +2703,16 @@ std::expected<std::string, std::string> emitForgePlanJson(const DepGraph& g, con
     // Step 4: serialize strictly within forge plan's allowed schema keys.
     JsonWriter w;
     w.beginObject();
-    w.key("meta").beginObject()
-        .key("source").string(sourceLabel)
-        .key("direction").string(opts.direction == PlanDirection::bottomUp ? "bottom-up" : "top-down")
-        .key("groupBy").string(opts.groupBy == PlanGroupBy::file ? "file" : "dir")
-        .key("collapsedCycles").integer(collapsedCycles)
-        .endObject();
+    w.key("meta").beginObject().key("source").string(sourceLabel).key("direction").string(opts.direction == PlanDirection::bottomUp ? "bottom-up" : "top-down").key("groupBy").string(opts.groupBy == PlanGroupBy::file ? "file" : "dir").key("collapsedCycles").integer(collapsedCycles).endObject();
     w.key("tasks").beginArray();
     for (const PlanTaskOut& task : tasks) {
         w.beginObject()
-            .key("id").string(task.id)
-            .key("duration").integer(1)
-            .key("group").string(task.group);
+            .key("id")
+            .string(task.id)
+            .key("duration")
+            .integer(1)
+            .key("group")
+            .string(task.group);
         if (!task.after.empty()) {
             w.key("after").beginArray();
             for (const std::string& dep : task.after)
@@ -2762,14 +2774,22 @@ std::string mermaidEscapeLabel(std::string_view s)
 void writeStatsJson(JsonWriter& w, const ScanStats& stats)
 {
     w.beginObject()
-        .key("scannedFiles").integer(stats.scannedFiles)
-        .key("parsedFiles").integer(stats.parsedFiles)
-        .key("readErrors").integer(stats.readErrors)
-        .key("ignoredSkipped").integer(stats.ignoredSkipped)
-        .key("skippedSymlinks").integer(stats.skippedSymlinks)
-        .key("compileCommandsUsed").boolean(stats.compileCommandsUsed)
-        .key("tsconfigUsed").boolean(stats.tsconfigUsed)
-        .key("dynamicImports").integer(stats.dynamicImports)
+        .key("scannedFiles")
+        .integer(stats.scannedFiles)
+        .key("parsedFiles")
+        .integer(stats.parsedFiles)
+        .key("readErrors")
+        .integer(stats.readErrors)
+        .key("ignoredSkipped")
+        .integer(stats.ignoredSkipped)
+        .key("skippedSymlinks")
+        .integer(stats.skippedSymlinks)
+        .key("compileCommandsUsed")
+        .boolean(stats.compileCommandsUsed)
+        .key("tsconfigUsed")
+        .boolean(stats.tsconfigUsed)
+        .key("dynamicImports")
+        .integer(stats.dynamicImports)
         .endObject();
 }
 
@@ -2778,13 +2798,17 @@ void writeLockGroupsJson(JsonWriter& w, const DepGraph& g, const std::vector<Loc
     w.beginArray();
     for (const LockGroup& lg : groups) {
         w.beginObject()
-            .key("id").string(lg.id)
-            .key("reason").string(lg.reason)
-            .key("files").beginArray();
+            .key("id")
+            .string(lg.id)
+            .key("reason")
+            .string(lg.reason)
+            .key("files")
+            .beginArray();
         for (int f : lg.files)
             w.string(g.nodes[static_cast<std::size_t>(f)].file);
         w.endArray()
-            .key("sharedWith").beginArray();
+            .key("sharedWith")
+            .beginArray();
         for (int s : lg.sharedWith)
             w.string(g.nodes[static_cast<std::size_t>(s)].file);
         w.endArray()
@@ -4160,48 +4184,50 @@ int runDepsWithIo(std::span<const std::string_view> args, Sink out, Sink err, co
     }
     w.key("stats");
     writeStatsJson(w, g.stats);
-    w.key("summary").beginObject()
-        .key("nodes").integer(activeNodes.size())
-        .key("edges").integer(edgeCount)
-        .key("cycles").integer(activeCycles.size())
-        .key("unresolved").integer(unresolvedCount)
-        .key("external").integer(allExternals.size())
-        .key("tests").integer(testCount)
-        .key("headers").integer(headerCount)
-        .key("entries").integer(entryCount)
-        .endObject();
+    w.key("summary").beginObject().key("nodes").integer(activeNodes.size()).key("edges").integer(edgeCount).key("cycles").integer(activeCycles.size()).key("unresolved").integer(unresolvedCount).key("external").integer(allExternals.size()).key("tests").integer(testCount).key("headers").integer(headerCount).key("entries").integer(entryCount).endObject();
 
     w.key("nodes").beginArray();
     for (int u : activeNodes) {
         const FileNode& fn = g.nodes[static_cast<std::size_t>(u)];
         w.beginObject()
-            .key("file").string(fn.file)
-            .key("language").string(langName(fn.lang))
-            .key("role").string(fn.role)
-            .key("compileUnit").boolean(fn.compileUnit)
-            .key("deps").beginArray();
+            .key("file")
+            .string(fn.file)
+            .key("language")
+            .string(langName(fn.lang))
+            .key("role")
+            .string(fn.role)
+            .key("compileUnit")
+            .boolean(fn.compileUnit)
+            .key("deps")
+            .beginArray();
         for (int v : fn.deps)
             if (activeSet.contains(v))
                 w.string(g.nodes[static_cast<std::size_t>(v)].file);
         w.endArray()
-            .key("rdeps").beginArray();
+            .key("rdeps")
+            .beginArray();
         for (int r : fn.rdeps)
             if (activeSet.contains(r))
                 w.string(g.nodes[static_cast<std::size_t>(r)].file);
         w.endArray()
-            .key("external").beginArray();
+            .key("external")
+            .beginArray();
         for (const std::string& e : fn.external)
             w.string(e);
         w.endArray()
-            .key("unresolved").beginArray();
+            .key("unresolved")
+            .beginArray();
         for (const UnresolvedRef& ur : fn.unresolved) {
             w.beginObject()
-                .key("specifier").string(ur.specifier)
-                .key("line").integer(ur.line)
+                .key("specifier")
+                .string(ur.specifier)
+                .key("line")
+                .integer(ur.line)
                 .endObject();
         }
         w.endArray()
-            .key("dynamicImports").integer(fn.dynamicImports)
+            .key("dynamicImports")
+            .integer(fn.dynamicImports)
             .endObject();
     }
     w.endArray();
@@ -4213,8 +4239,10 @@ int runDepsWithIo(std::span<const std::string_view> args, Sink out, Sink err, co
             if (!activeSet.contains(v))
                 continue;
             w.beginObject()
-                .key("from").string(fn.file)
-                .key("to").string(g.nodes[static_cast<std::size_t>(v)].file)
+                .key("from")
+                .string(fn.file)
+                .key("to")
+                .string(g.nodes[static_cast<std::size_t>(v)].file)
                 .endObject();
         }
     }
@@ -4223,15 +4251,18 @@ int runDepsWithIo(std::span<const std::string_view> args, Sink out, Sink err, co
     w.key("cycles").beginArray();
     for (const CycleInfo& cyc : activeCycles) {
         w.beginObject()
-            .key("nodes").beginArray();
+            .key("nodes")
+            .beginArray();
         for (int u : cyc.nodes)
             w.string(g.nodes[static_cast<std::size_t>(u)].file);
         w.endArray()
-            .key("cycle").beginArray();
+            .key("cycle")
+            .beginArray();
         for (int u : cyc.cycle)
             w.string(g.nodes[static_cast<std::size_t>(u)].file);
         w.endArray()
-            .key("shortestInScc").boolean(cyc.shortestInScc)
+            .key("shortestInScc")
+            .boolean(cyc.shortestInScc)
             .endObject();
     }
     w.endArray();
@@ -4241,9 +4272,12 @@ int runDepsWithIo(std::span<const std::string_view> args, Sink out, Sink err, co
         const FileNode& fn = g.nodes[static_cast<std::size_t>(u)];
         for (const UnresolvedRef& ur : fn.unresolved) {
             w.beginObject()
-                .key("file").string(fn.file)
-                .key("specifier").string(ur.specifier)
-                .key("line").integer(ur.line)
+                .key("file")
+                .string(fn.file)
+                .key("specifier")
+                .string(ur.specifier)
+                .key("line")
+                .integer(ur.line)
                 .endObject();
         }
     }
@@ -4253,11 +4287,16 @@ int runDepsWithIo(std::span<const std::string_view> args, Sink out, Sink err, co
     for (const SharedInfo& sh : sharedFiles) {
         const FileNode& fn = g.nodes[static_cast<std::size_t>(sh.node)];
         w.beginObject()
-            .key("file").string(fn.file)
-            .key("language").string(langName(fn.lang))
-            .key("role").string(fn.role)
-            .key("fanIn").integer(sh.dependents.size())
-            .key("dependents").beginArray();
+            .key("file")
+            .string(fn.file)
+            .key("language")
+            .string(langName(fn.lang))
+            .key("role")
+            .string(fn.role)
+            .key("fanIn")
+            .integer(sh.dependents.size())
+            .key("dependents")
+            .beginArray();
         for (int d : sh.dependents)
             w.string(g.nodes[static_cast<std::size_t>(d)].file);
         w.endArray()
@@ -4395,7 +4434,8 @@ int runImpactWithIo(std::span<const std::string_view> args, Sink out, Sink err, 
         int du = dist[static_cast<std::size_t>(u)];
         if (opt.depth && static_cast<std::size_t>(du) >= *opt.depth)
             continue;
-        // rdeps are already sorted lexicographically by file path, so BFS visits in deterministic order.
+        // rdeps are already sorted lexicographically by file path, so BFS visits in deterministic
+        // order.
         for (int v : g.nodes[static_cast<std::size_t>(u)].rdeps) {
             std::size_t vu = static_cast<std::size_t>(v);
             if (dist[vu] == -1) {
@@ -4526,18 +4566,7 @@ int runImpactWithIo(std::span<const std::string_view> args, Sink out, Sink err, 
         w.null();
     w.key("stats");
     writeStatsJson(w, g.stats);
-    w.key("summary").beginObject()
-        .key("changedCount").integer(changedNodes.size())
-        .key("outsideGraphCount").integer(outsideGraph.size())
-        .key("directCount").integer(totalDirect)
-        .key("transitiveCount").integer(totalTransitive)
-        .key("totalAffected").integer(totalAffected)
-        .key("totalImpacted").integer(totalImpacted)
-        .key("totalNodes").integer(g.nodes.size())
-        .key("impactRatio").number(impactRatio, 4)
-        .key("affectedTestCount").integer(affectedTests.size())
-        .key("affectedTargetCount").integer(affectedTargets.size())
-        .endObject();
+    w.key("summary").beginObject().key("changedCount").integer(changedNodes.size()).key("outsideGraphCount").integer(outsideGraph.size()).key("directCount").integer(totalDirect).key("transitiveCount").integer(totalTransitive).key("totalAffected").integer(totalAffected).key("totalImpacted").integer(totalImpacted).key("totalNodes").integer(g.nodes.size()).key("impactRatio").number(impactRatio, 4).key("affectedTestCount").integer(affectedTests.size()).key("affectedTargetCount").integer(affectedTargets.size()).endObject();
 
     w.key("changed").beginArray();
     for (int u : changedNodes)
@@ -4554,11 +4583,16 @@ int runImpactWithIo(std::span<const std::string_view> args, Sink out, Sink err, 
         for (const AffectedEntry& e : list) {
             const FileNode& fn = g.nodes[static_cast<std::size_t>(e.node)];
             w.beginObject()
-                .key("file").string(fn.file)
-                .key("language").string(langName(fn.lang))
-                .key("role").string(fn.role)
-                .key("distance").integer(e.distance)
-                .key("via").beginArray();
+                .key("file")
+                .string(fn.file)
+                .key("language")
+                .string(langName(fn.lang))
+                .key("role")
+                .string(fn.role)
+                .key("distance")
+                .integer(e.distance)
+                .key("via")
+                .beginArray();
             for (int v : e.via)
                 w.string(g.nodes[static_cast<std::size_t>(v)].file);
             w.endArray()

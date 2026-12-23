@@ -3349,6 +3349,26 @@ void persistentManifestAndShingleIndexHitRecoverAndInvalidate()
     removeAll(repo.dir);
 }
 
+// --- Source trees, also for the parser, scanner and match tests. ---
+
+void writeSourceFile(const std::string& dir, std::string_view name, std::string_view text)
+{
+    if (const std::size_t slash = name.rfind('/'); slash != std::string_view::npos)
+        std::filesystem::create_directories(dir + std::string(name.substr(0, slash)));
+    writeFixture(dir + std::string(name), text);
+}
+
+// A temp directory holding files (name, text), committed as a repository unless plain.
+std::string makeSourceTree(std::initializer_list<std::pair<std::string_view, std::string_view>> files, bool plain)
+{
+    std::string dir = makeTempDir();
+    for (const auto& [name, text] : files)
+        writeSourceFile(dir, name, text);
+    if (!plain)
+        makeRepository(dir, { "-A" }, "sources", __LINE__);
+    return dir;
+}
+
 int runSimilarTests()
 {
     int before = checks;

@@ -1,0 +1,2924 @@
+== nestedNamespaces
+-- file main.cpp
+namespace outer { namespace inner { int depth = 1; } }
+namespace outer::inner { int more = depth; }
+namespace { int hidden; }
+namespace shortcut = outer::inner;
+int viaAlias = shortcut::more + hidden;
+-- clang 0
+1:11	decl	namespace	outer
+1:29	decl	namespace	outer::inner
+1:41	decl	variable	outer::inner::depth
+1:41	type	i32
+2:11	decl	namespace	outer
+2:18	decl	namespace	outer::inner
+2:30	decl	variable	outer::inner::more
+2:30	type	i32
+2:37	ref	1:41
+3:17	decl	variable	(anonymous namespace)::hidden
+3:17	type	i32
+4:11	decl	namespaceAlias	shortcut
+4:22	ref	1:11
+4:29	ref	1:29
+5:5	decl	variable	viaAlias
+5:5	type	i32
+5:16	ref	4:11
+5:16	span	add	5:33
+5:26	ref	2:30
+5:31	op	add
+5:33	ref	3:17
+-- forge 0
+== inlineNamespace
+-- file main.cpp
+namespace lib { inline namespace v2 {} }
+using namespace lib::v2;
+-- clang 0
+1:11	decl	namespace	lib
+1:34	decl	namespace	lib::v2
+2:17	ref	1:11
+2:22	ref	1:34
+-- forge 0
+== classBases
+-- file main.cpp
+struct Base { int b; };
+struct Other {};
+class Derived : public Base, private virtual Other {
+protected:
+    int d;
+public:
+    int sum() const { return b + d; }
+};
+-- clang 0
+1:8	decl	struct	Base
+1:19	decl	field	Base::b
+1:19	type	i32
+2:8	decl	struct	Other
+3:7	decl	class	Derived
+3:24	ref	1:8
+3:46	ref	2:8
+5:9	decl	field	Derived::d
+5:9	type	i32
+7:9	decl	method	Derived::sum
+7:21	span	compound	7:37
+7:23	span	return	7:34
+7:30	ref	1:19
+7:30	span	add	7:34
+7:32	op	add
+7:34	ref	5:9
+-- forge 0
+== memberFunctionQualifiers
+-- file main.cpp
+struct Shape {
+    virtual ~Shape() = default;
+    virtual double area() const = 0;
+    static int count();
+    int size() const &;
+    int size() &&;
+    Shape() = default;
+    Shape(const Shape&) = delete;
+};
+-- clang 0
+1:8	decl	struct	Shape
+2:13	decl	destructor	Shape::~Shape
+3:20	decl	method	Shape::area
+4:16	decl	method	Shape::count
+5:9	decl	method	Shape::size
+6:9	decl	method	Shape::size
+7:5	decl	constructor	Shape::Shape
+8:5	decl	constructor	Shape::Shape
+8:17	ref	1:8
+-- forge 0
+== constructorInitialisers
+-- file main.cpp
+struct Point {
+    int x, y;
+    Point(int a, int b) : x(a), y(b) {}
+    Point() : Point(0, 0) {}
+    ~Point() {}
+};
+Point origin;
+-- clang 0
+1:8	decl	struct	Point
+2:9	decl	field	Point::x
+2:9	type	i32
+2:12	decl	field	Point::y
+2:12	type	i32
+3:5	decl	constructor	Point::Point
+3:15	decl	parameter	a
+3:15	type	i32
+3:22	decl	parameter	b
+3:22	type	i32
+3:27	ref	2:9
+3:29	ref	3:15
+3:33	ref	2:12
+3:35	ref	3:22
+3:38	span	compound	3:39
+4:5	decl	constructor	Point::Point
+4:15	ref	1:8
+4:27	span	compound	4:28
+5:5	decl	destructor	Point::~Point
+5:14	span	compound	5:15
+7:1	ref	1:8
+7:7	decl	variable	origin
+7:7	type	Point
+-- forge 0
+== conversionAndOperators
+-- file main.cpp
+struct Meters {
+    double value;
+    explicit operator double() const { return value; }
+    Meters operator+(Meters other) const { return Meters{value + other.value}; }
+    bool operator==(const Meters&) const = default;
+};
+double total(Meters a, Meters b) { return static_cast<double>(a + b); }
+bool same(Meters a, Meters b) { return a.operator==(b); }
+-- clang 0
+1:8	decl	struct	Meters
+2:12	decl	field	Meters::value
+2:12	type	f64
+3:14	decl	conversion	Meters::operator f64
+3:38	span	compound	3:54
+3:40	span	return	3:47
+3:47	ref	2:12
+4:5	ref	1:8
+4:12	decl	method	Meters::operator+
+4:22	ref	1:8
+4:29	decl	parameter	other
+4:29	type	Meters
+4:42	span	compound	4:80
+4:44	span	return	4:77
+4:51	ref	1:8
+4:51	span	functionalCast	4:77
+4:58	ref	2:12
+4:58	span	add	4:72
+4:64	op	add
+4:66	ref	4:29
+4:66	span	member	4:72
+4:72	ref	2:12
+5:10	decl	method	Meters::operator==
+5:27	ref	1:8
+7:8	decl	function	total
+7:14	ref	1:8
+7:21	decl	parameter	a
+7:21	type	Meters
+7:24	ref	1:8
+7:31	decl	parameter	b
+7:31	type	Meters
+7:34	span	compound	7:71
+7:36	span	return	7:68
+7:43	span	namedCast	7:68
+7:63	ref	7:21
+7:63	span	add	7:67
+7:65	op	add
+7:67	ref	7:31
+8:6	decl	function	same
+8:11	ref	1:8
+8:18	decl	parameter	a
+8:18	type	Meters
+8:21	ref	1:8
+8:28	decl	parameter	b
+8:28	type	Meters
+8:31	span	compound	8:57
+8:33	span	return	8:54
+8:40	ref	8:18
+8:40	span	call	8:54
+8:40	span	member	8:50
+8:42	ref	5:10
+8:53	ref	8:28
+-- forge 0
+== nestedTypesFriendsAccess
+-- file main.cpp
+class Inspector;
+class Outer {
+    struct Hidden { int h; };
+    friend int peek(const Outer&);
+    friend class Inspector;
+    Hidden data;
+public:
+    using Value = int;
+};
+int peek(const Outer& o) { return o.data.h; }
+Outer::Value plain = 1;
+-- clang 0
+1:7	decl	class	Inspector
+2:7	decl	class	Outer
+3:12	decl	struct	Outer::Hidden
+3:25	decl	field	Outer::Hidden::h
+3:25	type	i32
+4:16	decl	function	peek
+4:27	ref	2:7
+5:18	ref	1:7
+6:5	ref	3:12
+6:12	decl	field	Outer::data
+6:12	type	Outer::Hidden
+8:11	decl	alias	Outer::Value
+10:5	decl	function	peek
+10:16	ref	2:7
+10:23	decl	parameter	o
+10:23	type	const Outer&
+10:26	span	compound	10:45
+10:28	span	return	10:42
+10:35	ref	10:23
+10:35	span	member	10:42
+10:35	span	member	10:37
+10:37	ref	6:12
+10:42	ref	3:25
+11:1	ref	2:7
+11:8	ref	8:11
+11:14	decl	variable	plain
+11:14	type	i32
+-- forge 0
+== unionMembers
+-- file main.cpp
+union Number { int i; float f; };
+Number n = {.f = 1.5f};
+float read() { return n.f; }
+-- clang 0
+1:7	decl	union	Number
+1:20	decl	field	Number::i
+1:20	type	i32
+1:29	decl	field	Number::f
+1:29	type	f32
+2:1	ref	1:7
+2:8	decl	variable	n
+2:8	type	Number
+2:14	ref	1:29
+3:7	decl	function	read
+3:14	span	compound	3:28
+3:16	span	return	3:25
+3:23	ref	2:8
+3:23	span	member	3:25
+3:25	ref	1:29
+-- forge 0
+== enumerations
+-- file main.cpp
+enum Color { red, green = 2 };
+enum class Mode : unsigned char { off, on };
+enum Flags : long { none = 0 };
+struct Holder { enum Inner { first }; };
+Color pick = green;
+Mode current = Mode::on;
+long flag = none + Holder::first;
+Color both = Color::red;
+-- clang 0
+1:6	decl	enum	Color
+1:14	decl	enumerator	red
+1:19	decl	enumerator	green
+2:12	decl	enum	Mode
+2:35	decl	enumerator	Mode::off
+2:40	decl	enumerator	Mode::on
+3:6	decl	enum	Flags
+3:21	decl	enumerator	none
+4:8	decl	struct	Holder
+4:22	decl	enum	Holder::Inner
+4:30	decl	enumerator	Holder::first
+5:1	ref	1:6
+5:7	decl	variable	pick
+5:7	type	Color
+5:14	ref	1:19
+6:1	ref	2:12
+6:6	decl	variable	current
+6:6	type	Mode
+6:16	ref	2:12
+6:22	ref	2:40
+7:6	decl	variable	flag
+7:6	type	long
+7:13	ref	3:21
+7:13	span	add	7:28
+7:18	op	add
+7:20	ref	4:8
+7:28	ref	4:30
+8:1	ref	1:6
+8:7	decl	variable	both
+8:7	type	Color
+8:14	ref	1:6
+8:21	ref	1:14
+! 7:18: warning: arithmetic between different enumeration types ('Flags' and 'Holder::Inner') is deprecated [-Wdeprecated-enum-enum-conversion]
+-- forge 0
+== typedefsAndAliases
+-- file main.cpp
+typedef int Count;
+using Ratio = double;
+typedef Count Total;
+using Sum = Total;
+template<class T> using Pointer = T*;
+Pointer<Sum> where;
+Ratio half = 0.5;
+-- clang 0
+1:13	decl	typedef	Count
+2:7	decl	alias	Ratio
+3:9	ref	1:13
+3:15	decl	typedef	Total
+4:7	decl	alias	Sum
+4:13	ref	3:15
+5:16	decl	templateParameter	T
+5:25	decl	alias	Pointer
+5:35	ref	5:16
+6:1	ref	5:25
+6:9	ref	4:7
+6:14	decl	variable	where
+6:14	type	i32*
+7:1	ref	2:7
+7:7	decl	variable	half
+7:7	type	f64
+-- forge 0
+== templateParameters
+-- file main.cpp
+template<class T> struct Box { T item; };
+template<class T, int N = 4, template<class> class H = Box> struct Grid { using Cell = H<T>; static const int count = N; };
+template<class... Ts> struct Pack { static constexpr int size = sizeof...(Ts); };
+Grid<int> grid;
+int packed = Pack<int, char>::size;
+-- clang 0
+1:16	decl	templateParameter	T
+1:26	decl	struct	Box
+1:32	ref	1:16
+1:34	decl	field	Box::item
+1:34	type	$0.0
+2:16	decl	templateParameter	T
+2:23	decl	templateParameter	N
+2:52	decl	templateParameter	H
+2:56	ref	1:26
+2:68	decl	struct	Grid
+2:81	decl	alias	Grid::Cell
+2:88	ref	2:52
+2:90	ref	2:16
+2:111	decl	variable	Grid::count
+2:111	type	const i32
+2:119	ref	2:23
+3:19	decl	templateParameter	Ts
+3:30	decl	struct	Pack
+3:58	decl	variable	Pack::size
+3:58	type	const i32
+3:65	span	sizeof	3:77
+3:75	ref	3:19
+4:1	ref	2:68
+4:11	decl	variable	grid
+4:11	type	Grid<i32>
+5:5	decl	variable	packed
+5:5	type	i32
+5:14	ref	3:30
+5:31	ref	3:58
+-- forge 0
+== classSpecializations
+-- file main.cpp
+template<class T> struct Traits { static const int id = 0; };
+template<> struct Traits<char> { static const int id = 1; };
+template<class T> struct Traits<T*> { static const int id = 2; };
+int fromPointer = Traits<int*>::/*?*/id + Traits<char>::id;
+-- clang 0
+1:16	decl	templateParameter	T
+1:26	decl	struct	Traits
+1:52	decl	variable	Traits::id
+1:52	type	const i32
+2:19	decl	struct	Traits
+2:51	decl	variable	Traits::id
+2:51	type	const i32
+3:16	decl	templateParameter	T
+3:26	decl	struct	Traits
+3:33	ref	3:16
+3:56	decl	variable	Traits::id
+3:56	type	const i32
+4:5	decl	variable	fromPointer
+4:5	type	i32
+4:19	ref	1:26
+4:19	span	add	4:57
+4:38	ref	?
+4:41	op	add
+4:43	ref	1:26
+4:57	ref	2:51
+-- forge 0
+== functionTemplates
+-- file main.cpp
+template<class T> T larger(T a, T b) { return a < b ? b : a; }
+template<> int larger<int>(int a, int b) { return a < b ? b : a; }
+double picked = larger(1.0, 2.0);
+-- clang 0
+1:16	decl	templateParameter	T
+1:19	ref	1:16
+1:21	decl	function	larger
+1:28	ref	1:16
+1:30	decl	parameter	a
+1:30	type	$0.0
+1:33	ref	1:16
+1:35	decl	parameter	b
+1:35	type	$0.0
+1:38	span	compound	1:62
+1:40	span	return	1:59
+1:47	ref	1:30
+1:47	span	conditional	1:59
+1:47	span	lt	1:51
+1:49	op	lt
+1:51	ref	1:35
+1:53	op	conditional
+1:55	ref	1:35
+1:57	op	conditional
+1:59	ref	1:30
+2:16	decl	function	larger
+2:32	decl	parameter	a
+2:32	type	i32
+2:39	decl	parameter	b
+2:39	type	i32
+2:42	span	compound	2:66
+2:44	span	return	2:63
+2:51	ref	2:32
+2:51	span	conditional	2:63
+2:51	span	lt	2:55
+2:53	op	lt
+2:55	ref	2:39
+2:57	op	conditional
+2:59	ref	2:39
+2:61	op	conditional
+2:63	ref	2:32
+3:8	decl	variable	picked
+3:8	type	f64
+3:17	ref	1:21
+3:17	span	call	3:32
+-- forge 0
+== namespaceVariables
+-- file main.cpp
+int counter;
+const int limit = 10;
+constexpr double ratio = 1.5;
+extern int elsewhere;
+static int fileLocal = 3;
+inline int shared = limit * 2;
+-- clang 0
+1:5	decl	variable	counter
+1:5	type	i32
+2:11	decl	variable	limit
+2:11	type	const i32
+3:18	decl	variable	ratio
+3:18	type	const f64
+4:12	decl	variable	elsewhere
+4:12	type	i32
+5:12	decl	variable	fileLocal
+5:12	type	i32
+6:12	decl	variable	shared
+6:12	type	i32
+6:21	ref	2:11
+6:21	span	mul	6:29
+6:27	op	mul
+-- forge 0
+== usingDeclarationsAndDirectives
+-- file main.cpp
+namespace tools { int helper(int v) { return v; } int other; }
+using tools::helper;
+using namespace tools;
+int both = helper(1) + other;
+-- clang 0
+1:11	decl	namespace	tools
+1:23	decl	function	tools::helper
+1:34	decl	parameter	v
+1:34	type	i32
+1:37	span	compound	1:49
+1:39	span	return	1:46
+1:46	ref	1:34
+1:55	decl	variable	tools::other
+1:55	type	i32
+2:7	ref	1:11
+2:14	decl	using	helper
+3:17	ref	1:11
+4:5	decl	variable	both
+4:5	type	i32
+4:12	ref	1:23
+4:12	span	add	4:24
+4:12	span	call	4:20
+4:22	op	add
+4:24	ref	1:55
+-- forge 0
+== externC
+-- file main.cpp
+extern "C" { int cFunction(int); int cValue; }
+extern "C" int single(void);
+int called = cFunction(cValue) + single();
+-- clang 0
+1:18	decl	function	cFunction
+1:38	decl	variable	cValue
+1:38	type	i32
+2:16	decl	function	single
+3:5	decl	variable	called
+3:5	type	i32
+3:14	ref	1:18
+3:14	span	add	3:41
+3:14	span	call	3:30
+3:24	ref	1:38
+3:32	op	add
+3:34	ref	2:16
+3:34	span	call	3:41
+-- forge 0
+== cTagNameSpace -std=c17
+-- file main.c
+struct S { int s; };
+struct S S;
+int f(void) { return S.s; }
+-- clang 0
+1:8	decl	struct	S
+1:16	decl	field	S::s
+1:16	type	i32
+2:8	ref	1:8
+2:10	decl	variable	S
+2:10	type	S
+3:5	decl	function	f
+3:13	span	compound	3:27
+3:15	span	return	3:24
+3:22	ref	2:10
+3:22	span	member	3:24
+3:24	ref	1:16
+-- forge 0
+== cTypedefStructs -std=c17
+-- file main.c
+typedef struct { } Anon;
+typedef struct Named { int y; } Named;
+Named n;
+-- clang 0
+1:20	decl	typedef	Anon
+2:16	decl	struct	Named
+2:28	decl	field	Named::y
+2:28	type	i32
+2:33	decl	typedef	Named
+3:1	ref	2:33
+3:7	decl	variable	n
+3:7	type	Named
+-- forge 0
+== pointersReferencesArrays
+-- file main.cpp
+int value;
+int* pointer = &value;
+int& reference = value;
+int array[4];
+int (&arrayRef)[4] = array;
+int (*arrayPointer)[4] = &array;
+const int* const fixed = &value;
+-- clang 0
+1:5	decl	variable	value
+1:5	type	i32
+2:6	decl	variable	pointer
+2:6	type	i32*
+2:16	op	addrof
+2:16	span	addrof	2:17
+2:17	ref	1:5
+3:6	decl	variable	reference
+3:6	type	i32&
+3:18	ref	1:5
+4:5	decl	variable	array
+4:5	type	i32[4]
+5:7	decl	variable	arrayRef
+5:7	type	i32(&)[4]
+5:22	ref	4:5
+6:7	decl	variable	arrayPointer
+6:7	type	i32(*)[4]
+6:26	op	addrof
+6:26	span	addrof	6:27
+6:27	ref	4:5
+7:18	decl	variable	fixed
+7:18	type	const i32* const
+7:26	op	addrof
+7:26	span	addrof	7:27
+7:27	ref	1:5
+-- forge 0
+== functionPointers
+-- file main.cpp
+int twice(int v) { return v * 2; }
+int (*op)(int) = twice;
+int (*table[2])(int) = {twice, &twice};
+using Fn = int(double, char);
+Fn* typed;
+-- clang 0
+1:5	decl	function	twice
+1:15	decl	parameter	v
+1:15	type	i32
+1:18	span	compound	1:34
+1:20	span	return	1:31
+1:27	ref	1:15
+1:27	span	mul	1:31
+1:29	op	mul
+2:7	decl	variable	op
+2:7	type	i32(*)(i32)
+2:18	ref	1:5
+3:7	decl	variable	table
+3:7	type	i32(*[2])(i32)
+3:25	ref	1:5
+3:32	op	addrof
+3:32	span	addrof	3:33
+3:33	ref	1:5
+4:7	decl	alias	Fn
+5:1	ref	4:7
+5:5	decl	variable	typed
+5:5	type	i32(*)(f64,char)
+-- forge 0
+== memberPointers
+-- file main.cpp
+struct Rect { int w; int area() const { return w * w; } };
+auto field = &Rect::w;
+auto method = &Rect::area;
+int use(Rect r, Rect* p) { return r.*field + (p->*method)(); }
+-- clang 0
+1:8	decl	struct	Rect
+1:19	decl	field	Rect::w
+1:19	type	i32
+1:26	decl	method	Rect::area
+1:39	span	compound	1:55
+1:41	span	return	1:52
+1:48	ref	1:19
+1:48	span	mul	1:52
+1:50	op	mul
+1:52	ref	1:19
+2:6	decl	variable	field
+2:6	type	i32 Rect::*
+2:14	op	addrof
+2:14	span	addrof	2:21
+2:15	ref	1:8
+2:21	ref	1:19
+3:6	decl	variable	method
+3:6	type	i32(Rect::*)() const
+3:15	op	addrof
+3:15	span	addrof	3:22
+3:16	ref	1:8
+3:22	ref	1:26
+4:5	decl	function	use
+4:9	ref	1:8
+4:14	decl	parameter	r
+4:14	type	Rect
+4:17	ref	1:8
+4:23	decl	parameter	p
+4:23	type	Rect*
+4:26	span	compound	4:62
+4:28	span	return	4:59
+4:35	ref	4:14
+4:35	span	add	4:59
+4:35	span	memberPointer	4:38
+4:36	op	memberPointer
+4:38	ref	2:6
+4:44	op	add
+4:46	span	call	4:59
+4:46	span	parenthesised	4:57
+4:47	ref	4:23
+4:47	span	arrowPointer	4:51
+4:48	op	arrowPointer
+4:51	ref	3:6
+-- forge 0
+== trailingAndDeducedReturns
+-- file main.cpp
+auto add(int a, int b) -> int { return a + b; }
+auto twice(int v) { return v * 2; }
+decltype(auto) same(int& r) { return r; }
+auto deduced = twice(3);
+-- clang 0
+1:6	decl	function	add
+1:14	decl	parameter	a
+1:14	type	i32
+1:21	decl	parameter	b
+1:21	type	i32
+1:31	span	compound	1:47
+1:33	span	return	1:44
+1:40	ref	1:14
+1:40	span	add	1:44
+1:42	op	add
+1:44	ref	1:21
+2:6	decl	function	twice
+2:16	decl	parameter	v
+2:16	type	i32
+2:19	span	compound	2:35
+2:21	span	return	2:32
+2:28	ref	2:16
+2:28	span	mul	2:32
+2:30	op	mul
+3:16	decl	function	same
+3:26	decl	parameter	r
+3:26	type	i32&
+3:29	span	compound	3:41
+3:31	span	return	3:38
+3:38	ref	3:26
+4:6	decl	variable	deduced
+4:6	type	i32
+4:16	ref	2:6
+4:16	span	call	4:23
+-- forge 0
+== attributesNoexceptBitFieldsDefaults
+-- file main.cpp
+[[nodiscard]] int checked(int v = 1) noexcept { return v; }
+[[deprecated("old")]] void old();
+struct Bits { unsigned flag : 1; int : 0; int wide : 7; };
+int result = checked();
+-- clang 0
+1:19	decl	function	checked
+1:31	decl	parameter	v
+1:31	type	i32
+1:47	span	compound	1:59
+1:49	span	return	1:56
+1:56	ref	1:31
+2:28	decl	function	old
+3:8	decl	struct	Bits
+3:24	decl	field	Bits::flag
+3:24	type	u32
+3:47	decl	field	Bits::wide
+3:47	type	i32
+4:5	decl	variable	result
+4:5	type	i32
+4:14	ref	1:19
+4:14	span	call	4:22
+-- forge 0
+== keywordAttributesC --target=aarch64-unknown-linux-gnu -march=armv9-a+sme -std=c23
+-- file main.c
+void a(void) __arm_streaming { }
+static inline int b(int x) __arm_streaming_compatible { return x; }
+__arm_locally_streaming void c(void) { }
+void d(void) __arm_inout("za") { }
+void e(void) __arm_in("za") { }
+void f(void) __arm_out("za") { }
+void g(void) __arm_preserves("za") { }
+__arm_new("za") void h(void) { }
+void i(void) __arm_agnostic("sme_za_state") { }
+void j(void) __arm_streaming __arm_inout("za") { }
+int l(void) { return b(1); }
+-- clang 0
+1:6	decl	function	a
+1:30	span	compound	1:32
+2:19	decl	function	b
+2:25	decl	parameter	x
+2:25	type	i32
+2:55	span	compound	2:67
+2:57	span	return	2:64
+2:64	ref	2:25
+3:30	decl	function	c
+3:38	span	compound	3:40
+4:6	decl	function	d
+4:32	span	compound	4:34
+5:6	decl	function	e
+5:29	span	compound	5:31
+6:6	decl	function	f
+6:30	span	compound	6:32
+7:6	decl	function	g
+7:36	span	compound	7:38
+8:22	decl	function	h
+8:30	span	compound	8:32
+9:6	decl	function	i
+9:45	span	compound	9:47
+10:6	decl	function	j
+10:48	span	compound	10:50
+11:5	decl	function	l
+11:13	span	compound	11:28
+11:15	span	return	11:25
+11:22	ref	2:19
+11:22	span	call	11:25
+-- forge 0
+== keywordAttributesCpp --target=aarch64-unknown-linux-gnu -march=armv9-a+sme
+-- file main.cpp
+struct S { virtual int m(int x) const & noexcept __arm_streaming_compatible; };
+struct D : S { int m(int x) const & noexcept __arm_streaming_compatible override final { return x; } };
+auto t(int x) __arm_streaming -> int { return x; }
+template <class T> T r(T x) __arm_streaming requires (sizeof(T) > 1) { return x; }
+void u() throw() __arm_inout("za") { }
+struct C { __arm_locally_streaming (C)() { } };
+int v(int x) { return t(x) + r(2L); }
+-- clang 0
+1:8	decl	struct	S
+1:24	decl	method	S::m
+1:30	decl	parameter	x
+1:30	type	i32
+2:8	decl	struct	D
+2:12	ref	1:8
+2:20	decl	method	D::m
+2:26	decl	parameter	x
+2:26	type	i32
+2:88	span	compound	2:100
+2:90	span	return	2:97
+2:97	ref	2:26
+3:6	decl	function	t
+3:12	decl	parameter	x
+3:12	type	i32
+3:38	span	compound	3:50
+3:40	span	return	3:47
+3:47	ref	3:12
+4:17	decl	templateParameter	T
+4:20	ref	4:17
+4:22	decl	function	r
+4:24	ref	4:17
+4:26	decl	parameter	x
+4:26	type	$0.0
+4:54	span	parenthesised	4:68
+4:55	span	gt	4:67
+4:55	span	sizeof	4:63
+4:62	ref	4:17
+4:65	op	gt
+4:70	span	compound	4:82
+4:72	span	return	4:79
+4:79	ref	4:26
+5:6	decl	function	u
+5:36	span	compound	5:38
+6:8	decl	struct	C
+6:37	decl	constructor	C::C
+6:42	span	compound	6:44
+7:5	decl	function	v
+7:11	decl	parameter	x
+7:11	type	i32
+7:14	span	compound	7:37
+7:16	span	return	7:34
+7:23	ref	3:6
+7:23	span	add	7:34
+7:23	span	call	7:26
+7:25	ref	7:11
+7:28	op	add
+7:30	ref	4:22
+7:30	span	call	7:34
+-- forge 0
+== gnuMemberQualifiers
+-- file main.cpp
+struct S {
+    int a() __const { return 1; }
+    int b() __const__ { return 2; }
+    int c() __volatile { return 3; }
+    int d() __volatile__ { return 4; }
+    int e() __restrict { return 5; }
+    int f() __restrict__ { return 6; }
+    int g() const;
+    int g() volatile;
+};
+int S::g() __const { return a() + b(); }
+int h(const S& s) { return s.a(); }
+-- clang 0
+1:8	decl	struct	S
+2:9	decl	method	S::a
+2:21	span	compound	2:33
+2:23	span	return	2:30
+3:9	decl	method	S::b
+3:23	span	compound	3:35
+3:25	span	return	3:32
+4:9	decl	method	S::c
+4:24	span	compound	4:36
+4:26	span	return	4:33
+5:9	decl	method	S::d
+5:26	span	compound	5:38
+5:28	span	return	5:35
+6:9	decl	method	S::e
+6:24	span	compound	6:36
+6:26	span	return	6:33
+7:9	decl	method	S::f
+7:26	span	compound	7:38
+7:28	span	return	7:35
+8:9	decl	method	S::g
+9:9	decl	method	S::g
+11:5	ref	1:8
+11:8	decl	method	S::g
+11:20	span	compound	11:40
+11:22	span	return	11:37
+11:29	ref	2:9
+11:29	span	add	11:37
+11:29	span	call	11:31
+11:33	op	add
+11:35	ref	3:9
+11:35	span	call	11:37
+12:5	decl	function	h
+12:13	ref	1:8
+12:16	decl	parameter	s
+12:16	type	const S&
+12:19	span	compound	12:35
+12:21	span	return	12:32
+12:28	ref	12:16
+12:28	span	call	12:32
+12:28	span	member	12:30
+12:30	ref	2:9
+-- forge 0
+== requiresClauses
+-- file main.cpp
+template<class T> concept Small = sizeof(T) <= 4;
+template<class T> requires Small<T> int narrow(T v) { return static_cast<int>(v); }
+template<Small T> int narrower(T) { return 0; }
+int n = narrow('a') + narrower(1);
+-- clang 0
+1:16	decl	templateParameter	T
+1:27	decl	concept	Small
+1:35	span	le	1:48
+1:35	span	sizeof	1:43
+1:42	ref	1:16
+1:45	op	le
+2:16	decl	templateParameter	T
+2:28	ref	1:27
+2:34	ref	2:16
+2:41	decl	function	narrow
+2:48	ref	2:16
+2:50	decl	parameter	v
+2:50	type	$0.0
+2:53	span	compound	2:83
+2:55	span	return	2:80
+2:62	span	namedCast	2:80
+2:79	ref	2:50
+3:10	ref	1:27
+3:16	decl	templateParameter	T
+3:23	decl	function	narrower
+3:32	ref	3:16
+3:35	span	compound	3:47
+3:37	span	return	3:44
+4:5	decl	variable	n
+4:5	type	i32
+4:9	ref	2:41
+4:9	span	add	4:33
+4:9	span	call	4:19
+4:21	op	add
+4:23	ref	3:23
+4:23	span	call	4:33
+-- forge 0
+== structuredBindings
+-- file main.cpp
+struct Pair { int first; double second; };
+Pair make() { return {1, 2.0}; }
+auto [one, two] = make();
+int body() {
+    auto [a, b] = make();
+    return a + static_cast<int>(b);
+}
+-- clang 0
+1:8	decl	struct	Pair
+1:19	decl	field	Pair::first
+1:19	type	i32
+1:33	decl	field	Pair::second
+1:33	type	f64
+2:1	ref	1:8
+2:6	decl	function	make
+2:13	span	compound	2:32
+2:15	span	return	2:29
+3:7	decl	binding	one
+3:7	type	i32
+3:7	span	member	3:7
+3:7	span	member	3:7
+3:12	decl	binding	two
+3:12	type	f64
+3:12	span	member	3:12
+3:12	span	member	3:12
+3:19	ref	2:6
+3:19	span	call	3:24
+4:5	decl	function	body
+4:12	span	compound	7:1
+5:5	span	declaration	5:25
+5:11	decl	binding	a
+5:11	type	i32
+5:11	span	member	5:11
+5:14	decl	binding	b
+5:14	type	f64
+5:14	span	member	5:14
+5:19	ref	2:6
+5:19	span	call	5:24
+6:5	span	return	6:34
+6:12	ref	5:11
+6:12	span	add	6:34
+6:14	op	add
+6:16	span	namedCast	6:34
+6:33	ref	5:14
+-- forge 0
+== ifStatements
+-- file main.cpp
+constexpr int pick(int x) {
+    if (int y = x * 2; y > 4) { return y; }
+    if constexpr (sizeof(int) == 4) { x++; }
+    if (x) x--; else x++;
+    if consteval { return 0; } else { return x; }
+}
+-- clang 0
+1:15	decl	function	pick
+1:24	decl	parameter	x
+1:24	type	i32
+1:27	span	compound	6:1
+2:5	span	if	2:43
+2:9	span	declaration	2:22
+2:13	decl	local	y
+2:13	type	i32
+2:17	ref	1:24
+2:17	span	mul	2:21
+2:19	op	mul
+2:24	ref	2:13
+2:24	span	gt	2:28
+2:26	op	gt
+2:31	span	compound	2:43
+2:33	span	return	2:40
+2:40	ref	2:13
+3:5	span	if	3:44
+3:19	span	eq	3:34
+3:19	span	sizeof	3:29
+3:31	op	eq
+3:37	span	compound	3:44
+3:39	ref	1:24
+3:39	value	i32
+3:39	span	postinc	3:40
+3:40	op	postinc
+4:5	span	if	4:23
+4:9	ref	1:24
+4:12	ref	1:24
+4:12	value	i32
+4:12	span	postdec	4:13
+4:13	op	postdec
+4:22	ref	1:24
+4:22	value	i32
+4:22	span	postinc	4:23
+4:23	op	postinc
+5:5	span	if	5:49
+5:18	span	compound	5:30
+5:20	span	return	5:27
+5:37	span	compound	5:49
+5:39	span	return	5:46
+5:46	ref	1:24
+-- forge 0
+== switchStatements
+-- file main.cpp
+int classify(int x) {
+    switch (int y = x % 3; y) {
+    case 0: return 1;
+    case 1: { x++; break; }
+    default: break;
+    }
+    return x;
+}
+-- clang 0
+1:5	decl	function	classify
+1:18	decl	parameter	x
+1:18	type	i32
+1:21	span	compound	8:1
+2:5	span	switch	6:5
+2:13	span	declaration	2:26
+2:17	decl	local	y
+2:17	type	i32
+2:21	ref	1:18
+2:21	span	rem	2:25
+2:23	op	rem
+2:28	ref	2:17
+2:31	span	compound	6:5
+3:5	span	case	3:20
+3:13	span	return	3:20
+4:5	span	case	4:27
+4:13	span	compound	4:27
+4:15	ref	1:18
+4:15	value	i32
+4:15	span	postinc	4:16
+4:16	op	postinc
+4:20	span	break	4:20
+5:5	span	default	5:14
+5:14	span	break	5:14
+7:5	span	return	7:12
+7:12	ref	1:18
+-- forge 0
+== loops
+-- file main.cpp
+int loops(int n) {
+    int total = 0;
+    for (int i = 0; i < n; ++i) total += i;
+    int items[3] = {1, 2, 3};
+    for (int scale = 2; int item : items) total += item * scale;
+    while (n > 0) n--;
+    do { n++; } while (n < 2);
+    for (;;) { if (n) break; else continue; }
+    return total;
+}
+-- clang 0
+1:5	decl	function	loops
+1:15	decl	parameter	n
+1:15	type	i32
+1:18	span	compound	10:1
+2:5	span	declaration	2:18
+2:9	decl	local	total
+2:9	type	i32
+3:5	span	for	3:42
+3:10	span	declaration	3:19
+3:14	decl	local	i
+3:14	type	i32
+3:21	ref	3:14
+3:21	span	lt	3:25
+3:23	op	lt
+3:25	ref	1:15
+3:28	op	preinc
+3:28	span	preinc	3:30
+3:30	ref	3:14
+3:33	ref	2:9
+3:33	value	i32
+3:33	span	addAssign	3:42
+3:39	op	addAssign
+3:42	ref	3:14
+4:5	span	declaration	4:29
+4:9	decl	local	items
+4:9	type	i32[3]
+5:5	span	range-for	5:59
+5:10	span	declaration	5:23
+5:14	decl	local	scale
+5:14	type	i32
+5:29	decl	local	item
+5:29	type	i32
+5:36	ref	4:9
+5:43	ref	2:9
+5:43	value	i32
+5:43	span	addAssign	5:59
+5:49	op	addAssign
+5:52	ref	5:29
+5:52	span	mul	5:59
+5:57	op	mul
+5:59	ref	5:14
+6:5	span	while	6:20
+6:12	ref	1:15
+6:12	span	gt	6:16
+6:14	op	gt
+6:19	ref	1:15
+6:19	value	i32
+6:19	span	postdec	6:20
+6:20	op	postdec
+7:5	span	do	7:29
+7:8	span	compound	7:15
+7:10	ref	1:15
+7:10	value	i32
+7:10	span	postinc	7:11
+7:11	op	postinc
+7:24	ref	1:15
+7:24	span	lt	7:28
+7:26	op	lt
+8:5	span	for	8:45
+8:14	span	compound	8:45
+8:16	span	if	8:35
+8:20	ref	1:15
+8:23	span	break	8:23
+8:35	span	continue	8:35
+9:5	span	return	9:12
+9:12	ref	2:9
+-- forge 0
+== gotoAndLabels
+-- file main.cpp
+int jump(int x) {
+again:
+    if (x > 0) { x--; goto again; }
+    return x;
+}
+-- clang 0
+1:5	decl	function	jump
+1:14	decl	parameter	x
+1:14	type	i32
+1:17	span	compound	5:1
+2:1	decl	label	again
+2:1	span	label	3:35
+3:5	span	if	3:35
+3:9	ref	1:14
+3:9	span	gt	3:13
+3:11	op	gt
+3:16	span	compound	3:35
+3:18	ref	1:14
+3:18	value	i32
+3:18	span	postdec	3:19
+3:19	op	postdec
+3:23	span	goto	3:28
+3:28	ref	2:1
+4:5	span	return	4:12
+4:12	ref	1:14
+-- forge 0
+== tryCatchThrow
+-- file main.cpp
+struct Error { int code; };
+int guarded(int x) {
+    try { if (x) throw Error{x}; } catch (const Error& e) { return e.code; } catch (...) { return -1; }
+    return 0;
+}
+-- clang 0
+1:8	decl	struct	Error
+1:20	decl	field	Error::code
+1:20	type	i32
+2:5	decl	function	guarded
+2:17	decl	parameter	x
+2:17	type	i32
+2:20	span	compound	5:1
+3:5	span	try	3:103
+3:9	span	compound	3:34
+3:11	span	if	3:31
+3:15	ref	2:17
+3:18	value	void
+3:18	span	throw	3:31
+3:24	ref	1:8
+3:24	span	functionalCast	3:31
+3:30	ref	2:17
+3:36	span	catch	3:76
+3:49	ref	1:8
+3:56	decl	local	e
+3:56	type	const Error&
+3:59	span	compound	3:76
+3:61	span	return	3:70
+3:68	ref	3:56
+3:68	span	member	3:70
+3:70	ref	1:20
+3:78	span	catch	3:103
+3:90	span	compound	3:103
+3:92	span	return	3:100
+3:99	op	minus
+3:99	span	minus	3:100
+4:5	span	return	4:12
+-- forge 0
+== staticAssertAndUsingInBlock
+-- file main.cpp
+namespace geo { int scale = 2; }
+static_assert(sizeof(int) == 4, "int");
+int area(int side) {
+    using namespace geo;
+    static_assert(sizeof(side) == 4);
+    return side * scale;
+}
+-- clang 0
+1:11	decl	namespace	geo
+1:21	decl	variable	geo::scale
+1:21	type	i32
+2:15	span	eq	2:30
+2:15	span	sizeof	2:25
+2:27	op	eq
+3:5	decl	function	area
+3:14	decl	parameter	side
+3:14	type	i32
+3:20	span	compound	7:1
+4:5	span	declaration	4:24
+4:21	ref	1:11
+5:5	span	declaration	5:37
+5:19	span	eq	5:35
+5:19	span	sizeof	5:30
+5:25	span	parenthesised	5:30
+5:26	ref	3:14
+5:32	op	eq
+6:5	span	return	6:19
+6:12	ref	3:14
+6:12	span	mul	6:19
+6:17	op	mul
+6:19	ref	1:21
+-- forge 0
+== statementAttributes
+-- file main.cpp
+int attributed(int x) {
+    switch (x) {
+    case 0: [[fallthrough]];
+    case 1: return 1;
+    }
+    if (x > 1) [[likely]] { return 2; }
+    return 0;
+}
+-- clang 0
+1:5	decl	function	attributed
+1:20	decl	parameter	x
+1:20	type	i32
+1:23	span	compound	8:1
+2:5	span	switch	5:5
+2:13	ref	1:20
+2:16	span	compound	5:5
+3:5	span	case	3:28
+3:28	span	null	3:28
+4:5	span	case	4:20
+4:13	span	return	4:20
+6:5	span	if	6:39
+6:9	ref	1:20
+6:9	span	gt	6:13
+6:11	op	gt
+6:27	span	compound	6:39
+6:29	span	return	6:36
+7:5	span	return	7:12
+-- forge 0
+== binaryOperators
+-- file main.cpp
+int binary(int a, int b) {
+    int r = a * b / 2 % 3 + a - b;
+    r = (a << 1) >> 1;
+    bool c = a < b || a > b && a <= b;
+    c = a >= b, c = a == b, c = a != b;
+    r = (a & b) ^ (a | b);
+    return r + c;
+}
+-- clang 0
+1:5	decl	function	binary
+1:16	decl	parameter	a
+1:16	type	i32
+1:23	decl	parameter	b
+1:23	type	i32
+1:26	span	compound	8:1
+2:5	span	declaration	2:34
+2:9	decl	local	r
+2:9	type	i32
+2:13	ref	1:16
+2:13	span	sub	2:33
+2:13	span	add	2:29
+2:13	span	rem	2:25
+2:13	span	div	2:21
+2:13	span	mul	2:17
+2:15	op	mul
+2:17	ref	1:23
+2:19	op	div
+2:23	op	rem
+2:27	op	add
+2:29	ref	1:16
+2:31	op	sub
+2:33	ref	1:23
+3:5	ref	2:9
+3:5	value	i32
+3:5	span	assign	3:21
+3:7	op	assign
+3:9	span	shr	3:21
+3:9	span	parenthesised	3:16
+3:10	ref	1:16
+3:10	span	shl	3:15
+3:12	op	shl
+3:18	op	shr
+4:5	span	declaration	4:38
+4:10	decl	local	c
+4:10	type	bool
+4:14	ref	1:16
+4:14	span	or	4:37
+4:14	span	lt	4:18
+4:16	op	lt
+4:18	ref	1:23
+4:20	op	or
+4:23	ref	1:16
+4:23	span	and	4:37
+4:23	span	gt	4:27
+4:25	op	gt
+4:27	ref	1:23
+4:29	op	and
+4:32	ref	1:16
+4:32	span	le	4:37
+4:34	op	le
+4:37	ref	1:23
+5:5	ref	4:10
+5:5	value	bool
+5:5	span	comma	5:38
+5:5	span	comma	5:26
+5:5	span	assign	5:14
+5:7	op	assign
+5:9	ref	1:16
+5:9	span	ge	5:14
+5:11	op	ge
+5:14	ref	1:23
+5:15	op	comma
+5:17	ref	4:10
+5:17	span	assign	5:26
+5:19	op	assign
+5:21	ref	1:16
+5:21	span	eq	5:26
+5:23	op	eq
+5:26	ref	1:23
+5:27	op	comma
+5:29	ref	4:10
+5:29	span	assign	5:38
+5:31	op	assign
+5:33	ref	1:16
+5:33	span	ne	5:38
+5:35	op	ne
+5:38	ref	1:23
+6:5	ref	2:9
+6:5	value	i32
+6:5	span	assign	6:25
+6:7	op	assign
+6:9	span	bitxor	6:25
+6:9	span	parenthesised	6:15
+6:10	ref	1:16
+6:10	span	bitand	6:14
+6:12	op	bitand
+6:14	ref	1:23
+6:17	op	bitxor
+6:19	span	parenthesised	6:25
+6:20	ref	1:16
+6:20	span	bitor	6:24
+6:22	op	bitor
+6:24	ref	1:23
+7:5	span	return	7:16
+7:12	ref	2:9
+7:12	span	add	7:16
+7:14	op	add
+7:16	ref	4:10
+-- forge 0
+== compoundAssignments
+-- file main.cpp
+void assign(int& a, int b) {
+    a = b;
+    a *= b;
+    a /= b;
+    a %= b;
+    a += b;
+    a -= b;
+    a <<= b;
+    a >>= b;
+    a &= b;
+    a ^= b;
+    a |= b;
+}
+-- clang 0
+1:6	decl	function	assign
+1:18	decl	parameter	a
+1:18	type	i32&
+1:25	decl	parameter	b
+1:25	type	i32
+1:28	span	compound	13:1
+2:5	ref	1:18
+2:5	value	i32
+2:5	span	assign	2:9
+2:7	op	assign
+2:9	ref	1:25
+3:5	ref	1:18
+3:5	value	i32
+3:5	span	mulAssign	3:10
+3:7	op	mulAssign
+3:10	ref	1:25
+4:5	ref	1:18
+4:5	value	i32
+4:5	span	divAssign	4:10
+4:7	op	divAssign
+4:10	ref	1:25
+5:5	ref	1:18
+5:5	value	i32
+5:5	span	remAssign	5:10
+5:7	op	remAssign
+5:10	ref	1:25
+6:5	ref	1:18
+6:5	value	i32
+6:5	span	addAssign	6:10
+6:7	op	addAssign
+6:10	ref	1:25
+7:5	ref	1:18
+7:5	value	i32
+7:5	span	subAssign	7:10
+7:7	op	subAssign
+7:10	ref	1:25
+8:5	ref	1:18
+8:5	value	i32
+8:5	span	shlAssign	8:11
+8:7	op	shlAssign
+8:11	ref	1:25
+9:5	ref	1:18
+9:5	value	i32
+9:5	span	shrAssign	9:11
+9:7	op	shrAssign
+9:11	ref	1:25
+10:5	ref	1:18
+10:5	value	i32
+10:5	span	andAssign	10:10
+10:7	op	andAssign
+10:10	ref	1:25
+11:5	ref	1:18
+11:5	value	i32
+11:5	span	xorAssign	11:10
+11:7	op	xorAssign
+11:10	ref	1:25
+12:5	ref	1:18
+12:5	value	i32
+12:5	span	orAssign	12:10
+12:7	op	orAssign
+12:10	ref	1:25
+-- forge 0
+== unaryAndPostfix
+-- file main.cpp
+int unary(int x, int* p) {
+    int r = *p + -x + +x + !x + ~x;
+    int* q = &x;
+    ++x;
+    --x;
+    x++;
+    x--;
+    return r + *q;
+}
+-- clang 0
+1:5	decl	function	unary
+1:15	decl	parameter	x
+1:15	type	i32
+1:23	decl	parameter	p
+1:23	type	i32*
+1:26	span	compound	9:1
+2:5	span	declaration	2:35
+2:9	decl	local	r
+2:9	type	i32
+2:13	op	deref
+2:13	span	add	2:34
+2:13	span	add	2:29
+2:13	span	add	2:24
+2:13	span	add	2:19
+2:13	span	deref	2:14
+2:14	ref	1:23
+2:16	op	add
+2:18	op	minus
+2:18	span	minus	2:19
+2:19	ref	1:15
+2:21	op	add
+2:23	op	plus
+2:23	span	plus	2:24
+2:24	ref	1:15
+2:26	op	add
+2:28	op	not
+2:28	span	not	2:29
+2:29	ref	1:15
+2:31	op	add
+2:33	op	compl
+2:33	span	compl	2:34
+2:34	ref	1:15
+3:5	span	declaration	3:16
+3:10	decl	local	q
+3:10	type	i32*
+3:14	op	addrof
+3:14	span	addrof	3:15
+3:15	ref	1:15
+4:5	value	i32
+4:5	op	preinc
+4:5	span	preinc	4:7
+4:7	ref	1:15
+5:5	value	i32
+5:5	op	predec
+5:5	span	predec	5:7
+5:7	ref	1:15
+6:5	ref	1:15
+6:5	value	i32
+6:5	span	postinc	6:6
+6:6	op	postinc
+7:5	ref	1:15
+7:5	value	i32
+7:5	span	postdec	7:6
+7:6	op	postdec
+8:5	span	return	8:17
+8:12	ref	2:9
+8:12	span	add	8:17
+8:14	op	add
+8:16	op	deref
+8:16	span	deref	8:17
+8:17	ref	3:10
+-- forge 0
+== alternativeTokens
+-- file main.cpp
+bool alternative(bool a, bool b, int x, int y) {
+    x and_eq y;
+    x or_eq y;
+    x xor_eq y;
+    return (a and b) or not a or (x bitand y) != (x bitor y) or (x xor y) not_eq compl x;
+}
+-- clang 0
+1:6	decl	function	alternative
+1:23	decl	parameter	a
+1:23	type	bool
+1:31	decl	parameter	b
+1:31	type	bool
+1:38	decl	parameter	x
+1:38	type	i32
+1:45	decl	parameter	y
+1:45	type	i32
+1:48	span	compound	6:1
+2:5	ref	1:38
+2:5	value	i32
+2:5	span	andAssign	2:14
+2:7	op	andAssign
+2:14	ref	1:45
+3:5	ref	1:38
+3:5	value	i32
+3:5	span	orAssign	3:13
+3:7	op	orAssign
+3:13	ref	1:45
+4:5	ref	1:38
+4:5	value	i32
+4:5	span	xorAssign	4:14
+4:7	op	xorAssign
+4:14	ref	1:45
+5:5	span	return	5:88
+5:12	span	or	5:88
+5:12	span	or	5:60
+5:12	span	or	5:29
+5:12	span	parenthesised	5:20
+5:13	ref	1:23
+5:13	span	and	5:19
+5:15	op	and
+5:19	ref	1:31
+5:22	op	or
+5:25	op	not
+5:25	span	not	5:29
+5:29	ref	1:23
+5:31	op	or
+5:34	span	ne	5:60
+5:34	span	parenthesised	5:45
+5:35	ref	1:38
+5:35	span	bitand	5:44
+5:37	op	bitand
+5:44	ref	1:45
+5:47	op	ne
+5:50	span	parenthesised	5:60
+5:51	ref	1:38
+5:51	span	bitor	5:59
+5:53	op	bitor
+5:59	ref	1:45
+5:62	op	or
+5:65	span	ne	5:88
+5:65	span	parenthesised	5:73
+5:66	ref	1:38
+5:66	span	bitxor	5:72
+5:68	op	bitxor
+5:72	ref	1:45
+5:75	op	ne
+5:82	op	compl
+5:82	span	compl	5:88
+5:88	ref	1:38
+-- forge 0
+== overloadedOperators
+-- file main.cpp
+struct V {
+    int x;
+    V operator-() const;
+    V& operator++();
+    V operator++(int);
+    int operator<=>(const V&) const;
+    V& operator=(int);
+};
+int compare(V a, V b) {
+    -a;
+    ++a;
+    a++;
+    a = 3;
+    return a <=> b;
+}
+-- clang 0
+1:8	decl	struct	V
+2:9	decl	field	V::x
+2:9	type	i32
+3:5	ref	1:8
+3:7	decl	method	V::operator-
+4:5	ref	1:8
+4:8	decl	method	V::operator++
+5:5	ref	1:8
+5:7	decl	method	V::operator++
+6:9	decl	method	V::operator<=>
+6:27	ref	1:8
+7:5	ref	1:8
+7:8	decl	method	V::operator=
+9:5	decl	function	compare
+9:13	ref	1:8
+9:15	decl	parameter	a
+9:15	type	V
+9:18	ref	1:8
+9:20	decl	parameter	b
+9:20	type	V
+9:23	span	compound	15:1
+10:5	value	V
+10:5	op	minus
+10:5	span	minus	10:6
+10:6	ref	9:15
+11:5	value	V
+11:5	op	preinc
+11:5	span	preinc	11:7
+11:7	ref	9:15
+12:5	ref	9:15
+12:5	value	V
+12:5	span	postinc	12:6
+12:6	op	postinc
+13:5	ref	9:15
+13:5	value	V
+13:5	span	assign	13:9
+13:7	op	assign
+14:5	span	return	14:18
+14:12	ref	9:15
+14:12	span	cmp	14:18
+14:14	op	cmp
+14:18	ref	9:20
+-- forge 0
+== namedCasts
+-- file main.cpp
+struct Base { virtual ~Base(); };
+struct Derived : Base {};
+void casts(Base* b, const int* c, long l) {
+    Derived* d = static_cast<Derived*>(b);
+    d = dynamic_cast<Derived*>(b);
+    int* m = const_cast<int*>(c);
+    char* bytes = reinterpret_cast<char*>(m);
+    int i = (int)l + int(l);
+    (void)d;
+    (void)bytes;
+    (void)i;
+}
+-- clang 0
+1:8	decl	struct	Base
+1:23	decl	destructor	Base::~Base
+2:8	decl	struct	Derived
+2:18	ref	1:8
+3:6	decl	function	casts
+3:12	ref	1:8
+3:18	decl	parameter	b
+3:18	type	Base*
+3:32	decl	parameter	c
+3:32	type	const i32*
+3:40	decl	parameter	l
+3:40	type	long
+3:43	span	compound	12:1
+4:5	ref	2:8
+4:5	span	declaration	4:42
+4:14	decl	local	d
+4:14	type	Derived*
+4:18	span	namedCast	4:41
+4:30	ref	2:8
+4:40	ref	3:18
+5:5	ref	4:14
+5:5	value	Derived*
+5:5	span	assign	5:33
+5:7	op	assign
+5:9	span	namedCast	5:33
+5:22	ref	2:8
+5:32	ref	3:18
+6:5	span	declaration	6:33
+6:10	decl	local	m
+6:10	type	i32*
+6:14	span	namedCast	6:32
+6:31	ref	3:32
+7:5	span	declaration	7:45
+7:11	decl	local	bytes
+7:11	type	char*
+7:19	span	namedCast	7:44
+7:43	ref	6:10
+8:5	span	declaration	8:28
+8:9	decl	local	i
+8:9	type	i32
+8:13	span	add	8:27
+8:13	span	cast	8:18
+8:18	ref	3:40
+8:20	op	add
+8:22	span	functionalCast	8:27
+8:26	ref	3:40
+9:5	value	void
+9:5	span	cast	9:11
+9:11	ref	4:14
+10:5	value	void
+10:5	span	cast	10:11
+10:11	ref	7:11
+11:5	value	void
+11:5	span	cast	11:11
+11:11	ref	8:9
+-- forge 0
+== sizeofAlignofTypeid
+-- file main.cpp
+namespace std { class type_info; }
+struct Thing { double d; };
+unsigned long sizes(Thing t) { return sizeof t + sizeof(Thing) + alignof(Thing) + sizeof(int); }
+const std::type_info& info = typeid(Thing);
+-- clang 0
+1:11	decl	namespace	std
+1:23	decl	class	std::type_info
+2:8	decl	struct	Thing
+2:23	decl	field	Thing::d
+2:23	type	f64
+3:15	decl	function	sizes
+3:21	ref	2:8
+3:27	decl	parameter	t
+3:27	type	Thing
+3:30	span	compound	3:96
+3:32	span	return	3:93
+3:39	span	add	3:93
+3:39	span	add	3:79
+3:39	span	add	3:62
+3:39	span	sizeof	3:46
+3:46	ref	3:27
+3:48	op	add
+3:50	span	sizeof	3:62
+3:57	ref	2:8
+3:64	op	add
+3:66	span	alignof	3:79
+3:74	ref	2:8
+3:81	op	add
+3:83	span	sizeof	3:93
+4:7	ref	1:11
+4:12	ref	1:23
+4:23	decl	variable	info
+4:23	type	const std::type_info&
+4:30	span	typeid	4:42
+4:37	ref	2:8
+-- forge 0
+== newAndDelete
+-- file main.cpp
+void* operator new(unsigned long, void* where) noexcept { return where; }
+struct Node { int v; Node(int x) : v(x) {} };
+void heap() {
+    int* one = new int(1);
+    int* many = new int[3]{1, 2, 3};
+    Node* node = ::new Node(4);
+    alignas(8) char buffer[sizeof(Node)];
+    Node* placed = new (buffer) Node(5);
+    delete one;
+    delete[] many;
+    ::delete node;
+    placed->~Node();
+}
+-- clang 0
+1:7	decl	function	operator new
+1:41	decl	parameter	where
+1:41	type	void*
+1:57	span	compound	1:73
+1:59	span	return	1:66
+1:66	ref	1:41
+2:8	decl	struct	Node
+2:19	decl	field	Node::v
+2:19	type	i32
+2:22	decl	constructor	Node::Node
+2:31	decl	parameter	x
+2:31	type	i32
+2:36	ref	2:19
+2:38	ref	2:31
+2:41	span	compound	2:42
+3:6	decl	function	heap
+3:13	span	compound	13:1
+4:5	span	declaration	4:26
+4:10	decl	local	one
+4:10	type	i32*
+4:16	span	new	4:25
+5:5	span	declaration	5:36
+5:10	decl	local	many
+5:10	type	i32*
+5:17	span	new	5:35
+6:5	ref	2:8
+6:5	span	declaration	6:31
+6:11	decl	local	node
+6:11	type	Node*
+6:18	span	new	6:30
+6:24	ref	2:8
+7:5	span	declaration	7:41
+7:21	decl	local	buffer
+7:21	type	char[4]
+7:35	ref	2:8
+8:5	ref	2:8
+8:5	span	declaration	8:40
+8:11	decl	local	placed
+8:11	type	Node*
+8:20	span	new	8:39
+8:25	ref	7:21
+8:33	ref	2:8
+9:5	value	void
+9:5	span	delete	9:12
+9:12	ref	4:10
+10:5	value	void
+10:5	span	delete	10:14
+10:14	ref	5:10
+11:5	value	void
+11:5	span	delete	11:14
+11:14	ref	6:11
+12:5	ref	8:11
+12:5	value	void
+12:5	span	call	12:19
+12:5	span	arrow	12:14
+12:14	ref	2:8
+-- forge 0
+== conditionalCommaThrow
+-- file main.cpp
+int pick(bool c, int a, int b) { return c ? a : (a, b); }
+void fail(int code) { if (code) throw code; }
+-- clang 0
+1:5	decl	function	pick
+1:15	decl	parameter	c
+1:15	type	bool
+1:22	decl	parameter	a
+1:22	type	i32
+1:29	decl	parameter	b
+1:29	type	i32
+1:32	span	compound	1:57
+1:34	span	return	1:54
+1:41	ref	1:15
+1:41	span	conditional	1:54
+1:43	op	conditional
+1:45	ref	1:22
+1:47	op	conditional
+1:49	span	parenthesised	1:54
+1:50	ref	1:22
+1:50	span	comma	1:53
+1:51	op	comma
+1:53	ref	1:29
+2:6	decl	function	fail
+2:15	decl	parameter	code
+2:15	type	i32
+2:21	span	compound	2:45
+2:23	span	if	2:39
+2:27	ref	2:15
+2:33	value	void
+2:33	span	throw	2:39
+2:39	ref	2:15
+! 1:50: warning: left operand of comma operator has no effect [-Wunused-value]
+-- forge 0
+== lambdas
+-- file main.cpp
+int lambdas(int base) {
+    int scale = 2;
+    auto add = [base](int v) { return v + base; };
+    auto nest = [&scale, base](int v) {
+        auto inner = [=](int w) { return w * scale + base; };
+        return inner(v);
+    };
+    auto generic = [](auto x) { return x; };
+    return add(1) + nest(2) + generic(3);
+}
+-- clang 0
+1:5	decl	function	lambdas
+1:17	decl	parameter	base
+1:17	type	i32
+1:23	span	compound	10:1
+2:5	span	declaration	2:18
+2:9	decl	local	scale
+2:9	type	i32
+3:5	span	declaration	3:50
+3:10	decl	local	add
+3:10	type	lambda@3:16
+3:16	span	lambda	3:49
+3:17	ref	1:17
+3:27	decl	parameter	v
+3:27	type	i32
+3:30	span	compound	3:49
+3:32	span	return	3:43
+3:39	ref	3:27
+3:39	span	add	3:43
+3:41	op	add
+3:43	ref	1:17
+4:5	span	declaration	7:6
+4:10	decl	local	nest
+4:10	type	lambda@4:17
+4:17	span	lambda	7:5
+4:19	ref	2:9
+4:26	ref	1:17
+4:36	decl	parameter	v
+4:36	type	i32
+4:39	span	compound	7:5
+5:9	span	declaration	5:61
+5:14	decl	local	inner
+5:14	type	lambda@5:22
+5:22	span	lambda	5:60
+5:30	decl	parameter	w
+5:30	type	i32
+5:33	span	compound	5:60
+5:35	span	return	5:54
+5:42	ref	5:30
+5:42	span	add	5:54
+5:42	span	mul	5:46
+5:44	op	mul
+5:46	ref	2:9
+5:52	op	add
+5:54	ref	1:17
+6:9	span	return	6:23
+6:16	ref	5:14
+6:16	span	call	6:23
+6:22	ref	4:36
+8:5	span	declaration	8:44
+8:10	decl	local	generic
+8:10	type	lambda@8:20
+8:20	span	lambda	8:43
+8:28	decl	parameter	x
+8:28	type	$0.0
+8:31	span	compound	8:43
+8:33	span	return	8:40
+8:40	ref	8:28
+9:5	span	return	9:40
+9:12	ref	3:10
+9:12	span	add	9:40
+9:12	span	add	9:27
+9:12	span	call	9:17
+9:19	op	add
+9:21	ref	4:10
+9:21	span	call	9:27
+9:29	op	add
+9:31	ref	8:10
+9:31	span	call	9:40
+-- forge 0
+== initialisers
+-- file main.cpp
+struct Config { int width; int height = 3; };
+Config a{1, 2};
+Config b = {.width = 4};
+Config c{.width = 5, .height = 6};
+int list[] = {1, 2, 3};
+-- clang 0
+1:8	decl	struct	Config
+1:21	decl	field	Config::width
+1:21	type	i32
+1:32	decl	field	Config::height
+1:32	type	i32
+2:1	ref	1:8
+2:8	decl	variable	a
+2:8	type	Config
+3:1	ref	1:8
+3:8	decl	variable	b
+3:8	type	Config
+3:14	ref	1:21
+4:1	ref	1:8
+4:8	decl	variable	c
+4:8	type	Config
+4:11	ref	1:21
+4:23	ref	1:32
+5:5	decl	variable	list
+5:5	type	i32[3]
+-- forge 0
+== userDefinedLiterals
+-- file main.cpp
+unsigned long long operator""_km(unsigned long long v) { return v * 1000; }
+auto distance = 3_km;
+-- clang 0
+1:20	decl	function	operator""_km
+1:53	decl	parameter	v
+1:53	type	u64
+1:56	span	compound	1:75
+1:58	span	return	1:69
+1:65	ref	1:53
+1:65	span	mul	1:69
+1:67	op	mul
+2:6	decl	variable	distance
+2:6	type	u64
+-- forge 0
+== statementAmbiguities
+-- file main.cpp
+struct T {
+    int m;
+    T();
+    T(int);
+    T(int, int);
+    T* operator->();
+    T operator++(int);
+    int operator<<(int);
+};
+void ambiguous(int a, int c) {
+    T(a)->m = 7;
+    T(a)++;
+    T(a, 5) << c;
+    T(*d)(int);
+    T(e)[5];
+    T(f) = {1, 2};
+    T(z);
+}
+-- clang 0
+1:8	decl	struct	T
+2:9	decl	field	T::m
+2:9	type	i32
+3:5	decl	constructor	T::T
+4:5	decl	constructor	T::T
+5:5	decl	constructor	T::T
+6:5	ref	1:8
+6:8	decl	method	T::operator->
+7:5	ref	1:8
+7:7	decl	method	T::operator++
+8:9	decl	method	T::operator<<
+10:6	decl	function	ambiguous
+10:20	decl	parameter	a
+10:20	type	i32
+10:27	decl	parameter	c
+10:27	type	i32
+10:30	span	compound	18:1
+11:5	ref	1:8
+11:5	value	i32
+11:5	span	assign	11:15
+11:5	span	arrow	11:11
+11:5	span	functionalCast	11:8
+11:7	ref	10:20
+11:11	ref	2:9
+11:13	op	assign
+12:5	ref	1:8
+12:5	value	T
+12:5	span	postinc	12:9
+12:5	span	functionalCast	12:8
+12:7	ref	10:20
+12:9	op	postinc
+13:5	ref	1:8
+13:5	value	i32
+13:5	span	shl	13:16
+13:5	span	functionalCast	13:11
+13:7	ref	10:20
+13:13	op	shl
+13:16	ref	10:27
+14:5	ref	1:8
+14:5	span	declaration	14:15
+14:8	decl	local	d
+14:8	type	T(*)(i32)
+15:5	ref	1:8
+15:5	span	declaration	15:12
+15:7	decl	local	e
+15:7	type	T[5]
+16:5	ref	1:8
+16:5	span	declaration	16:18
+16:7	decl	local	f
+16:7	type	T
+17:5	ref	1:8
+17:5	span	declaration	17:9
+17:7	decl	local	z
+17:7	type	T
+-- forge 0
+== declaratorAmbiguities
+-- file main.cpp
+struct S { S(int); };
+double a = 1;
+S w(int(a));
+S x(int());
+S y((int(a)));
+S z = int(a);
+-- clang 0
+1:8	decl	struct	S
+1:12	decl	constructor	S::S
+2:8	decl	variable	a
+2:8	type	f64
+3:1	ref	1:8
+3:3	decl	function	w
+3:9	decl	parameter	a
+3:9	type	i32
+4:1	ref	1:8
+4:3	decl	function	x
+5:1	ref	1:8
+5:3	decl	variable	y
+5:3	type	S
+5:5	span	parenthesised	5:12
+5:6	span	functionalCast	5:11
+5:10	ref	2:8
+6:1	ref	1:8
+6:3	decl	variable	z
+6:3	type	S
+6:7	span	functionalCast	6:12
+6:11	ref	2:8
+-- forge 0
+== templateCloseAndShift
+-- file main.cpp
+template<class T> struct Box { T v; };
+Box<Box<int>> nested;
+int shifted = 16 >> 2;
+-- clang 0
+1:16	decl	templateParameter	T
+1:26	decl	struct	Box
+1:32	ref	1:16
+1:34	decl	field	Box::v
+1:34	type	$0.0
+2:1	ref	1:26
+2:5	ref	1:26
+2:15	decl	variable	nested
+2:15	type	Box<Box<i32>>
+3:5	decl	variable	shifted
+3:5	type	i32
+3:15	span	shr	3:21
+3:18	op	shr
+-- forge 0
+== castOrSubtraction
+-- file main.cpp
+typedef int T;
+unsigned long cast(int x, int v) {
+    int r = (T)-x;
+    r += (v)-x;
+    return r + sizeof(T) + sizeof(v);
+}
+-- clang 0
+1:13	decl	typedef	T
+2:15	decl	function	cast
+2:24	decl	parameter	x
+2:24	type	i32
+2:31	decl	parameter	v
+2:31	type	i32
+2:34	span	compound	6:1
+3:5	span	declaration	3:18
+3:9	decl	local	r
+3:9	type	i32
+3:13	span	cast	3:17
+3:14	ref	1:13
+3:16	op	minus
+3:16	span	minus	3:17
+3:17	ref	2:24
+4:5	ref	3:9
+4:5	value	i32
+4:5	span	addAssign	4:14
+4:7	op	addAssign
+4:10	span	sub	4:14
+4:10	span	parenthesised	4:12
+4:11	ref	2:31
+4:13	op	sub
+4:14	ref	2:24
+5:5	span	return	5:36
+5:12	ref	3:9
+5:12	span	add	5:36
+5:12	span	add	5:24
+5:14	op	add
+5:16	span	sizeof	5:24
+5:23	ref	1:13
+5:26	op	add
+5:28	span	sizeof	5:36
+5:34	span	parenthesised	5:36
+5:35	ref	2:31
+-- forge 0
+== declarationOrMultiplication
+-- file main.cpp
+struct Kind {};
+void star(int b) {
+    Kind * pointer;
+    int count = 3;
+    count * b;
+}
+-- clang 0
+1:8	decl	struct	Kind
+2:6	decl	function	star
+2:15	decl	parameter	b
+2:15	type	i32
+2:18	span	compound	6:1
+3:5	ref	1:8
+3:5	span	declaration	3:19
+3:12	decl	local	pointer
+3:12	type	Kind*
+4:5	span	declaration	4:18
+4:9	decl	local	count
+4:9	type	i32
+5:5	ref	4:9
+5:5	value	i32
+5:5	span	mul	5:13
+5:11	op	mul
+5:13	ref	2:15
+! 5:11: warning: expression result unused [-Wunused-value]
+-- forge 0
+== shadowing
+-- file main.cpp
+int x = 1;
+int shadow() {
+    int x = 2;
+    {
+        int x = 3;
+        return x + ::x;
+    }
+}
+struct Holder { int x; int get(int x) { return x + this->x; } };
+-- clang 0
+1:5	decl	variable	x
+1:5	type	i32
+2:5	decl	function	shadow
+2:14	span	compound	8:1
+3:5	span	declaration	3:14
+3:9	decl	local	x
+3:9	type	i32
+4:5	span	compound	7:5
+5:9	span	declaration	5:18
+5:13	decl	local	x
+5:13	type	i32
+6:9	span	return	6:22
+6:16	ref	5:13
+6:16	span	add	6:22
+6:18	op	add
+6:22	ref	1:5
+9:8	decl	struct	Holder
+9:21	decl	field	Holder::x
+9:21	type	i32
+9:28	decl	method	Holder::get
+9:36	decl	parameter	x
+9:36	type	i32
+9:39	span	compound	9:61
+9:41	span	return	9:58
+9:48	ref	9:36
+9:48	span	add	9:58
+9:50	op	add
+9:52	span	arrow	9:58
+9:58	ref	9:21
+-- forge 0
+== memberUsedBeforeDeclaration
+-- file main.cpp
+struct Early {
+    int read() { return later; }
+    int later = 4;
+};
+-- clang 0
+1:8	decl	struct	Early
+2:9	decl	method	Early::read
+2:16	span	compound	2:32
+2:18	span	return	2:25
+2:25	ref	3:9
+3:9	decl	field	Early::later
+3:9	type	i32
+-- forge 0
+== outOfLineMembers
+-- file main.cpp
+namespace geo {
+struct Circle {
+    double radius;
+    double area() const;
+    static int made;
+    struct Part;
+};
+}
+double geo::Circle::area() const { return radius * radius * 3.0; }
+int geo::Circle::made = 0;
+struct geo::Circle::Part { int p; };
+-- clang 0
+1:11	decl	namespace	geo
+2:8	decl	struct	geo::Circle
+3:12	decl	field	geo::Circle::radius
+3:12	type	f64
+4:12	decl	method	geo::Circle::area
+5:16	decl	variable	geo::Circle::made
+5:16	type	i32
+6:12	decl	struct	geo::Circle::Part
+9:8	ref	1:11
+9:13	ref	2:8
+9:21	decl	method	geo::Circle::area
+9:34	span	compound	9:66
+9:36	span	return	9:61
+9:43	ref	3:12
+9:43	span	mul	9:61
+9:43	span	mul	9:52
+9:50	op	mul
+9:52	ref	3:12
+9:59	op	mul
+10:5	ref	1:11
+10:10	ref	2:8
+10:18	decl	variable	geo::Circle::made
+10:18	type	i32
+11:8	ref	1:11
+11:13	ref	2:8
+11:21	decl	struct	geo::Circle::Part
+11:32	decl	field	geo::Circle::Part::p
+11:32	type	i32
+-- forge 0
+== outOfLineTemplateMember
+-- file main.cpp
+template<class T> struct Holder { T get(); T item; };
+template<class T> T Holder<T>::get() { return item; }
+-- clang 0
+1:16	decl	templateParameter	T
+1:26	decl	struct	Holder
+1:35	ref	1:16
+1:37	decl	method	Holder::get
+1:44	ref	1:16
+1:46	decl	field	Holder::item
+1:46	type	$0.0
+2:16	decl	templateParameter	T
+2:19	ref	2:16
+2:21	ref	1:26
+2:28	ref	2:16
+2:32	decl	method	Holder::get
+2:38	span	compound	2:53
+2:40	span	return	2:47
+2:47	ref	1:46
+-- forge 0
+== dependentBase
+-- file main.cpp
+template<class T> struct BaseT { int x; };
+template<class T> struct DerivedT : BaseT<T> {
+    int g() { return this->x + BaseT<T>::x; }
+};
+-- clang 0
+1:16	decl	templateParameter	T
+1:26	decl	struct	BaseT
+1:38	decl	field	BaseT::x
+1:38	type	i32
+2:16	decl	templateParameter	T
+2:26	decl	struct	DerivedT
+2:37	ref	1:26
+2:43	ref	2:16
+3:9	decl	method	DerivedT::g
+3:13	span	compound	3:45
+3:15	span	return	3:42
+3:22	span	add	3:42
+3:22	span	arrow	3:28
+3:28	ref	?
+3:30	op	add
+3:32	ref	1:26
+3:38	ref	2:16
+3:42	ref	?
+-- forge 0
+== autoFromInitialiser
+-- file main.cpp
+auto i = 1;
+auto d = 2.0;
+auto* p = &i;
+const auto& r = d;
+auto l = 3L;
+auto u = 4ull;
+-- clang 0
+1:6	decl	variable	i
+1:6	type	i32
+2:6	decl	variable	d
+2:6	type	f64
+3:7	decl	variable	p
+3:7	type	i32*
+3:11	op	addrof
+3:11	span	addrof	3:12
+3:12	ref	1:6
+4:13	decl	variable	r
+4:13	type	const f64&
+4:17	ref	2:6
+5:6	decl	variable	l
+5:6	type	long
+6:6	decl	variable	u
+6:6	type	u64
+-- forge 0
+== macroBraces
+-- file main.cpp
+#define BEGIN {
+#define END }
+int braces(int x) BEGIN return x + 1; END
+-- clang 0
+3:5	decl	function	braces
+3:16	decl	parameter	x
+3:16	type	i32
+3:19	span	compound	3:39
+3:25	span	return	3:36
+3:32	ref	3:16
+3:32	span	add	3:36
+3:34	op	add
+-- forge 0
+== macroWholeFunction
+-- file main.cpp
+#define DEFINE_TWICE int twice(int v) { return v + v; }
+DEFINE_TWICE
+#define ADD(a, b) ((a) + (b))
+int sum = ADD(twice(1), 2);
+-- clang 0
+2:1	decl	function	twice
+2:1	decl	parameter	v
+2:1	ref	2:1
+2:1	ref	2:1
+2:1	type	i32
+2:1	op	add
+2:1	span	compound	2:1
+2:1	span	return	2:1
+2:1	span	add	2:1
+4:5	decl	variable	sum
+4:5	type	i32
+4:11	op	add
+4:11	span	parenthesised	4:11
+4:11	span	add	4:11
+4:11	span	parenthesised	4:11
+4:11	span	parenthesised	4:11
+4:15	ref	2:1
+4:15	span	call	4:22
+-- forge 0
+== nullPointers
+-- file main.cpp
+struct S { int m; };
+int* give() { return 0; }
+void take(int*) {}
+void nulls(int* p) {
+    p = 0;
+    bool same = p == 0;
+    take(0);
+    int* q = same ? p : 0;
+    int* r = (int*)0;
+    int* s{0};
+    char c = 0;
+    int* t = nullptr;
+    auto member = &S::m;
+    member = 0;
+    int* paren = (0);
+}
+-- clang 0
+1:8	decl	struct	S
+1:16	decl	field	S::m
+1:16	type	i32
+2:6	decl	function	give
+2:13	span	compound	2:25
+2:15	span	return	2:22
+2:22	null
+3:6	decl	function	take
+3:17	span	compound	3:18
+4:6	decl	function	nulls
+4:17	decl	parameter	p
+4:17	type	i32*
+4:20	span	compound	16:1
+5:5	ref	4:17
+5:5	value	i32*
+5:5	span	assign	5:9
+5:7	op	assign
+5:9	null
+6:5	span	declaration	6:23
+6:10	decl	local	same
+6:10	type	bool
+6:17	ref	4:17
+6:17	span	eq	6:22
+6:19	op	eq
+6:22	null
+7:5	ref	3:6
+7:5	value	void
+7:5	span	call	7:11
+7:10	null
+8:5	span	declaration	8:26
+8:10	decl	local	q
+8:10	type	i32*
+8:14	ref	6:10
+8:14	span	conditional	8:25
+8:19	op	conditional
+8:21	ref	4:17
+8:23	op	conditional
+8:25	null
+9:5	span	declaration	9:21
+9:10	decl	local	r
+9:10	type	i32*
+9:14	span	cast	9:20
+9:20	null
+10:5	span	declaration	10:14
+10:10	decl	local	s
+10:10	type	i32*
+10:12	null
+11:5	span	declaration	11:15
+11:10	decl	local	c
+11:10	type	char
+12:5	span	declaration	12:21
+12:10	decl	local	t
+12:10	type	i32*
+12:14	null
+13:5	span	declaration	13:24
+13:10	decl	local	member
+13:10	type	i32 S::*
+13:19	op	addrof
+13:19	span	addrof	13:23
+13:20	ref	1:8
+13:23	ref	1:16
+14:5	ref	13:10
+14:5	value	i32 S::*
+14:5	span	assign	14:14
+14:12	op	assign
+14:14	null
+15:5	span	declaration	15:21
+15:10	decl	local	paren
+15:10	type	i32*
+15:18	span	parenthesised	15:20
+15:19	null
+-- forge 0
+== nullInC -std=c17
+-- file main.c
+#define NULL ((void*)0)
+int* p = NULL;
+void set(int** q) { *q = 0; }
+-- clang 0
+2:6	decl	variable	p
+2:6	type	i32*
+2:10	null
+3:6	decl	function	set
+3:16	decl	parameter	q
+3:16	type	i32**
+3:19	span	compound	3:29
+3:21	value	i32*
+3:21	op	deref
+3:21	span	assign	3:26
+3:21	span	deref	3:22
+3:22	ref	3:16
+3:24	op	assign
+3:26	null
+-- forge 0
+== argumentDependentLookup
+-- file main.cpp
+namespace lib { struct Item {}; void process(Item) {} void touch(Item) {} }
+template<class T> void touch(T) {}
+void adl(lib::Item item) {
+    process(item);
+    /*overloads:touch*/touch(item);
+}
+-- clang 0
+1:11	decl	namespace	lib
+1:24	decl	struct	lib::Item
+1:38	decl	function	lib::process
+1:46	ref	1:24
+1:52	span	compound	1:53
+1:60	decl	function	lib::touch
+1:66	ref	1:24
+1:72	span	compound	1:73
+2:16	decl	templateParameter	T
+2:24	decl	function	touch
+2:30	ref	2:16
+2:33	span	compound	2:34
+3:6	decl	function	adl
+3:10	ref	1:11
+3:15	ref	1:24
+3:20	decl	parameter	item
+3:20	type	lib::Item
+3:26	span	compound	6:1
+4:5	ref	1:38
+4:5	value	void
+4:5	span	call	4:17
+4:13	ref	3:20
+5:24	ref	overloads:touch
+5:24	value	?
+5:24	span	call	5:34
+5:30	ref	3:20
+-- forge 0
+== overloadResolution
+-- file main.cpp
+int pick(int v) { return v; }
+double pick(double v) { return v; }
+void put(int* p);
+void put(...);
+int use() {
+    /*overloads:pick*/pick(1);
+    /*overloads:put*/put(/*?*/0);
+    return 0;
+}
+-- clang 0
+1:5	decl	function	pick
+1:14	decl	parameter	v
+1:14	type	i32
+1:17	span	compound	1:29
+1:19	span	return	1:26
+1:26	ref	1:14
+2:8	decl	function	pick
+2:20	decl	parameter	v
+2:20	type	f64
+2:23	span	compound	2:35
+2:25	span	return	2:32
+2:32	ref	2:20
+3:6	decl	function	put
+3:15	decl	parameter	p
+3:15	type	i32*
+4:6	decl	function	put
+5:5	decl	function	use
+5:11	span	compound	9:1
+6:23	ref	overloads:pick
+6:23	value	?
+6:23	span	call	6:29
+7:22	ref	overloads:put
+7:22	value	?
+7:22	span	call	7:32
+8:5	span	return	8:12
+-- forge 0
+== implicitMember
+-- file main.cpp
+struct Plain { int v; };
+void assign(Plain& a, const Plain& b) {
+    a.operator=(b);
+}
+-- clang 0
+1:8	decl	struct	Plain
+1:20	decl	field	Plain::v
+1:20	type	i32
+2:6	decl	function	assign
+2:13	ref	1:8
+2:20	decl	parameter	a
+2:20	type	Plain&
+2:29	ref	1:8
+2:36	decl	parameter	b
+2:36	type	const Plain&
+2:39	span	compound	4:1
+3:5	ref	2:20
+3:5	value	Plain
+3:5	span	call	3:18
+3:5	span	member	3:15
+3:7	ref	implicit
+3:17	ref	2:36
+-- forge 0
+== macroInsideMacroArgument
+-- file main.cpp
+#define DECLARE(name) int name = 1
+#define MAKE int made = 2
+#define PAIR(a, b) a; b;
+#define WRAP(a) a;
+WRAP(DECLARE(written))
+WRAP(MAKE)
+PAIR(DECLARE(first), DECLARE(second))
+-- clang 0
+5:14	decl	variable	written
+5:14	type	i32
+6:1	decl	variable	made
+6:1	type	i32
+7:14	decl	variable	first
+7:14	type	i32
+7:30	decl	variable	second
+7:30	type	i32
+-- forge 0
+== precedenceAndBinding -Wno-parentheses -Wno-dangling-else -Wno-shift-op-parentheses -Wno-unused-value
+-- file main.cpp
+struct P { int b; };
+int levels(int a, int b, int c, int d, int* p, P s, P* ps, bool t, bool u) {
+    int r = a - b - c;
+    r = a = b = c;
+    t ? r : r = d;
+    r = *p++;
+    bool v = a < b > c;
+    v = a < b == c > d;
+    r = (int)s.b + (int)-a;
+    r = sizeof a + b;
+    int* q = new int[c]{};
+    r = [&] { return a; }() + 1;
+    if (t)
+        if (u)
+            r = 1;
+        else
+            r = 2;
+    auto m = &P::b;
+    r = s.*m * 2 + ps->*m;
+    r = a * b + c << d < a == b & c ^ d | a;
+    v = t && u || t && !u;
+    r = t || u ? a , b : c;
+    r += a -= b;
+    return r + *q + v;
+}
+-- clang 0
+1:8	decl	struct	P
+1:16	decl	field	P::b
+1:16	type	i32
+2:5	decl	function	levels
+2:16	decl	parameter	a
+2:16	type	i32
+2:23	decl	parameter	b
+2:23	type	i32
+2:30	decl	parameter	c
+2:30	type	i32
+2:37	decl	parameter	d
+2:37	type	i32
+2:45	decl	parameter	p
+2:45	type	i32*
+2:48	ref	1:8
+2:50	decl	parameter	s
+2:50	type	P
+2:53	ref	1:8
+2:56	decl	parameter	ps
+2:56	type	P*
+2:65	decl	parameter	t
+2:65	type	bool
+2:73	decl	parameter	u
+2:73	type	bool
+2:76	span	compound	25:1
+3:5	span	declaration	3:22
+3:9	decl	local	r
+3:9	type	i32
+3:13	ref	2:16
+3:13	span	sub	3:21
+3:13	span	sub	3:17
+3:15	op	sub
+3:17	ref	2:23
+3:19	op	sub
+3:21	ref	2:30
+4:5	ref	3:9
+4:5	value	i32
+4:5	span	assign	4:17
+4:7	op	assign
+4:9	ref	2:16
+4:9	span	assign	4:17
+4:11	op	assign
+4:13	ref	2:23
+4:13	span	assign	4:17
+4:15	op	assign
+4:17	ref	2:30
+5:5	ref	2:65
+5:5	value	i32
+5:5	span	conditional	5:17
+5:7	op	conditional
+5:9	ref	3:9
+5:11	op	conditional
+5:13	ref	3:9
+5:13	span	assign	5:17
+5:15	op	assign
+5:17	ref	2:37
+6:5	ref	3:9
+6:5	value	i32
+6:5	span	assign	6:11
+6:7	op	assign
+6:9	op	deref
+6:9	span	deref	6:11
+6:10	ref	2:45
+6:10	span	postinc	6:11
+6:11	op	postinc
+7:5	span	declaration	7:23
+7:10	decl	local	v
+7:10	type	bool
+7:14	ref	2:16
+7:14	span	gt	7:22
+7:14	span	lt	7:18
+7:16	op	lt
+7:18	ref	2:23
+7:20	op	gt
+7:22	ref	2:30
+8:5	ref	7:10
+8:5	value	bool
+8:5	span	assign	8:22
+8:7	op	assign
+8:9	ref	2:16
+8:9	span	eq	8:22
+8:9	span	lt	8:13
+8:11	op	lt
+8:13	ref	2:23
+8:15	op	eq
+8:18	ref	2:30
+8:18	span	gt	8:22
+8:20	op	gt
+8:22	ref	2:37
+9:5	ref	3:9
+9:5	value	i32
+9:5	span	assign	9:26
+9:7	op	assign
+9:9	span	add	9:26
+9:9	span	cast	9:16
+9:14	ref	2:50
+9:14	span	member	9:16
+9:16	ref	1:16
+9:18	op	add
+9:20	span	cast	9:26
+9:25	op	minus
+9:25	span	minus	9:26
+9:26	ref	2:16
+10:5	ref	3:9
+10:5	value	i32
+10:5	span	assign	10:20
+10:7	op	assign
+10:9	span	add	10:20
+10:9	span	sizeof	10:16
+10:16	ref	2:16
+10:18	op	add
+10:20	ref	2:23
+11:5	span	declaration	11:26
+11:10	decl	local	q
+11:10	type	i32*
+11:14	span	new	11:25
+11:22	ref	2:30
+12:5	ref	3:9
+12:5	value	i32
+12:5	span	assign	12:31
+12:7	op	assign
+12:9	span	add	12:31
+12:9	span	call	12:27
+12:9	span	lambda	12:25
+12:13	span	compound	12:25
+12:15	span	return	12:22
+12:22	ref	2:16
+12:29	op	add
+13:5	span	if	17:17
+13:9	ref	2:65
+14:9	span	if	17:17
+14:13	ref	2:73
+15:13	ref	3:9
+15:13	value	i32
+15:13	span	assign	15:17
+15:15	op	assign
+17:13	ref	3:9
+17:13	value	i32
+17:13	span	assign	17:17
+17:15	op	assign
+18:5	span	declaration	18:19
+18:10	decl	local	m
+18:10	type	i32 P::*
+18:14	op	addrof
+18:14	span	addrof	18:18
+18:15	ref	1:8
+18:18	ref	1:16
+19:5	ref	3:9
+19:5	value	i32
+19:5	span	assign	19:25
+19:7	op	assign
+19:9	ref	2:50
+19:9	span	add	19:25
+19:9	span	mul	19:16
+19:9	span	memberPointer	19:12
+19:10	op	memberPointer
+19:12	ref	18:10
+19:14	op	mul
+19:18	op	add
+19:20	ref	2:56
+19:20	span	arrowPointer	19:25
+19:22	op	arrowPointer
+19:25	ref	18:10
+20:5	ref	3:9
+20:5	value	i32
+20:5	span	assign	20:43
+20:7	op	assign
+20:9	ref	2:16
+20:9	span	bitor	20:43
+20:9	span	bitxor	20:39
+20:9	span	bitand	20:35
+20:9	span	eq	20:31
+20:9	span	lt	20:26
+20:9	span	shl	20:22
+20:9	span	add	20:17
+20:9	span	mul	20:13
+20:11	op	mul
+20:13	ref	2:23
+20:15	op	add
+20:17	ref	2:30
+20:19	op	shl
+20:22	ref	2:37
+20:24	op	lt
+20:26	ref	2:16
+20:28	op	eq
+20:31	ref	2:23
+20:33	op	bitand
+20:35	ref	2:30
+20:37	op	bitxor
+20:39	ref	2:37
+20:41	op	bitor
+20:43	ref	2:16
+21:5	ref	7:10
+21:5	value	bool
+21:5	span	assign	21:25
+21:7	op	assign
+21:9	ref	2:65
+21:9	span	or	21:25
+21:9	span	and	21:14
+21:11	op	and
+21:14	ref	2:73
+21:16	op	or
+21:19	ref	2:65
+21:19	span	and	21:25
+21:21	op	and
+21:24	op	not
+21:24	span	not	21:25
+21:25	ref	2:73
+22:5	ref	3:9
+22:5	value	i32
+22:5	span	assign	22:26
+22:7	op	assign
+22:9	ref	2:65
+22:9	span	conditional	22:26
+22:9	span	or	22:14
+22:11	op	or
+22:14	ref	2:73
+22:16	op	conditional
+22:18	ref	2:16
+22:18	span	comma	22:22
+22:20	op	comma
+22:22	ref	2:23
+22:24	op	conditional
+22:26	ref	2:30
+23:5	ref	3:9
+23:5	value	i32
+23:5	span	addAssign	23:15
+23:7	op	addAssign
+23:10	ref	2:16
+23:10	span	subAssign	23:15
+23:12	op	subAssign
+23:15	ref	2:23
+24:5	span	return	24:21
+24:12	ref	3:9
+24:12	span	add	24:21
+24:12	span	add	24:17
+24:14	op	add
+24:16	op	deref
+24:16	span	deref	24:17
+24:17	ref	11:10
+24:19	op	add
+24:21	ref	7:10
+-- forge 0
