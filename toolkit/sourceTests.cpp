@@ -2524,6 +2524,114 @@ void repeatedInclusionsAreReplayedExactly()
     removeTree(tree);
 }
 
+// A reading that pushes a macro and pops it again leaves the macro as it found it, so it is kept
+// and replayed like any other: own.h, read again in own.cpp. One that leaves a push open, or pops
+// what a reading before it pushed, rests on the unit's other readings: open.h and close.h, read
+// each time, so that open.cpp's second pop gives back the 3 its second push kept and not the 1 of
+// its first. So is one whose pop finds no push at all: close.h in bare.cpp, which popper.cpp, where
+// a push came before it, then reads and does not replay. And one that pops what a push before it
+// kept and pushes again, which leaves as many pushes as it found: swap.h, read in s2.cpp and not
+// replayed from s1.cpp. A push is a question of the key like any other: keep.h, which names Z
+// nowhere else, replays in z2.cpp only as z2.cpp has Z. And a pop leaves the name with what it had
+// before the push: rx.h redefines X between the two, is replayed in x3.cpp, whose X is x1.cpp's,
+// and read in x2.cpp, whose X is another, each unit going on with its own X. What a replay leaves
+// is what the reading left: rx5.h, which defines X before its push, gives y2.cpp the X of 5 its pop
+// gives back.
+void aReadingThatRestoresWhatItPushedIsReplayed()
+{
+    const std::string tree = makeSourceTree(
+        { { "own.h", "#pragma push_macro(\"X\")\n#undef X\n#define X 2\nint a = X;\n#pragma pop_macro(\"X\")\n" },
+          { "open.h", "#pragma push_macro(\"Y\")\n#undef Y\n#define Y 2\n" },
+          { "close.h", "#pragma pop_macro(\"Y\")\n" },
+          { "own.cpp", "#define X 1\n#include \"own.h\"\n#include \"own.h\"\nint b = X;\n" },
+          { "open.cpp", "#define Y 1\n#include \"open.h\"\nint c = Y;\n#include \"close.h\"\nint d = Y;\n#undef Y\n#define Y 3\n#include \"open.h\"\n#include \"close.h\"\nint e = Y;\n" },
+          { "y2.h", "#define Y 2\n" },
+          { "bare.cpp", "#include \"y2.h\"\n#include \"close.h\"\nint f = Y;\n" },
+          { "popper.cpp", "#define Y 1\n#pragma push_macro(\"Y\")\n#undef Y\n#include \"y2.h\"\n#include \"close.h\"\nint g = Y;\n" },
+          { "keep.h", "#pragma push_macro(\"Z\")\n#pragma pop_macro(\"Z\")\nint k;\n" },
+          { "z1.cpp", "#define Z 1\n#include \"keep.h\"\nint z = Z;\n" },
+          { "z2.cpp", "#define Z 2\n#include \"keep.h\"\nint z = Z;\n" },
+          { "swap.h", "#pragma pop_macro(\"Y\")\n#pragma push_macro(\"Y\")\n" },
+          { "s1.cpp", "#define Y 1\n#pragma push_macro(\"Y\")\n#undef Y\n#include \"y2.h\"\n#include \"swap.h\"\nint s = Y;\n" },
+          { "s2.cpp", "#define Y 3\n#pragma push_macro(\"Y\")\n#undef Y\n#include \"y2.h\"\n#include \"swap.h\"\nint s = Y;\n" },
+          { "rx.h", "#pragma push_macro(\"X\")\n#undef X\n#define X 9\n#pragma pop_macro(\"X\")\n" },
+          { "x1.h", "#define X 1\n" },
+          { "x1.cpp", "#include \"x1.h\"\n#include \"rx.h\"\nint x = X;\n" },
+          { "x2.cpp", "#define X 2\n#include \"rx.h\"\nint x = X;\n" },
+          { "x3.cpp", "#include \"x1.h\"\n#include \"rx.h\"\nint x = X;\n" },
+          { "rx5.h", "#define X 5\n#pragma push_macro(\"X\")\n#undef X\n#define X 9\n#pragma pop_macro(\"X\")\n" },
+          { "y1.cpp", "#include \"rx5.h\"\nint x = X;\n" },
+          { "y2.cpp", "#include \"rx5.h\"\nint x = X;\n" } },
+        true);
+    withCurrentDirectory(tree, [&] {
+        SourceSession session;
+        CHECK(session.start().has_value());
+        session.replay(SourceReplay::on);
+        auto program = [&](const SourceUnit& unit) {
+            std::string text;
+            for (const SourceToken& token : unit.tokens)
+                if (!(token.flags & tokenInactive))
+                    text += std::string(session.names().text(token.spelling)) + " ";
+            return text;
+        };
+        SourceUnit own;
+        CHECK(session.preprocess("own.cpp", own).has_value() && own.readings.size() == 3);
+        if (own.readings.size() == 3)
+            CHECK(own.readings[1].variant != 0xFFFFFFFFu && own.readings[2].variant == own.readings[1].variant);
+        CHECK(program(own) == "int a = 2 ; int a = 2 ; int b = 1 ; ");
+        SourceUnit open;
+        CHECK(session.preprocess("open.cpp", open).has_value() && open.readings.size() == 5);
+        if (open.readings.size() == 5)
+            CHECK(std::ranges::all_of(open.readings, [](const SourceReading& reading) { return reading.variant == 0xFFFFFFFFu; }));
+        CHECK(program(open) == "int c = 2 ; int d = 1 ; int e = 3 ; ");
+        SourceUnit bare;
+        SourceUnit popper;
+        CHECK(session.preprocess("bare.cpp", bare).has_value() && session.preprocess("popper.cpp", popper).has_value() && bare.readings.size() == 3 &&
+              popper.readings.size() == 3);
+        if (bare.readings.size() == 3 && popper.readings.size() == 3)
+            CHECK(bare.readings[2].variant == 0xFFFFFFFFu && popper.readings[2].variant == 0xFFFFFFFFu);
+        CHECK(program(bare) == "int f = 2 ; " && program(popper) == "int g = 1 ; ");
+        SourceUnit z1;
+        SourceUnit z2;
+        CHECK(session.preprocess("z1.cpp", z1).has_value() && session.preprocess("z2.cpp", z2).has_value() && z1.readings.size() == 2 && z2.readings.size() == 2);
+        if (z1.readings.size() == 2 && z2.readings.size() == 2)
+            CHECK(z1.readings[1].variant != 0xFFFFFFFFu && z2.readings[1].variant != z1.readings[1].variant);
+        CHECK(program(z2) == "int k ; int z = 2 ; ");
+        SourceUnit s1;
+        SourceUnit s2;
+        CHECK(session.preprocess("s1.cpp", s1).has_value() && session.preprocess("s2.cpp", s2).has_value() && s1.readings.size() == 3 && s2.readings.size() == 3);
+        if (s1.readings.size() == 3)
+            CHECK(s1.readings[2].variant == 0xFFFFFFFFu);
+        CHECK(program(s1) == "int s = 1 ; " && program(s2) == "int s = 3 ; ");
+        SourceUnit x1;
+        SourceUnit x2;
+        SourceUnit x3;
+        CHECK(session.preprocess("x1.cpp", x1).has_value() && session.preprocess("x2.cpp", x2).has_value() && session.preprocess("x3.cpp", x3).has_value() &&
+              x1.readings.size() == 3 && x2.readings.size() == 2 && x3.readings.size() == 3);
+        if (x1.readings.size() == 3 && x2.readings.size() == 2 && x3.readings.size() == 3)
+            CHECK(x1.readings[2].variant != 0xFFFFFFFFu && x2.readings[1].variant != x1.readings[2].variant && x3.readings[2].variant == x1.readings[2].variant);
+        CHECK(program(x1) == "int x = 1 ; " && program(x2) == "int x = 2 ; " && program(x3) == "int x = 1 ; ");
+        SourceUnit y1;
+        SourceUnit y2;
+        CHECK(session.preprocess("y1.cpp", y1).has_value() && session.preprocess("y2.cpp", y2).has_value() && y1.readings.size() == 2 && y2.readings.size() == 2);
+        if (y1.readings.size() == 2 && y2.readings.size() == 2)
+            CHECK(y1.readings[1].variant != 0xFFFFFFFFu && y2.readings[1].variant == y1.readings[1].variant);
+        CHECK(program(y2) == "int x = 5 ; ");
+    });
+    for (std::string_view file : { "own.cpp", "open.cpp", "popper.cpp", "s2.cpp", "x2.cpp", "x3.cpp", "y2.cpp" }) {
+        const Result off = tokensIn(tree, { file, "--expanded", "--json", "--replay", "off" });
+        const Result on = tokensIn(tree, { file, "--expanded", "--json", "--replay", "on" });
+        Strings problems = problemsNamed(on);
+        CHECK(!problems.empty() && problems.back().starts_with("forge tokens: replay: "));
+        if (!problems.empty())
+            problems.pop_back();
+        CHECK(on.out == off.out && on.code == off.code && problems == problemsNamed(off) && off.err.find("pop_macro") == std::string::npos);
+    }
+    const Result checked = tokensIn(tree, { "--all", "--expanded", "--replay", "check" });
+    CHECK(checked.err.find("forge tokens: replay checked 22 units: 0 differ\n") != std::string::npos);
+    removeTree(tree);
+}
+
 // Where a working directory is in its repository is asked of git once a process, and again when a
 // `.git` came or went between the directory and the top git named, or above it when git named none:
 // the answers are git's. A session's start asks it, and running git took most of what starting a
@@ -3096,6 +3204,7 @@ int runSourceTests()
     linesGiveTheLineAndColumnOfEveryByte();
     aUnitIsSlicedByPlaceAndGivesBackTheTextAsWritten();
     repeatedInclusionsAreReplayedExactly();
+    aReadingThatRestoresWhatItPushedIsReplayed();
     aSessionListsSourcesShowsPathsAndAUnitSaysItsDialect();
     aCommandDifferingInOneArgumentIsConfiguredAnew();
     aPathTakenAsCanonicalIsWhatCanonicalPathMakes();

@@ -3147,8 +3147,6 @@ private:
             return false;
         }
         if (word == special.pushMacro || word == special.popMacro) {
-            // What it pushed or pops depends on what came before the reading.
-            unkept();
             // `("NAME")` and nothing else, a plain string: clang obeys nothing else, with an error.
             const bool spelled = tokens.size() == 4 && isPunctuator(tokens[1], Punctuator::leftParen) && isPunctuator(tokens[3], Punctuator::rightParen) &&
                                  tokens[2].literal == LiteralClass::string && tokens[2].suffix == 0 && names.text(tokens[2].spelling).starts_with('"');
@@ -3159,11 +3157,27 @@ private:
             const std::string_view quoted = names.text(tokens[2].spelling);
             const std::uint32_t name = names.id(quoted.substr(1, quoted.size() - 2));
             const auto pushed = std::find_if(pushedMacros.rbegin(), pushedMacros.rend(), [&](const Pushed& entry) { return entry.name == name; });
+            // A push keeps the macro the reading has, which its key then holds; a pop gives back
+            // what a push kept. A reading whose pop takes what a push before it kept, or that finds
+            // none, rests on the unit's other readings and is not kept; one that leaves a push open
+            // is not kept either (`endFrame`). One that pops what it pushed itself leaves the name
+            // as it found it, and is kept: clang's intrin.h, through ucrt's stdlib.h and
+            // corecrt_malloc.h, does. Such a pop notes no write: `keep` records each name the
+            // reading wrote with the macro its slot has where the reading ends, not as it was at
+            // the write, and between the push and the pop the slot changes only by a write the
+            // reading notes (a `#define`, an `#undef`, a reading within it), so that what the pop
+            // gives back is either what such a write recorded or what the slot had all along.
+            note(name);
             if (word == special.pushMacro) {
                 pushedMacros.push_back({ name, slot(name).macro, slot(name).builtin });
             } else if (pushed == pushedMacros.rend()) {
+                unkept();
                 problem(place, "pop_macro without a push_macro of", name);
             } else {
+                const std::size_t index = static_cast<std::size_t>(pushedMacros.rend() - pushed) - 1;
+                for (Frame& frame : frames)
+                    if (frame.pushed > index)
+                        frame.kept = false;
                 // A built-in one comes back too: `__LINE__` kept and then undefined.
                 slot(name).macro = pushed->macro;
                 slot(name).builtin = pushed->builtin;
@@ -4659,10 +4673,10 @@ private:
     // file was found under what name; and for a search by Microsoft's rule that went on through the
     // directories of the files that include it, where that search ended (`SearchKey`). A reading
     // that rests on the unit's other readings is not kept, nor any that includes it: one that reads
-    // `__COUNTER__`, `__INCLUDE_LEVEL__` or `__BASE_FILE__`, pushes or pops a macro, `#import`s, or
-    // stops at a limit. One that ends inside a call's arguments, or whose records name a call, a
-    // branch or a token before it, is not kept either; the reading that includes it keeps its
-    // records as its own.
+    // `__COUNTER__`, `__INCLUDE_LEVEL__` or `__BASE_FILE__`, pops a macro that no push of its own
+    // kept or leaves one of its pushes open, `#import`s, or stops at a limit. One that ends inside
+    // a call's arguments, or whose records name a call, a branch or a token before it, is not kept
+    // either; the reading that includes it keeps its records as its own.
     //
     // A kept reading is a variant: its own records, numbered from where the reading started, and
     // the variants of the readings it includes, at their places among its own. An inclusion whose
@@ -4761,8 +4775,9 @@ private:
     // keyBegin, writeBegin, onceBegin, childBegin: where its entries start in `frameKeys`,
     // `frameWrites`, `frameOnce` and `frameChildren`. outer: the branch its `#include` stands in;
     // at: where that `#include`'s `#` is. depthRel, stackRel: how much deeper than its own its
-    // readings went and its replacements reached in `stack`, for the limits. kept: nothing it
-    // rests on is outside its key and scalars.
+    // readings went and its replacements reached in `stack`, for the limits. pushed: how many
+    // pushes `pushedMacros` held where it starts. kept: nothing it rests on is outside its key and
+    // scalars.
     struct Frame {
         std::uint32_t serial = 0;
         Scalars scalars;
@@ -4780,6 +4795,7 @@ private:
         std::uint32_t outer = 0;
         std::uint32_t at = 0;
         std::uint32_t depthRel = 0;
+        std::size_t pushed = 0;
         bool kept = true;
     };
     // A reading a frame includes, kept or replayed: its variant, the sizes where it started, and
@@ -5041,6 +5057,7 @@ private:
         frame.deepestSaved = std::exchange(deepestStack, stack.size());
         frame.importSaved = std::exchange(importSeen, false);
         frame.outer = outer;
+        frame.pushed = pushedMacros.size();
         frame.at = at;
         frames.push_back(frame);
         if (frameSearches.size() < frames.size())
@@ -5322,7 +5339,7 @@ private:
     {
         const Frame frame = frames.back();
         const bool closedOutsideCall = argumentsOf == 0;
-        const std::uint32_t number = frame.kept && closedOutsideCall ? keep(frame) : none32;
+        const std::uint32_t number = frame.kept && closedOutsideCall && pushedMacros.size() == frame.pushed ? keep(frame) : none32;
         ++replayCounts.read;
         ++(number == none32 ? replayCounts.notKept : replayCounts.kept);
         frames.pop_back();

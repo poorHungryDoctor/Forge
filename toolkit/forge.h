@@ -3581,10 +3581,10 @@ struct SourceBranch {
 // the same place among its kind (the numbers that count in the unit, such as `invocation`, `branch`
 // and a joined string's pieces, from where the reading starts), in every unit of the session.
 // none32 for the unit's own file, with replay off, and for a reading that cannot be said to be so:
-// one that a limit stopped, that reads `__COUNTER__`, `__INCLUDE_LEVEL__` or `__BASE_FILE__`,
-// pushes or pops a macro or `#import`s, and one that includes such a reading; one that ends inside
-// a call's arguments or whose records name a call, branch or token before it; and one whose first
-// or last token is a string, which a string outside it joins.
+// one that a limit stopped, that reads `__COUNTER__`, `__INCLUDE_LEVEL__` or `__BASE_FILE__`, pops
+// a macro that no push of its own kept, leaves a push open or `#import`s, and one that includes
+// such a reading; one that ends inside a call's arguments or whose records name a call, branch or
+// token before it; and one whose first or last token is a string, which a string outside it joins.
 struct SourceReading {
     std::uint32_t file = 0;
     std::uint32_t firstToken = 0;

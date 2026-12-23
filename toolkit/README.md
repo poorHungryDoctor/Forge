@@ -4282,13 +4282,14 @@ the files including it ended. What that reading came to is copied, and each read
 a `variant`: two readings of a session have the same one only when they are alike from their first
 token to their end, in every unit of the session. A reading that rests on the unit's other readings
 is not kept, nor one that includes it: one that reads `__COUNTER__`, `__INCLUDE_LEVEL__` or
-`__BASE_FILE__`, pushes or pops a macro, `#import`s, or stops at a limit. `--replay check` reads each
-unit both ways and makes a difference a problem. Both print on stderr the inclusions replayed and
-read, the MiB kept, and the seconds spent matching keys, copying and finishing units. Over nektar++
-5.0.3 (1311 units, no database) replay reads 1684 of 6508 inclusions and keeps 172 MiB; `--all
---expanded` takes 3.44 s against 3.64 s without it (fastest of 5, interleaved) and 414 MiB against
-184 MiB: copying the replayed tokens (0.94 s) and finishing the units they stand in (1.14 s) take
-most of what not reading them saves.
+`__BASE_FILE__`, pops a macro that no `push_macro` of its own kept or leaves one of its pushes open,
+`#import`s, or stops at a limit; one that pushes a macro and pops it again is kept. `--replay check`
+reads each unit both ways and makes a difference a problem. Both print on stderr the inclusions
+replayed and read, the MiB kept, and the seconds spent matching keys, copying and finishing units.
+Over nektar++ 5.0.3 (1311 units, no database) replay reads 1684 of 6508 inclusions and keeps
+172 MiB; `--all --expanded` takes 3.44 s against 3.64 s without it (fastest of 5, interleaved) and
+414 MiB against 184 MiB: copying the replayed tokens (0.94 s) and finishing the units they stand in
+(1.14 s) take most of what not reading them saves.
 
 How it reads:
 
