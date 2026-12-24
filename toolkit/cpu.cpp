@@ -33,9 +33,6 @@
 #include <shellapi.h>
 #include <tlhelp32.h>
 #include <winternl.h>
-#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
-#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
-#endif
 std::mutex& forgeDbgHelpMutex();
 #elif defined(__linux__)
 #include <cerrno>
@@ -3225,8 +3222,7 @@ int sampleChildWindows(const SampleChildOptions& options, Sink out, Sink err)
             } while (Thread32Next(snap.value, &te));
         };
 
-        Handle timer(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS));
-        if (!timer.value) timer.reset(CreateWaitableTimerW(nullptr, TRUE, nullptr));
+        Handle timer = createFineTimer();
 
         auto waitNextTick = [&]() -> bool {
             if (timer.value) {

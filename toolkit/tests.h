@@ -369,6 +369,10 @@ void jsonWriterWritesNumbersInTheFormTheCallerChooses();
 void jsonWriterRejectsMisuseByName();
 void graphAlgorithmTests();
 void retiredOptionsNameTheirReplacement();
+#ifdef _WIN32
+void replaceFailureLeavesTheFilesEachCodeAllows();
+void replaceWaitsOutHoldsWithinOneBudgetPerProcess();
+#endif
 
 // formatTests.cpp
 void lfRoundTrips();

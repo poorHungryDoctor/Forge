@@ -2737,6 +2737,10 @@ int runPlanTests()
 {
     int before = checks, failedBefore = failures;
     graphAlgorithmTests();
+#ifdef _WIN32
+    replaceFailureLeavesTheFilesEachCodeAllows();
+    replaceWaitsOutHoldsWithinOneBudgetPerProcess();
+#endif
     planStrictSchemaAndArithmetic();
     planCheckWavesAndCriticalOracles();
     planCutOracleAndEdgeCases();

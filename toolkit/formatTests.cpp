@@ -752,7 +752,10 @@ void lockedFileGivesAWriteOrReadErrorAndLeavesNoTempFile(std::string_view clangF
 
     // No FILE_SHARE_DELETE: readFile's own open (GENERIC_READ, FILE_SHARE_READ) is still compatible
     // and succeeds, but replaceFileContents' ReplaceFileW cannot complete while this handle stays
-    // open, so the failure is proven on the write side without ever corrupting the read path.
+    // open, so the failure is proven on the write side without ever corrupting the read path. The
+    // write waits out the process's whole budget for held files first, made whole here so that the
+    // test does not depend on the tests before it.
+    resetReplaceHoldBudget();
     HANDLE lock = CreateFileW(utf8ToUtf16(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                               FILE_ATTRIBUTE_NORMAL, nullptr);
     CHECK(lock != INVALID_HANDLE_VALUE);
@@ -763,6 +766,7 @@ void lockedFileGivesAWriteOrReadErrorAndLeavesNoTempFile(std::string_view clangF
         CHECK(result.error().starts_with("cannot write " + path) || result.error().starts_with("cannot read " + path));
 
     CloseHandle(lock);
+    resetReplaceHoldBudget();
 
     CHECK(filesInDir(dir).size() == 1); // only fixture.cpp: no leftover *.forge-*.tmp file
     removeAll(dir);

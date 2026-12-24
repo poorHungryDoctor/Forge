@@ -1530,6 +1530,18 @@ void closeNativeHandle(void* handle) noexcept
     CloseHandle(handle);
 }
 
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002 // Windows 10 1803; older SDKs lack the name
+#endif
+
+Handle createFineTimer()
+{
+    Handle timer(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS));
+    if (!timer)
+        timer.reset(CreateWaitableTimerW(nullptr, FALSE, nullptr));
+    return timer;
+}
+
 std::string luidText(std::uint32_t high, std::uint32_t low)
 {
     char text[17];
@@ -3694,6 +3706,94 @@ std::string uniqueSuffix()
     return buffer;
 }
 
+#ifdef _WIN32
+// What is left of the process's `replaceHoldBound`, in steady_clock ticks; atomic, as format's
+// workers replace files at once and each takes its own waiting from it.
+static std::atomic<std::chrono::steady_clock::rep> replaceHoldLeft{
+    std::chrono::duration_cast<std::chrono::steady_clock::duration>(replaceHoldBound).count()
+};
+
+void resetReplaceHoldBudget()
+{
+    replaceHoldLeft = std::chrono::duration_cast<std::chrono::steady_clock::duration>(replaceHoldBound).count();
+}
+
+// What each code leaves on disk, as the `ReplaceFileW` documentation gives it with no backup name
+// (learn.microsoft.com, "ReplaceFileW function (winbase.h)", Return value), decides what is done:
+// - 1176 `ERROR_UNABLE_TO_MOVE_REPLACEMENT`: "The replacement file could not be renamed. If
+//   lpBackupFileName was specified, the replaced and replacement files retain their original file
+//   names. Otherwise, the replaced file no longer exists and the replacement file exists under its
+//   original name." The target is gone and temp holds the only copy of the new contents, so temp is
+//   moved onto the target, and kept if that fails.
+// - 1177 `ERROR_UNABLE_TO_MOVE_REPLACEMENT_2`: "The replacement file could not be moved. The
+//   replacement file still exists under its original name; however, it has inherited the file
+//   streams and attributes from the file it is replacing. The file to be replaced still exists with
+//   a different name. If lpBackupFileName is specified, it will be the name of the replaced file."
+//   The target's name is free and temp is the finished replacement, as after 1176, so the same move
+//   ends the replace. With no backup name the documentation gives no name for the old file, so it
+//   is left where `ReplaceFileW` put it.
+// - Any other code: "If any other error is returned, such as ERROR_INVALID_PARAMETER, the replaced
+//   and replacement files will retain their original file names." The target is untouched, so temp
+//   can go.
+// Of those other codes, a hold by another process is waited out: 32 `ERROR_SHARING_VIOLATION`, which
+// a holder that opened the target without FILE_SHARE_DELETE gave in a probe (a 1,609 ms hold made
+// on purpose), and 1175 `ERROR_UNABLE_TO_REMOVE_REPLACED`, which failed `forge plan run` twice in
+// the field and was not reproduced (`replaceHoldBound`). And 5 `ERROR_ACCESS_DENIED` unless the
+// target is read-only, which fails at once: a probe on a 16-core `Ryzen AI MAX+ PRO 395` (Windows 11,
+// NTFS) gave 5 for a target another handle had set to delete on close (`FileDispositionInfo`),
+// and `GetFileAttributesW` failed on it with 5 too. Once that handle closed the target was gone,
+// and `ReplaceFileW` gave 2 `ERROR_FILE_NOT_FOUND`, which fails at once as any other code: the
+// file was deleted by its holder, not by the replace. A target mapped into memory (a view kept, its
+// handles closed, read-only or read-write) gave no error there: the replace succeeded, so nothing
+// is waited for it.
+// The wait comes from the process's budget, so that a lasting hold costs the whole process
+// `replaceHoldBound` once, not each file; once it is spent a hold fails at once.
+std::optional<std::expected<void, std::string>> settleReplaceFailure(unsigned long error, const std::wstring& target,
+                                                                     const std::wstring& temp, ReplaceHoldWait& wait)
+{
+    if (error == ERROR_UNABLE_TO_MOVE_REPLACEMENT || error == ERROR_UNABLE_TO_MOVE_REPLACEMENT_2) {
+        if (MoveFileExW(temp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING))
+            return std::expected<void, std::string>{};
+        const DWORD moveError = GetLastError();
+        return std::unexpected("cannot write " + utf16ToUtf8(target) + ": Windows error " + std::to_string(error) +
+                               ", which left no file there, and moving the new contents there failed: Windows error " +
+                               std::to_string(moveError) + "; they are kept in " + utf16ToUtf8(temp));
+    }
+    bool held = error == ERROR_SHARING_VIOLATION || error == ERROR_UNABLE_TO_REMOVE_REPLACED;
+    if (error == ERROR_ACCESS_DENIED) {
+        const DWORD attributes = GetFileAttributesW(target.c_str()); // fails, with 5, on a delete-pending file
+        held = attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_READONLY) == 0;
+    }
+    if (!held) {
+        DeleteFileW(temp.c_str());
+        return std::unexpected("cannot write " + utf16ToUtf8(target) + ": Windows error " + std::to_string(error));
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const auto spent = (now - wait.charged).count();
+    wait.charged = now;
+    if (replaceHoldLeft.fetch_sub(spent, std::memory_order_relaxed) - spent <= 0) {
+        DeleteFileW(temp.c_str());
+        return std::unexpected("cannot write " + utf16ToUtf8(target) + ": Windows error " + std::to_string(error) +
+                               ", the file still held by another process after " +
+                               std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(now - wait.start).count()) +
+                               " ms, and the process's " + std::to_string(replaceHoldBound.count()) +
+                               " ms budget for waiting on held files ran out");
+    }
+    if (!wait.timer)
+        wait.timer = createFineTimer();
+    LARGE_INTEGER due{};
+    due.QuadPart = -10000LL * replaceHoldStep.count(); // relative, in 100 ns units
+    if (!wait.timer || !SetWaitableTimer(wait.timer.value, &due, 0, nullptr, nullptr, FALSE) ||
+        WaitForSingleObject(wait.timer.value, INFINITE) != WAIT_OBJECT_0) {
+        const DWORD timerError = GetLastError();
+        DeleteFileW(temp.c_str());
+        return std::unexpected("cannot write " + utf16ToUtf8(target) + ": Windows error " + std::to_string(error) +
+                               ", and no timer to wait for a retry: Windows error " + std::to_string(timerError));
+    }
+    return std::nullopt;
+}
+#endif
+
 std::expected<void, std::string> replaceFileContents(std::string_view path, std::string_view bytes)
 {
     // A name that cannot collide with another writer's, so no coordination with other forge runs is
@@ -3713,18 +3813,16 @@ std::expected<void, std::string> replaceFileContents(std::string_view path, std:
     DWORD error = ok ? 0 : GetLastError();
     CloseHandle(handle);
 
-    if (ok)
-    {
-        std::wstring wideTarget = utf8ToUtf16(path);
-        ok = ReplaceFileW(wideTarget.c_str(), wideTemp.c_str(), nullptr, REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr) != 0;
-        if (!ok)
-            error = GetLastError();
-    }
     if (!ok)
     {
         DeleteFileW(wideTemp.c_str());
         return std::unexpected("cannot write " + std::string(path) + ": Windows error " + std::to_string(error));
     }
+    const std::wstring wideTarget = utf8ToUtf16(path);
+    ReplaceHoldWait wait;
+    while (!ReplaceFileW(wideTarget.c_str(), wideTemp.c_str(), nullptr, REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr))
+        if (auto settled = settleReplaceFailure(GetLastError(), wideTarget, wideTemp, wait))
+            return *std::move(settled);
     return {};
 #else
     std::string pathOwned(path);

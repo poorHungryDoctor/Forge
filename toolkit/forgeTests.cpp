@@ -1002,3 +1002,182 @@ void retiredOptionsNameTheirReplacement()
     CHECK(literal.code == 1 && literal.err.empty());
     removeAll(dir);
 }
+
+#ifdef _WIN32
+// Each file in dir and its contents, as "name=contents;" sorted by name: what a replace left on
+// disk.
+static std::string filesWithContents(const std::string& dir)
+{
+    std::vector<std::string> names = filesInDir(dir);
+    std::sort(names.begin(), names.end());
+    std::string listed;
+    for (const auto& name : names)
+        listed += name + "=" + readFile(dir + name).value_or("<unreadable>") + ";";
+    return listed;
+}
+
+// What `settleReplaceFailure` leaves on disk after each code, each case's files made by hand as
+// `ReplaceFileW` leaves them (its documentation, quoted at the definition): a hold (32, 1175, or 5
+// on a target that is not read-only) is tried again with both files kept; 1176 and 1177, which take
+// the target away, move the new contents onto it, and keep them in the temporary file when that
+// fails; any other code, and a timer that cannot wait, delete the temporary file and leave the
+// target.
+void replaceFailureLeavesTheFilesEachCodeAllows()
+{
+    resetReplaceHoldBudget();
+    const std::string dir = makeTempDir();
+    const std::string target = dir + "state.json", temp = dir + "state.json.tmp", renamed = dir + "renamed";
+    const std::wstring wideTarget = utf8ToUtf16(target), wideTemp = utf8ToUtf16(temp);
+    auto lay = [&](bool withTarget) {
+        for (const std::string& file : { target, temp, renamed })
+            DeleteFileW(utf8ToUtf16(file).c_str());
+        if (withTarget)
+            writeFixture(target, "old");
+        writeFixture(temp, "new");
+    };
+    auto settleOnce = [&](unsigned long error) {
+        ReplaceHoldWait wait;
+        return settleReplaceFailure(error, wideTarget, wideTemp, wait);
+    };
+    for (unsigned long held : { 32ul, 1175ul }) {
+        lay(true);
+        CHECK(!settleOnce(held).has_value());
+        CHECK(filesWithContents(dir) == "state.json=old;state.json.tmp=new;");
+    }
+    lay(true);
+    CHECK(SetFileAttributesW(wideTarget.c_str(), FILE_ATTRIBUTE_READONLY));
+    auto readOnly = settleOnce(5);
+    CHECK(readOnly && !*readOnly && readOnly->error() == "cannot write " + target + ": Windows error 5");
+    CHECK(SetFileAttributesW(wideTarget.c_str(), FILE_ATTRIBUTE_NORMAL));
+    CHECK(filesWithContents(dir) == "state.json=old;");
+    lay(true);
+    {
+        // A target another handle set to delete on close gives 5 too, and is a hold.
+        Handle deleting(CreateFileW(wideTarget.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        FILE_DISPOSITION_INFO disposition{ TRUE };
+        CHECK(deleting && SetFileInformationByHandle(deleting.value, FileDispositionInfo, &disposition, sizeof disposition));
+        CHECK(!settleOnce(5).has_value());
+    }
+    CHECK(filesWithContents(dir) == "state.json.tmp=new;"); // its holder deleted it; the new contents are kept
+    lay(true);
+    auto other = settleOnce(87); // `ERROR_INVALID_PARAMETER`, the documentation's example of any other code
+    CHECK(other && !*other && other->error() == "cannot write " + target + ": Windows error 87");
+    CHECK(filesWithContents(dir) == "state.json=old;");
+    lay(false);
+    auto moved = settleOnce(1176);
+    CHECK(moved && moved->has_value());
+    CHECK(filesWithContents(dir) == "state.json=new;");
+    lay(false);
+    // A read-only file made at the target's name since makes the move fail, where deleting the
+    // temporary file would not.
+    writeFixture(target, "other");
+    CHECK(SetFileAttributesW(wideTarget.c_str(), FILE_ATTRIBUTE_READONLY));
+    auto kept = settleOnce(1176);
+    CHECK(kept && !*kept &&
+          kept->error() == "cannot write " + target +
+                               ": Windows error 1176, which left no file there, and moving the new contents there "
+                               "failed: Windows error 5; they are kept in " +
+                               temp);
+    CHECK(SetFileAttributesW(wideTarget.c_str(), FILE_ATTRIBUTE_NORMAL));
+    CHECK(filesWithContents(dir) == "state.json=other;state.json.tmp=new;");
+    lay(false);
+    writeFixture(renamed, "old"); // where 1177 leaves the old contents, under a name it does not report
+    auto finished = settleOnce(1177);
+    CHECK(finished && finished->has_value());
+    CHECK(filesWithContents(dir) == "renamed=old;state.json=new;");
+    lay(true);
+    {
+        ReplaceHoldWait wait;
+        wait.timer = Handle(CreateEventW(nullptr, FALSE, FALSE, nullptr)); // no timer: `SetWaitableTimer` fails
+        auto untimed = settleReplaceFailure(32, wideTarget, wideTemp, wait);
+        CHECK(untimed && !*untimed &&
+              untimed->error() == "cannot write " + target +
+                                      ": Windows error 32, and no timer to wait for a retry: Windows error 6");
+    }
+    CHECK(filesWithContents(dir) == "state.json=old;");
+    resetReplaceHoldBudget();
+    removeAll(dir);
+}
+
+// The process's one wait budget, through replaceFileContents and `settleReplaceFailure`, against a
+// handle without FILE_SHARE_DELETE: a hold released inside the budget lands after the release; a
+// hold that lasts spends the whole budget once, in tries spaced by the timer's wait; after that a
+// hold fails at once, saying the budget ran out.
+void replaceWaitsOutHoldsWithinOneBudgetPerProcess()
+{
+    resetReplaceHoldBudget();
+    const std::string dir = makeTempDir();
+    const std::string path = dir + "state.json", temp = dir + "state.json.tmp";
+    const std::wstring widePath = utf8ToUtf16(path), wideTemp = utf8ToUtf16(temp);
+    writeFixture(path, "old\n");
+    auto hold = [&] {
+        return Handle(CreateFileW(widePath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr));
+    };
+    // The ms a message of a hold the budget ran out on names, or nothing when it is not that
+    // message.
+    auto heldMs = [&](const std::string& message) -> std::optional<long long> {
+        const std::string head = "cannot write " + path + ": Windows error 32, the file still held by another process after ";
+        const std::string tail = " ms, and the process's 5000 ms budget for waiting on held files ran out";
+        if (message.size() <= head.size() + tail.size() || !message.starts_with(head) || !message.ends_with(tail))
+            return std::nullopt;
+        const char* last = message.data() + message.size() - tail.size();
+        long long ms = -1;
+        const auto [end, failure] = std::from_chars(message.data() + head.size(), last, ms);
+        if (failure != std::errc() || end != last)
+            return std::nullopt;
+        return ms;
+    };
+    {
+        Handle held = hold();
+        CHECK(held);
+        std::chrono::steady_clock::time_point releasing;
+        std::thread release([&] {
+            std::this_thread::sleep_for(replaceHoldBound / 4);
+            releasing = std::chrono::steady_clock::now();
+            held.reset();
+        });
+        auto written = replaceFileContents(path, "new\n");
+        const auto returned = std::chrono::steady_clock::now();
+        release.join();
+        CHECK(written.has_value());
+        CHECK(returned >= releasing); // the try that met the hold was repeated until the hold ended
+    }
+    CHECK(filesWithContents(dir) == "state.json=new\n;");
+    resetReplaceHoldBudget();
+    writeFixture(temp, "newer\n");
+    {
+        ReplaceHoldWait wait;
+        std::optional<std::expected<void, std::string>> settled;
+        long long tries = 0;
+        do {
+            ++tries;
+            settled = settleReplaceFailure(ERROR_SHARING_VIOLATION, widePath, wideTemp, wait);
+        } while (!settled);
+        CHECK(std::chrono::steady_clock::now() - wait.start >= replaceHoldBound);
+        // Each wait but the last lasts at least 1 ms (its due time; 1.01 ms the least of 9,000 on a
+        // `Ryzen AI MAX+ PRO 395`), so at most 5,001 tries: a try without a wait (62 us there)
+        // would make tens of thousands. A 1 ms wait took median 1.54 ms there, about 3,200 tries; a
+        // step of 10 ms or more allows at most 501.
+        CHECK(tries > 500 && tries <= 5001);
+        CHECK(!*settled);
+        const auto ms = heldMs(settled->error());
+        CHECK(ms && *ms >= replaceHoldBound.count());
+    }
+    CHECK(filesWithContents(dir) == "state.json=new\n;");
+    {
+        // A quarter of the bound: a budget per file would wait all of it.
+        Handle held = hold();
+        CHECK(held);
+        const auto start = std::chrono::steady_clock::now();
+        auto written = replaceFileContents(path, "newest\n");
+        CHECK(std::chrono::steady_clock::now() - start < replaceHoldBound / 4);
+        const auto ms = written ? std::nullopt : heldMs(written.error());
+        CHECK(ms && *ms < replaceHoldBound.count() / 4);
+    }
+    CHECK(filesWithContents(dir) == "state.json=new\n;");
+    resetReplaceHoldBudget();
+    removeAll(dir);
+}
+#endif

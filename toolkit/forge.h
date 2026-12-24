@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <charconv>
+#include <chrono>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -610,6 +611,12 @@ struct Handle {
         value = handle;
     }
 };
+
+// A waitable timer whose 1 ms wait ends after 1.5 ms (measured; 15.8 ms on the fallback timer,
+// `replaceHoldStep` has the measurements): a high-resolution timer (Windows 10 1803 and later),
+// else an ordinary one, which waits the system tick; both auto-reset. Empty when neither can be
+// made.
+Handle createFineTimer();
 #endif
 
 // What a finished child process wrote and how it exited. exitCode: the process's own exit code on
@@ -1681,9 +1688,58 @@ std::string uniqueSuffix();
 // Replaces the file at path with bytes atomically: writes a temporary file in the same directory,
 // then replaces the target with it (ReplaceFileW on Windows, which keeps the original's attributes;
 // fchmod to the original's mode then rename on POSIX, which keeps the temporary file's mode
-// otherwise). path: an existing file, UTF-8. bytes: the new contents. Returns nothing, or a named
-// error with the file untouched.
+// otherwise). On Windows a replace that another process's open handle blocks is retried, within a
+// wait budget the whole process shares (`settleReplaceFailure`). path: an existing file, UTF-8.
+// bytes: the new contents. Returns nothing, or a named error with the file untouched, except where
+// `ReplaceFileW` itself took the file away (Windows errors 1176 and 1177) and moving the new contents
+// onto it failed too: the error then names the temporary file that holds them.
 std::expected<void, std::string> replaceFileContents(std::string_view path, std::string_view bytes);
+
+// How long replaceFileContents may wait, in total over every replace in the process, for other
+// processes to close the files it replaces. Reasoned, as the holder seen in the field was never
+// caught: Windows error 1175 failed `forge plan run`'s write of its state twice, at the end of full
+// builds on a 4-core i5-1035G4, and its cause was not reproduced in 26,000 probe writes (20,000 of
+// a 50 KB to 4.5 MB file on a 16-core `Ryzen AI Max+ 395`, 6,000 of a 2.7 MB one on the i5,
+// Defender real-time protection on and the indexer running on both). A guess, unconfirmed: an
+// on-access scan of the files the build had just linked. 5 s is 13 times the i5's longest probe
+// write (382 ms), 80 times the longest delay an on-access scan added to the first open of a new
+// file on the `Ryzen` (62.7 ms over 600 files), and above a 1,609 ms hold made there on purpose,
+// which gave error 32 and landed on retry. One budget per process, not per file: a lasting hold (an
+// editor) would otherwise cost each of N files the whole bound, N times 5 s for `forge format` over
+// N held files.
+constexpr std::chrono::milliseconds replaceHoldBound{ 5000 };
+
+// The due time of each wait between tries while the file is held, so a try comes every 1.5 ms
+// (measured; 15.8 ms on the fallback timer): 1 ms is the finest a `createFineTimer` wait gives, and
+// a failing try costs a twenty-fifth of that wait. On a 16-core `Ryzen AI MAX+ PRO 395` with 21 to
+// 24% of the CPU busy, minimum over interleaved runs: a 1 ms wait of the high-resolution timer took
+// median 1.54 ms (least 1.01, most 11.55, 3 runs of 1000 in each of 3 rounds), of the fallback
+// timer median 15.81 ms (the system tick); a `ReplaceFileW` failing with 32 against a held target
+// took median 61.9 us (least 51.4 us, 5 runs of 1000 in each of 3 rounds).
+constexpr std::chrono::milliseconds replaceHoldStep{ 1 };
+
+#ifdef _WIN32
+// One replace's waiting, as `settleReplaceFailure` keeps it. start: before the first try. charged:
+// how far this replace's time has been taken from the process's budget. timer: made at the first
+// hold.
+struct ReplaceHoldWait {
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point charged = start;
+    Handle timer;
+};
+
+// What replaceFileContents does after `ReplaceFileW(target, temp)` failed with error. Returns
+// nothing to try again, after waiting `replaceHoldStep`; else the replace's result, with temp
+// deleted where that loses nothing. The rules, and the measurements behind them, are in the comment
+// at the definition. error: `GetLastError()` of the failed call. target, temp: the two paths given
+// to `ReplaceFileW`. wait: this replace's, the same on every call.
+std::optional<std::expected<void, std::string>> settleReplaceFailure(unsigned long error, const std::wstring& target,
+                                                                     const std::wstring& temp, ReplaceHoldWait& wait);
+
+// Gives the process its whole `replaceHoldBound` of waiting again. For tests only: one test process
+// makes many replaces, and a test that holds a file must not find the budget spent.
+void resetReplaceHoldBudget();
+#endif
 
 // Writes bytes to path atomically, creating the file first when it does not exist (opening for
 // append never truncates one), then replacing it with replaceFileContents. path: UTF-8.
