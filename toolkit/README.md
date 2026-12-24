@@ -4290,10 +4290,18 @@ directory (`-resource-dir`, the one beside the compiler, or on Windows the pinne
 without a command) and the readings within them alone, and read every other inclusion each time.
 Each prints on stderr the inclusions replayed and read, the MiB kept, and the seconds spent matching
 keys, copying and finishing units.
-Over nektar++ 5.0.3 (1311 units, no database) replay reads 1684 of 6508 inclusions and keeps
-172 MiB; `--all --expanded` takes 3.44 s against 3.64 s without it (fastest of 5, interleaved) and
-414 MiB against 184 MiB: copying the replayed tokens (0.94 s) and finishing the units they stand in
-(1.14 s) take most of what not reading them saves.
+Over nektar++ 5.0.3 (1311 units, no database), before a reading that pushes and pops was kept,
+replay reads 1684 of 6508 inclusions and keeps 172 MiB; `--all --expanded` takes 3.44 s against
+3.64 s without it (fastest of 5, interleaved) and 414 MiB against 184 MiB: copying the replayed
+tokens (0.94 s) and finishing the units they stand in (1.14 s) take most of what not reading them
+saves.
+
+`--replay on` keeps every variant it can, with no bound on its memory. Keeping the readings that
+push and pop raised its peak commit (one run each of `forge tokens --all --expanded --replay on`,
+without and with that rule) from 1,048 to 1,882 MiB on micropython, 1,992 to 4,730 MiB on
+JarkViewer, 1,211 to 5,942 MiB on rocksdb and 1,139 to 13,203 MiB on folly. `--replay resource` is
+the mode for large trees: on 20 trees, these four among them, its peak was 22 to 96 MiB above
+`--replay off`'s, one run each.
 
 How it reads:
 
