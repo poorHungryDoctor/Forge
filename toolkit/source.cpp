@@ -6912,11 +6912,13 @@ struct HeaderLookups {
 // of the first directories are clang's resource directory's (`IncludeRoot::resource`). note: what
 // was not found and what such a unit then reads, in words, said once a run; empty when nothing was.
 // problem, missing: the gcc's that failed when asked, a problem of each such unit (`CompilerHeaders`).
+// msvc: on Windows, why no MSVC or Windows SDK was found (`MissingHeaders`); empty when they were.
 struct InstalledHeaders {
     std::vector<std::string> directories;
     std::vector<std::string> quote;
     std::size_t resource = 0;
     std::string note;
+    std::string msvc;
     std::string_view problem;
     std::string_view missing;
 };
@@ -6941,13 +6943,9 @@ InstalledHeaders installedHeaderDirectories(bool c, HeaderLookups& lookups)
     const std::string include = environmentValue("INCLUDE");
     std::vector<std::string> found = windowsHeaderDirectories(include.empty() ? std::nullopt : std::optional<std::string_view>(include), programFilesDirectories());
     if (found.empty())
-        made.note.assign("no installed headers found (")
-            .append(include.empty() ? "INCLUDE is not set, and no Visual Studio or Windows SDK is under ProgramFiles or ProgramFiles(x86)" : "INCLUDE names no directory")
-            .append("): units without a compile command read only the repository's headers")
-            .append(resource.empty() ? "" : " and clang's own");
+        made.msvc = include.empty() ? "INCLUDE is not set, and no Visual Studio or Windows SDK is under ProgramFiles or ProgramFiles(x86)" : "INCLUDE names no directory";
     if (resource.empty())
-        made.note.append(made.note.empty() ? "" : "; ")
-            .append("no clang's own headers beside forge or in the toolchain cache (no lib/clang/<version>/include beside ")
+        made.note.assign("no clang's own headers beside forge or in the toolchain cache (no lib/clang/<version>/include beside ")
             .append(forge.empty() ? std::string_view("forge.exe, whose path Windows did not give") : std::string_view(forge))
             .append(" or ")
             .append(llvm.empty() ? std::string_view("LOCALAPPDATA's toolchains, LOCALAPPDATA not set") : std::string_view(llvm))
@@ -7339,6 +7337,7 @@ struct Session {
     // for once a session when a unit without a command is first read; their notes of what was not
     // found are said once (`SourceSession::missingHeaders`).
     std::optional<InstalledHeaders> installedSets[2];
+    std::vector<std::string> withoutMsvc; // the units read without a command and with no MSVC found
     HeaderLookups lookups;
     // Whether a command's MSVC, its Windows SDK came from the scan of ProgramFiles
     // (`MsvcDirectories`), said once by `forge tokens` (`msvcScanNote`).
@@ -7435,6 +7434,7 @@ struct Session {
         std::size_t set = 0;
         std::size_t roots = 0;
         CommandOptions options;
+        bool withoutMsvc = false; // no command, and no MSVC found: counted in `withoutMsvc` once read
     };
     // Each configuration configure made, kept for the session by its key (setConfigureKey):
     // readCommand and the searches of the root lists and of the predefined sets ran for each unit,
@@ -7528,6 +7528,7 @@ struct Session {
             configuredByHash.add(key, index);
         else
             configured[last].next = index;
+        made.withoutMsvc = command == nullptr && !installed(c).msvc.empty();
         CommandOptions& options = made.options = readCommand(command, c, command != nullptr ? nullptr : &installed(c), lookups);
         msvcToolsScanned = msvcToolsScanned || options.msvcToolsScanned;
         msvcKitScanned = msvcKitScanned || options.msvcKitScanned;
@@ -7801,6 +7802,8 @@ struct Session {
         SourceFile& main = files.open(path, set.mode);
         if (!main.error.empty())
             return std::unexpected(main.error);
+        if (with.withoutMsvc)
+            withoutMsvc.push_back(path);
         const std::string_view mainName = entry != nullptr ? std::string_view(entry->command.file) : shown(path);
         auto start = set.starts.find(with.options.defines);
         if (start == set.starts.end()) {
@@ -9579,13 +9582,44 @@ std::string SourceSession::walkNote() const
     return session.repository.notListed() + ": read every file below " + session.repository.root + " that no .gitignore names";
 }
 
-std::vector<std::string_view> SourceSession::missingHeaders() const
+void MissingHeaders::add(MissingHeaders other)
 {
-    std::vector<std::string_view> notes;
-    for (const std::optional<InstalledHeaders>& set : state->session.installedSets)
-        if (set && !set->note.empty() && std::ranges::find(notes, set->note) == notes.end())
-            notes.emplace_back(set->note);
-    return notes;
+    for (std::string& note : other.notes)
+        notes.push_back(std::move(note));
+    std::ranges::sort(notes);
+    notes.erase(std::unique(notes.begin(), notes.end()), notes.end());
+    if (msvc.empty())
+        msvc = std::move(other.msvc);
+    for (std::string& unit : other.msvcUnits)
+        msvcUnits.push_back(std::move(unit));
+    std::ranges::sort(msvcUnits);
+    msvcUnits.erase(std::unique(msvcUnits.begin(), msvcUnits.end()), msvcUnits.end());
+}
+
+std::vector<std::string> MissingHeaders::lines() const
+{
+    std::vector<std::string> said = notes;
+    if (!msvc.empty() && !msvcUnits.empty())
+        said.push_back("no MSVC or Windows SDK found (" + msvc + "): " + std::to_string(msvcUnits.size()) +
+                       (msvcUnits.size() == 1 ? " unit without a compile command was read without its headers"
+                                              : " units without a compile command were read without their headers") +
+                       "; install the Visual Studio Build Tools with the C++ workload, or run toolkit/fetchMsvc.sh from a clone of forge's repository");
+    return said;
+}
+
+MissingHeaders SourceSession::missingHeaders() const
+{
+    const Session& session = state->session;
+    MissingHeaders missing;
+    for (const std::optional<InstalledHeaders>& set : session.installedSets)
+        if (set) {
+            if (!set->note.empty())
+                missing.notes.push_back(set->note);
+            if (!set->msvc.empty())
+                missing.msvc = set->msvc;
+        }
+    missing.add({ {}, {}, session.withoutMsvc });
+    return missing;
 }
 
 int tokensCommand(std::span<const std::string_view> args, Sink out, Sink err)
@@ -9673,8 +9707,8 @@ int tokensCommand(std::span<const std::string_view> args, Sink out, Sink err)
     if (const std::string walk = source.walkNote(); !walk.empty())
         say(err, "forge tokens: " + walk + "\n");
     if (expanded || reference)
-        for (const std::string_view note : source.missingHeaders())
-            say(err, "forge tokens: " + std::string(note) + "\n");
+        for (const std::string& line : source.missingHeaders().lines())
+            say(err, "forge tokens: " + line + "\n");
     if ((session.msvcToolsScanned || session.msvcKitScanned) && (expanded || reference))
         say(err, "forge tokens: " + msvcScanNote(session.msvcToolsScanned, session.msvcKitScanned) + "\n");
     reportReplay(session, err);

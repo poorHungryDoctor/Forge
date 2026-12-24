@@ -9728,8 +9728,8 @@ int resolvedCommand(std::span<const std::string_view> args, Sink out, Sink err)
     const int code = arguments->all ? resolvedOfAll(*arguments, units, out, err) : resolvedOfFile(*arguments, units, out, err);
     if (const std::string walk = units.session.walkNote(); !walk.empty())
         say(err, "forge tokens: " + walk + "\n");
-    for (const std::string_view note : units.session.missingHeaders())
-        say(err, "forge tokens: " + std::string(note) + "\n");
+    for (const std::string& line : units.session.missingHeaders().lines())
+        say(err, "forge tokens: " + line + "\n");
     return code;
 }
 
@@ -10192,10 +10192,9 @@ std::expected<ParsedRepository, std::string> parseRepository(unsigned jobs, cons
         result.truncatedUnits += part.truncatedUnits;
     }
     result.walk = sessions[0]->session.walkNote();
+    MissingHeaders missing;
     for (const std::unique_ptr<Units>& units : sessions)
-        for (const std::string_view note : units->session.missingHeaders())
-            result.missingHeaders.emplace_back(note);
-    std::ranges::sort(result.missingHeaders);
-    result.missingHeaders.erase(std::unique(result.missingHeaders.begin(), result.missingHeaders.end()), result.missingHeaders.end());
+        missing.add(units->session.missingHeaders());
+    result.missingHeaders = missing.lines();
     return result;
 }

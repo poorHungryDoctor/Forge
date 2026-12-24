@@ -97,7 +97,10 @@ boards' clock setup, 330 lines each, and a 5-board family inside it.
   line says how many pairs a cap left unformed: a place is paired with at most
   the 256 places after it that share its fingerprint. A line after them names
   the platform's headers that were not found (on Windows clang's own, on Linux
-  the gcc on `PATH` to ask), and one says when git did not list the files (not
+  the gcc on `PATH` to ask). On Windows with no MSVC or Windows SDK found, one
+  says how many units were read without their headers and how to get them: the
+  Visual Studio Build Tools with the C++ workload, or `toolkit/fetchMsvc.sh`
+  from a clone of this repository. One says when git did not list the files (not
   in a git repository, or git could not be started) and every file below the
   working directory that no `.gitignore` names was read.
 - Two expansions of one macro, or one call site read twice, are not copies. A

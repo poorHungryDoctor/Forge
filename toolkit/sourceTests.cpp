@@ -2032,19 +2032,19 @@ void aUnitWithoutACommandReadsTheInstalledHeaders()
     ScopedVariable include("INCLUDE", std::nullopt);
     ScopedVariable programs("ProgramFiles", empty);
     ScopedVariable programs86("ProgramFiles(x86)", empty);
-    const std::string noMsvc = "forge tokens: no installed headers found (INCLUDE is not set, and no Visual Studio or Windows SDK is under ProgramFiles or ProgramFiles(x86)): "
-                               "units without a compile command read only the repository's headers";
+    const std::string noMsvc = "forge tokens: no MSVC or Windows SDK found (INCLUDE is not set, and no Visual Studio or Windows SDK is under ProgramFiles or ProgramFiles(x86)): "
+                               "2 units without a compile command were read without their headers; install the Visual Studio Build Tools with the C++ workload, or run "
+                               "toolkit/fetchMsvc.sh from a clone of forge's repository\n";
     {
         ScopedVariable local("LOCALAPPDATA", root);
         const Result all = tokensIn(tree, { "--all", "--expanded" });
-        CHECK(all.code == 0 && unwalked(all.err) == noMsvc + " and clang's own\n" && all.out.find("includes unresolved 2:") != std::string::npos);
+        CHECK(all.code == 0 && unwalked(all.err) == noMsvc && all.out.find("includes unresolved 2:") != std::string::npos);
     }
     ScopedVariable local("LOCALAPPDATA", root + "/none");
     const Result all = tokensIn(tree, { "--all", "--expanded" });
     CHECK(all.code == 0 && all.out.find("includes unresolved 4:") != std::string::npos &&
-          unwalked(all.err) == noMsvc + "; no clang's own headers beside forge or in the toolchain cache (no lib/clang/<version>/include beside " + forgeExecutable() + " or " + root +
-                                   "/none\\toolchains\\llvm-" +
-                                   std::string(clangFormatVersion) + "\\bin): units without a compile command read none of them\n");
+          unwalked(all.err) == "forge tokens: no clang's own headers beside forge or in the toolchain cache (no lib/clang/<version>/include beside " + forgeExecutable() + " or " + root +
+                                   "/none\\toolchains\\llvm-" + std::string(clangFormatVersion) + "\\bin): units without a compile command read none of them\n" + noMsvc);
     removeAll(cache);
     removeAll(empty);
     removeAll(installed);
@@ -2270,6 +2270,78 @@ void aRunOutsideGitSaysItWalkedTheTree()
     removeTree(gitless);
     removeTree(traced);
 }
+
+// Workers' `MissingHeaders` added, as `parseRepository` adds them: each note once, sorted; why no
+// MSVC was found, from the worker that says it; each unit read without MSVC once, so that the count
+// is of the units all of them read, one that two workers name counted once. One unit is said in the
+// singular.
+void missingHeadersAddedAreTheUnionOfTheWorkers()
+{
+    MissingHeaders first{ { "b note" }, {}, { "/t/b.cpp" } };
+    first.add(MissingHeaders{ { "a note", "b note" }, "INCLUDE names no directory", { "/t/a.c", "/t/b.cpp" } });
+    const Strings said = { "a note", "b note",
+                           "no MSVC or Windows SDK found (INCLUDE names no directory): 2 units without a compile command were read without their headers; install the "
+                           "Visual Studio Build Tools with the C++ workload, or run toolkit/fetchMsvc.sh from a clone of forge's repository" };
+    CHECK(first.lines() == said);
+    const MissingHeaders one{ {}, "INCLUDE names no directory", { "/t/a.c" } };
+    const Strings saidOfOne = { "no MSVC or Windows SDK found (INCLUDE names no directory): 1 unit without a compile command was read without its headers; install the "
+                                "Visual Studio Build Tools with the C++ workload, or run toolkit/fetchMsvc.sh from a clone of forge's repository" };
+    CHECK(one.lines() == saidOfOne);
+}
+
+#ifdef _WIN32
+// With no MSVC or Windows SDK found, `forge similar --source` and the parse commands say so once on
+// stderr, after what they print: what was not found, how many units without a compile command were
+// read without those headers, and how to get them. What they print is the same as with them found.
+// similar's two workers each read one of the two units, its first unit held until the second is
+// read (FORGE_MATCH_HOLD_FIRST_UNIT), so the count is of both whatever the threads' timing.
+void aRunWithoutMsvcSaysHowToGetIt()
+{
+    constexpr std::string_view copies = "int one(int x) { int y = x * 3; if (y > 7) y -= 2; return y + 1; }\n"
+                                        "int two(int x) { int y = x * 3; if (y > 7) y -= 2; return y + 1; }\n";
+    const std::string tree = makeSourceTree({ { "a.c", copies }, { "b.cpp", copies } }, true);
+    const std::string installed = makeSourceTree({ { "w.h", "\n" } }, true);
+    const std::string empty = makeTempDir();
+    ScopedVariable programs("ProgramFiles", empty);
+    ScopedVariable programs86("ProgramFiles(x86)", empty);
+    ScopedVariable hold("FORGE_MATCH_HOLD_FIRST_UNIT", "1");
+    auto run = [&] {
+        std::vector<Result> made;
+        withCurrentDirectory(tree, [&] {
+            made.push_back(runForge({ "similar", "--source", "--all", "--text", "--jobs", "2" }));
+            made.push_back(runForge({ "tokens", "--all", "--resolved" }));
+            made.push_back(runForge({ "tokens", "--all", "--expanded" }));
+        });
+        return made;
+    };
+    std::vector<Result> found;
+    {
+        ScopedVariable include("INCLUDE", installed);
+        found = run();
+    }
+    ScopedVariable include("INCLUDE", std::nullopt);
+    const std::vector<Result> missing = run();
+    const std::string note = "no MSVC or Windows SDK found (INCLUDE is not set, and no Visual Studio or Windows SDK is under ProgramFiles or ProgramFiles(x86)): 2 units "
+                             "without a compile command were read without their headers; install the Visual Studio Build Tools with the C++ workload, or run "
+                             "toolkit/fetchMsvc.sh from a clone of forge's repository\n";
+    const std::string_view commands[] = { "forge similar: ", "forge tokens: ", "forge tokens: " };
+    for (std::size_t i = 0; i < 3; ++i) {
+        CHECK(found[i].code == 0 && missing[i].code == 0 && untimed(missing[i].out) == untimed(found[i].out) && !found[i].out.empty());
+        CHECK(found[i].err.find("MSVC") == std::string::npos);
+        const std::size_t at = missing[i].err.find(std::string(commands[i]) + note);
+        CHECK(at != std::string::npos && missing[i].err.find("MSVC", at + commands[i].size() + 8) == std::string::npos);
+    }
+    // An unreadable file was not read without its headers: it is counted unreadable, not here.
+    const std::string withBad = makeSourceTree({ { "a.c", copies }, { "b.cpp", copies }, { "bad.c", "int \xff;\n" } }, true);
+    Result bad;
+    withCurrentDirectory(withBad, [&] { bad = runForge({ "similar", "--source", "--all", "--text", "--jobs", "2" }); });
+    CHECK(bad.code == 0 && bad.err.find("forge similar: " + note) != std::string::npos);
+    removeTree(withBad);
+    removeAll(empty);
+    removeTree(installed);
+    removeTree(tree);
+}
+#endif
 
 // An expanded token says which call it comes from and whether the user wrote it there: a token of a
 // macro's body stands where its call starts, an argument's token where it was written, and a call
@@ -3501,6 +3573,10 @@ int runSourceTests()
     parseRunsSayWhichInstalledHeadersWereNotFound();
     aWalkThatFailedSaysSoAndNotThatTheFilesWereWalked();
     aRunOutsideGitSaysItWalkedTheTree();
+    missingHeadersAddedAreTheUnionOfTheWorkers();
+#ifdef _WIN32
+    aRunWithoutMsvcSaysHowToGetIt();
+#endif
     aSearchAsksTheFileSystemOnceAPath();
     aSearchThatRestsOnTheIncludersIsMadeForEachOfThem();
     expandedTokensCarryTheirCallAndPlace();

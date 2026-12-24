@@ -4434,8 +4434,10 @@ How it reads:
   linux and the machine's processor; the newest is not always the gcc a build runs (Ubuntu 24.04:
   g++ is gcc 13, and gcc 14's directories are beside it). None are looked for on another system.
   When any are missing, the run (`--expanded`, `--reference`, `--resolved` and `forge similar
-  --source`) says which once on stderr, after what it prints, and reads on. A unit with a command is
-  searched in what its command names and in its compiler's own headers.
+  --source`) says which once on stderr, after what it prints, and reads on; with no MSVC or Windows
+  SDK found, it says how many units were read without them and how to get them (the Visual Studio
+  Build Tools with the C++ workload, or `toolkit/fetchMsvc.sh` from a clone). A unit with a command
+  is searched in what its command names and in its compiler's own headers.
 - `__has_include` is answered from the search: 1 for a file forge finds, 0 for a `"header"` it
   does not, and 1 for a `<header>` it does not: the header of a compiler or library whose directory
   the command leaves to the compiler is taken as there, and each one is counted by its name

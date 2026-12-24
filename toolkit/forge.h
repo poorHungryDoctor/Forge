@@ -3955,6 +3955,23 @@ enum class SourceReplay { off,
                           resource,
                           checkResource };
 
+// What units without a compile command were read without of the platform's installed headers, of
+// one session (`SourceSession::missingHeaders`) or, added, of several. notes: why some were not
+// found (clang's own on Windows, gcc's on Linux), each once, sorted. msvc: on Windows, why no MSVC
+// or Windows SDK was found; empty when they were or none was looked for. msvcUnits: the units read
+// without them, each once, sorted.
+struct MissingHeaders {
+    std::vector<std::string> notes;
+    std::string msvc;
+    std::vector<std::string> msvcUnits;
+
+    // Takes in other's notes and units.
+    void add(MissingHeaders other);
+    // What a command says on stderr, each line once, after what it prints: each note, then that no
+    // MSVC or Windows SDK was found, for how many units, and how to get them.
+    std::vector<std::string> lines() const;
+};
+
 // One run over the C and C++ sources of a repository: its files, each read and scanned once for
 // each dialect a unit reads it in, the compile_commands.json at its top, and the spellings of every
 // token. What it returns stays valid while it lives.
@@ -4020,11 +4037,10 @@ public:
     // stderr, after what it prints.
     std::string walkNote() const;
 
-    // Why units without a compile command were read without some of the platform's installed
-    // headers: the note of those for C++, then of those for C when it differs, each of a language
-    // such a unit was read in; none when every one was found. A command says each once on stderr,
-    // after what it prints.
-    std::vector<std::string_view> missingHeaders() const;
+    // What units without a compile command were read without of the platform's installed headers,
+    // of each language such a unit was read in; empty when every one was found. A command says its
+    // `MissingHeaders::lines` on stderr, after what it prints.
+    MissingHeaders missingHeaders() const;
 
     struct State;
     std::unique_ptr<State> state; // source.cpp's
@@ -4270,9 +4286,9 @@ private:
 // What parseRepository read: the units read and unreadable, the functions. unresolvedUnits: units
 // with an `#include` no file was found for (a word from that header may then be misread);
 // truncatedUnits: units a limit stopped (the preprocessor's, or the parser's work limit), whose
-// tokens or functions after it are missing. missingHeaders: the workers' notes
-// (`SourceSession::missingHeaders`), each once, sorted, so that they do not depend on which worker
-// read a unit of which language. walk: the first worker's `SourceSession::walkNote`, which every
+// tokens or functions after it are missing. missingHeaders: the `MissingHeaders::lines` of all the
+// workers' `SourceSession::missingHeaders` added, so that they do not depend on which worker read
+// which unit. walk: the first worker's `SourceSession::walkNote`, which every
 // worker's listing has the same.
 struct ParsedRepository {
     std::size_t units = 0;
