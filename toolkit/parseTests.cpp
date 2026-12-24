@@ -1862,49 +1862,58 @@ void aCRepositorysHeaderIsReadAsC()
           "link\ta.c:2:22\tone@h.h\th.h:1:19\n");
 }
 
-// The `== merged` section does not depend on the order of the units: four units read one way and
-// the other, each in a session of its own (so that the files' and the keys' ids are given in the
-// other order too), give one section, `--all --facts`'s, with rows of each kind.
+// The `== merged` section does not depend on the order of the units: `--all --facts` reads them in
+// their paths' order, so the texts of a.cpp and c.cpp change places in a second tree, whose keys
+// and files get their ids in another order, and its section is the first's with those two paths
+// changing places, its rows put in the section's order again (README "forge tokens": by key, an
+// entity row, its odr row, its link rows by place, a place by path, line and column). Each section
+// is in that order: in the first, h.h has its id before c.cpp, and the calls of `twice` in a.cpp,
+// c.cpp and h.h go in that order of their paths. Rows of each kind.
 void theMergedSectionIsTheSameInEitherOrderOfTheUnits()
 {
-    const std::string tree = makeSourceTree({ { "h.h", "inline int shared() { return 1; }\nint twice(int v);\n" },
-                                              { "a.cpp", "#include \"h.h\"\nint f() { return 1; }\nint useA() { return twice(shared()) + f(); }\n" },
-                                              { "b.cpp", "#include \"h.h\"\nint twice(int v) { return v + v; }\ninline int g() { return 1; }\nint useB() { return g(); }\n" },
-                                              { "c.cpp", "int f() { return 2; }\ninline int g() { return 2; }\nint useC() { return g(); }\n" } },
-                                            true);
-    const auto mergedIn = [&](bool reversed) {
-        std::string merged;
-        SourceSession session;
-        CHECK(session.start().has_value());
-        FactReader reader = FactReader::open(session);
-        const auto sources = session.sources();
-        CHECK(sources.has_value() && sources->size() == 4);
-        if (!sources || sources->size() != 4)
-            return merged;
-        SourceUnit unit;
-        for (std::uint32_t i = 0; i < 4; ++i) {
-            const auto file = session.preprocess((*sources)[reversed ? 3 - i : i], unit);
-            CHECK(file.has_value());
-            if (file)
-                reader.merge(unit, *file, i + 1);
+    const std::string_view header = "int twice(int v);\ninline int shared() { return twice(1); }\n";
+    const std::string_view first = "#include \"h.h\"\nint f() { return 1; }\nint useA() { return twice(shared()) + f(); }\n";
+    const std::string_view middle = "#include \"h.h\"\nint twice(int v) { return v + v; }\ninline int g() { return 1; }\nint useB() { return g(); }\n";
+    const std::string_view last = "int twice(int v);\nint f() { return 2; }\ninline int g() { return 2; }\nint useC() { return g() + twice(3); }\n";
+    const std::string forward = mergedOfTree({ { "h.h", header }, { "a.cpp", first }, { "b.cpp", middle }, { "c.cpp", last } });
+    const std::string backward = mergedOfTree({ { "h.h", header }, { "a.cpp", last }, { "b.cpp", middle }, { "c.cpp", first } });
+    // A section's rows, a.cpp and c.cpp changing places when swap is set, in the section's order.
+    const auto inOrder = [](std::string_view section, bool swap) {
+        std::vector<Strings> rows = tabFields(section);
+        for (Strings& fields : rows)
+            for (std::string& field : fields)
+                if (swap && (field.starts_with("a.cpp:") || field.starts_with("c.cpp:")))
+                    field[0] = field[0] == 'a' ? 'c' : 'a';
+        const auto place = [](const std::string& field) {
+            const std::size_t colon = field.find(':');
+            const std::size_t second = field.find(':', colon + 1);
+            return std::tuple(field.substr(0, colon), std::stoi(field.substr(colon + 1)), std::stoi(field.substr(second + 1)));
+        };
+        for (Strings& fields : rows)
+            if (fields[0] == "entity" || fields[0] == "odr")
+                std::ranges::sort(fields.begin() + 2, fields.end(), {}, place);
+        const auto order = [&](const Strings& row) {
+            const bool link = row[0] == "link";
+            return std::tuple(link ? row[2] : row[1], link ? 2 : row[0] == "odr" ? 1
+                                                                                 : 0,
+                              place(link ? row[1] : row[2]));
+        };
+        std::ranges::sort(rows, {}, order);
+        std::string text;
+        for (const Strings& fields : rows) {
+            for (std::size_t i = 0; i < fields.size(); ++i)
+                text.append(i == 0 ? "" : "\t").append(fields[i]);
+            text += '\n';
         }
-        reader.appendMerged(merged);
-        return merged;
+        return text;
     };
-    std::string forward;
-    std::string backward;
-    Result run;
-    withCurrentDirectory(tree, [&] {
-        forward = mergedIn(false);
-        backward = mergedIn(true);
-        run = runForge({ "tokens", "--all", "--facts" });
-    });
-    removeAll(tree);
-    if (forward != backward)
-        std::fprintf(stderr, "the merged section in the units' order:\n%sand the other way:\n%s", forward.c_str(), backward.c_str());
-    CHECK(forward == backward);
-    CHECK(run.out.ends_with(forward));
-    for (std::string_view kind : { "==\tmerged\n", "\nentity\t", "\nodr\t", "\nlink\t" })
+    if (inOrder(forward, false) != forward || inOrder(forward, true) != backward)
+        std::fprintf(stderr, "the merged section:\n%sin order:\n%swith a.cpp and c.cpp changing places:\n%sand the other tree's:\n%s", forward.c_str(),
+                     inOrder(forward, false).c_str(), inOrder(forward, true).c_str(), backward.c_str());
+    CHECK(inOrder(forward, false) == forward);
+    CHECK(inOrder(backward, false) == backward);
+    CHECK(inOrder(forward, true) == backward);
+    for (std::string_view kind : { "entity\t", "\nodr\t", "\nlink\t" })
         CHECK(forward.find(kind) != std::string::npos);
 }
 

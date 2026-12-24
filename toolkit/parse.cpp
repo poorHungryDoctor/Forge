@@ -10080,10 +10080,9 @@ std::size_t FunctionReader::heldBytes() const
 struct FactReader::State {
     Reading reading;
     UnitRows rows;
-    FunctionMerge merge;
 
     explicit State(SourceSession& session)
-        : reading(session), rows(session.names(), &session), merge(session.names(), session)
+        : reading(session), rows(session.names(), &session)
     {
     }
 };
@@ -10113,21 +10112,6 @@ bool FactReader::read(const SourceUnit& unit, std::uint32_t file, std::uint32_t 
     rows.printer.c = unit.mode.c;
     appendUnitRows(out, false, rows, unit, reading.declared, reading.notes, reading.functions, reading.parser.loose(), reading.calls, std::nullopt);
     return reading.parser.workLimited();
-}
-
-void FactReader::merge(const SourceUnit& unit, std::uint32_t file, std::uint32_t number)
-{
-    Reading& reading = state->reading;
-    reading.renewKeepingTotals();
-    reading.read(unit, number);
-    reading.parser.readCalls(reading.calls, reading.unread, reading.ambiguous, file);
-    state->merge.add(reading, unit, file);
-}
-
-void FactReader::appendMerged(std::string& out)
-{
-    std::string section;
-    state->merge.finish(&section, [&](std::string_view part) { out += part; });
 }
 
 std::expected<ParsedRepository, std::string> parseRepository(unsigned jobs, const std::function<void(const ParsedFunction&)>& visit)
