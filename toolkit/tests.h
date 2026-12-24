@@ -569,6 +569,9 @@ JsonValue parseOutput(const Result& result);
 // the directories that are not there are made.
 void writeSourceFile(const std::string& dir, std::string_view name, std::string_view text);
 std::string makeSourceTree(std::initializer_list<std::pair<std::string_view, std::string_view>> files, bool plain = false);
+// A run's stderr less the line saying the files were walked, git not listing them: for a test of
+// something else in a plain `makeSourceTree`.
+std::string unwalked(std::string_view err);
 int runSimilarTests();
 
 // sortTests.cpp

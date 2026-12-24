@@ -4617,8 +4617,10 @@ How it reads:
   `-trigraphs`, `-ftrigraphs` and `-fno-trigraphs` says, else C before C23 and C++ before C++17,
   without gcc's or Microsoft's dialect).
 
-`--all` reads every C and C++ file git tracks (outside a repository, every one below the working
-directory that no `.gitignore` names) and prints only what that came to: `files`, `lines`, `tokens`
+`--all` reads every C and C++ file git tracks (outside a repository or with no git to run, every
+one below the working directory that no `.gitignore` names, which a line on stderr then says with
+the reason, `not in a git repository` or `cannot start git`, as `--resolved` and `forge similar
+--source` say it) and prints only what that came to: `files`, `lines`, `tokens`
 and `seconds` with the time spent listing, reading and scanning; with `--expanded` each file is preprocessed
 as a unit of its own, and the summary adds `macros defined`, `macro expansions`, `includes resolved`
 (how many were read in place and how many skipped by a guard or `#pragma once`), `tokens from

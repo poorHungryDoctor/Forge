@@ -354,12 +354,23 @@ void tokensCommandTakesARangeAndJsonAndNamesItsErrors()
     removeTree(tree);
 }
 
+// A run's stdout less its `seconds` row, the time `forge tokens --all` took.
+std::string untimed(std::string_view out)
+{
+    std::string kept;
+    for (std::string_view row : splitLines(out))
+        if (!row.starts_with("seconds "))
+            kept.append(row).push_back('\n');
+    return kept;
+}
+
 // The problems a run of `forge tokens --expanded` names: the lines of its stderr after the first
 // two, which are the preprocessing's time and the run's summary.
 Strings problemsNamed(const Result& run)
 {
     Strings named;
-    for (std::string_view line : splitLines(run.err))
+    const std::string err = unwalked(run.err);
+    for (std::string_view line : splitLines(err))
         named.emplace_back(line);
     named.erase(named.begin(), named.begin() + std::min<std::size_t>(named.size(), 2));
     return named;
@@ -795,12 +806,12 @@ void conditionsForgeRefusesAreNamed()
                          "forge tokens: m.cpp:7: condition that cannot be evaluated", "forge tokens: m.cpp:10: number in a condition with the suffix _km",
                          "forge tokens: m.cpp:20: condition that cannot be evaluated" }) == "yes5 yes6");
     const Result run = tokensIn(tree, { "m.cpp", "--expanded", "--json" });
-    CHECK(run.code == 1 && run.err.ends_with(" undefined macros in conditions, 1 headers taken as present, 0 compiler queries without an answer\n"
-                                             "forge tokens: m.cpp:1: character in a condition with the suffix _x\n"
-                                             "forge tokens: m.cpp:4: operand that cannot be read of __has_feature\n"
-                                             "forge tokens: m.cpp:7: condition that cannot be evaluated\n"
-                                             "forge tokens: m.cpp:10: number in a condition with the suffix _km\n"
-                                             "forge tokens: m.cpp:20: condition that cannot be evaluated\n"));
+    CHECK(run.code == 1 && unwalked(run.err).ends_with(" undefined macros in conditions, 1 headers taken as present, 0 compiler queries without an answer\n"
+                                                       "forge tokens: m.cpp:1: character in a condition with the suffix _x\n"
+                                                       "forge tokens: m.cpp:4: operand that cannot be read of __has_feature\n"
+                                                       "forge tokens: m.cpp:7: condition that cannot be evaluated\n"
+                                                       "forge tokens: m.cpp:10: number in a condition with the suffix _km\n"
+                                                       "forge tokens: m.cpp:20: condition that cannot be evaluated\n"));
     CHECK(sameRows(members(parseOutput(run), "assumed", { "header", "count" }), { "<NAME> 1" }));
     removeTree(tree);
 }
@@ -904,7 +915,7 @@ void anUnreadableFileFailsTheRunOverTheRepository()
     for (const bool expanded : { false, true }) {
         const Result run = expanded ? tokensIn(tree, { "--all", "--expanded" }) : tokensIn(tree, { "--all" });
         CHECK(run.code == 2 && run.out.starts_with("files 1 (1 unreadable)\nlines 1\ntokens 3\n"));
-        CHECK(run.err.starts_with("forge tokens: ") && run.err.ends_with("/bad.cpp: not valid UTF-8 at line 1, byte 5\n"));
+        CHECK(run.err.starts_with("forge tokens: ") && unwalked(run.err).ends_with("/bad.cpp: not valid UTF-8 at line 1, byte 5\n"));
     }
     removeTree(tree);
 }
@@ -1101,7 +1112,7 @@ void headersOutsideTheRepositoryAreRead()
     writeFixture(tree + "compile_commands.json", "[{\"directory\":\".\",\"file\":\"m.cpp\",\"arguments\":[\"" + testCompiler("clang++") + "\",\"--target=x86_64-unknown-linux-gnu\",\"--sysroot=" + testSysroot() + "\",\"-I" + outside + "\",\"-c\",\"m.cpp\"]}]");
     CHECK(expandedText(tree, "m.cpp") == "outer q 1");
     const Result all = tokensIn(tree, { "--all", "--expanded" });
-    CHECK(all.code == 0 && all.err.empty() && all.out.find("includes resolved 2: 2 read in place") != std::string::npos);
+    CHECK(all.code == 0 && unwalked(all.err).empty() && all.out.find("includes resolved 2: 2 read in place") != std::string::npos);
     removeTree(tree);
     removeAll(outside);
 }
@@ -2026,14 +2037,14 @@ void aUnitWithoutACommandReadsTheInstalledHeaders()
     {
         ScopedVariable local("LOCALAPPDATA", root);
         const Result all = tokensIn(tree, { "--all", "--expanded" });
-        CHECK(all.code == 0 && all.err == noMsvc + " and clang's own\n" && all.out.find("includes unresolved 2:") != std::string::npos);
+        CHECK(all.code == 0 && unwalked(all.err) == noMsvc + " and clang's own\n" && all.out.find("includes unresolved 2:") != std::string::npos);
     }
     ScopedVariable local("LOCALAPPDATA", root + "/none");
     const Result all = tokensIn(tree, { "--all", "--expanded" });
     CHECK(all.code == 0 && all.out.find("includes unresolved 4:") != std::string::npos &&
-          all.err == noMsvc + "; no clang's own headers beside forge or in the toolchain cache (no lib/clang/<version>/include beside " + forgeExecutable() + " or " + root +
-                         "/none\\toolchains\\llvm-" +
-                         std::string(clangFormatVersion) + "\\bin): units without a compile command read none of them\n");
+          unwalked(all.err) == noMsvc + "; no clang's own headers beside forge or in the toolchain cache (no lib/clang/<version>/include beside " + forgeExecutable() + " or " + root +
+                                   "/none\\toolchains\\llvm-" +
+                                   std::string(clangFormatVersion) + "\\bin): units without a compile command read none of them\n");
     removeAll(cache);
     removeAll(empty);
     removeAll(installed);
@@ -2058,10 +2069,10 @@ void aUnitWithoutACommandReadsTheInstalledHeaders()
     {
         ScopedVariable path("PATH", root + "none");
         const Result all = tokensIn(own, { "--all", "--expanded" });
-        CHECK(all.err == (found ? "forge tokens: no g++ on PATH outside the repository to ask for its include directories: units without a compile command read gcc's "
-                                  "directories found under /usr\n"
-                                : "forge tokens: no installed headers found (no g++ on PATH outside the repository, and none of gcc's directories is under /usr): "
-                                  "units without a compile command read only the repository's headers\n"));
+        CHECK(unwalked(all.err) == (found ? "forge tokens: no g++ on PATH outside the repository to ask for its include directories: units without a compile command read gcc's "
+                                            "directories found under /usr\n"
+                                          : "forge tokens: no installed headers found (no g++ on PATH outside the repository, and none of gcc's directories is under /usr): "
+                                            "units without a compile command read only the repository's headers\n"));
     }
     removeTree(own);
     removeAll(root);
@@ -2181,15 +2192,83 @@ void parseRunsSayWhichInstalledHeadersWereNotFound()
     CHECK(found.similar.code == 0 && found.resolved.code == 0 && missing.similar.code == 0 && missing.resolved.code == 0);
     CHECK(found.similar.err.find("forge similar: no ") == std::string::npos && found.resolved.err.find("forge tokens: no ") == std::string::npos);
     CHECK(missing.similar.err.ends_with("\nforge similar: " + note) && missing.resolved.err.ends_with("forge tokens: " + note));
-    auto untimed = [](const std::string& out) {
-        std::string kept;
-        for (std::string_view row : splitLines(out))
-            if (!row.starts_with("seconds "))
-                kept.append(row).push_back('\n');
-        return kept;
-    };
     CHECK(!sameHeaders || (missing.similar.out == found.similar.out && untimed(missing.resolved.out) == untimed(found.resolved.out) && !untimed(found.resolved.out).empty()));
     removeTree(tree);
+}
+
+// When git did not list the files and the walk below the working directory failed too, here as the
+// directory was gone by the time the files were asked for, the listing's error says both, and
+// `SourceSession::walkNote` says nothing: no file was walked.
+void aWalkThatFailedSaysSoAndNotThatTheFilesWereWalked()
+{
+    const std::string tree = makeSourceTree({ { "a.c", "int a;\n" } }, true);
+    SourceSession session;
+    std::expected<void, std::string> started;
+    withCurrentDirectory(tree, [&] { started = session.start(); });
+    removeTree(tree);
+    const auto sources = session.sources();
+    const std::string error = sources ? std::string() : sources.error();
+    CHECK(started && error.starts_with("git did not list the files (not in a git repository: ") &&
+          error.find("), and the walk in its place failed: path not found: ") != std::string::npos);
+    CHECK(session.walkNote().empty());
+}
+
+// Outside a git repository, or with no git to run, the files are every file below the working
+// directory that no .gitignore names: `forge similar --source`, `forge tokens --all` and
+// `--resolved` say so once on stderr with the reason, after what they print, and print what they
+// print in a repository of the same files. In one they say nothing of it. git's reason of several
+// lines is said on the note's one line.
+void aRunOutsideGitSaysItWalkedTheTree()
+{
+    constexpr std::string_view one = "int one(int x) { return x + 1; }\nint two(int x) { return x + 1; }\n";
+    const std::string plain = makeSourceTree({ { "a.c", one } }, true);
+    const std::string repository = makeSourceTree({ { "a.c", one } });
+    // A tree of its own: forge keeps git's answer for a directory while its .git directories stay.
+    const std::string gitless = makeSourceTree({ { "a.c", one } }, true);
+    const std::string traced = makeSourceTree({ { "a.c", one } }, true);
+    auto runs = [](const std::string& tree) {
+        std::vector<Result> made;
+        withCurrentDirectory(tree, [&] {
+            made.push_back(runForge({ "similar", "--source", "--all", "--text", "--jobs", "2" }));
+            made.push_back(runForge({ "tokens", "--all" }));
+            made.push_back(runForge({ "tokens", "--all", "--resolved" }));
+        });
+        return made;
+    };
+    const std::vector<Result> walked = runs(plain);
+    const std::vector<Result> listed = runs(repository);
+    std::vector<Result> unrun;
+    {
+        ScopedVariable path("PATH", gitless + "none");
+        unrun = runs(gitless);
+    }
+    std::vector<Result> traces;
+    {
+        // git then writes lines of its trace to stderr before its error.
+        ScopedVariable trace("GIT_TRACE", "1");
+        traces = runs(traced);
+    }
+    const std::string_view commands[] = { "forge similar: ", "forge tokens: ", "forge tokens: " };
+    for (std::size_t i = 0; i < 3; ++i) {
+        const std::string said = std::string(commands[i]) + "git did not list the files (";
+        const std::size_t note = walked[i].err.rfind(said + "not in a git repository: ");
+        CHECK(walked[i].code == 0 && listed[i].code == 0 && untimed(walked[i].out) == untimed(listed[i].out));
+        CHECK(note != std::string::npos && walked[i].err.find(said) == note && walked[i].err.ends_with(" that no .gitignore names\n") &&
+              walked[i].err.find("): read every file below ", note) != std::string::npos);
+        CHECK(listed[i].err.find("git did not list") == std::string::npos);
+        const std::size_t unstarted = unrun[i].err.find(said + "cannot start git: ");
+        CHECK(unrun[i].code == 0 && untimed(unrun[i].out) == untimed(listed[i].out) && unstarted != std::string::npos && unrun[i].err.rfind(said) == unstarted);
+        // The note's line: none when there is no note.
+        const std::size_t traceNote = std::min(traces[i].err.find(said + "not in a git repository: "), traces[i].err.size());
+        const std::string_view traceLine = std::string_view(traces[i].err).substr(traceNote, traces[i].err.find('\n', traceNote) - traceNote);
+        CHECK(traces[i].code == 0 && traceLine.find(" trace: built-in: git rev-parse ") != std::string::npos &&
+              traceLine.find(" fatal: not a git repository") != std::string::npos && traceLine.ends_with(" that no .gitignore names"));
+        CHECK(std::ranges::all_of(splitLines(traces[i].err), [&](std::string_view line) { return line.starts_with(commands[i]); }));
+    }
+    removeTree(plain);
+    removeTree(repository);
+    removeTree(gitless);
+    removeTree(traced);
 }
 
 // An expanded token says which call it comes from and whether the user wrote it there: a token of a
@@ -3420,6 +3499,8 @@ int runSourceTests()
     clangsHeadersBesideForgeAreReadWithoutThePinnedLlvm();
 #endif
     parseRunsSayWhichInstalledHeadersWereNotFound();
+    aWalkThatFailedSaysSoAndNotThatTheFilesWereWalked();
+    aRunOutsideGitSaysItWalkedTheTree();
     aSearchAsksTheFileSystemOnceAPath();
     aSearchThatRestsOnTheIncludersIsMadeForEachOfThem();
     expandedTokensCarryTheirCallAndPlace();

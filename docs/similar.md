@@ -97,7 +97,9 @@ boards' clock setup, 330 lines each, and a 5-board family inside it.
   line says how many pairs a cap left unformed: a place is paired with at most
   the 256 places after it that share its fingerprint. A line after them names
   the platform's headers that were not found (on Windows clang's own, on Linux
-  the gcc on `PATH` to ask).
+  the gcc on `PATH` to ask), and one says when git did not list the files (not
+  in a git repository, or git could not be started) and every file below the
+  working directory that no `.gitignore` names was read.
 - Two expansions of one macro, or one call site read twice, are not copies. A
   comment that admits a copy ("copied from", "keep in sync") marks the entry
   "acknowledged in a comment"; it keeps its place.

@@ -4043,6 +4043,8 @@ int sourceMatch(const SourceMatchRequest& request, Sink out, Sink err)
         appendCount(status, postingReach);
         status += " after it\n";
     }
+    if (!parsed->walk.empty())
+        status += "forge similar: " + parsed->walk + "\n";
     for (const std::string& note : parsed->missingHeaders)
         status += "forge similar: " + note + "\n";
     say(err, status);

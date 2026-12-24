@@ -3946,6 +3946,18 @@ std::string makeSourceTree(std::initializer_list<std::pair<std::string_view, std
     return dir;
 }
 
+// A run's stderr less its line that the files were listed by walking below the working directory
+// (`SourceSession::walkNote`), for a test of something else in a tree that is not a repository;
+// aRunOutsideGitSaysItWalkedTheTree checks that line.
+std::string unwalked(std::string_view err)
+{
+    std::string kept;
+    for (std::string_view line : splitLines(err))
+        if (!line.starts_with("forge tokens: git did not list the files (") && !line.starts_with("forge similar: git did not list the files ("))
+            kept.append(line).push_back('\n');
+    return kept;
+}
+
 int runSimilarTests()
 {
     int before = checks;

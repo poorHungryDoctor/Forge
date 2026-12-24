@@ -4014,6 +4014,12 @@ public:
     // that no directory's listing answers for. For tests and measurement.
     std::size_t fileQueries() const;
 
+    // When the files were listed by walking below the working directory, git not answering for it
+    // (`sources`): why, and the walk; empty when git listed them, they were not listed, or the walk
+    // failed (`sources` then says that and why git did not list them). A command says it once on
+    // stderr, after what it prints.
+    std::string walkNote() const;
+
     // Why units without a compile command were read without some of the platform's installed
     // headers: the note of those for C++, then of those for C when it differs, each of a language
     // such a unit was read in; none when every one was found. A command says each once on stderr,
@@ -4266,7 +4272,8 @@ private:
 // truncatedUnits: units a limit stopped (the preprocessor's, or the parser's work limit), whose
 // tokens or functions after it are missing. missingHeaders: the workers' notes
 // (`SourceSession::missingHeaders`), each once, sorted, so that they do not depend on which worker
-// read a unit of which language.
+// read a unit of which language. walk: the first worker's `SourceSession::walkNote`, which every
+// worker's listing has the same.
 struct ParsedRepository {
     std::size_t units = 0;
     std::size_t unreadable = 0;
@@ -4274,6 +4281,7 @@ struct ParsedRepository {
     std::size_t unresolvedUnits = 0;
     std::size_t truncatedUnits = 0;
     std::vector<std::string> missingHeaders;
+    std::string walk;
 };
 
 // Reads and parses every C and C++ file of the working directory's repository as `forge tokens

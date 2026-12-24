@@ -247,9 +247,10 @@ void factsOfAllAreWrittenUnitByUnit()
         writes.largest = std::max(writes.largest, largestAllocation);
     });
     removeAll(tree);
-    // stderr is the call accounting's and the merge's lines and nothing else, line for line by
-    // their starts: the units make no call, and no problem is named.
-    constexpr std::string_view accountingLines[] = { "calls 0 in the units' own files: ", "unreadStatement 0", "merge: keys 8000, entities 8000," };
+    // stderr is the call accounting's and the merge's lines, then the line that the files were
+    // walked, the tree being no repository, and nothing else, line for line by their starts: the
+    // units make no call, and no problem is named.
+    constexpr std::string_view accountingLines[] = { "calls 0 in the units' own files: ", "unreadStatement 0", "merge: keys 8000, entities 8000,", "forge tokens: git did not list the files (" };
     std::size_t lines = 0;
     bool accountingOnly = true;
     for (std::string_view line : splitLines(err))
@@ -609,13 +610,15 @@ void deepOrCostlyInputEndsNamed()
     CHECK(costly.err.find("costly.cpp: truncated at the parser's work limit") != std::string::npos);
 }
 
-// The rows of `forge tokens --all --facts` in a tree of files (`.inc` files are only included).
+// The rows of `forge tokens --all --facts` in a tree of files (`.inc` files are only included), and
+// its stderr less the line that the files were walked, the tree being no repository (`unwalked`).
 Result factsOfTree(std::initializer_list<std::pair<std::string_view, std::string_view>> files)
 {
     const std::string tree = makeSourceTree(files, true);
     Result run;
     withCurrentDirectory(tree, [&] { run = runForge({ "tokens", "--all", "--facts" }); });
     removeAll(tree);
+    run.err = unwalked(run.err);
     return run;
 }
 

@@ -2250,6 +2250,7 @@ class Repository
 public:
     std::string root;
     bool git = false;
+    std::string notGit;     // why git did not give the repository, when it did not
     std::string error;      // why the files could not be listed, once that was tried
     double listSeconds = 0; // what listing them took
 
@@ -2272,7 +2273,7 @@ public:
                     for (WalkedFile& file : walked->files)
                         all.push_back(slashes(std::move(file.display)));
                 } else {
-                    error = walked.error();
+                    error = notListed() + ", and the walk in its place failed: " + walked.error();
                 }
             }
             sourceCount = static_cast<std::size_t>(std::stable_partition(all.begin(), all.end(), [](const std::string& path) { return hasSourceExtension(path); }) - all.begin());
@@ -2304,6 +2305,12 @@ public:
             }
         return result;
     }
+
+    // The files were listed, by walking below root: git did not answer for it.
+    bool walkedBelowRoot() const { return listed && !git && error.empty(); }
+
+    // That git did not list the files, and why: the start of what is said of a walk below root.
+    std::string notListed() const { return "git did not list the files (" + notGit + ")"; }
 
 private:
     bool listed = false;
@@ -7354,6 +7361,12 @@ struct Session {
             repository.root = position->root;
             repository.git = true;
         } else {
+            // git's message, of as many lines as git wrote, on one: its lines trimmed and joined by
+            // a space, as the walk note and a failed walk's error quote it inside a line of their
+            // own (`Repository::notListed`).
+            for (const std::string_view line : splitLines(position.error()))
+                if (const std::string_view part = trim(line); !part.empty())
+                    repository.notGit.append(repository.notGit.empty() ? "" : " ").append(part);
             std::error_code error;
             repository.root = longPath(slashes(pathToUtf8(std::filesystem::current_path(error))));
             if (error)
@@ -9558,6 +9571,14 @@ std::size_t SourceSession::fileQueries() const
     return state->session.files.queries;
 }
 
+std::string SourceSession::walkNote() const
+{
+    const Session& session = state->session;
+    if (!session.repository.walkedBelowRoot())
+        return std::string();
+    return session.repository.notListed() + ": read every file below " + session.repository.root + " that no .gitignore names";
+}
+
 std::vector<std::string_view> SourceSession::missingHeaders() const
 {
     std::vector<std::string_view> notes;
@@ -9649,6 +9670,8 @@ int tokensCommand(std::span<const std::string_view> args, Sink out, Sink err)
     const int code = reference ? tokensReference(session, targets, all, top.value_or(10), out, err)
                      : all     ? tokensOfAll(session, expanded, json, top.value_or(10), out, err)
                                : tokensExpanded(session, file.first, file.second, json, top.value_or(10), out, err);
+    if (const std::string walk = source.walkNote(); !walk.empty())
+        say(err, "forge tokens: " + walk + "\n");
     if (expanded || reference)
         for (const std::string_view note : source.missingHeaders())
             say(err, "forge tokens: " + std::string(note) + "\n");
