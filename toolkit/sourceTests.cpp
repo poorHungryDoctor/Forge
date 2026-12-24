@@ -2031,7 +2031,8 @@ void aUnitWithoutACommandReadsTheInstalledHeaders()
     ScopedVariable local("LOCALAPPDATA", root + "/none");
     const Result all = tokensIn(tree, { "--all", "--expanded" });
     CHECK(all.code == 0 && all.out.find("includes unresolved 4:") != std::string::npos &&
-          all.err == noMsvc + "; no clang's own headers in the toolchain cache (no lib/clang/<version>/include beside " + root + "/none\\toolchains\\llvm-" +
+          all.err == noMsvc + "; no clang's own headers beside forge or in the toolchain cache (no lib/clang/<version>/include beside " + forgeExecutable() + " or " + root +
+                         "/none\\toolchains\\llvm-" +
                          std::string(clangFormatVersion) + "\\bin): units without a compile command read none of them\n");
     removeAll(cache);
     removeAll(empty);
@@ -2067,6 +2068,48 @@ void aUnitWithoutACommandReadsTheInstalledHeaders()
 #endif
     removeTree(tree);
 }
+
+#ifdef _WIN32
+// A release ships clang's own headers beside forge.exe, lib/clang/<version>/include in its folder
+// as an LLVM has them beside clang's bin: a unit without a compile command reads them when there is
+// no pinned LLVM in the toolchain cache, and the pinned LLVM's when both are there. Without forge's
+// path, neither there, the note says Windows did not give it.
+void clangsHeadersBesideForgeAreReadWithoutThePinnedLlvm()
+{
+    const std::string tree = makeSourceTree({ { "m.c", "#include <cpuid.h>\nCPUID\n" } }, true);
+    const std::string installed = makeSourceTree({ { "w.h", "\n" } }, true);
+    const std::string release = slashes(makeTempDir());
+    writeSourceFile(release, "lib/clang/23/include/cpuid.h", "#define CPUID beside\n");
+    const std::string cache = slashes(makeTempDir());
+    writeSourceFile(cache, "toolchains/llvm-" + std::string(clangFormatVersion) + "/lib/clang/23/include/cpuid.h", "#define CPUID cache\n");
+    const std::string forge = std::exchange(forgeExecutable(), release + "forge.exe");
+    ScopedVariable include("INCLUDE", installed);
+    {
+        ScopedVariable local("LOCALAPPDATA", cache + "none");
+        CHECK(expandedText(tree, "m.c") == "beside");
+    }
+    {
+        ScopedVariable local("LOCALAPPDATA", cache.substr(0, cache.size() - 1));
+        CHECK(expandedText(tree, "m.c") == "cache");
+    }
+    // Without forge's own path no folder beside it is searched: not the working directory's
+    // lib/clang, which the parent of an empty path would make it.
+    const std::string inside = makeSourceTree({ { "m.c", "#include <cpuid.h>\nCPUID\n" }, { "lib/clang/23/include/cpuid.h", "#define CPUID inside\n" } }, true);
+    forgeExecutable().clear();
+    {
+        ScopedVariable local("LOCALAPPDATA", cache + "none");
+        const Result run = tokensIn(inside, { "m.c", "--expanded" });
+        CHECK(run.code == 0 && run.err.find("(no lib/clang/<version>/include beside forge.exe, whose path Windows did not give or " + cache + "none\\toolchains\\") !=
+                                   std::string::npos);
+    }
+    forgeExecutable() = forge;
+    removeTree(inside);
+    removeAll(cache);
+    removeAll(release);
+    removeTree(installed);
+    removeTree(tree);
+}
+#endif
 
 // An expanded token says which call it comes from and whether the user wrote it there: a token of a
 // macro's body stands where its call starts, an argument's token where it was written, and a call
@@ -3292,6 +3335,9 @@ int runSourceTests()
     linuxClangOnPathSearchesAsItSays();
     unfollowedSearchOptionsAreNamed();
     aUnitWithoutACommandReadsTheInstalledHeaders();
+#ifdef _WIN32
+    clangsHeadersBesideForgeAreReadWithoutThePinnedLlvm();
+#endif
     aSearchAsksTheFileSystemOnceAPath();
     aSearchThatRestsOnTheIncludersIsMadeForEachOfThem();
     expandedTokensCarryTheirCallAndPlace();

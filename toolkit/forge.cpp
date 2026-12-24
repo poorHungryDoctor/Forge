@@ -2812,6 +2812,19 @@ MsvcSysroot msvcSysroot(std::string_view cacheRoot)
              vc + "\\lib\\x64;" + kitLib + "\\ucrt\\x64;" + kitLib + "\\um\\x64" };
 }
 
+std::string& forgeExecutable()
+{
+    static std::string path = [] {
+        std::wstring wide(32768, L'\0');
+        const DWORD length = GetModuleFileNameW(nullptr, wide.data(), static_cast<DWORD>(wide.size()));
+        if (length == 0 || length >= wide.size())
+            return std::string();
+        wide.resize(length);
+        return utf16ToUtf8(wide);
+    }();
+    return path;
+}
+
 void adoptFetchedMsvc()
 {
     if (!environmentVariable(L"INCLUDE").empty())

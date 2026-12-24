@@ -4419,8 +4419,9 @@ How it reads:
   of its language (C for a `.h` of a repository of C alone, as above), and without a database as plain clang for the host with `-std=gnu++23` (`gnu23`
   for a `.c` file), its headers searched for in the platform's installed ones after the
   repository's, as the compiler's own: on Windows, as that clang searches them, first clang's own
-  (the include directory of the pinned LLVM's resource directory, `lib/clang/<version>/include` in
-  the toolchain cache: its cpuid.h, x86intrin.h, and an iso646.h that defines nothing in C++), then
+  (the include directory of clang's resource directory, `lib/clang/<version>/include`: the pinned
+  LLVM's in the toolchain cache, else a release's beside `forge.exe`: its cpuid.h, x86intrin.h, and an
+  iso646.h that defines nothing in C++), then
   the directories of the INCLUDE variable when it is
   set, else the include directory of the newest MSVC under `Microsoft Visual Studio` and the ucrt,
   um, shared and winrt directories of the newest Windows SDK, in either Program Files directory

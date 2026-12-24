@@ -6895,11 +6895,12 @@ struct HeaderLookups {
 
 // The directories of the platform's installed headers on the machine forge runs on, for a unit of C
 // (c) or C++, in the order of the compiler such a unit is read as. On Windows that is clang 23.1.1
-// for the host, whose macros it starts with: the include directory of the pinned LLVM's resource
-// directory (`clangResourceDirectory` of `toolchainDirectory`), then `windowsHeaderDirectories`, as
-// `clang -v` lists INCLUDE's directories after its own. On Linux those the gcc (C) or g++ on PATH
-// lists (`compilerHeaders` of lookups), whose own include directory holds gcc's copies of clang's
-// headers (cpuid.h, x86intrin.h); without one outside the repository, `linuxHeaderDirectories`.
+// for the host, whose macros it starts with: the include directory of clang's resource directory,
+// the pinned LLVM's (`clangResourceDirectory` of `toolchainDirectory`), else a release's beside
+// forge.exe (of `forgeExecutable`), then `windowsHeaderDirectories`, as `clang -v` lists INCLUDE's
+// directories after its own. On Linux those the gcc (C) or g++ on PATH lists (`compilerHeaders` of
+// lookups), whose own include directory holds gcc's copies of clang's headers (cpuid.h,
+// x86intrin.h); without one outside the repository, `linuxHeaderDirectories`.
 // quote: the directories of the quoted form alone, searched before the others. resource: how many
 // of the first directories are clang's resource directory's (`IncludeRoot::resource`). note: what
 // was not found and what such a unit then reads, in words, said once a run; empty when nothing was.
@@ -6918,8 +6919,14 @@ InstalledHeaders installedHeaderDirectories(bool c, HeaderLookups& lookups)
 #ifdef _WIN32
     (void)c;
     (void)lookups;
+    // clang's own: the pinned LLVM's, which a build from source fetches and the release's are a
+    // copy of, else a release's, beside forge.exe as an LLVM's are beside clang's bin (the parent
+    // of the path given).
+    const std::string& forge = forgeExecutable();
     const std::string llvm = toolchainDirectory(toolchainCacheRoot());
-    const std::string resource = llvm.empty() ? std::string() : clangResourceDirectory(llvm);
+    std::string resource = llvm.empty() ? std::string() : clangResourceDirectory(llvm);
+    if (resource.empty() && !forge.empty())
+        resource = clangResourceDirectory(forge);
     if (!resource.empty()) {
         made.directories.push_back(appendPath(resource, { "include" }));
         made.resource = 1;
@@ -6933,7 +6940,9 @@ InstalledHeaders installedHeaderDirectories(bool c, HeaderLookups& lookups)
             .append(resource.empty() ? "" : " and clang's own");
     if (resource.empty())
         made.note.append(made.note.empty() ? "" : "; ")
-            .append("no clang's own headers in the toolchain cache (no lib/clang/<version>/include beside ")
+            .append("no clang's own headers beside forge or in the toolchain cache (no lib/clang/<version>/include beside ")
+            .append(forge.empty() ? std::string_view("forge.exe, whose path Windows did not give") : std::string_view(forge))
+            .append(" or ")
             .append(llvm.empty() ? std::string_view("LOCALAPPDATA's toolchains, LOCALAPPDATA not set") : std::string_view(llvm))
             .append("): units without a compile command read none of them");
     for (std::string& directory : found)
@@ -9349,7 +9358,8 @@ constexpr std::string_view tokensHelp =
     "Without a database a file is read for the host in the newest standards\n"
     "forge knows, with GNU's extensions: gnu++23, and gnu23 for a .c file,\n"
     "and its headers are searched for in the platform's installed ones too:\n"
-    "on Windows the pinned LLVM's own (lib/clang/<version>/include), then\n"
+    "on Windows clang's own (the pinned LLVM's, else lib/clang/<version>/include\n"
+    "beside forge.exe, as a release has it), then\n"
     "INCLUDE's directories, else the newest Visual Studio and Windows SDK;\n"
     "on Linux those the gcc or g++ on PATH lists, else gcc's directories under\n"
     "/usr. With a database, a clang or gcc command's headers include its\n"

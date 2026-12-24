@@ -4580,6 +4580,12 @@ struct MsvcSysroot {
 };
 MsvcSysroot msvcSysroot(std::string_view cacheRoot);
 
+// The path of the running forge's executable (GetModuleFileNameW), UTF-8, read by the first call;
+// empty when Windows does not give it. A release ships clang's own headers beside it, read when
+// the pinned LLVM is not in the toolchain cache (`installedHeaderDirectories`). A test replaces it
+// through the reference and puts it back after.
+std::string& forgeExecutable();
+
 // Sets INCLUDE and LIB for this process and its children to the fetched sysroot when that directory
 // exists and INCLUDE is not already set, so clang, libclang and lld-link find the standard headers
 // and libraries without Visual Studio. Otherwise clang's own search for an install is left as it
