@@ -1589,8 +1589,25 @@ void eachCallIsResolvedOrOfOneUnresolvedKind()
     CHECK(run.err ==
           "calls 9 in the units' own files: resolved 3, pointer 1 (awaiting pointer flow), unresolved 5 (unknownName 1, overloadSet 1, memberOfUnknownClass 1, "
           "deducedType 1, dependent 1, multipleDefinitions 0)\n"
-          "unreadStatement 1, ambiguousStatement 1; not counted yet: castPointer and emptyPointerSet (need pointer flow)\n"
-          "merge: keys 5, entities 2, links across units 0, within the unit 0, to no repository definition 3, unlinkable 0, odr 0\n");
+          "unreadStatement 1, ambiguousStatement 1; not counted yet: castPointer and emptyPointerSet (need pointer flow), calls in default and template arguments (not read)\n"
+          "merge: keys 5, entities 2, definitions without a key 0, links across units 0, within the unit 0, to no repository definition 3, to a definition without a key 0, unlinkable 0, odr 0\n");
+}
+
+// A definition whose function has no key is counted, and a call to no keyed definition whose
+// function's qualified name such a definition has is counted apart from those to no repository
+// definition: h.h, not self-contained, reads alone with `?` for `Thing`, which a.cpp declares, so
+// its `size` has no key, while a.cpp's call is keyed `size(const Thing&)`. Without the counts the
+// definition went unseen and both calls read as to no repository definition, a library's or an
+// undefined function's.
+void aDefinitionWithoutAKeyIsCountedAndSoAreTheCallsOfItsName()
+{
+    const Result run = factsOfTree({ { "h.h", "inline int size(const Thing& t) { return 1; }\n" },
+                                     { "a.cpp", "struct Thing {};\n#include \"h.h\"\nint other();\nint a() { return size(Thing{}) + other(); }\n" } });
+    CHECK(run.code == 0);
+    const std::size_t at = run.err.find("merge: ");
+    CHECK(at != std::string::npos &&
+          run.err.substr(at) == "merge: keys 3, entities 1, definitions without a key 1, links across units 0, within the unit 0, to no repository definition 1, "
+                                "to a definition without a key 1, unlinkable 0, odr 0\n");
 }
 
 // Each rule of the call accounting (Reader::resolutionOf) the fixture of
@@ -1603,7 +1620,8 @@ void eachCallIsResolvedOrOfOneUnresolvedKind()
 // (unknownName), `u.g()` of an object of a type the index does not have (memberOfUnknownClass),
 // `a.operator=(b)` of the operator the language declares (resolved). h.h's two calls and its
 // statement left ambiguous, `mystery(v);`, are counted once, in h.h's own unit, not again in
-// a.cpp's, which reads them too.
+// a.cpp's, which reads them too. `viaUnknown`'s key has an unknown part: a definition without a
+// key.
 void eachRuleOfTheCallAccountingCountsItsSite()
 {
     const Result run = factsOfTree({ { "h.h", "#pragma once\ninline int twice(int v) { return v + v; }\ninline int quad(int v) { return twice(twice(v)); }\ninline void hidden(int v) { mystery(v); }\n" },
@@ -1622,8 +1640,8 @@ void eachRuleOfTheCallAccountingCountsItsSite()
     CHECK(run.err ==
           "calls 12 in the units' own files: resolved 4, pointer 0 (awaiting pointer flow), unresolved 8 (unknownName 1, overloadSet 0, memberOfUnknownClass 2, "
           "deducedType 2, dependent 3, multipleDefinitions 0)\n"
-          "unreadStatement 0, ambiguousStatement 1; not counted yet: castPointer and emptyPointerSet (need pointer flow)\n"
-          "merge: keys 12, entities 11, links across units 0, within the unit 2, to no repository definition 1, unlinkable 0, odr 0\n");
+          "unreadStatement 0, ambiguousStatement 1; not counted yet: castPointer and emptyPointerSet (need pointer flow), calls in default and template arguments (not read)\n"
+          "merge: keys 12, entities 11, definitions without a key 1, links across units 0, within the unit 2, to no repository definition 1, to a definition without a key 0, unlinkable 0, odr 0\n");
 }
 
 // The gate's passing case: a tree whose calls all resolve gives every unresolved count 0, in the
@@ -1639,8 +1657,8 @@ void resolvedCallsGiveNoUnresolvedCount()
     CHECK(callAccountingLines(run.out) ==
           "calls 3 in the units' own files: resolved 3, pointer 0 (awaiting pointer flow), unresolved 0 (unknownName 0, overloadSet 0, memberOfUnknownClass 0, "
           "deducedType 0, dependent 0, multipleDefinitions 0)\n"
-          "unreadStatement 0, ambiguousStatement 0; not counted yet: castPointer and emptyPointerSet (need pointer flow)\n"
-          "merge: keys 4, entities 1, links across units 0, within the unit 0, to no repository definition 3, unlinkable 0, odr 0\n");
+          "unreadStatement 0, ambiguousStatement 0; not counted yet: castPointer and emptyPointerSet (need pointer flow), calls in default and template arguments (not read)\n"
+          "merge: keys 4, entities 1, definitions without a key 0, links across units 0, within the unit 0, to no repository definition 3, to a definition without a key 0, unlinkable 0, odr 0\n");
 }
 
 // The merge's line of `forge tokens --all --facts` on a tree of files (stderr), and the calls line
@@ -1663,7 +1681,7 @@ void theMergeLinksEachCallByItsFunctionsKey()
     const std::string across = mergeOfTree({ { "h.h", "int twice(int v);\n" },
                                              { "a.cpp", "#include \"h.h\"\nint use() { return twice(2); }\n" },
                                              { "b.cpp", "#include \"h.h\"\nint twice(int v) { return v + v; }\n" } });
-    CHECK(across == "merge: keys 2, entities 2, links across units 1, within the unit 0, to no repository definition 0, unlinkable 0, odr 0\n");
+    CHECK(across == "merge: keys 2, entities 2, definitions without a key 0, links across units 1, within the unit 0, to no repository definition 0, to a definition without a key 0, unlinkable 0, odr 0\n");
     // The same with the units the other way round (b.cpp calls, a.cpp defines): the same line.
     CHECK(mergeOfTree({ { "h.h", "int twice(int v);\n" },
                         { "a.cpp", "#include \"h.h\"\nint twice(int v) { return v + v; }\n" },
@@ -1671,56 +1689,59 @@ void theMergeLinksEachCallByItsFunctionsKey()
     // Two `static` functions of one name are two entities, each called in its unit.
     CHECK(mergeOfTree({ { "a.cpp", "static int helper() { return 1; }\nint a() { return helper(); }\n" },
                         { "b.cpp", "static int helper() { return 2; }\nint b() { return helper(); }\n" } }) ==
-          "merge: keys 4, entities 4, links across units 0, within the unit 2, to no repository definition 0, unlinkable 0, odr 0\n");
+          "merge: keys 4, entities 4, definitions without a key 0, links across units 0, within the unit 2, to no repository definition 0, to a definition without a key 0, unlinkable 0, odr 0\n");
     // An inline function of a header two units read is defined once, in the header's own unit.
     CHECK(mergeOfTree({ { "h.h", "inline int one() { return 1; }\n" },
                         { "a.cpp", "#include \"h.h\"\nint a() { return one(); }\n" },
                         { "b.cpp", "#include \"h.h\"\nint b() { return one(); }\n" } }) ==
-          "merge: keys 3, entities 3, links across units 2, within the unit 0, to no repository definition 0, unlinkable 0, odr 0\n");
+          "merge: keys 3, entities 3, definitions without a key 0, links across units 2, within the unit 0, to no repository definition 0, to a definition without a key 0, unlinkable 0, odr 0\n");
     // So is one that is not inline, which defined again in the unit that reads the header would be
     // two definitions.
     CHECK(mergeOfTree({ { "h.h", "int one() { return 1; }\n" }, { "a.cpp", "#include \"h.h\"\nint a() { return one(); }\n" } }, true) ==
           "calls 1 in the units' own files: resolved 1, pointer 0 (awaiting pointer flow), unresolved 0 (unknownName 0, overloadSet 0, memberOfUnknownClass 0, "
           "deducedType 0, dependent 0, multipleDefinitions 0)\n"
-          "merge: keys 2, entities 2, links across units 1, within the unit 0, to no repository definition 0, unlinkable 0, odr 0\n");
+          "merge: keys 2, entities 2, definitions without a key 0, links across units 1, within the unit 0, to no repository definition 0, to a definition without a key 0, unlinkable 0, odr 0\n");
     // Inline bodies that differ under one key: one entity, odr 1.
     CHECK(mergeOfTree({ { "a.cpp", "inline int f() { return 1; }\nint a() { return f(); }\n" },
                         { "b.cpp", "inline int f() { return 2; }\nint b() { return f(); }\n" } }) ==
-          "merge: keys 3, entities 3, links across units 0, within the unit 2, to no repository definition 0, unlinkable 0, odr 1\n");
+          "merge: keys 3, entities 3, definitions without a key 0, links across units 0, within the unit 2, to no repository definition 0, to a definition without a key 0, unlinkable 0, odr 1\n");
     // A function that is not inline defined in two units: its call moves from resolved to
     // multipleDefinitions.
     CHECK(mergeOfTree({ { "a.cpp", "int f() { return 1; }\nint a() { return f(); }\n" }, { "b.cpp", "int f() { return 2; }\n" } }, true) ==
           "calls 1 in the units' own files: resolved 0, pointer 0 (awaiting pointer flow), unresolved 1 (unknownName 0, overloadSet 0, memberOfUnknownClass 0, "
           "deducedType 0, dependent 0, multipleDefinitions 1)\n"
-          "merge: keys 2, entities 2, links across units 0, within the unit 0, to no repository definition 0, unlinkable 0, odr 0\n");
+          "merge: keys 2, entities 2, definitions without a key 0, links across units 0, within the unit 0, to no repository definition 0, to a definition without a key 0, unlinkable 0, odr 0\n");
     // A C definition meets the C++ unit's `extern "C"` declaration by its name, as C links, though
     // their parameters' types differ: the C definition is K&R's, whose `float` is passed as the
     // `double` the prototype gives.
     CHECK(mergeOfTree({ { "c.c", "double half(x) float x; { return x / 2; }\n" },
                         { "a.cpp", "extern \"C\" double half(double x);\ndouble use() { return half(1.0); }\n" } }) ==
-          "merge: keys 2, entities 2, links across units 1, within the unit 0, to no repository definition 0, unlinkable 0, odr 0\n");
+          "merge: keys 2, entities 2, definitions without a key 0, links across units 1, within the unit 0, to no repository definition 0, to a definition without a key 0, unlinkable 0, odr 0\n");
     // A parameter's top-level const is no part of the function, and an array parameter is a
     // pointer: `f(const int, const int[2])` defines `f(int, const int*)`.
     CHECK(mergeOfTree({ { "a.cpp", "int f(int v, const int* w);\nint use(const int* w) { return f(1, w); }\n" },
                         { "b.cpp", "int f(const int v, const int w[2]) { return v + w[0]; }\n" } }) ==
-          "merge: keys 2, entities 2, links across units 1, within the unit 0, to no repository definition 0, unlinkable 0, odr 0\n");
-    // A type the index does not have makes the key unlinkable: counted, never linked.
+          "merge: keys 2, entities 2, definitions without a key 0, links across units 1, within the unit 0, to no repository definition 0, to a definition without a key 0, unlinkable 0, odr 0\n");
+    // A type the index does not have makes the key unlinkable: counted, never linked, and `use` a
+    // definition without a key.
     CHECK(mergeOfTree({ { "a.cpp", "int f(Unknown u);\nint use(Unknown u) { return f(u); }\n" } }) ==
-          "merge: keys 0, entities 0, links across units 0, within the unit 0, to no repository definition 0, unlinkable 1, odr 0\n");
+          "merge: keys 0, entities 0, definitions without a key 1, links across units 0, within the unit 0, to no repository definition 0, to a definition without a key 0, unlinkable 1, odr 0\n");
     // A member of a class's explicit specialization is unlinkable, as its key would be the
-    // template's member's: `b.get()` is unlinkable and the two bodies are no odr; `c.get()` links.
+    // template's member's: `b.get()` is unlinkable and the two bodies are no odr (the
+    // specialization's a definition without a key); `c.get()` links.
     CHECK(mergeOfTree({ { "h.h", "template <class T> struct Box { int get() { return 1; } };\n" },
                         { "s.h", "#include \"h.h\"\ntemplate <> struct Box<int> { int get() { return 2; } };\n" },
                         { "a.cpp", "#include \"s.h\"\nint use(Box<int> b, Box<long> c) { return b.get() + c.get(); }\n" } }) ==
-          "merge: keys 2, entities 2, links across units 1, within the unit 0, to no repository definition 0, unlinkable 1, odr 0\n");
+          "merge: keys 2, entities 2, definitions without a key 1, links across units 1, within the unit 0, to no repository definition 0, to a definition without a key 0, unlinkable 1, odr 0\n");
     // Overloads the key does not tell apart, defined in one file, are no entity: their calls are
     // unlinkable, and their bodies no odr.
     CHECK(mergeOfTree({ { "a.cpp", "template <class T, int N = 0> int fill(T t) { return 1; }\ntemplate <class T, long N = 0> int fill(T t) { return 2; }\n"
                                    "int use() { return fill(1); }\n" } }) ==
-          "merge: keys 2, entities 1, links across units 0, within the unit 0, to no repository definition 0, unlinkable 1, odr 0\n");
-    // A call of an explicit specialization is unlinkable (the specialization has no key yet).
+          "merge: keys 2, entities 1, definitions without a key 0, links across units 0, within the unit 0, to no repository definition 0, to a definition without a key 0, unlinkable 1, odr 0\n");
+    // A call of an explicit specialization is unlinkable (the specialization has no key yet, and is
+    // a definition without one).
     CHECK(mergeOfTree({ { "a.cpp", "template <class T> int f(T t) { return 0; }\ntemplate <> int f<int>(int t) { return 1; }\nint use() { return f<int>(1); }\n" } }) ==
-          "merge: keys 2, entities 2, links across units 0, within the unit 0, to no repository definition 0, unlinkable 1, odr 0\n");
+          "merge: keys 2, entities 2, definitions without a key 1, links across units 0, within the unit 0, to no repository definition 0, to a definition without a key 0, unlinkable 1, odr 0\n");
 }
 
 // The `== merged` section `forge tokens --all --facts` ends its output with, on a tree of files:
@@ -1969,6 +1990,7 @@ int runParseTests()
     aUnitsWorkIsTheSameHoweverManyUnitsReadItsHeader();
     deepOrCostlyInputEndsNamed();
     eachCallIsResolvedOrOfOneUnresolvedKind();
+    aDefinitionWithoutAKeyIsCountedAndSoAreTheCallsOfItsName();
     eachRuleOfTheCallAccountingCountsItsSite();
     resolvedCallsGiveNoUnresolvedCount();
     theMergeLinksEachCallByItsFunctionsKey();

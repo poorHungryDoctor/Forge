@@ -4832,11 +4832,13 @@ and `--all --facts` prints the same three lines on stderr (`forge tokens <file> 
 
 ```
 calls 9 in the units' own files: resolved 3, pointer 1 (awaiting pointer flow), unresolved 5 (unknownName 1, overloadSet 1, memberOfUnknownClass 1, deducedType 1, dependent 1, multipleDefinitions 0)
-unreadStatement 1, ambiguousStatement 1; not counted yet: castPointer and emptyPointerSet (need pointer flow)
-merge: keys 5, entities 2, links across units 0, within the unit 0, to no repository definition 3, unlinkable 0, odr 0
+unreadStatement 1, ambiguousStatement 1; not counted yet: castPointer and emptyPointerSet (need pointer flow), calls in default and template arguments (not read)
+merge: keys 5, entities 2, definitions without a key 0, links across units 0, within the unit 0, to no repository definition 3, to a definition without a key 0, unlinkable 0, odr 0
 ```
 
-Each call is in one count, so they sum to the calls. `resolved`: one function, with or without a
+Each call the parser reads is in one count, so they sum to the calls; it does not read default
+arguments (`int f(int v = g())`, `template <int N = g()>`) or expressions as template arguments
+(`A<g()>`), and the second line names their calls as not counted. `resolved`: one function, with or without a
 body in the repository (a library function is a leaf, not a defect), or a special member the
 language declares (`implicit`). `pointer`: a `pointer` call row, whose targets pointer flow is to
 give. Unresolved, by the first rule that holds: `deducedType` for a call through a variable whose
@@ -4868,10 +4870,14 @@ repository-relative path of its file for internal linkage (`static` at namespace
 namespace). A header's `static` or `static inline` function is each including unit's own, but all are
 the header's one text, so a call of it links to that definition, read in the header's own unit (`one@h.h`
 from `a.c` to `h.h`), and the copies are no odr, not being one entity. `keys`: the keys of the definitions and calls; `entities`: the keys a unit's own file
-defines (a header's functions from its own unit, once); then each call of the units' own files
+defines (a header's functions from its own unit, once); `definitions without a key`: the
+definitions of the units' own files whose function has no key (as for `unlinkable` below: a header
+that is not self-contained, read alone, gives `?` for its includer's types); then each call of the units' own files
 resolved to one function, in one of: `links across units` (defined in another unit's own file),
 `within the unit` (in the calling file), `to no repository definition` (a library's function, or one
-declared and never defined), `multipleDefinitions` as above, and `unlinkable`, a call whose function
+declared and never defined), `to a definition without a key` (none either, but a definition without a
+key has the function's qualified name, so the call may be its: `size(const Thing&)` from `a.cpp`, to
+the `size` of a header that reads alone as `size(const ?&)`), `multipleDefinitions` as above, and `unlinkable`, a call whose function
 has no key: a part of it is unknown (`?`, `?::`), it is a lambda's or a local class's, an explicit
 specialization or instantiation, a member of a class's explicit or partial specialization, or a
 template the unit specializes explicitly, whose call may be the specialization's (the parser does

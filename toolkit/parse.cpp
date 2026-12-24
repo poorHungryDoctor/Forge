@@ -8393,7 +8393,7 @@ struct CallAccounting {
         Printer::appendInteger(text, unreadStatements);
         text += ", ambiguousStatement ";
         Printer::appendInteger(text, ambiguousStatements);
-        text += "; not counted yet: castPointer and emptyPointerSet (need pointer flow)\n";
+        text += "; not counted yet: castPointer and emptyPointerSet (need pointer flow), calls in default and template arguments (not read)\n";
     }
 };
 
@@ -8403,17 +8403,24 @@ struct CallAccounting {
 // once, from the header's own unit. What it keeps grows with the run, and nothing else: a key
 // already in the pool allocates nothing, nor does a function or a call once the lists have grown.
 struct FunctionMerge {
-    // keys: by key id, each key's text in chars, and the next key of the same hash (byHash finds
-    // the newest); key: the one being built.
+    // keys: by key id, each key's text in chars, the next key of the same hash (byHash finds the
+    // newest) and, for a key a call has, the id in qualifiedNames of its function's qualified name
+    // (nameOf); key: the one being built.
     struct Key {
         std::uint32_t from = 0;
         std::uint32_t size = 0;
         std::uint32_t next = none32;
+        std::uint32_t name = none32;
     };
     std::string chars;
     std::vector<Key> keys;
     KeyTable byHash;
     std::string key;
+    // The qualified names of the functions of the calls' keys and of the definitions without a key
+    // (unkeyedNames, by their ids, sorted by finish); name: the one being built.
+    SourceNames qualifiedNames;
+    std::vector<std::uint32_t> unkeyedNames;
+    std::string name;
 
     // A function a unit's own file defines: its key, its name's place, the hash of its body's
     // tokens (bodyHash) and whether one definition may stand in each unit (an inline function, a
@@ -8443,11 +8450,18 @@ struct FunctionMerge {
     // of them, for a sharable function defined in several); to no repository definition: none
     // defined in a unit's own file; multipleDefinitions: a function that is not sharable defined in
     // several; unlinkable: a call whose callee has no key (keyOf), counted as the units are read,
-    // or whose key two places of one file define (finish).
+    // or whose key two places of one file define (finish). unkeyed: the definitions of the units'
+    // own files whose function has no key, counted as the units are read (a header that is not
+    // self-contained, read alone, gives `?` for the types its including file declares); toUnkeyed:
+    // the calls to no repository definition whose function's qualified name is a definition's
+    // without a key, which are not counted in nowhere (the call may be that definition's, which a
+    // key does not say).
     std::size_t entities = 0;
+    std::size_t unkeyed = 0;
     std::size_t across = 0;
     std::size_t within = 0;
     std::size_t nowhere = 0;
+    std::size_t toUnkeyed = 0;
     std::size_t multipleDefinitions = 0;
     std::size_t unlinkable = 0;
     std::size_t odr = 0;
@@ -8480,8 +8494,13 @@ struct FunctionMerge {
         std::ranges::sort(specialized);
         for (const Function& function : reading.functions) {
             const Decl* decl = function.decl;
-            if (decl == nullptr || decl->file != file || !isFunctionDecl(decl->kind) || !keyOf(decl, c))
+            if (decl == nullptr || decl->file != file || !isFunctionDecl(decl->kind))
                 continue;
+            if (!keyOf(decl, c)) {
+                ++unkeyed;
+                unkeyedNames.push_back(nameOf(decl, c));
+                continue;
+            }
             Definition made;
             made.key = intern();
             made.file = decl->file;
@@ -8499,7 +8518,10 @@ struct FunctionMerge {
                 ++unlinkable;
                 continue;
             }
-            calls.push_back({ intern(), call.file, call.offset });
+            const std::uint32_t k = intern();
+            if (keys[k].name == none32)
+                keys[k].name = nameOf(call.callee, c);
+            calls.push_back({ k, call.file, call.offset });
         }
         addSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
     }
@@ -8555,6 +8577,7 @@ struct FunctionMerge {
             call.key = rank[call.key];
             files = std::max(files, call.file + 1);
         }
+        std::ranges::sort(unkeyedNames);
         fileRank.assign(files, none32);
         ranked.clear();
         const auto see = [&](std::uint32_t file) {
@@ -8622,7 +8645,7 @@ struct FunctionMerge {
                 if (collides) {
                     ++unlinkable;
                 } else if (dEnd == d) {
-                    ++nowhere;
+                    ++(std::ranges::binary_search(unkeyedNames, keys[keyOrder[at]].name) ? toUnkeyed : nowhere);
                 } else if (several) {
                     ++multipleDefinitions;
                 } else {
@@ -8657,9 +8680,11 @@ struct FunctionMerge {
     {
         const std::pair<std::string_view, std::size_t> counts[] = { { "merge: keys ", keys.size() },
                                                                     { ", entities ", entities },
+                                                                    { ", definitions without a key ", unkeyed },
                                                                     { ", links across units ", across },
                                                                     { ", within the unit ", within },
                                                                     { ", to no repository definition ", nowhere },
+                                                                    { ", to a definition without a key ", toUnkeyed },
                                                                     { ", unlinkable ", unlinkable },
                                                                     { ", odr ", odr } };
         for (const auto& [label, value] : counts) {
@@ -8733,6 +8758,22 @@ struct FunctionMerge {
             key += printer.session->shown(printer.session->path(entity->file)); // '/' separated
         }
         return key.find('?') == std::string::npos;
+    }
+
+    // The id in qualifiedNames of decl's qualified name, as its key would begin (keyOf): the name
+    // alone for C or `extern "C"`, else qualified from the global namespace. c: the unit is C.
+    std::uint32_t nameOf(const Decl* decl, bool c)
+    {
+        name.clear();
+        const Decl* entity = entityOf(decl);
+        std::uint64_t flags = 0;
+        for (const Decl* at = decl; at != nullptr; at = at->previous)
+            flags |= at->flags;
+        if (c || (flags & declExternC))
+            name += printer.names.text(entity->name);
+        else
+            printer.appendName(name, entity);
+        return qualifiedNames.id(name);
     }
 
     // Appends a parameter's type as the key gives it: the type a typedef names (whose qualifiers
