@@ -2111,6 +2111,87 @@ void clangsHeadersBesideForgeAreReadWithoutThePinnedLlvm()
 }
 #endif
 
+// `forge similar --source` and `forge tokens --resolved` say on stderr, once each after what they
+// print, which of the platform's installed headers a unit without a compile command was read
+// without, and say nothing of them when all were found; stdout is the same either way, but for the
+// time `--resolved` took. On Windows clang's own are missing, on Linux the gcc on PATH to ask.
+void parseRunsSayWhichInstalledHeadersWereNotFound()
+{
+    const std::string tree = makeSourceTree({ { "a.c", "#include <stddef.h>\nint one(int x) { return x + 1; }\n" } }, true);
+    struct Runs {
+        Result similar;
+        Result resolved;
+    };
+    auto run = [&] {
+        Runs runs;
+        withCurrentDirectory(tree, [&] {
+            runs.similar = runForge({ "similar", "--source", "--all", "--text", "--jobs", "2" });
+            runs.resolved = runForge({ "tokens", "--all", "--resolved" });
+        });
+        return runs;
+    };
+#ifdef _WIN32
+    const std::string installed = makeSourceTree({ { "stddef.h", "\n" } }, true);
+    const std::string cache = slashes(makeTempDir());
+    const std::string root = cache.substr(0, cache.size() - 1);
+    writeSourceFile(cache, "toolchains/llvm-" + std::string(clangFormatVersion) + "/lib/clang/23/include/cpuid.h", "\n");
+    ScopedVariable include("INCLUDE", installed);
+    Runs found;
+    {
+        ScopedVariable local("LOCALAPPDATA", root);
+        found = run();
+    }
+    ScopedVariable local("LOCALAPPDATA", root + "/none");
+    const Runs missing = run();
+    const bool sameHeaders = true;
+    const std::string note = "no clang's own headers beside forge or in the toolchain cache (no lib/clang/<version>/include beside " + forgeExecutable() + " or " + root +
+                             "/none\\toolchains\\llvm-" + std::string(clangFormatVersion) + "\\bin): units without a compile command read none of them\n";
+    removeAll(cache);
+    removeTree(installed);
+#else
+#if defined(__aarch64__)
+    const Strings usr = linuxHeaderDirectories("/", "aarch64", true);
+#else
+    const Strings usr = linuxHeaderDirectories("/", "x86_64", true);
+#endif
+    const bool underUsr = !usr.empty();
+    // The fake gcc lists the directories forge finds under /usr without one, so that both runs read
+    // the same headers and only stderr differs (measured on a CI runner: with the fake's own
+    // stddef.h on one side and /usr's on the other, --resolved counted different declarations).
+    // With none under /usr the run without gcc reads no stddef.h, and the outputs are not compared.
+    const std::string root = slashes(makeTempDir());
+    writeSourceFile(root, "include/stddef.h", "\n");
+    const std::string gcc = fakeCompiler(root + "bin", "gcc");
+    writeFixture(gcc + ".c", gccSaid({}, underUsr ? usr : Strings{ root + "include" }));
+    ScopedVariable mode(childModeEnvVar, "compiler");
+    Runs found;
+    {
+        ScopedVariable path("PATH", root + "bin");
+        found = run();
+    }
+    ScopedVariable path("PATH", root + "none");
+    const Runs missing = run();
+    const bool sameHeaders = underUsr;
+    if (!sameHeaders)
+        skip("no gcc directories under /usr: the outputs with and without gcc are not compared (parseRunsSayWhichInstalledHeadersWereNotFound)");
+    const std::string note = underUsr ? "no gcc on PATH outside the repository to ask for its include directories: units without a compile command read gcc's directories found under /usr\n"
+                                      : "no installed headers found (no gcc on PATH outside the repository, and none of gcc's directories is under /usr): units without a compile command read only the repository's headers\n";
+    removeAll(root);
+#endif
+    CHECK(found.similar.code == 0 && found.resolved.code == 0 && missing.similar.code == 0 && missing.resolved.code == 0);
+    CHECK(found.similar.err.find("forge similar: no ") == std::string::npos && found.resolved.err.find("forge tokens: no ") == std::string::npos);
+    CHECK(missing.similar.err.ends_with("\nforge similar: " + note) && missing.resolved.err.ends_with("forge tokens: " + note));
+    auto untimed = [](const std::string& out) {
+        std::string kept;
+        for (std::string_view row : splitLines(out))
+            if (!row.starts_with("seconds "))
+                kept.append(row).push_back('\n');
+        return kept;
+    };
+    CHECK(!sameHeaders || (missing.similar.out == found.similar.out && untimed(missing.resolved.out) == untimed(found.resolved.out) && !untimed(found.resolved.out).empty()));
+    removeTree(tree);
+}
+
 // An expanded token says which call it comes from and whether the user wrote it there: a token of a
 // macro's body stands where its call starts, an argument's token where it was written, and a call
 // written inside another's arguments has that one as its parent.
@@ -3338,6 +3419,7 @@ int runSourceTests()
 #ifdef _WIN32
     clangsHeadersBesideForgeAreReadWithoutThePinnedLlvm();
 #endif
+    parseRunsSayWhichInstalledHeadersWereNotFound();
     aSearchAsksTheFileSystemOnceAPath();
     aSearchThatRestsOnTheIncludersIsMadeForEachOfThem();
     expandedTokensCarryTheirCallAndPlace();

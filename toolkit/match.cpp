@@ -4043,6 +4043,8 @@ int sourceMatch(const SourceMatchRequest& request, Sink out, Sink err)
         appendCount(status, postingReach);
         status += " after it\n";
     }
+    for (const std::string& note : parsed->missingHeaders)
+        status += "forge similar: " + note + "\n";
     say(err, status);
     // When the process ends with the command, the containers that take longest to free go back with
     // its memory instead of one allocation at a time: freeing them took 0.31 s of `rocksdb`'s 69 s

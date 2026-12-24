@@ -9725,7 +9725,10 @@ int resolvedCommand(std::span<const std::string_view> args, Sink out, Sink err)
         say(err, "forge tokens: " + started.error() + "\n");
         return 2;
     }
-    return arguments->all ? resolvedOfAll(*arguments, units, out, err) : resolvedOfFile(*arguments, units, out, err);
+    const int code = arguments->all ? resolvedOfAll(*arguments, units, out, err) : resolvedOfFile(*arguments, units, out, err);
+    for (const std::string_view note : units.session.missingHeaders())
+        say(err, "forge tokens: " + std::string(note) + "\n");
+    return code;
 }
 
 struct FunctionReader::State {
@@ -10186,5 +10189,10 @@ std::expected<ParsedRepository, std::string> parseRepository(unsigned jobs, cons
         result.unresolvedUnits += part.unresolvedUnits;
         result.truncatedUnits += part.truncatedUnits;
     }
+    for (const std::unique_ptr<Units>& units : sessions)
+        for (const std::string_view note : units->session.missingHeaders())
+            result.missingHeaders.emplace_back(note);
+    std::ranges::sort(result.missingHeaders);
+    result.missingHeaders.erase(std::unique(result.missingHeaders.begin(), result.missingHeaders.end()), result.missingHeaders.end());
     return result;
 }

@@ -4433,7 +4433,8 @@ How it reads:
   /usr/local/include, /usr/include/<triple> and /usr/include, for the first triple there that names
   linux and the machine's processor; the newest is not always the gcc a build runs (Ubuntu 24.04:
   g++ is gcc 13, and gcc 14's directories are beside it). None are looked for on another system.
-  When any are missing, the run says which once on stderr and reads on. A unit with a command is
+  When any are missing, the run (`--expanded`, `--reference`, `--resolved` and `forge similar
+  --source`) says which once on stderr, after what it prints, and reads on. A unit with a command is
   searched in what its command names and in its compiler's own headers.
 - `__has_include` is answered from the search: 1 for a file forge finds, 0 for a `"header"` it
   does not, and 1 for a `<header>` it does not: the header of a compiler or library whose directory

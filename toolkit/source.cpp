@@ -7328,11 +7328,10 @@ struct Session {
     bool rootCanonical = false;           // `repository.root` is as `canonicalPath` makes it (start)
     std::vector<std::uint32_t> nullCalls; // of the unit being finished, by invocation: the call of NULL it is under
     std::string headerName;               // of an `import` being folded
-    // The platform's installed headers (`installedHeaderDirectories`), for C and for C++, looked
-    // for once a session when a unit without a command is first read. missingHeaders: the first
-    // note of what was not found, said once (`SourceSession::missingHeaders`).
+    // The platform's installed headers (`installedHeaderDirectories`), for C++ and for C, looked
+    // for once a session when a unit without a command is first read; their notes of what was not
+    // found are said once (`SourceSession::missingHeaders`).
     std::optional<InstalledHeaders> installedSets[2];
-    std::string missingHeaders;
     HeaderLookups lookups;
     // Whether a command's MSVC, its Windows SDK came from the scan of ProgramFiles
     // (`MsvcDirectories`), said once by `forge tokens` (`msvcScanNote`).
@@ -7342,11 +7341,8 @@ struct Session {
     const InstalledHeaders& installed(bool c)
     {
         std::optional<InstalledHeaders>& set = installedSets[c];
-        if (!set) {
+        if (!set)
             set = installedHeaderDirectories(c, lookups);
-            if (missingHeaders.empty())
-                missingHeaders = set->note;
-        }
         return *set;
     }
 
@@ -9562,9 +9558,13 @@ std::size_t SourceSession::fileQueries() const
     return state->session.files.queries;
 }
 
-std::string_view SourceSession::missingHeaders() const
+std::vector<std::string_view> SourceSession::missingHeaders() const
 {
-    return state->session.missingHeaders;
+    std::vector<std::string_view> notes;
+    for (const std::optional<InstalledHeaders>& set : state->session.installedSets)
+        if (set && !set->note.empty() && std::ranges::find(notes, set->note) == notes.end())
+            notes.emplace_back(set->note);
+    return notes;
 }
 
 int tokensCommand(std::span<const std::string_view> args, Sink out, Sink err)
@@ -9649,8 +9649,9 @@ int tokensCommand(std::span<const std::string_view> args, Sink out, Sink err)
     const int code = reference ? tokensReference(session, targets, all, top.value_or(10), out, err)
                      : all     ? tokensOfAll(session, expanded, json, top.value_or(10), out, err)
                                : tokensExpanded(session, file.first, file.second, json, top.value_or(10), out, err);
-    if (!session.missingHeaders.empty() && (expanded || reference))
-        say(err, "forge tokens: " + session.missingHeaders + "\n");
+    if (expanded || reference)
+        for (const std::string_view note : source.missingHeaders())
+            say(err, "forge tokens: " + std::string(note) + "\n");
     if ((session.msvcToolsScanned || session.msvcKitScanned) && (expanded || reference))
         say(err, "forge tokens: " + msvcScanNote(session.msvcToolsScanned, session.msvcKitScanned) + "\n");
     reportReplay(session, err);

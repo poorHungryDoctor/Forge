@@ -95,7 +95,9 @@ boards' clock setup, 330 lines each, and a 5-board family inside it.
 - The first stderr line counts what was read. "with a header not found" means
   an include forge could not find; such a header's code is not read. The second
   line says how many pairs a cap left unformed: a place is paired with at most
-  the 256 places after it that share its fingerprint.
+  the 256 places after it that share its fingerprint. A line after them names
+  the platform's headers that were not found (on Windows clang's own, on Linux
+  the gcc on `PATH` to ask).
 - Two expansions of one macro, or one call site read twice, are not copies. A
   comment that admits a copy ("copied from", "keep in sync") marks the entry
   "acknowledged in a comment"; it keeps its place.
