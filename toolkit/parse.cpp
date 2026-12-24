@@ -1669,14 +1669,23 @@ public:
         unread.clear();
         ambiguous.clear();
         callStack.clear();
+        dependentBefore.clear();
         if (notes == nullptr || sourceUnit == nullptr)
             return;
+        // Reading the calls may take as much work again as reading the unit may (workLimit): the
+        // lookups of memberNotFound and the dependent tokens' counts are work, and a unit past it
+        // is cut short, named as truncated, with the calls read so far.
+        const std::uint64_t limit = work + workLimit;
         if (functions != nullptr)
             for (const Function& made : *functions)
                 callStack.emplace_back(made.body, made.decl);
         for (std::size_t i = 0; i < looseTrees.size(); ++i)
             callStack.emplace_back(looseTrees[i], looseCallers[i]);
         while (!callStack.empty()) {
+            if (work > limit) {
+                cutShort = true;
+                break;
+            }
             const auto [node, caller] = callStack.back();
             callStack.pop_back();
             if (node == nullptr)
@@ -2022,11 +2031,38 @@ private:
         return any;
     }
 
-    // Looks name up in a class and, when not found there, in its bases.
-    bool inClass(const Decl* cls, std::uint32_t name, bool tag, Found& found, int depth = 0) const
+    // Looks name up in a class and, when not found there, in its bases, each class once
+    // (classesSeen): a class reached again by another path finds what it found the first time,
+    // which note does not count twice. Each class was looked in again for each path to it, so a
+    // lattice of d diamonds (`struct L0 : A0, B0`, A0 and B0 both of L1, and so on) took 2^d
+    // lookups for a member none has, in one statement, the work limit checked only after it: `--all
+    // --facts` of `x.absent()` took 1.3 s for d 24, 4.0 s for 26, 13.6 s for 28 (one run each), and
+    // 1.05 s for 28 walking each class once.
+    bool inClass(const Decl* cls, std::uint32_t name, bool tag, Found& found) const
     {
         if (members(cls, name, tag, found))
             return true;
+        if (cls->bases.empty() && !(cls->flags & (declDependentBase | declUnreadBase)))
+            return false;
+        classesSeen.clear();
+        classesSeen.push_back(cls);
+        return inBases(cls, name, tag, found, 0);
+    }
+
+    // Whether a class not seen before (seen marks it) is one of those classesSeen holds; the scan
+    // is work.
+    bool seenBefore(const Decl* cls) const
+    {
+        work += classesSeen.size();
+        if (std::ranges::find(classesSeen, cls) != classesSeen.end())
+            return true;
+        classesSeen.push_back(cls);
+        return false;
+    }
+
+    // inClass in cls's bases, depth classes below the class looked in.
+    bool inBases(const Decl* cls, std::uint32_t name, bool tag, Found& found, int depth) const
+    {
         if (depth > 64) {
             found.uncertain = true;
             return false;
@@ -2038,8 +2074,8 @@ private:
             const Decl* baseClass = classOf(base.type);
             if (baseClass == nullptr)
                 found.uncertain = true; // a base the tables do not give
-            else if (baseClass != cls)
-                any = inClass(baseClass, name, tag, found, depth + 1) || any;
+            else if (!seenBefore(baseClass))
+                any = (members(baseClass, name, tag, found) || inBases(baseClass, name, tag, found, depth + 1)) || any;
         }
         return any;
     }
@@ -5600,15 +5636,29 @@ private:
     // parameter, field or binding whose type depends on one: what makes an expression dependent, as
     // far as the notes say. A function's type is left out: a function template's names its own
     // parameters, and calling one is not dependent for that.
+    // Each call's tokens were scanned for it, and a call's tokens hold those of the calls inside it
+    // and before it in a chain: `x.f().f()...` with x of a type the index does not have scanned
+    // n(n+1)/2 tokens for n calls (`--all --facts` of 40,000 calls 1.8 s, of 80,000 5.8 s, the work
+    // counted 0.5 a token; 80,000 in 0.85 s with the counts). The tokens' counts are made once a
+    // unit, when a call first asks, as dependentBefore: the dependent tokens before each token, so
+    // that a range's is a difference.
     bool mentionsDependent(std::uint32_t first, std::uint32_t last) const
     {
-        for (std::uint32_t i = first; i <= last && i < notes->size(); ++i) {
-            const Decl* decl = (*notes)[i].decl;
-            if (decl != nullptr && (decl->kind == DeclKind::templateParameter ||
-                                    (decl->kind != DeclKind::function && decl->kind != DeclKind::method && dependsOnParameter(entityType(decl)))))
-                return true;
+        if (dependentBefore.empty()) {
+            dependentBefore.resize(notes->size() + 1);
+            std::uint32_t count = 0;
+            for (std::size_t i = 0; i < notes->size(); ++i) {
+                dependentBefore[i] = count;
+                const Decl* decl = (*notes)[i].decl;
+                if (decl != nullptr && (decl->kind == DeclKind::templateParameter ||
+                                        (decl->kind != DeclKind::function && decl->kind != DeclKind::method && dependsOnParameter(entityType(decl)))))
+                    ++count;
+            }
+            dependentBefore[notes->size()] = count;
+            work += notes->size();
         }
-        return false;
+        const std::size_t end = std::min<std::size_t>(last + std::size_t{ 1 }, notes->size());
+        return first < end && dependentBefore[end] != dependentBefore[first];
     }
 
     // Why lookup of a member in cls (a class the tables give) and its bases found nothing:
@@ -5617,16 +5667,28 @@ private:
     // base is one the tables do not give, unknownName when the class and its bases are all known. A
     // base the tables do not give set one of the class's flags when it was read; past inClass's
     // depth the bases are not known.
-    CallResolution memberNotFound(const Decl* cls, int depth = 0) const
+    CallResolution memberNotFound(const Decl* cls) const
     {
+        classesSeen.clear();
+        classesSeen.push_back(cls);
+        return memberNotFoundIn(cls, 0);
+    }
+
+    // memberNotFound's walk, each class once (classesSeen): a class seen before gave unknownName,
+    // or the walk would have ended. Each class was walked again for each path to it, 2^d times for
+    // inClass's lattice of d diamonds, uncounted as work (reasoned: its cost was not measured apart
+    // from the lookup's, which walks the same classes first).
+    CallResolution memberNotFoundIn(const Decl* cls, int depth) const
+    {
+        ++work;
         if (depth > 64 || !(cls->flags & declComplete) || (cls->flags & declUnreadBase))
             return CallResolution::memberOfUnknownClass;
         if (cls->flags & declDependentBase)
             return CallResolution::dependent;
         for (const Base& base : cls->bases) {
             const Decl* baseClass = classOf(base.type);
-            if (baseClass != nullptr && baseClass != cls)
-                if (const CallResolution why = memberNotFound(baseClass, depth + 1); why != CallResolution::unknownName)
+            if (baseClass != nullptr && !seenBefore(baseClass))
+                if (const CallResolution why = memberNotFoundIn(baseClass, depth + 1); why != CallResolution::unknownName)
                     return why;
         }
         return CallResolution::unknownName;
@@ -8091,6 +8153,8 @@ private:
     std::vector<Node*> looseTrees;          // see keep
     std::vector<const Decl*> looseCallers; // by looseTrees' index: the function each stands in, or null
     std::vector<std::pair<const Node*, const Decl*>> callStack; // readCalls's: the nodes to visit, each with its caller
+    mutable std::vector<std::uint32_t> dependentBefore;          // readCalls's, see mentionsDependent
+    mutable std::vector<const Decl*> classesSeen;                // inClass's and memberNotFound's: the classes walked
     Decl* function = nullptr;             // the function whose body is read
     std::vector<Decl*> locals;             // the locals in scope, innermost last
     std::size_t localsFloor = 0;           // the body's locals start here: those below are a body's around it

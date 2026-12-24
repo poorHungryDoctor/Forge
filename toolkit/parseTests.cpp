@@ -1593,6 +1593,33 @@ void eachCallIsResolvedOrOfOneUnresolvedKind()
           "merge: keys 5, entities 2, definitions without a key 0, links across units 0, within the unit 0, to no repository definition 3, to a definition without a key 0, unlinkable 0, odr 0\n");
 }
 
+// A lookup and the reading of the calls walk no class or token again for each path or call that
+// reaches it: a lattice of 30 diamonds of bases (`struct L0 : A0, B0 {}`, A0 and B0 both of L1, and
+// so on, 60 deep, within the 64 the walks go) with a member none of them has, whose classes the
+// lookup (inClass) and memberNotFound walked once for each path, 2^30 times; and a chain of 100,000
+// member calls of an object of a type the index does not have, each call's tokens scanned for a
+// dependent one (mentionsDependent), n(n+1)/2 tokens in all. Each unit is read within the work
+// limit, not truncated, its calls counted. Each walk again for each path is cut short at the work
+// limit (it counts as work), and so is a scan for each call counted as work.
+void theCallsAreReadInLinearWork()
+{
+    std::string lattice = "struct L30 {};\n";
+    for (int k = 29; k >= 0; --k) {
+        const std::string level = std::to_string(k);
+        const std::string below = std::to_string(k + 1);
+        lattice += "struct A" + level + " : L" + below + " {}; struct B" + level + " : L" + below + " {}; struct L" + level + " : A" + level + ", B" + level + " {};\n";
+    }
+    lattice += "void use(L0 x) { x.absent(); }\n";
+    std::string chain = "void chain(Unknown x) { x";
+    for (int i = 0; i < 100000; ++i)
+        chain += ".f()";
+    chain += "; }\n";
+    const Result run = factsOfTree({ { "lattice.cpp", lattice }, { "chain.cpp", chain } });
+    CHECK(run.code == 0);
+    CHECK(run.err.starts_with("calls 100001 in the units' own files: resolved 0, pointer 0 (awaiting pointer flow), unresolved 100001 (unknownName 1, overloadSet 0, "
+                              "memberOfUnknownClass 100000,"));
+}
+
 // A definition whose function has no key is counted, and a call to no keyed definition whose
 // function's qualified name such a definition has is counted apart from those to no repository
 // definition: h.h, not self-contained, reads alone with `?` for `Thing`, which a.cpp declares, so
@@ -2004,6 +2031,7 @@ int runParseTests()
     aUsingOfAnUnknownNameNamesNothingKnown();
     membersAndCallsResolveAfterAnInactiveArm();
     aLongListIsReadInLinearWork();
+    theCallsAreReadInLinearWork();
     aUnitsWorkIsTheSameHoweverManyUnitsReadItsHeader();
     deepOrCostlyInputEndsNamed();
     eachCallIsResolvedOrOfOneUnresolvedKind();
