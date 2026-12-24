@@ -4632,7 +4632,8 @@ the options.
 forge tokens <file>[:<first>-<last>] --resolved   each token of the file with what it is
 forge tokens <file>[:<first>-<last>] --facts      the facts a compiler also knows, one a row
 forge tokens --all --resolved [--top N]           the summary of the repository
-forge tokens --all --facts                        every unit's facts, `== <file>` before each
+forge tokens --all --facts                        every unit's facts, `== <file>` before each, then
+                                                  the merged rows after `== merged`
 forge tokens --all --resolved --files             every unit's `--resolved` rows
 ```
 

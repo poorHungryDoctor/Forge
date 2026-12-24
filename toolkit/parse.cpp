@@ -8266,7 +8266,9 @@ struct Reading {
     }
 
     // Reads a unit, bodies included. number: from 1, a new one for each unit. Its calls are read
-    // only where they are printed (`--facts`, Reader::readCalls), until another command uses them.
+    // apart (Reader::readCalls), only where they are used: the call rows of `--facts`, and the
+    // calls' accounting and merge of `--all --facts` and of `--all --resolved` without `--files`;
+    // `forge similar` reads units through FunctionReader without them.
     void read(const SourceUnit& unit, std::uint32_t number)
     {
         declared.clear();
