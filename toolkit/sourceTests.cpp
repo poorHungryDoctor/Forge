@@ -2632,6 +2632,84 @@ void aReadingThatRestoresWhatItPushedIsReplayed()
     removeTree(tree);
 }
 
+// With `--replay resource` only clang's own headers replay: r.h, found in the include directory of
+// the command's -resource-dir, and q.h, which r.h includes, are read once and replayed in u2.cpp;
+// p.h, beside the units, is read each time, where `--replay on` replays it too. A header of the
+// resource directory read as a unit of its own (r.h, found beside q.h) is no reading within one.
+void onlyClangsOwnHeadersReplayWithReplayResource()
+{
+    const std::string unit = "#include \"p.h\"\n#include <r.h>\n";
+    const std::string tree = makeSourceTree(
+        { { "rd/include/r.h", "#include \"q.h\"\nint r;\n" }, { "rd/include/q.h", "int q;\n" }, { "p.h", "int p;\n" }, { "u1.cpp", unit }, { "u2.cpp", unit } }, true);
+    std::string entries;
+    for (std::string_view file : { "u1.cpp", "u2.cpp" })
+        entries.append(entries.empty() ? "[" : ",")
+            .append("{\"directory\":\".\",\"file\":\"")
+            .append(file)
+            .append("\",\"arguments\":[\"clang-cl.exe\",\"/X\",\"-resource-dir=rd\",\"/c\",\"")
+            .append(file)
+            .append("\"]}");
+    writeFixture(tree + "compile_commands.json", entries + "]");
+    for (const SourceReplay mode : { SourceReplay::resource, SourceReplay::on }) {
+        withCurrentDirectory(tree, [&] {
+            SourceSession session;
+            CHECK(session.start().has_value());
+            session.replay(mode);
+            SourceUnit u1;
+            SourceUnit u2;
+            CHECK(session.preprocess("u1.cpp", u1).has_value() && session.preprocess("u2.cpp", u2).has_value() && u1.readings.size() == 4 && u2.readings.size() == 4);
+            if (u1.readings.size() == 4 && u2.readings.size() == 4) {
+                CHECK(u1.readings[2].variant != 0xFFFFFFFFu && u2.readings[2].variant == u1.readings[2].variant);
+                CHECK((u2.readings[1].variant == 0xFFFFFFFFu) == (mode == SourceReplay::resource));
+            }
+            std::string text;
+            for (const SourceToken& token : u2.tokens)
+                if (!(token.flags & tokenInactive))
+                    text += std::string(session.names().text(token.spelling)) + " ";
+            CHECK(text == "int p ; int q ; int r ; ");
+        });
+    }
+    const Result checked = tokensIn(tree, { "--all", "--expanded", "--replay", "check-resource" });
+    CHECK(checked.err.find("forge tokens: replay: 1 inclusions replayed, 2 read (2 kept as variants, 0 not)") != std::string::npos &&
+          checked.err.find("forge tokens: replay checked 5 units: 0 differ\n") != std::string::npos);
+    const Result off = tokensIn(tree, { "--all", "--expanded", "--replay", "off" });
+    const Result resource = tokensIn(tree, { "--all", "--expanded", "--replay", "resource" });
+    auto rows = [](const Result& run) {
+        Strings kept;
+        for (std::string_view row : splitLines(run.out))
+            if (!row.starts_with("seconds"))
+                kept.emplace_back(row);
+        return kept;
+    };
+    CHECK(rows(resource) == rows(off) && resource.code == off.code);
+    removeTree(tree);
+#ifdef _WIN32
+    // Without a command, the pinned LLVM's include directory is clang's: k.h there replays, w.h of
+    // INCLUDE does not.
+    const std::string bare = makeSourceTree({ { "v1.cpp", "#include <k.h>\n#include <w.h>\n" }, { "v2.cpp", "#include <k.h>\n#include <w.h>\n" } }, true);
+    const std::string installed = makeSourceTree({ { "w.h", "int w;\n" } }, true);
+    const std::string cache = slashes(makeTempDir());
+    writeSourceFile(cache, "toolchains/llvm-" + std::string(clangFormatVersion) + "/lib/clang/23/include/k.h", "int k;\n");
+    {
+        ScopedVariable include("INCLUDE", installed);
+        ScopedVariable local("LOCALAPPDATA", cache.substr(0, cache.size() - 1));
+        withCurrentDirectory(bare, [&] {
+            SourceSession session;
+            CHECK(session.start().has_value());
+            session.replay(SourceReplay::resource);
+            SourceUnit v1;
+            SourceUnit v2;
+            CHECK(session.preprocess("v1.cpp", v1).has_value() && session.preprocess("v2.cpp", v2).has_value() && v1.readings.size() == 3 && v2.readings.size() == 3);
+            if (v1.readings.size() == 3 && v2.readings.size() == 3)
+                CHECK(v1.readings[1].variant != 0xFFFFFFFFu && v2.readings[1].variant == v1.readings[1].variant && v2.readings[2].variant == 0xFFFFFFFFu);
+        });
+    }
+    removeAll(cache);
+    removeAll(installed);
+    removeTree(bare);
+#endif
+}
+
 // Where a working directory is in its repository is asked of git once a process, and again when a
 // `.git` came or went between the directory and the top git named, or above it when git named none:
 // the answers are git's. A session's start asks it, and running git took most of what starting a
@@ -3205,6 +3283,7 @@ int runSourceTests()
     aUnitIsSlicedByPlaceAndGivesBackTheTextAsWritten();
     repeatedInclusionsAreReplayedExactly();
     aReadingThatRestoresWhatItPushedIsReplayed();
+    onlyClangsOwnHeadersReplayWithReplayResource();
     aSessionListsSourcesShowsPathsAndAUnitSaysItsDialect();
     aCommandDifferingInOneArgumentIsConfiguredAnew();
     aPathTakenAsCanonicalIsWhatCanonicalPathMakes();

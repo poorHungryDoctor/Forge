@@ -3851,7 +3851,9 @@ CommandSearch commandSearchList(const CompileCommand& command, bool c, std::stri
 // How a session reads the files a unit includes again: `SourceSession::replay`.
 enum class SourceReplay { off,
                           on,
-                          check };
+                          check,
+                          resource,
+                          checkResource };
 
 // One run over the C and C++ sources of a repository: its files, each read and scanned once for
 // each dialect a unit reads it in, the compile_commands.json at its top, and the spellings of every
@@ -3875,7 +3877,9 @@ public:
     // it reads are those of an earlier inclusion in the session is not read: the records that one
     // left are copied, numbered from where it stands, and its readings get their `variant`. check:
     // as on, and each unit is read again with replay off, a difference between the two being a
-    // problem of the unit. Off until set.
+    // problem of the unit. resource, checkResource: as on and check for the readings of a header
+    // found in the include directory of clang's resource directory and those within them alone, the
+    // others read each time. Off until set.
     void replay(SourceReplay mode);
 
     // Preprocesses a file into unit: directives obeyed, macros expanded, the includes read in place

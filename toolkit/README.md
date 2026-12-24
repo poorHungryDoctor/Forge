@@ -4284,8 +4284,12 @@ token to their end, in every unit of the session. A reading that rests on the un
 is not kept, nor one that includes it: one that reads `__COUNTER__`, `__INCLUDE_LEVEL__` or
 `__BASE_FILE__`, pops a macro that no `push_macro` of its own kept or leaves one of its pushes open,
 `#import`s, or stops at a limit; one that pushes a macro and pops it again is kept. `--replay check`
-reads each unit both ways and makes a difference a problem. Both print on stderr the inclusions
-replayed and read, the MiB kept, and the seconds spent matching keys, copying and finishing units.
+reads each unit both ways and makes a difference a problem. `--replay resource` and `--replay
+check-resource` do the same for the headers found in the include directory of clang's resource
+directory (`-resource-dir`, the one beside the compiler, or on Windows the pinned LLVM's for a file
+without a command) and the readings within them alone, and read every other inclusion each time.
+Each prints on stderr the inclusions replayed and read, the MiB kept, and the seconds spent matching
+keys, copying and finishing units.
 Over nektar++ 5.0.3 (1311 units, no database) replay reads 1684 of 6508 inclusions and keeps
 172 MiB; `--all --expanded` takes 3.44 s against 3.64 s without it (fastest of 5, interleaved) and
 414 MiB against 184 MiB: copying the replayed tokens (0.94 s) and finishing the units they stand in

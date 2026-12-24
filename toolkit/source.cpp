@@ -2322,12 +2322,20 @@ std::string_view directoryOf(std::string_view name)
     return ".";
 }
 
+// Whether mode reads each unit again without replay to compare (`SourceReplay`).
+bool checksReplay(SourceReplay mode)
+{
+    return mode == SourceReplay::check || mode == SourceReplay::checkResource;
+}
+
 // One directory a unit's headers are searched in. path: absolute, `.` and `..` resolved. spelled:
 // as the command names it, as clang names it (`directoryNamed`): what `__FILE__` starts with in a
-// header found there.
+// header found there. resource: the include directory of clang's resource directory, whose headers
+// `SourceReplay::resource` replays.
 struct IncludeRoot {
     std::string path;
     std::string spelled;
+    bool resource = false;
     bool operator==(const IncludeRoot&) const = default;
 };
 
@@ -4078,8 +4086,11 @@ private:
             return stop("more than 4194304 readings of files");
         // Outside a call's arguments the call before the `#include` has all its tokens, as the
         // file's first token would say: a reading starts with no call open. Inside them it is read,
-        // and no reading around it is kept.
-        const bool framed = replayMode != SourceReplay::off && argumentsOf == 0 && depth == 0;
+        // and no reading around it is kept. With replay of the resource directory's headers alone,
+        // one of them and every reading within one is framed.
+        const bool resourceOnly = replayMode == SourceReplay::resource || replayMode == SourceReplay::checkResource;
+        const bool inResource = !frames.empty() || (found.root >= 0 && roots->all[static_cast<std::size_t>(found.root)].resource);
+        const bool framed = replayMode != SourceReplay::off && argumentsOf == 0 && depth == 0 && (!resourceOnly || inResource);
         if (framed) {
             closeCall();
             if (replayed(*target, found, branch, line.offset))
@@ -6899,12 +6910,14 @@ struct HeaderLookups {
 // `clang -v` lists INCLUDE's directories after its own. On Linux those the gcc (C) or g++ on PATH
 // lists (`compilerHeaders` of lookups), whose own include directory holds gcc's copies of clang's
 // headers (cpuid.h, x86intrin.h); without one outside the repository, `linuxHeaderDirectories`.
-// quote: the directories of the quoted form alone, searched before the others. note: what was not
-// found and what such a unit then reads, in words, said once a run; empty when nothing was.
+// quote: the directories of the quoted form alone, searched before the others. resource: how many
+// of the first directories are clang's resource directory's (`IncludeRoot::resource`). note: what
+// was not found and what such a unit then reads, in words, said once a run; empty when nothing was.
 // problem, missing: the gcc's that failed when asked, a problem of each such unit (`CompilerHeaders`).
 struct InstalledHeaders {
     std::vector<std::string> directories;
     std::vector<std::string> quote;
+    std::size_t resource = 0;
     std::string note;
     std::string_view problem;
     std::string_view missing;
@@ -6917,8 +6930,10 @@ InstalledHeaders installedHeaderDirectories(bool c, HeaderLookups& lookups)
     (void)lookups;
     const std::string llvm = toolchainDirectory(toolchainCacheRoot());
     const std::string resource = llvm.empty() ? std::string() : clangResourceDirectory(llvm);
-    if (!resource.empty())
+    if (!resource.empty()) {
         made.directories.push_back(appendPath(resource, { "include" }));
+        made.resource = 1;
+    }
     const std::string include = environmentValue("INCLUDE");
     std::vector<std::string> found = windowsHeaderDirectories(include.empty() ? std::nullopt : std::optional<std::string_view>(include), programFilesDirectories());
     if (found.empty())
@@ -7146,6 +7161,7 @@ CommandOptions readCommand(const CompileCommand* command, bool c, const Installe
         if (kind == CompilerKind::clang && !noBuiltin && !resourceDirectory.empty()) {
             const std::string spelled = appendPath(std::string(resourceDirectory), { "include" });
             add(spelled);
+            lists[2].back().resource = true;
             // Named and not there, as `msvcHeaderDirectories` has it: clang only skips it.
             if (!isDirectory(lists[2].back().path)) {
                 lists[2].pop_back();
@@ -7154,6 +7170,7 @@ CommandOptions readCommand(const CompileCommand* command, bool c, const Installe
             }
         } else if (kind == CompilerKind::clang && !noBuiltin && own != nullptr && !own->resource.empty()) {
             add(own->resource);
+            lists[2].back().resource = true;
         }
         if (linuxHeaders != nullptr) {
             for (const std::string& directory : linuxHeaders->system)
@@ -7199,8 +7216,8 @@ CommandOptions readCommand(const CompileCommand* command, bool c, const Installe
     if (installed != nullptr) {
         for (const std::string& directory : installed->quote)
             lists[0].push_back(IncludeRoot{ lexicallyNormal(directory), directory });
-        for (const std::string& directory : installed->directories)
-            lists[2].push_back(IncludeRoot{ lexicallyNormal(directory), directory });
+        for (std::size_t i = 0; i < installed->directories.size(); ++i)
+            lists[2].push_back(IncludeRoot{ lexicallyNormal(installed->directories[i]), installed->directories[i], i < installed->resource });
         options.compilerProblem = installed->problem;
         options.compilerMissing = installed->missing;
     }
@@ -7747,16 +7764,16 @@ struct Session {
 
     // Preprocesses the file at path (`canonical`) into unit, with what `configure` gives for it.
     // asClang: for a comparison with clang's tokens. Returns the file, or why it cannot be read.
-    // With `SourceReplay::check` the unit is read again without replay, and a difference is a
-    // problem of the unit.
+    // With `SourceReplay::check` or `checkResource` the unit is read again without replay, and a
+    // difference is a problem of the unit.
     std::expected<SourceFile*, std::string> preprocess(const std::string& path, SourceUnit& unit, bool asClang = false, const DatabaseUnit* own = nullptr)
     {
         const auto read = preprocessOnce(path, unit, asClang, own);
-        if (!read || preprocessor.replayMode != SourceReplay::check)
+        if (!read || !checksReplay(preprocessor.replayMode))
             return read;
-        preprocessor.replayMode = SourceReplay::off;
+        const SourceReplay mode = std::exchange(preprocessor.replayMode, SourceReplay::off);
         const auto again = preprocessOnce(path, withoutReplay, asClang, own);
-        preprocessor.replayMode = SourceReplay::check;
+        preprocessor.replayMode = mode;
         ++replayChecked;
         if (again && withoutReplay.readings.size() == unit.readings.size())
             for (std::size_t i = 0; i < unit.readings.size(); ++i)
@@ -8060,7 +8077,7 @@ void reportReplay(const Session& session, Sink err)
     text += ", finish ";
     appendSeconds(text, session.finishSeconds);
     text += "\n";
-    if (preprocessor.replayMode == SourceReplay::check) {
+    if (checksReplay(preprocessor.replayMode)) {
         text += "forge tokens: replay checked ";
         appendNumber(text, session.replayChecked);
         text += " units: ";
@@ -9356,11 +9373,14 @@ constexpr std::string_view tokensHelp =
     "               the pinned clang's (clang -E with the arguments of the file's\n"
     "               compile_commands.json entry, each one it has; --all: every\n"
     "               entry), read back by clang's own lexer\n"
-    "  --replay M   on, off or check, with --expanded or --reference: on reads\n"
-    "               a file included again under the same macros, directories\n"
-    "               and dialect once, and copies what it came to (default\n"
-    "               off); check reads each unit both ways and makes a\n"
-    "               difference a problem; either says on stderr what it did\n"
+    "  --replay M   on, off, check, resource or check-resource, with --expanded\n"
+    "               or --reference: on reads a file included again under the\n"
+    "               same macros, directories and dialect once, and copies what\n"
+    "               it came to (default off); check reads each unit both ways\n"
+    "               and makes a difference a problem; resource and\n"
+    "               check-resource do so for clang's own headers alone (its\n"
+    "               resource directory's) and what they include; each says on\n"
+    "               stderr what it did\n"
     "  --top N      how many names a list of the summary shows, and how many\n"
     "               problems or differences are named (default 10)\n"
     "  --json       one JSON document instead of the rows\n"
@@ -9575,11 +9595,14 @@ int tokensCommand(std::span<const std::string_view> args, Sink out, Sink err)
         } else if (argument == "--replay" || argument.starts_with("--replay=")) {
             const std::string_view value = argument.size() > 8 ? argument.substr(9) : i + 1 < args.size() ? args[++i]
                                                                                                           : std::string_view();
-            replay = value == "on" ? SourceReplay::on : value == "off" ? SourceReplay::off
-                                                    : value == "check" ? SourceReplay::check
-                                                                       : std::optional<SourceReplay>();
+            replay = value == "on"               ? SourceReplay::on
+                     : value == "off"            ? SourceReplay::off
+                     : value == "check"          ? SourceReplay::check
+                     : value == "resource"       ? SourceReplay::resource
+                     : value == "check-resource" ? SourceReplay::checkResource
+                                                 : std::optional<SourceReplay>();
             if (!replay)
-                return fail("--replay expects on, off or check");
+                return fail("--replay expects on, off, check, resource or check-resource");
         } else if (argument.starts_with('-')) {
             return fail("unknown option " + std::string(argument) + " (see forge tokens --help)");
         } else {
