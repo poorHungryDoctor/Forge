@@ -7264,6 +7264,8 @@ struct Session {
     Repository repository;
     Preprocessor preprocessor{ files, names, repository };
     std::vector<DatabaseUnit> units;
+    bool cRepositoryKnown = false; // cRepository: whether cAlone was found
+    bool cAlone = false;
     std::unordered_map<std::string, std::size_t, TextHash, std::equal_to<>> unitOf; // `normalizedPath` of a unit's file to its index
     std::vector<IncludeRoots> rootLists;                                             // each distinct list of include directories
     // What clang predefines and answers for each kind of unit met, put together once:
@@ -7438,12 +7440,32 @@ struct Session {
         });
     }
 
+    // Whether the repository's C and C++ files are C's alone, a `.c` file among them: its `.h`
+    // files are then read as C, as every unit that includes one is C (`.h` is both languages';
+    // `.hh`, `.hpp`, `.hxx` and `.inl` hold C++). Read as C++, a C header's functions were keyed as
+    // C++'s (`one()@h.h` for `one@h.h`), and a C unit's calls of them linked to none. Outside a
+    // repository: false. Listed once a session.
+    bool cRepository()
+    {
+        if (!cRepositoryKnown) {
+            cRepositoryKnown = true;
+            bool anyC = false;
+            bool anyCxx = false;
+            for (const std::string& file : repository.sources()) {
+                anyC = anyC || isCSource(file);
+                anyCxx = anyCxx || (!isCSource(file) && !file.ends_with(".h"));
+            }
+            cAlone = anyC && !anyCxx;
+        }
+        return cAlone;
+    }
+
     // What the file at path (`canonical`) is read with: the options of its entry in the database,
     // entry (`entryOf`); a file the database does not name gets those of the database's first unit
     // of its language, and without a database none. Made once for each key (ConfiguredCommand).
     const Configured& configure(const std::string& path, const DatabaseUnit* entry)
     {
-        const bool c = isCSource(path);
+        const bool c = isCSource(path) || (path.ends_with(".h") && cRepository());
         for (std::size_t i = 0; entry == nullptr && i < units.size(); ++i)
             if (isCSource(units[i].file) == c)
                 entry = &units[i];

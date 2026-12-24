@@ -4169,7 +4169,10 @@ A file is read in the dialect of its compile command, the `-std` and target of i
 `compile_commands.json` as `--expanded` takes them (a file without an entry: those of the first unit
 of its language; no database: the host's target in the newest standards forge knows, with GNU's
 extensions, `gnu++23` and `gnu23` for a `.c` file), and an included file in the dialect of the unit
-including it. Clang's own default (`gnu++17`, `gnu++14` for a Windows target, `gnu17`) is not taken:
+including it. A `.c` file is C and any other C++, but for a `.h` file of a repository whose sources are
+C alone (a `.c` file among them, and no file but `.c` and `.h` ones): it is read as C, as every unit
+that includes it is, so that its functions have the keys a C unit's calls give them (the merge line,
+under `forge tokens --resolved`). Clang's own default (`gnu++17`, `gnu++14` for a Windows target, `gnu17`) is not taken:
 code without a database is as likely new as old, and C++20's keywords read as names turn a
 requires-clause into a declaration. The dialect decides, as clang 23.1.1 decides it:
 
@@ -4327,7 +4330,7 @@ How it reads:
   (`-include`, `-include-pch`, `-imacros`, `/FI`), and Microsoft's extensions switched against the target
   (`-fms-extensions` off Windows, `-fno-ms-extensions` on it). A
   file the database does not name (a header) is read with the options of the database's first unit
-  of its language, and without a database as plain clang for the host with `-std=gnu++23` (`gnu23`
+  of its language (C for a `.h` of a repository of C alone, as above), and without a database as plain clang for the host with `-std=gnu++23` (`gnu23`
   for a `.c` file), its headers searched for in the platform's installed ones after the
   repository's, as the compiler's own: on Windows, as that clang searches them, first clang's own
   (the include directory of the pinned LLVM's resource directory, `lib/clang/<version>/include` in
@@ -4862,7 +4865,9 @@ The merge line matches the calls to the definitions across the run's units, by k
 or a function as a pointer, and the function's own `const`, `volatile`, `&` or `&&`
 (`geo::Circle::area() const`); a C function's or an `extern "C"` one's name alone; with `@` and the
 repository-relative path of its file for internal linkage (`static` at namespace scope, an unnamed
-namespace). `keys`: the keys of the definitions and calls; `entities`: the keys a unit's own file
+namespace). A header's `static` or `static inline` function is each including unit's own, but all are
+the header's one text, so a call of it links to that definition, read in the header's own unit (`one@h.h`
+from `a.c` to `h.h`), and the copies are no odr, not being one entity. `keys`: the keys of the definitions and calls; `entities`: the keys a unit's own file
 defines (a header's functions from its own unit, once); then each call of the units' own files
 resolved to one function, in one of: `links across units` (defined in another unit's own file),
 `within the unit` (in the calling file), `to no repository definition` (a library's function, or one

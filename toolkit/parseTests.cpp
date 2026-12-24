@@ -1762,6 +1762,20 @@ void theMergedSectionHasARowForEachEntityOdrAndLink()
           "odr\tf()\ta.cpp:1:12\tc.cpp:1:12\n");
 }
 
+// In a repository whose sources are C alone, a `.h` unit is read as C, as each unit that includes
+// it is, so a function it defines has the key a C unit's call gives it: `one@h.h` (C links by name;
+// `@` and the path for internal linkage). Read as C++, it was `one()@h.h`, and the call went to no
+// repository definition. A `static inline` function of a header is each including unit's own
+// (internal linkage), but every one of them is the header's one text: the call links to that
+// definition, the place its body is read at, and it is no odr, being no one entity of the units.
+void aCRepositorysHeaderIsReadAsC()
+{
+    CHECK(mergedOfTree({ { "h.h", "static inline int one(void) { return 1; }\n" }, { "a.c", "#include \"h.h\"\nint a(void) { return one(); }\n" } }) ==
+          "entity\ta\ta.c:2:5\n"
+          "entity\tone@h.h\th.h:1:19\n"
+          "link\ta.c:2:22\tone@h.h\th.h:1:19\n");
+}
+
 // The `== merged` section does not depend on the order of the units: four units read one way and
 // the other, each in a session of its own (so that the files' and the keys' ids are given in the
 // other order too), give one section, `--all --facts`'s, with rows of each kind.
@@ -1959,6 +1973,7 @@ int runParseTests()
     resolvedCallsGiveNoUnresolvedCount();
     theMergeLinksEachCallByItsFunctionsKey();
     theMergedSectionHasARowForEachEntityOdrAndLink();
+    aCRepositorysHeaderIsReadAsC();
     theMergedSectionIsTheSameInEitherOrderOfTheUnits();
     callAndMergedRowsGiveTheirFieldsApartByTabs();
     aWarmUnitsMergeAllocatesNothingPerFunctionOrCall();
