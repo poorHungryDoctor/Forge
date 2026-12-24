@@ -1397,12 +1397,17 @@ std::uint32_t outerInvocation(const SourceUnit& unit, const SourceToken& token)
 // file's text, also as a macro's argument, where it is written; a token of a macro's text (and one
 // `##`, `#` or the preprocessor made) at the call written in a file's own text that it came from,
 // the outermost (in `F(G(x))` the tokens of G's body stand at F).
-std::pair<std::uint32_t, std::uint32_t> programPlace(const SourceUnit& unit, const SourceToken& token)
+// outer: the token's outerInvocation.
+std::pair<std::uint32_t, std::uint32_t> programPlace(const SourceUnit& unit, const SourceToken& token, std::uint32_t outer)
 {
-    const std::uint32_t outer = outerInvocation(unit, token);
     if (outer == 0)
         return { token.file, token.offset };
     return { unit.invocations[outer].file, unit.invocations[outer].begin };
+}
+
+std::pair<std::uint32_t, std::uint32_t> programPlace(const SourceUnit& unit, const SourceToken& token)
+{
+    return programPlace(unit, token, outerInvocation(unit, token));
 }
 
 // A token of the program as the parser reads it: the tokens of inactive branches and pragmas are
@@ -1662,14 +1667,19 @@ public:
     // hide calls, emptied first and its memory kept. ambiguous: likewise, the places of the
     // statements left ambiguous between a declaration and an expression (`NodeKind::ambiguous`:
     // `helper(t);` with `helper` unknown), which hide a call when the expression is the reading.
+    // file: the unit's own, the only file whose calls and places are given: the unit reads its
+    // headers' bodies too, but their calls are their own units' (`--all`), and building a Call,
+    // with its resolution, for each of them was work every consumer threw away.
     void readCalls(std::vector<Call>& calls, std::vector<std::pair<std::uint32_t, std::uint32_t>>& unread,
-                   std::vector<std::pair<std::uint32_t, std::uint32_t>>& ambiguous)
+                   std::vector<std::pair<std::uint32_t, std::uint32_t>>& ambiguous, std::uint32_t file)
     {
         calls.clear();
         unread.clear();
         ambiguous.clear();
         callStack.clear();
+        callNodes.clear();
         dependentBefore.clear();
+        callsFile = file;
         if (notes == nullptr || sourceUnit == nullptr)
             return;
         // Reading the calls may take as much work again as reading the unit may (workLimit): the
@@ -1693,12 +1703,29 @@ public:
             // A lambda's body is its own function's; its captures' initializers are the caller's.
             for (const Node* child = node->child; child != nullptr; child = child->next)
                 callStack.emplace_back(child, node->kind == NodeKind::lambda && child->kind == NodeKind::compound ? node->decl : caller);
-            if (node->kind == NodeKind::call)
+            if (node->kind == NodeKind::call) {
                 addCall(node, caller, calls);
-            else if (node->kind == NodeKind::fallback)
-                unread.push_back(programPlace(*sourceUnit, source[node->token]));
-            else if (node->kind == NodeKind::ambiguous)
-                ambiguous.push_back(programPlace(*sourceUnit, source[node->token]));
+            } else if (node->kind == NodeKind::fallback || node->kind == NodeKind::ambiguous) {
+                const auto place = programPlace(*sourceUnit, source[node->token]);
+                if (place.first == file)
+                    (node->kind == NodeKind::fallback ? unread : ambiguous).push_back(place);
+            }
+        }
+        // Then what the parser makes of each, the dependent tokens counted over the calls' tokens
+        // alone (mentionsDependent).
+        dependentFrom = none32;
+        dependentTo = 0;
+        for (const auto& [call, through] : callNodes) {
+            dependentFrom = std::min(dependentFrom, call->first);
+            dependentTo = std::max(dependentTo, call->last);
+        }
+        for (std::size_t i = 0; i < calls.size(); ++i) {
+            if (work > limit) {
+                cutShort = true;
+                calls.resize(i);
+                break;
+            }
+            calls[i].resolution = resolutionOf(callNodes[i].first, callNodes[i].second, calls[i]);
         }
     }
 
@@ -5572,9 +5599,10 @@ private:
         return none32;
     }
 
-    // Adds the Call of a call node to calls, unless it is none (readCalls). caller: the function or
-    // lambda whose body holds it, null for none.
-    void addCall(const Node* call, const Decl* caller, std::vector<Call>& calls) const
+    // Adds the Call of a call node of callsFile to calls, unless it is none, and the node and what
+    // it goes through to callNodes, for its resolution (readCalls). caller: the function or lambda
+    // whose body holds it, null for none.
+    void addCall(const Node* call, const Decl* caller, std::vector<Call>& calls)
     {
         const Node* callee = call->child;
         if (callee == nullptr)
@@ -5582,6 +5610,15 @@ private:
         const Node* named = unparenthesised(callee);
         if (named == nullptr || named->kind == NodeKind::lambda)
             return; // `[] { ... }()`: the closure's `operator()`
+        Call made;
+        made.token = nameOf(named) != none32 ? nameOf(named) : callee->first;
+        const SourceToken& token = source[made.token];
+        const std::uint32_t outer = outerInvocation(*sourceUnit, token);
+        std::tie(made.file, made.offset) = programPlace(*sourceUnit, token, outer);
+        if (made.file != callsFile)
+            return;
+        if (outer != 0)
+            made.macro = sourceUnit->invocations[outer].macro;
         // What the call goes through, where clang's `Expr::getReferencedDeclOfCallee` looks:
         // through `*`, `&` and unary `+`, and to the right of `.*` and `->*`.
         const Node* through = named;
@@ -5593,8 +5630,6 @@ private:
             else
                 break;
         }
-        Call made;
-        made.token = nameOf(named) != none32 ? nameOf(named) : callee->first;
         made.caller = caller;
         made.kind = CallKind::pointer;
         if (const std::uint32_t name = nameOf(through); name < notes->size()) {
@@ -5624,12 +5659,8 @@ private:
                 }
             }
         }
-        made.resolution = resolutionOf(call, through, made);
-        const SourceToken& token = source[made.token];
-        std::tie(made.file, made.offset) = programPlace(*sourceUnit, token);
-        if (const std::uint32_t outer = outerInvocation(*sourceUnit, token); outer != 0)
-            made.macro = sourceUnit->invocations[outer].macro;
         calls.push_back(made);
+        callNodes.emplace_back(call, through);
     }
 
     // Whether a token of the unit's from first to last names a template parameter, or a variable,
@@ -5640,25 +5671,36 @@ private:
     // and before it in a chain: `x.f().f()...` with x of a type the index does not have scanned
     // n(n+1)/2 tokens for n calls (`--all --facts` of 40,000 calls 1.8 s, of 80,000 5.8 s, the work
     // counted 0.5 a token; 80,000 in 0.85 s with the counts). The tokens' counts are made once a
-    // unit, when a call first asks, as dependentBefore: the dependent tokens before each token, so
-    // that a range's is a difference.
+    // unit, when a call first asks, as dependentBefore: the dependent tokens before each token from
+    // the first token of the unit's calls to their last (readCalls), so that a range's is a
+    // difference. A range outside them, which no call's is, is scanned.
     bool mentionsDependent(std::uint32_t first, std::uint32_t last) const
     {
-        if (dependentBefore.empty()) {
-            dependentBefore.resize(notes->size() + 1);
-            std::uint32_t count = 0;
-            for (std::size_t i = 0; i < notes->size(); ++i) {
-                dependentBefore[i] = count;
-                const Decl* decl = (*notes)[i].decl;
-                if (decl != nullptr && (decl->kind == DeclKind::templateParameter ||
-                                        (decl->kind != DeclKind::function && decl->kind != DeclKind::method && dependsOnParameter(entityType(decl)))))
-                    ++count;
-            }
-            dependentBefore[notes->size()] = count;
-            work += notes->size();
-        }
+        const auto dependent = [this](std::size_t i) {
+            const Decl* decl = (*notes)[i].decl;
+            return decl != nullptr && (decl->kind == DeclKind::templateParameter ||
+                                       (decl->kind != DeclKind::function && decl->kind != DeclKind::method && dependsOnParameter(entityType(decl))));
+        };
         const std::size_t end = std::min<std::size_t>(last + std::size_t{ 1 }, notes->size());
-        return first < end && dependentBefore[end] != dependentBefore[first];
+        if (first < dependentFrom || end > std::size_t{ dependentTo } + 1) {
+            work += end > first ? end - first : 0;
+            for (std::size_t i = first; i < end; ++i)
+                if (dependent(i))
+                    return true;
+            return false;
+        }
+        if (dependentBefore.empty()) {
+            const std::size_t to = std::min<std::size_t>(std::size_t{ dependentTo } + 1, notes->size());
+            dependentBefore.resize(to - dependentFrom + 1);
+            std::uint32_t count = 0;
+            for (std::size_t i = dependentFrom; i < to; ++i) {
+                dependentBefore[i - dependentFrom] = count;
+                count += dependent(i) ? 1 : 0;
+            }
+            dependentBefore[to - dependentFrom] = count;
+            work += to - dependentFrom;
+        }
+        return first < end && dependentBefore[end - dependentFrom] != dependentBefore[first - dependentFrom];
     }
 
     // Why lookup of a member in cls (a class the tables give) and its bases found nothing:
@@ -8153,7 +8195,11 @@ private:
     std::vector<Node*> looseTrees;          // see keep
     std::vector<const Decl*> looseCallers; // by looseTrees' index: the function each stands in, or null
     std::vector<std::pair<const Node*, const Decl*>> callStack; // readCalls's: the nodes to visit, each with its caller
+    std::vector<std::pair<const Node*, const Node*>> callNodes;   // readCalls's: by calls' index, each call node and what it goes through
+    std::uint32_t callsFile = 0;                                  // readCalls's file
     mutable std::vector<std::uint32_t> dependentBefore;          // readCalls's, see mentionsDependent
+    std::uint32_t dependentFrom = 0;                              // likewise: the first and last token the counts cover
+    std::uint32_t dependentTo = 0;
     mutable std::vector<const Decl*> classesSeen;                // inClass's and memberNotFound's: the classes walked
     Decl* function = nullptr;             // the function whose body is read
     std::vector<Decl*> locals;             // the locals in scope, innermost last
@@ -8377,8 +8423,6 @@ void callFacts(UnitRows& rows, std::span<Decl* const> declared, std::span<const 
 {
     const Printer& printer = rows.printer;
     for (const Call& call : calls) {
-        if (call.file != printer.mainFile)
-            continue;
         const auto [line, column] = printer.position(call.file, call.offset);
         std::string& text = rows.add(line, column, 7, call.token);
         text += "call\t";
@@ -8415,20 +8459,15 @@ struct CallAccounting {
     std::size_t ambiguousStatements = 0;
     std::size_t multipleDefinitions = 0; // resolved calls the merge found several definitions for (FunctionMerge)
 
-    // Adds a unit's calls and the places of its statements not read and left ambiguous
-    // (Reader::readCalls). file: the unit's own.
+    // Adds a unit's calls and the places of its statements not read and left ambiguous, those of
+    // its own file (Reader::readCalls).
     void add(std::span<const Call> unitCalls, std::span<const std::pair<std::uint32_t, std::uint32_t>> unread,
-             std::span<const std::pair<std::uint32_t, std::uint32_t>> ambiguous, std::uint32_t file)
+             std::span<const std::pair<std::uint32_t, std::uint32_t>> ambiguous)
     {
         for (const Call& call : unitCalls)
-            if (call.file == file)
-                ++calls[static_cast<std::size_t>(call.resolution)];
-        for (const auto& [unreadFile, offset] : unread)
-            if (unreadFile == file)
-                ++unreadStatements;
-        for (const auto& [ambiguousFile, offset] : ambiguous)
-            if (ambiguousFile == file)
-                ++ambiguousStatements;
+            ++calls[static_cast<std::size_t>(call.resolution)];
+        unreadStatements += unread.size();
+        ambiguousStatements += ambiguous.size();
     }
 
     // Appends its two lines: the calls, resolved, through a pointer and unresolved by kind (the
@@ -8580,7 +8619,7 @@ struct FunctionMerge {
             definitions.push_back(made);
         }
         for (const Call& call : reading.calls) {
-            if (call.file != file || call.resolution != CallResolution::resolved || call.ref != Ref::declaration || call.callee == nullptr ||
+            if (call.resolution != CallResolution::resolved || call.ref != Ref::declaration || call.callee == nullptr ||
                 !isFunctionDecl(call.callee->kind))
                 continue;
             const Decl* callee = entityOf(call.callee);
@@ -9481,8 +9520,8 @@ int resolvedOfAll(const Arguments& arguments, Units& units, Sink out, Sink err)
         if (!rowsOfEach)
             records.add(index, number + 1);
         if (accounted) {
-            state.parser.readCalls(state.calls, state.unread, state.ambiguous);
-            accounting.add(state.calls, state.unread, state.ambiguous, *read);
+            state.parser.readCalls(state.calls, state.unread, state.ambiguous, *read);
+            accounting.add(state.calls, state.unread, state.ambiguous);
             merge.add(state, units.unit, *read);
         }
         if (parser.workLimited()) {
@@ -9636,7 +9675,7 @@ int resolvedOfFile(const Arguments& arguments, Units& units, Sink out, Sink err)
     const Reader& parser = state.parser;
     state.read(units.unit, 1);
     if (arguments.facts)
-        state.parser.readCalls(state.calls, state.unread, state.ambiguous);
+        state.parser.readCalls(state.calls, state.unread, state.ambiguous, *read);
     UnitRows rows(names, &units.session);
     Printer& printer = rows.printer;
     printer.mainFile = *read;
@@ -10073,7 +10112,7 @@ bool FactReader::read(const SourceUnit& unit, std::uint32_t file, std::uint32_t 
     Reading& reading = state->reading;
     reading.renewKeepingTotals();
     reading.read(unit, number);
-    reading.parser.readCalls(reading.calls, reading.unread, reading.ambiguous);
+    reading.parser.readCalls(reading.calls, reading.unread, reading.ambiguous, file);
     UnitRows& rows = state->rows;
     rows.printer.mainFile = file;
     rows.printer.c = unit.mode.c;
@@ -10086,7 +10125,7 @@ void FactReader::merge(const SourceUnit& unit, std::uint32_t file, std::uint32_t
     Reading& reading = state->reading;
     reading.renewKeepingTotals();
     reading.read(unit, number);
-    reading.parser.readCalls(reading.calls, reading.unread, reading.ambiguous);
+    reading.parser.readCalls(reading.calls, reading.unread, reading.ambiguous, file);
     state->merge.add(reading, unit, file);
 }
 
