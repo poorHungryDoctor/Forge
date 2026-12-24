@@ -2989,6 +2989,12 @@ int functor(Doubler twiceOf) { return twiceOf(2); }
 struct Base { virtual int f() const; int g() const; };
 struct Derived : Base { using Super = Base; int f() const override; };
 int qualified(const Derived& d, const Derived* p) { return p->Base::f() + d.Base::g() + p->Derived::f() + p->Super::g(); }
+constexpr int one() { return 1; }
+constexpr int two() { return 2; }
+int local() {
+    static_assert(one() == 1);
+    return two();
+}
 -- clang 0
 1:6	decl	function	logLine
 1:26	decl	parameter	text
@@ -3273,6 +3279,24 @@ int qualified(const Derived& d, const Derived* p) { return p->Base::f() + d.Base
 40:110	ref	39:31
 40:117	ref	38:42
 40:117	call	member	38:42	qualified	-
+41:15	decl	function	one
+41:21	span	compound	41:33
+41:23	span	return	41:30
+42:15	decl	function	two
+42:21	span	compound	42:33
+42:23	span	return	42:30
+43:5	decl	function	local
+43:13	span	compound	46:1
+44:5	span	declaration	44:30
+44:19	ref	41:15
+44:19	span	eq	44:28
+44:19	span	call	44:23
+44:19	call	direct	41:15	local	-
+44:25	op	eq
+45:5	span	return	45:16
+45:12	ref	42:15
+45:12	span	call	45:16
+45:12	call	direct	42:15	local	-
 -- forge 0
 == callsInC -std=c17
 -- file main.c

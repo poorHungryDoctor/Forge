@@ -1602,6 +1602,7 @@ public:
         labelUses.clear();
         labels.clear();
         looseTrees.clear();
+        looseCallers.clear();
         work = 0;
         cutShort = false;
         workLimit = workPerToken * t.size() + workBase;
@@ -1673,8 +1674,8 @@ public:
         if (functions != nullptr)
             for (const Function& made : *functions)
                 callStack.emplace_back(made.body, made.decl);
-        for (const Node* tree : looseTrees)
-            callStack.emplace_back(tree, nullptr);
+        for (std::size_t i = 0; i < looseTrees.size(); ++i)
+            callStack.emplace_back(looseTrees[i], looseCallers[i]);
         while (!callStack.empty()) {
             const auto [node, caller] = callStack.back();
             callStack.pop_back();
@@ -5382,11 +5383,15 @@ private:
     }
 
     // Keeps a tree read outside a function's body (an initializer, an enumerator's value, a
-    // bit-field's width, an array bound, a constraint), so that it is not lost.
+    // bit-field's width, an array bound, a constraint), so that it is not lost, with the function
+    // whose body it stands in, if any (a local enum's enumerator, a lambda's too): its calls'
+    // caller.
     Node* keep(Node* made)
     {
-        if (made != nullptr && bodies)
+        if (made != nullptr && bodies) {
             looseTrees.push_back(made);
+            looseCallers.push_back(function);
+        }
         return made;
     }
 
@@ -8083,7 +8088,8 @@ private:
     std::vector<Function>* functions = nullptr;
     std::vector<Deferred> deferred;
     bool readingDeferred = false;
-    std::vector<Node*> looseTrees; // see keep
+    std::vector<Node*> looseTrees;          // see keep
+    std::vector<const Decl*> looseCallers; // by looseTrees' index: the function each stands in, or null
     std::vector<std::pair<const Node*, const Decl*>> callStack; // readCalls's: the nodes to visit, each with its caller
     Decl* function = nullptr;             // the function whose body is read
     std::vector<Decl*> locals;             // the locals in scope, innermost last

@@ -1843,6 +1843,23 @@ void theMergedSectionIsTheSameInEitherOrderOfTheUnits()
         CHECK(forward.find(kind) != std::string::npos);
 }
 
+// An enumerator's value in a function's body is read outside the body's tree (Reader::keep), but
+// its call is the function's: `two()` of `enum E { N = two() }` in `local` has `local` for its
+// caller, and in a lambda's body the lambda's call operator, as clang gives it (the call's
+// enclosing `FunctionDecl` or `LambdaExpr`, cases.py). cases.py's rows have no declaration of a
+// local enum, so the case is here. Before, both callers were `-`.
+void aCallInALocalEnumeratorIsTheFunctions()
+{
+    const Result run = factsOfText("local.cpp", "constexpr int two() { return 2; }\nint local() {\n    enum E { N = two() };\n"
+                                                "    auto inner = [] { enum F { M = two() }; return M; };\n    return N;\n}\n");
+    Strings calls;
+    for (std::string_view row : splitLines(run.out))
+        if (row.substr(row.find('\t') + 1).starts_with("call\t")) // a call row, not `span call`
+            calls.emplace_back(row);
+    CHECK(calls == Strings({ "3:18\tcall\tdirect\t1:15\tlocal\t-", "4:36\tcall\tdirect\t1:15\tlambda@4:18::operator()\t-" }));
+    CHECK(run.code == 0 && run.err.empty());
+}
+
 // The call rows and the merged rows give their fields apart by tabs, as names, keys and paths hold
 // spaces: a repository path with a space (`my dir/`), a caller in an unnamed namespace and a key
 // with a parameter list, called across units. Split at spaces instead, the call row's callee and
@@ -1998,6 +2015,7 @@ int runParseTests()
     aCRepositorysHeaderIsReadAsC();
     theMergedSectionIsTheSameInEitherOrderOfTheUnits();
     callAndMergedRowsGiveTheirFieldsApartByTabs();
+    aCallInALocalEnumeratorIsTheFunctions();
     aWarmUnitsMergeAllocatesNothingPerFunctionOrCall();
     aUnitReadsTheSameInAllAsAlone();
     allReadsEachUnitWithAnIndexOfItsOwn();
