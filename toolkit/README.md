@@ -22,8 +22,16 @@ This does not make the parser a complete JSON conformance validator.
 
 ## Install and help
 
-Forge is built from source; there are no packaged releases. See [Build](#build), then put
-`toolkit/build` on `PATH`. `forge help`, `forge --help`, and `forge -h` are equivalent: an index of every command
+Each `v<major>.<minor>.<patch>` release holds a Windows x64 zip and a Linux x64 tar.xz: `forge` or
+`forge.exe`, `LICENSE`, a README, and on Windows a copy of the pinned LLVM's `lib/clang/<major>/include`
+with clang's `LICENSE.TXT`, read when no pinned LLVM is in the toolchain cache, in one folder to unpack
+anywhere and put on `PATH` ([README](../README.md#download)). `bash toolkit/package.sh`, run after
+`build.sh`, packs them (`build/package/forge-<version>-<platform>-x64`, `<version>` as `forge --version`
+prints it); CI runs it on a tag push or `workflow_dispatch`, checks each package on a runner with no
+LLVM, and opens a draft release for a `v*` tag. To build instead, see [Build](#build), then put
+`toolkit/build` on `PATH`.
+
+`forge help`, `forge --help`, and `forge -h` are equivalent: an index of every command
 grouped by subject, one row each, within 80 columns. `forge <command> --help` gives that command's
 forms, options, output and exit codes. `forge help options` lists the option names every command
 shares (`-j`/`--jobs`, `--top`, `-ms` durations, `--apply`) and each retired name with its
@@ -1820,8 +1828,8 @@ headers, took 39 ms (`forge bench`, minimum of 10 interleaved pairs).
 (C++23; `/O2 /MT /W4 /WX` with clang-cl, `-O2 -Wall -Wextra -Werror -static-libstdc++ -static-libgcc` with clang++), and runs the
 tests; a compile error, a warning or a failed test fails the build. The Windows `forge.exe` needs no DLL
 beyond Windows' own; the Linux `forge` needs only glibc, one that has every symbol version it references (`forge inspect
-build/forge` lists them; GLIBC_2.38 at most for CI's Ubuntu 24.04 build, so glibc 2.38
-or newer): forge keys loads libclang, which cannot be loaded into a fully static binary.
+build/forge` lists them; CI's package-check fails unless the highest is the glibc the package's
+README names): forge keys loads libclang, which cannot be loaded into a fully static binary.
 On Windows `forge.exe` loads only `kernel32.dll` and `ntdll.dll` (which every process has) at
 startup and delay-loads the rest: ADVAPI32, dbghelp, USER32, SHELL32, IPHLPAPI, WS2_32, CFGMGR32,
 POWRPROF and RstrtMgr each load at a command's first call into them (`build.sh`'s `delayLoaded`).

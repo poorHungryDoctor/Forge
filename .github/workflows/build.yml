@@ -3,11 +3,18 @@
 # version and sha256, so a new pin gets a new cache; the Windows job's pinned MSVC and Windows SDK
 # likewise, from fetchMsvc.sh. Actions are pinned by commit, with their release
 # tag beside each.
+#
+# A push of a v<major>.<minor>.<patch> tag and workflow_dispatch also pack the Windows and Linux
+# builds (toolkit/package.sh), check each package on a runner with nothing else of forge's
+# (package-check), and check the two together and write their SHA-256 sums (release). The tag push
+# then opens a draft release of them, for the owner to publish; workflow_dispatch leaves them as
+# the run's artifacts.
 name: build
 
 on:
   push:
     branches: [main]
+    tags: ['v[0-9]*.[0-9]*.[0-9]*']
   pull_request:
   workflow_dispatch:
 
@@ -53,6 +60,17 @@ jobs:
         with:
           name: forgeWindowsX64
           path: toolkit/build/forge.exe
+      - name: Package
+        if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+        shell: bash
+        run: bash toolkit/package.sh
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+        with:
+          name: forgePackageWindowsX64
+          path: toolkit/build/package/*.zip
+          if-no-files-found: error
+          compression-level: 0
 
   linux:
     runs-on: ubuntu-24.04
@@ -85,6 +103,17 @@ jobs:
         with:
           name: forgeLinuxX64
           path: toolkit/build/forge
+      # Packed here, not from the artifact above, which loses the executable bit.
+      - name: Package
+        if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+        run: bash toolkit/package.sh
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+        with:
+          name: forgePackageLinuxX64
+          path: toolkit/build/package/*.tar.xz
+          if-no-files-found: error
+          compression-level: 0
 
   extensions:
     runs-on: ubuntu-24.04
@@ -217,3 +246,192 @@ jobs:
           set -euo pipefail
           python -m pytest --version || python -m pip install 'pytest>=8'
           python -m pytest harness/tests -q
+
+  # Each package, unpacked into an empty folder whose name holds a space and a non-ASCII character,
+  # on a runner with no LLVM fetched, no cache restored and of forge's repository only the files it
+  # is compared with checked out, holds exactly the files expected and runs `forge similar --source`
+  # on a small C tree that needs no build. On Windows a unit including cpuid.h, which only clang
+  # has, then shows the headers beside forge.exe are read, and with them moved away are not; the
+  # runner has Visual Studio, so a machine without its standard headers is not covered.
+  package-check:
+    needs: [windows, linux]
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    strategy:
+      matrix:
+        include:
+          - os: windows-2025
+            package: forgePackageWindowsX64
+          - os: ubuntu-24.04
+            package: forgePackageLinuxX64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: lua/lua
+          ref: 1ab3208a1fceb12fca8f24ba57d6e13c5bff15e3 # v5.4.7
+          path: tree
+          persist-credentials: false
+      # The headers the Windows package holds are those clangHeaders.sha256 names; the docs are read
+      # for the glibc they say the Linux package needs.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: forge
+          sparse-checkout: |
+            /toolkit/clangHeaders.sha256
+            /README.md
+            /toolkit/README.md
+            /docs/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ matrix.package }}
+          path: ${{ runner.temp }}/download
+      - name: Unpack and find copies in the tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = Windows ]; then temp="$(cygpath -u "$RUNNER_TEMP")"; else temp="$RUNNER_TEMP"; fi
+          packages=("$temp"/download/*)
+          if [ "${#packages[@]}" -ne 1 ]; then echo "::error::the artifact holds ${#packages[@]} files, not one package"; exit 1; fi
+          # Where forge would find the pinned LLVM, which must not stand in for the package's headers.
+          if [ "$RUNNER_OS" = Windows ]; then toolchains="$(cygpath -u "$LOCALAPPDATA")/toolchains"; else toolchains="${XDG_CACHE_HOME:-$HOME/.cache}/toolchains"; fi
+          if [ -e "$toolchains" ]; then echo "::error::$toolchains exists: the unpacked forge would read the pinned LLVM in it"; exit 1; fi
+          unpacked="$temp/un packed é"
+          mkdir "$unpacked"
+          if [ "$RUNNER_OS" = Windows ]; then
+            # APPNOTE 4.4.17: an entry's name separates its folders with /, never \. .NET reads the
+            # names as written; Python's zipfile on Windows shows \ as / unless asked for orig_filename.
+            package="$(cygpath -w "${packages[0]}")" unpacked="$(cygpath -w "$unpacked")" \
+              powershell.exe -NoProfile -NonInteractive -Command '
+              $ErrorActionPreference = "Stop"
+              Add-Type -AssemblyName System.IO.Compression.FileSystem
+              $zip = [IO.Compression.ZipFile]::OpenRead($env:package)
+              try { $bad = @($zip.Entries | Where-Object { $_.FullName.Contains([char]92) }) } finally { $zip.Dispose() }
+              if ($bad.Count) { throw "$($bad.Count) entry names hold a backslash, the first $($bad[0].FullName)" }
+              Expand-Archive -LiteralPath $env:package -DestinationPath $env:unpacked'
+          else
+            tar -xJf "${packages[0]}" -C "$unpacked"
+          fi
+          folders=("$unpacked"/*)
+          if [ "${#folders[@]}" -ne 1 ] || [ ! -d "${folders[0]}" ]; then echo "::error::the package does not hold one folder"; exit 1; fi
+          expected=(LICENSE README.md THIRD-PARTY-NOTICES)
+          if [ "$RUNNER_OS" = Windows ]; then
+            mapfile -t headers < <(sed 's/^[0-9a-f]\{64\}  //' forge/toolkit/clangHeaders.sha256)
+            expected+=(forge.exe lib/clang/23/LICENSE.TXT lib/clang/23/compiler-rt-LICENSE.TXT lib/clang/23/openmp-LICENSE.TXT "${headers[@]}")
+          else
+            expected+=(forge)
+          fi
+          diff -u <(printf '%s\n' "${expected[@]}" | LC_ALL=C sort) \
+            <(cd "${folders[0]}" && find . ! -type d | sed 's|^\./||' | LC_ALL=C sort)
+          forge="${folders[0]}/forge"
+          if [ "$RUNNER_OS" = Windows ]; then forge+=.exe; fi
+          if [ "$RUNNER_OS" = Linux ]; then
+            # The glibc the package's README names is the highest GLIBC_ symbol version forge
+            # references, the oldest glibc that can run it.
+            stated="$(sed -n 's/.*needs glibc \([0-9][0-9.]*\) or newer.*/\1/p' "${folders[0]}/README.md")"
+            referenced="$(objdump -T "$forge" | { grep -o 'GLIBC_[0-9][0-9.]*' || true; } | sort -uV | tail -n 1)"
+            echo "README: glibc ${stated:-(none)}; highest referenced: ${referenced:-(none)}"
+            if [ -z "$stated" ] || [ "GLIBC_$stated" != "$referenced" ]; then echo "::error::the README names glibc ${stated:-(none)}, but forge references ${referenced:-no GLIBC_ version} at most"; exit 1; fi
+            # The package's README holds the number (package.sh writes it). Where forge's docs say
+            # the glibc it needs, in the same words on one line, each must say that number.
+            mapfile -t mentions < <(grep -rnoE 'needs glibc [0-9]+(\.[0-9]+)+ or newer' forge/README.md forge/toolkit/README.md forge/docs || true)
+            echo "docs: ${#mentions[@]} saying the glibc forge needs"
+            for mention in "${mentions[@]}"; do
+              if [ "${mention#*:*:}" != "needs glibc $stated or newer" ]; then echo "::error::${mention%:*} says ${mention#*:*:}, not glibc $stated as the package's README"; exit 1; fi
+            done
+          fi
+          cd tree
+          "$forge" --version
+          status=0
+          "$forge" similar --source --all --text >"$temp/out.txt" 2>"$temp/err.txt" || status=$?
+          cat "$temp/err.txt"
+          head -n 40 "$temp/out.txt"
+          if [ "$status" -ne 0 ]; then echo "::error::forge similar --source exited $status"; exit 1; fi
+          if ! grep -q '^1\. ' "$temp/out.txt"; then echo "::error::forge similar --source listed no copy"; exit 1; fi
+          # Every unit's headers found, and no other line on stderr about a header.
+          counts='^forge similar: [0-9]+ units \(0 with a header not found, '
+          if ! grep -Eq "$counts" "$temp/err.txt"; then echo "::error::a unit has a header not found"; exit 1; fi
+          grep -Ev "$counts" "$temp/err.txt" >"$temp/otherErr.txt" || true
+          if grep -Eiq 'header|include' "$temp/otherErr.txt"; then echo "::error::a line on stderr names a header"; exit 1; fi
+          if [ "$RUNNER_OS" = Windows ]; then
+            # The tree above finds every header with lib/clang moved away too (measured), so it does
+            # not show that the package's clang headers are read. cpuid.h is clang's alone (MSVC
+            # 14.44 and Windows SDK 10.0.26100 have none, measured): a unit including it finds it
+            # only beside forge.exe, and with lib/clang moved away has its header not found.
+            mkdir "$temp/cpuid"
+            printf '#include <cpuid.h>\n\nint leaves(void) { return (int)__get_cpuid_max(0, 0); }\n' >"$temp/cpuid/a.c"
+            cd "$temp/cpuid"
+            "$forge" similar --source --all --text >/dev/null 2>"$temp/cpuidErr.txt"
+            cat "$temp/cpuidErr.txt"
+            if ! grep -Eq '^forge similar: 1 units \(0 with a header not found, ' "$temp/cpuidErr.txt"; then echo "::error::cpuid.h was not found beside forge.exe"; exit 1; fi
+            mv "${folders[0]}/lib" "$temp/libAway"
+            "$forge" similar --source --all --text >/dev/null 2>"$temp/cpuidAwayErr.txt"
+            cat "$temp/cpuidAwayErr.txt"
+            if ! grep -Eq '^forge similar: 1 units \(1 with a header not found, ' "$temp/cpuidAwayErr.txt"; then echo "::error::cpuid.h was found with lib/clang moved away, so finding it does not show the package's headers are read"; exit 1; fi
+          fi
+
+  # Once every other job has passed: both packages, named by one version, and their SHA-256 sums;
+  # then, on a tag push only, a draft release of them, which the owner publishes. workflow_dispatch
+  # runs every step but the release.
+  release:
+    needs: [windows, linux, extensions, extensions-host, harness-tests, package-check]
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_type == 'tag')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: forgePackage*
+          merge-multiple: true
+          path: packages
+      - name: Check the packages and write their sums
+        working-directory: packages
+        run: |
+          set -euo pipefail
+          ls -l
+          files=(*)
+          if [ "${#files[@]}" -ne 2 ]; then echo "::error::the package artifacts hold ${#files[@]} files, not two"; exit 1; fi
+          # Each package is named by its forge --version: on a tag push, the tag, when build.sh's git
+          # describe (v<major>.<minor>.<patch> tags) found it on the commit; on workflow_dispatch,
+          # whatever it found, the same for both.
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            version="$GITHUB_REF_NAME"
+          else
+            zips=(forge-*-windows-x64.zip)
+            version="${zips[0]#forge-}"
+            version="${version%-windows-x64.zip}"
+          fi
+          packages=("forge-$version-windows-x64.zip" "forge-$version-linux-x64.tar.xz")
+          for package in "${packages[@]}"; do
+            if [ ! -f "$package" ]; then echo "::error::no $package: the packages are not named by the version $version"; exit 1; fi
+          done
+          sha256sum "${packages[@]}" >SHA256SUMS
+          cat SHA256SUMS
+      # --target: the commit this run built, which the tag named when it was pushed. GitHub's REST
+      # docs say a release's target is unused when its tag exists, so the tag is first read back
+      # from the repository (an annotated one followed to its commit): a tag moved since the push to
+      # another commit stops the release here.
+      - name: Open a draft release
+        if: github.event_name == 'push'
+        working-directory: packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          object="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq '.object.type + " " + .object.sha')"
+          read -r type sha <<<"$object"
+          while [ "$type" = tag ]; do
+            object="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$sha" --jq '.object.type + " " + .object.sha')"
+            read -r type sha <<<"$object"
+          done
+          if [ "$type" != commit ] || [ "$sha" != "$GITHUB_SHA" ]; then
+            echo "::error::the tag $GITHUB_REF_NAME names the $type $sha in the repository, not the commit this run built, $GITHUB_SHA"
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --target "$GITHUB_SHA" \
+            --title "forge $GITHUB_REF_NAME" --generate-notes \
+            "forge-$GITHUB_REF_NAME-windows-x64.zip" "forge-$GITHUB_REF_NAME-linux-x64.tar.xz" SHA256SUMS

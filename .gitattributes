@@ -6,3 +6,7 @@ toolkit/fixtures/*/noPieExecutable binary
 toolkit/fixtures/*.json text eol=lf
 toolkit/fixtures/tokens/cases.txt text eol=lf
 toolkit/fixtures/parse/cases.txt text eol=lf
+toolkit/clangHeaders.sha256 text eol=lf
+THIRD-PARTY-NOTICES text eol=lf
+toolkit/english.txt text eol=lf
+toolkit/unicode.txt text eol=lf
