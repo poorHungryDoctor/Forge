@@ -8514,18 +8514,17 @@ struct CallAccounting {
 // once, from the header's own unit. What it keeps grows with the run, and nothing else: a key
 // already in the pool allocates nothing, nor does a function or a call once the lists have grown.
 struct FunctionMerge {
-    // keys: by key id, each key's text in chars, the next key of the same hash (byHash finds the
-    // newest) and, for a key a call has, the id in qualifiedNames of its function's qualified name
-    // (nameOf); key: the one being built.
+    // keys: by key id, from 0 in the order the keys came, each key's id in keyTexts, which holds
+    // their texts, and, for a key a call has, the id in qualifiedNames of its function's qualified
+    // name (nameOf); keyOfText: by id in keyTexts, the key id, none32 for a text no key has (the
+    // spellings keyTexts starts with); key: the one being built.
     struct Key {
-        std::uint32_t from = 0;
-        std::uint32_t size = 0;
-        std::uint32_t next = none32;
+        std::uint32_t text = 0;
         std::uint32_t name = none32;
     };
-    std::string chars;
+    SourceNames keyTexts;
     std::vector<Key> keys;
-    KeyTable byHash;
+    std::vector<std::uint32_t> keyOfText;
     std::string key;
     // The qualified names of the functions of the calls' keys and of the definitions without a key
     // (unkeyedNames, by their ids, sorted by finish); name: the one being built.
@@ -8911,25 +8910,19 @@ struct FunctionMerge {
     }
 
     // The text of the key whose id is k.
-    std::string_view textOf(std::uint32_t k) const { return std::string_view(chars).substr(keys[k].from, keys[k].size); }
+    std::string_view textOf(std::uint32_t k) const { return keyTexts.text(keys[k].text); }
 
     // The key's id: an equal key's, or a new one.
     std::uint32_t intern()
     {
-        std::uint64_t hash = 0xcbf29ce484222325ull; // FNV-1a, 64 bits
-        for (const char ch : key)
-            hash = (hash ^ static_cast<unsigned char>(ch)) * 0x100000001b3ull;
-        if (hash == ~std::uint64_t{ 0 })
-            hash = 0; // KeyTable's empty slot
-        const std::uint32_t newest = byHash.find(hash);
-        for (std::uint32_t k = newest; k != none32; k = keys[k].next)
-            if (textOf(k) == key)
-                return k;
-        const auto made = static_cast<std::uint32_t>(keys.size());
-        keys.push_back({ static_cast<std::uint32_t>(chars.size()), static_cast<std::uint32_t>(key.size()), newest });
-        chars += key;
-        byHash.put(hash, made);
-        return made;
+        const std::uint32_t text = keyTexts.id(key);
+        if (text >= keyOfText.size())
+            keyOfText.resize(text + std::size_t{ 1 }, none32);
+        if (keyOfText[text] == none32) {
+            keyOfText[text] = static_cast<std::uint32_t>(keys.size());
+            keys.push_back({ text });
+        }
+        return keyOfText[text];
     }
 
     // FNV-1a over the spellings of a function's tokens, from its body's first to its last, those of
@@ -8937,12 +8930,12 @@ struct FunctionMerge {
     // read differently (odr).
     static std::uint32_t bodyHash(const SourceUnit& unit, const Function& function)
     {
-        std::uint64_t hash = 0xcbf29ce484222325ull;
+        std::uint64_t hash = fnv1aBasis;
         for (std::size_t i = function.first; i <= function.last && i < unit.tokens.size(); ++i) {
             const SourceToken& token = unit.tokens[i];
             if ((token.flags & tokenInactive) || token.kind == TokenKind::pragma)
                 continue;
-            hash = (hash ^ token.spelling) * 0x100000001b3ull;
+            hash = fnv1aStep(hash, token.spelling);
         }
         return static_cast<std::uint32_t>((hash ^ (hash >> 32)) & 0x7fffffffu);
     }
@@ -9243,7 +9236,7 @@ struct HeaderReadings {
                 hash.resize(file + 1, 0);
             // FNV-1a over the spelling ids and whether the token is in the program.
             std::uint64_t& h = hash[file];
-            h = (h ^ (std::uint64_t{ token.spelling } << 1 | ((token.flags & tokenInactive) ? 1 : 0))) * 0x100000001b3ull;
+            h = fnv1aStep(h, std::uint64_t{ token.spelling } << 1 | ((token.flags & tokenInactive) ? 1 : 0));
             h = h == 0 ? 1 : h;
         }
         if (hash.size() > first.size()) {

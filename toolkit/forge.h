@@ -691,14 +691,20 @@ inline std::uint64_t splitmix64(std::uint64_t x)
     return x ^ (x >> 31);
 }
 
+// FNV-1a's 64-bit offset basis, and one of its steps: value folded into hash. A value wider than a
+// byte (a spelling's id) is folded whole, as one step.
+inline constexpr std::uint64_t fnv1aBasis = 14695981039346656037ull;
+inline std::uint64_t fnv1aStep(std::uint64_t hash, std::uint64_t value)
+{
+    return (hash ^ value) * 1099511628211ull;
+}
+
 // Stable FNV-1a over bytes, followed by SplitMix64.
 inline std::uint64_t fnv1a64(std::string_view bytes)
 {
-    std::uint64_t h = 14695981039346656037ull;
-    for (unsigned char c : bytes) {
-        h ^= c;
-        h *= 1099511628211ull;
-    }
+    std::uint64_t h = fnv1aBasis;
+    for (unsigned char c : bytes)
+        h = fnv1aStep(h, c);
     return splitmix64(h);
 }
 
