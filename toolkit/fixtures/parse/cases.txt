@@ -2995,6 +2995,7 @@ int local() {
     static_assert(one() == 1);
     return two();
 }
+int through() { return (&square)(1) + (+square)(2); }
 -- clang 0
 1:6	decl	function	logLine
 1:26	decl	parameter	text
@@ -3297,6 +3298,23 @@ int local() {
 45:12	ref	42:15
 45:12	span	call	45:16
 45:12	call	direct	42:15	local	-
+47:5	decl	function	through
+47:15	span	compound	47:53
+47:17	span	return	47:50
+47:24	span	add	47:50
+47:24	span	call	47:35
+47:24	span	parenthesised	47:32
+47:24	call	direct	14:5	through	-
+47:25	op	addrof
+47:25	span	addrof	47:26
+47:26	ref	14:5
+47:37	op	add
+47:39	span	call	47:50
+47:39	span	parenthesised	47:47
+47:39	call	direct	14:5	through	-
+47:40	op	plus
+47:40	span	plus	47:41
+47:41	ref	14:5
 -- forge 0
 == callsInC -std=c17
 -- file main.c

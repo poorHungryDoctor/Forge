@@ -1700,6 +1700,15 @@ std::string mergeOfTree(std::initializer_list<std::pair<std::string_view, std::s
     return lines;
 }
 
+// The `== merged` section `forge tokens --all --facts` ends its output with, on a tree of files:
+// what follows its line, or `(none)`.
+std::string mergedOfTree(std::initializer_list<std::pair<std::string_view, std::string_view>> files)
+{
+    const Result run = factsOfTree(files);
+    const std::size_t at = run.out.find("==\tmerged\n");
+    return at == std::string::npos ? "(none)\n" : run.out.substr(at + std::string_view("==\tmerged\n").size());
+}
+
 // The merge links each call that resolved to one function to the definition of the function's key
 // (FunctionMerge::keyOf), across the units: one site for each rule of the key and of the merge.
 void theMergeLinksEachCallByItsFunctionsKey()
@@ -1766,18 +1775,47 @@ void theMergeLinksEachCallByItsFunctionsKey()
                                    "int use() { return fill(1); }\n" } }) ==
           "merge: keys 2, entities 1, definitions without a key 0, links across units 0, within the unit 0, to no repository definition 0, to a definition without a key 0, unlinkable 1, odr 0\n");
     // A call of an explicit specialization is unlinkable (the specialization has no key yet, and is
-    // a definition without one).
-    CHECK(mergeOfTree({ { "a.cpp", "template <class T> int f(T t) { return 0; }\ntemplate <> int f<int>(int t) { return 1; }\nint use() { return f<int>(1); }\n" } }) ==
-          "merge: keys 2, entities 2, definitions without a key 1, links across units 0, within the unit 0, to no repository definition 0, to a definition without a key 0, unlinkable 1, odr 0\n");
+    // a definition without one), and so is a call the parser resolved to the template, `f(1)`,
+    // which may call the specialization: the parser does not choose among them.
+    CHECK(mergeOfTree({ { "a.cpp", "template <class T> int f(T t) { return 0; }\ntemplate <> int f<int>(int t) { return 1; }\nint use() { return f<int>(1) + f(1); }\n" } }) ==
+          "merge: keys 2, entities 2, definitions without a key 1, links across units 0, within the unit 0, to no repository definition 0, to a definition without a key 0, unlinkable 2, odr 0\n");
+    // A call through a class whose base's base was not read is memberOfUnknownClass, not
+    // unknownName: the member may be that base's (Reader::memberNotFound looks through the bases).
+    CHECK(mergeOfTree({ { "a.cpp", "struct M : Unknown {};\nstruct D : M {};\nint use(D d) { return d.g(); }\n" } }, true).starts_with("calls 1 in the units' own files: resolved 0, pointer 0 (awaiting pointer flow), unresolved 1 (unknownName 0, overloadSet 0, memberOfUnknownClass 1,"));
 }
 
-// The `== merged` section `forge tokens --all --facts` ends its output with, on a tree of files:
-// what follows its line, or `(none)`.
-std::string mergedOfTree(std::initializer_list<std::pair<std::string_view, std::string_view>> files)
+// A function's key holds each part of its type that tells overloads apart (FunctionMerge::keyOf): a
+// member's cv and ref qualifiers, a C variadic `...`, a template's parameter list (`$0.0`: depth 0,
+// index 0), and each parameter's type as the language adjusts it: a typedef's unwrapped to the
+// type, whose top-level const is then dropped and whose array becomes a pointer, and a function
+// becomes a pointer to it. An entity row for each.
+void aFunctionsKeyHoldsEachPartOfItsType()
 {
-    const Result run = factsOfTree(files);
-    const std::size_t at = run.out.find("==\tmerged\n");
-    return at == std::string::npos ? "(none)\n" : run.out.substr(at + std::string_view("==\tmerged\n").size());
+    CHECK(mergedOfTree({ { "a.cpp", "struct S {\n    int a() const;\n    int b() &;\n    int c() &&;\n};\nint S::a() const { return 1; }\nint S::b() & { return 2; }\n"
+                                    "int S::c() && { return 3; }\ntypedef const int Int;\ntypedef int Pair[2];\nint f(Int v, Pair w, ...) { return v; }\n"
+                                    "int g(...) { return 0; }\nint h(int k(int)) { return k(1); }\ntemplate <class T> int t(T v) { return 0; }\n" } }) ==
+          "entity\tS::a() const\ta.cpp:6:8\n"
+          "entity\tS::b() &\ta.cpp:7:8\n"
+          "entity\tS::c() &&\ta.cpp:8:8\n"
+          "entity\tf(i32, i32*, ...)\ta.cpp:11:5\n"
+          "entity\tg(...)\ta.cpp:12:5\n"
+          "entity\th(i32(*)(i32))\ta.cpp:13:5\n"
+          "entity\tt<$0.0>($0.0)\ta.cpp:14:24\n");
+}
+
+// A function each unit may define (FunctionMerge::sharable) defined in two units with different
+// bodies is one entity and an odr pair, not multipleDefinitions: a member defined in its class, a
+// friend defined in its class, a `constexpr` function.
+void theFunctionsEachUnitMayDefineAreOdrPairs()
+{
+    CHECK(mergedOfTree({ { "a.cpp", "struct S { int get() { return 1; } friend int peek(S) { return 1; } };\nconstexpr int c() { return 1; }\n" },
+                         { "b.cpp", "struct S { int get() { return 2; } friend int peek(S) { return 2; } };\nconstexpr int c() { return 2; }\n" } }) ==
+          "entity\tS::get()\ta.cpp:1:16\tb.cpp:1:16\n"
+          "odr\tS::get()\ta.cpp:1:16\tb.cpp:1:16\n"
+          "entity\tc()\ta.cpp:2:15\tb.cpp:2:15\n"
+          "odr\tc()\ta.cpp:2:15\tb.cpp:2:15\n"
+          "entity\tpeek(S)\ta.cpp:1:47\tb.cpp:1:47\n"
+          "odr\tpeek(S)\ta.cpp:1:47\tb.cpp:1:47\n");
 }
 
 // The `== merged` section has a row for each entity, odr and link, one site for each: an entity row
@@ -1884,6 +1922,22 @@ void aCallInALocalEnumeratorIsTheFunctions()
         if (row.substr(row.find('\t') + 1).starts_with("call\t")) // a call row, not `span call`
             calls.emplace_back(row);
     CHECK(calls == Strings({ "3:18\tcall\tdirect\t1:15\tlocal\t-", "4:36\tcall\tdirect\t1:15\tlambda@4:18::operator()\t-" }));
+    CHECK(run.code == 0 && run.err.empty());
+}
+
+// A call through a pointer to member, `(h.*m)()` and `(q->*m)()`, is a pointer call through the
+// name right of `.*` and `->*`, as clang's `Expr::getReferencedDeclOfCallee` gives it: these are
+// the rows cases.py made from clang for these lines, which the calls case cannot hold, as the
+// parser gives `m` no type (`auto` of a pointer to member).
+void aCallThroughAPointerToMemberIsThroughItsName()
+{
+    const Result run = factsOfText("through.cpp", "struct Holder { int get() const; };\nint through(const Holder& h, const Holder* q) {\n"
+                                                  "    auto m = &Holder::get;\n    return (h.*m)() + (q->*m)();\n}\n");
+    Strings calls;
+    for (std::string_view row : splitLines(run.out))
+        if (row.substr(row.find('\t') + 1).starts_with("call\t")) // a call row, not `span call`
+            calls.emplace_back(row);
+    CHECK(calls == Strings({ "4:12\tcall\tpointer\t3:10\tthrough\t-", "4:23\tcall\tpointer\t3:10\tthrough\t-" }));
     CHECK(run.code == 0 && run.err.empty());
 }
 
@@ -2040,10 +2094,13 @@ int runParseTests()
     resolvedCallsGiveNoUnresolvedCount();
     theMergeLinksEachCallByItsFunctionsKey();
     theMergedSectionHasARowForEachEntityOdrAndLink();
+    aFunctionsKeyHoldsEachPartOfItsType();
+    theFunctionsEachUnitMayDefineAreOdrPairs();
     aCRepositorysHeaderIsReadAsC();
     theMergedSectionIsTheSameInEitherOrderOfTheUnits();
     callAndMergedRowsGiveTheirFieldsApartByTabs();
     aCallInALocalEnumeratorIsTheFunctions();
+    aCallThroughAPointerToMemberIsThroughItsName();
     aWarmUnitsMergeAllocatesNothingPerFunctionOrCall();
     aUnitReadsTheSameInAllAsAlone();
     allReadsEachUnitWithAnIndexOfItsOwn();
