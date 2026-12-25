@@ -96,9 +96,14 @@ void nativeMemoryDispatchAndLiteralUnicodeTarget()
             if (log) CHECK(*log == "child stderr line\n" + expected);
         }
     }
+    // The cancel must reach the monitor before its child exits, so the child sleeps 60 s
+    // (`plan-sleep`) until the monitor kills it. A child that exits at once (`forge memory --help`
+    // did) races the cancel: when it exits first, the run completes normally, as it did on a GitHub
+    // Windows runner.
     for (const std::string& input : { std::string(), std::string(1, '\0') }) {
         const std::string cancelledOutput = dir + (input.empty() ? "cancel-eof.json" : "cancel-byte.json");
-        const std::vector<std::string> args{ "memory", "--monitor", cancelledOutput, "--cancel-stdin", "--", forge, "memory", "--help" };
+        const std::vector<std::string> args{ "memory", "--monitor", cancelledOutput, "--cancel-stdin", "--",
+                                             executable, "--child", "plan-sleep", cancelledOutput + ".pid" };
         auto result = runProcess(forge, args, input);
         CHECK(result.has_value());
         if (!result) continue;
