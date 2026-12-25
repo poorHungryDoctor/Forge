@@ -18,8 +18,8 @@ one, each file is read with its own flags. On micropython it finds
 code; on libgit2, `commit_graph.c` and `midx.c` as one reader written twice. On
 20 open-source trees with 240 copies labelled by hand it finds 198 (jscpd 198,
 PMD CPD 181, Duplo 124 to 129). Examples, how to read the output and what it
-costs: [docs/similar.md](docs/similar.md). Forge is built from source, on
-Windows and Linux: [Getting started](#getting-started).
+costs: [docs/similar.md](docs/similar.md). Download it for Windows x64 or Linux
+x64, or build it from source: [Getting started](#getting-started).
 
 Forge combines a native, deterministic developer-tools CLI with reusable AI
 workflow skills for Claude Code and GitHub Copilot. Its VS Code extensions add
@@ -60,9 +60,65 @@ overview aligned; see the [contributor conventions](CONTRIBUTING.md#conventions)
 
 ## Getting started
 
-There are no packaged releases; Forge is built from source.
+### Download
 
-### Prerequisites
+Each [release](https://github.com/poorHungryDoctor/Forge/releases/latest) has one
+package per system, both x64, and `SHA256SUMS`, which has each package's SHA-256;
+`<version>` is the release's tag:
+
+| System | Package |
+| --- | --- |
+| Windows x64 | `forge-<version>-windows-x64.zip` |
+| Linux x64 | `forge-<version>-linux-x64.tar.xz` |
+
+Check the package against `SHA256SUMS`, unpack it anywhere, and put the folder it
+made, named like the package, on `PATH`. On Linux, in the folder the package and
+`SHA256SUMS` were downloaded to, with no other forge package there:
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS
+package=$(ls forge-*-linux-x64.tar.xz)
+tar -xJf "$package"
+echo "export PATH=\"$PWD/${package%.tar.xz}:\$PATH\"" >> ~/.bashrc && source ~/.bashrc
+```
+
+On Windows, in PowerShell in that folder, the hash printed must equal the
+package's line in `SHA256SUMS`:
+
+```powershell
+$package = (Get-Item forge-*-windows-x64.zip).Name
+(Get-FileHash $package -Algorithm SHA256).Hash.ToLower()
+Expand-Archive $package -DestinationPath .
+```
+
+Then add the folder it made to the user `PATH` in Settings (not with `setx`,
+which truncates `PATH` at 1,024 characters) and open a new terminal. In a
+repository:
+
+```
+cd your-repository
+forge similar --source --all --text
+```
+
+The package holds `forge` (`forge.exe` on Windows), `LICENSE`, `THIRD-PARTY-NOTICES`
+(the notices of the code from others that it carries) and a short README; the
+Windows one also holds the headers the pinned clang ships (`lib/clang/23`: clang's,
+compiler-rt's and openmp's, with each one's licence), read when no pinned LLVM is in
+the toolchain cache.
+
+The C and C++ standard headers come from the machine. On Windows that needs Visual
+Studio or its Build Tools with the C++ workload, or the MSVC and Windows SDK headers
+that `bash toolkit/fetchMsvc.sh` fetches from a clone of this repository; without
+them forge says so on stderr, with how many units were read without them. On Linux
+it asks the gcc and g++ on `PATH`, and the package needs glibc 2.38 or newer.
+
+The commands that run the pinned LLVM (`format`, `tidy`, `similar`
+without `--source` and the others named [above](#why-forge-exists)) need a build
+from source.
+
+### Build from source
+
+#### Prerequisites
 
 - **Windows x64:** [Git for Windows](https://git-scm.com/download/win) (for Git Bash).
   The build compiles with the pinned clang-cl and links with its lld-link; it needs
@@ -78,7 +134,7 @@ There are no packaged releases; Forge is built from source.
 - Free disk for the pinned LLVM, fetched once per machine: 1.6 GB on Windows (a 901 MB
   download; 643 MB kept) and 3.2 GB on Linux (a 2.0 GB download; 1.1 GB kept).
 
-### Quick setup
+#### Quick setup
 
 In Git Bash on Windows, or Bash on Linux:
 
@@ -100,12 +156,12 @@ absolute path to `toolkit\build\forge.exe`.
 
 To update later: `git pull && bash setup.sh`.
 
-### Manual component setup
+#### Manual component setup
 
 <details>
 <summary>Individual build and integration steps (if you prefer not to run setup.sh)</summary>
 
-#### Build the CLI
+##### Build the CLI
 
 ```bash
 bash toolkit/fetchLlvm.sh   # the pinned LLVM 23.1.1, once per machine
@@ -123,7 +179,7 @@ give the toolchain search order and what the Linux binary needs from glibc.
 To debug Forge itself, use [a separate sanitizer build](toolkit/README.md#sanitizer-builds):
 `bash toolkit/build.sh --san`.
 
-#### VS Code extensions
+##### VS Code extensions
 
 With Node.js 22, package and install each extension from its folder in the clone:
 
@@ -133,7 +189,7 @@ npm ci && npm run package
 code --install-extension forge-*.vsix
 ```
 
-#### Claude Code harness
+##### Claude Code harness
 
 Needs [`uv`](https://docs.astral.sh/uv/) (no system Python assumed) and
 [Claude Code](https://claude.com/claude-code). From the clone:

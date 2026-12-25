@@ -27,8 +27,8 @@ Do not invent flags, capabilities, measurements, or a successful check.
 `--top`, `-ms` durations, `--apply`) and the retired names; a retired name
 exits 2 naming its replacement.
 Use `forge --version` to identify the executable on PATH; it reports the Git
-description of the checkout it was built from. Forge is built from source
-(`toolkit/README.md`, "Build"); there are no packaged releases.
+description of the checkout it was built from. Forge is downloaded from a
+release or built from source (`toolkit/README.md`, "Install and help" and "Build").
 
 ## Select the tool
 

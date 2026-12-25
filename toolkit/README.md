@@ -22,13 +22,15 @@ This does not make the parser a complete JSON conformance validator.
 
 ## Install and help
 
-`bash toolkit/package.sh`, run after `build.sh`, packs `forge` or `forge.exe`, `LICENSE`,
-`THIRD-PARTY-NOTICES` (the licences of `english.txt` and `unicode.txt`, compiled in), a README, and on
-Windows a copy of the pinned LLVM's `lib/clang/<major>/include` with the `LICENSE.TXT` of clang,
-compiler-rt and openmp, whose headers it holds (read when no pinned LLVM is in the toolchain cache),
-into one folder under `build/package`, to unpack anywhere and put on `PATH`; CI runs it on a tag push or
-`workflow_dispatch`, checks each package on a runner with no LLVM, and opens a draft release for a
-`v<major>.<minor>.<patch>` tag. To build instead, see [Build](#build), then put
+Each `v<major>.<minor>.<patch>` release holds a Windows x64 zip and a Linux x64 tar.xz: `forge` or
+`forge.exe`, `LICENSE`, `THIRD-PARTY-NOTICES` (the licences of `english.txt` and `unicode.txt`,
+compiled in), a README, and on Windows a copy of the pinned LLVM's `lib/clang/<major>/include` with the
+`LICENSE.TXT` of clang, compiler-rt and openmp, whose headers it holds, read when no pinned LLVM is in
+the toolchain cache, in one folder to unpack anywhere and put on `PATH` ([README](../README.md#download)).
+`bash toolkit/package.sh`, run after `build.sh`, packs them (`build/package/forge-<version>-<platform>-x64`,
+`<version>` as `forge --version` prints it); CI runs it on a tag push or `workflow_dispatch`, checks each
+package on a runner with no LLVM, and opens a draft release for a `v<major>.<minor>.<patch>` tag. To
+build instead, see [Build](#build), then put
 `toolkit/build` on `PATH`.
 
 `forge help`, `forge --help`, and `forge -h` are equivalent: an index of every command

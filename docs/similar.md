@@ -18,7 +18,11 @@ forge similar --source --base origin/main --text   # copies touching your branch
 forge similar --source --all                   # the same as JSON, for scripts
 ```
 
-On Windows, a run needs Visual Studio or its Build Tools with the C++ workload, or the
+Download the package for your system, Windows x64 or Linux x64, from the
+[latest release](https://github.com/poorHungryDoctor/Forge/releases/latest), check it
+against `SHA256SUMS`, unpack it and put its folder on `PATH`
+([README](../README.md#download)), or [build it from source](../README.md#build-from-source).
+On Windows it needs Visual Studio or its Build Tools with the C++ workload, or the
 files `toolkit/fetchMsvc.sh` fetches from a clone; on Linux, the gcc and g++ on `PATH`.
 
 With a `compile_commands.json` at the top, each file is read with its entry's
