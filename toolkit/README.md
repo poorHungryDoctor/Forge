@@ -22,13 +22,13 @@ This does not make the parser a complete JSON conformance validator.
 
 ## Install and help
 
-Each `v<major>.<minor>.<patch>` release holds a Windows x64 zip and a Linux x64 tar.xz: `forge` or
-`forge.exe`, `LICENSE`, a README, and on Windows a copy of the pinned LLVM's `lib/clang/<major>/include`
-with clang's `LICENSE.TXT`, read when no pinned LLVM is in the toolchain cache, in one folder to unpack
-anywhere and put on `PATH` ([README](../README.md#download)). `bash toolkit/package.sh`, run after
-`build.sh`, packs them (`build/package/forge-<version>-<platform>-x64`, `<version>` as `forge --version`
-prints it); CI runs it on a tag push or `workflow_dispatch`, checks each package on a runner with no
-LLVM, and opens a draft release for a `v*` tag. To build instead, see [Build](#build), then put
+`bash toolkit/package.sh`, run after `build.sh`, packs `forge` or `forge.exe`, `LICENSE`,
+`THIRD-PARTY-NOTICES` (the licences of `english.txt` and `unicode.txt`, compiled in), a README, and on
+Windows a copy of the pinned LLVM's `lib/clang/<major>/include` with the `LICENSE.TXT` of clang,
+compiler-rt and openmp, whose headers it holds (read when no pinned LLVM is in the toolchain cache),
+into one folder under `build/package`, to unpack anywhere and put on `PATH`; CI runs it on a tag push or
+`workflow_dispatch`, checks each package on a runner with no LLVM, and opens a draft release for a
+`v<major>.<minor>.<patch>` tag. To build instead, see [Build](#build), then put
 `toolkit/build` on `PATH`.
 
 `forge help`, `forge --help`, and `forge -h` are equivalent: an index of every command
@@ -4428,8 +4428,8 @@ How it reads:
   for a `.c` file), its headers searched for in the platform's installed ones after the
   repository's, as the compiler's own: on Windows, as that clang searches them, first clang's own
   (the include directory of clang's resource directory, `lib/clang/<version>/include`: the pinned
-  LLVM's in the toolchain cache, else a release's beside `forge.exe`: its cpuid.h, x86intrin.h, and an
-  iso646.h that defines nothing in C++), then
+  LLVM's in the toolchain cache, and only if those are absent the `lib/clang/<n>/include` beside
+  `forge.exe`: its cpuid.h, x86intrin.h, and an iso646.h that defines nothing in C++), then
   the directories of the INCLUDE variable when it is
   set, else the include directory of the newest MSVC under `Microsoft Visual Studio` and the ucrt,
   um, shared and winrt directories of the newest Windows SDK, in either Program Files directory
@@ -4445,7 +4445,8 @@ How it reads:
   --source`) says which once on stderr, after what it prints, and reads on; with no MSVC or Windows
   SDK found, it says how many units were read without them and how to get them (the Visual Studio
   Build Tools with the C++ workload, or `toolkit/fetchMsvc.sh` from a clone). A unit with a command
-  is searched in what its command names and in its compiler's own headers.
+  is searched in what its command names and in its compiler's own headers: the resource directory of
+  that compiler, or the run reports it missing.
 - `__has_include` is answered from the search: 1 for a file forge finds, 0 for a `"header"` it
   does not, and 1 for a `<header>` it does not: the header of a compiler or library whose directory
   the command leaves to the compiler is taken as there, and each one is counted by its name

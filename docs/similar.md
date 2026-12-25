@@ -18,6 +18,9 @@ forge similar --source --base origin/main --text   # copies touching your branch
 forge similar --source --all                   # the same as JSON, for scripts
 ```
 
+On Windows, a run needs Visual Studio or its Build Tools with the C++ workload, or the
+files `toolkit/fetchMsvc.sh` fetches from a clone; on Linux, the gcc and g++ on `PATH`.
+
 With a `compile_commands.json` at the top, each file is read with its entry's
 include directories, macros and language, and the compiler's own headers are
 searched as that compiler searches them (clang-cl, clang or gcc). Without one,
@@ -35,7 +38,9 @@ From the top 5 entries of each, run on the projects' upstream trees (micropython
 | libgit2 | `commit_graph.c` and `midx.c` are one reader written twice: 16 groups, the largest 338 tokens, most edited |
 
 The micropython output, as printed (`forge similar --source --all --text --top 5`,
-the first two entries):
+the first two entries), on Windows with MSVC 14.44 and Windows SDK 10.0.26100's
+headers. Other headers give other counts: the same build with MSVC 14.39 and SDK
+10.0.22621 gives 4,012 groups, not 4,046.
 
 ```
 forge similar: 2330 units (1485 with a header not found, 0 cut short, 1 unreadable), 11963 functions (0 vendored and 50 generated left out), 4131 units read from text, 11334 classes, 8983900 hits, 126995 pairs, 4046 groups, 4046 listed in 18.4 s
