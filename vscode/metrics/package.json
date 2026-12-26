@@ -2,7 +2,7 @@
   "name": "forge-metrics",
   "displayName": "Forge Process Metrics",
   "description": "Live CPU/RAM graphs, Windows profiling, CPU run comparisons and call paths, NUMA topology, memory timelines and flame graphs.",
-  "version": "0.0.1",
+  "version": "0.6.0",
   "publisher": "poorHungryDoctor",
   "private": true,
   "repository": { "type": "git", "url": "https://github.com/poorHungryDoctor/Forge.git" },

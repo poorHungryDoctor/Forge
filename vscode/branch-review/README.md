@@ -8,9 +8,13 @@ the right.
 
 ## Start a review
 
-1. Package the extension from a Forge checkout with Node.js 22
-   (`cd vscode/branch-review && npm ci && npm run package`), install the VSIX with
-   **Extensions: Install from VSIX...** and reload VS Code. Git and the built-in Git extension must be available. Open a trusted
+1. Download `forge-branch-review.vsix` from a
+   [Forge release](https://github.com/poorHungryDoctor/Forge/releases/latest), check it
+   against the release's `SHA256SUMS`, and install it with
+   `code --install-extension forge-branch-review.vsix` or **Extensions: Install from VSIX...**;
+   or package it from a Forge checkout with Node.js 22
+   (`cd vscode/branch-review && npm ci && npm run package`) and install that VSIX the same
+   way. Reload VS Code. Git and the built-in Git extension must be available. Open a trusted
    repository folder.
 2. Run **Forge Branch Review: Compare Current Branch...** from the Command Palette.
    For multiple repositories, select the repository to review.

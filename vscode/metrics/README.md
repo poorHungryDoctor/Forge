@@ -18,13 +18,17 @@ watch the live graphs or open a saved report.
 
 ## Install
 
-Package the extension from a Forge checkout with Node.js 22
-(`cd vscode/metrics && npm ci && npm run package`) and install the VSIX with
-**Extensions: Install from VSIX...**. Requires VS Code 1.90 or newer.
+Download `forge-metrics.vsix` from a [Forge release](https://github.com/poorHungryDoctor/Forge/releases/latest),
+check it against the release's `SHA256SUMS`, and install it with
+`code --install-extension forge-metrics.vsix` or **Extensions: Install from VSIX...**.
+Or package it from a Forge checkout with Node.js 22
+(`cd vscode/metrics && npm ci && npm run package`) and install that VSIX the same way.
+Requires VS Code 1.90 or newer.
 
-For capture, also [build the Forge CLI](https://github.com/poorHungryDoctor/Forge#build-the-cli)
-from the same checkout; the VSIX does not contain it. Set `forgeMetrics.forgePath` to the
-absolute path of the built `toolkit\build\forge.exe`, or leave it empty and copy that
+For capture, also get the Forge CLI, which the VSIX does not contain: the Windows package
+of the same release, or [build it](https://github.com/poorHungryDoctor/Forge#build-the-cli)
+from the same checkout. Set `forgeMetrics.forgePath` to the absolute path of its
+`forge.exe` (`toolkit\build\forge.exe` in a checkout), or leave it empty and copy that
 executable to `%LOCALAPPDATA%\Forge\bin\forge.exe`. This is the same Forge used for the
 other CLI commands, not a second profiler executable. An explicit path takes precedence;
 a missing/invalid explicit path fails rather than falling back. No user settings are

@@ -1,7 +1,7 @@
 {
   "name": "forge",
   "description": "Forge's Claude Code harness: working philosophy, code-analysis audits, deterministic retrospectives, Forge extension creation and deployment, and narrated tutorial videos.",
-  "version": "0.1.0",
+  "version": "0.6.0",
   "author": { "name": "Forge Maintainers" },
   "repository": "https://github.com/poorHungryDoctor/Forge"
 }

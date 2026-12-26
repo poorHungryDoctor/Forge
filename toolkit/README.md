@@ -32,10 +32,10 @@ the toolchain cache, in one folder to unpack anywhere and put on `PATH` ([README
 package on a runner with no LLVM, and opens a draft release for a `v<major>.<minor>.<patch>` tag. The
 release also holds the VS Code extensions as CI packs and tests them, `forge-metrics.vsix` and
 `forge-branch-review.vsix`, installed with `code --install-extension forge-metrics.vsix`
-([README](../README.md#vs-code-extensions)); each one's version must be the tag's number, or the
-release stops naming the VSIX, so before tagging set `version` to it in the `package.json` and
-`package-lock.json` (the top-level entry and `packages[""]`) of `vscode/metrics` and
-`vscode/branch-review`. To build instead, see [Build](#build), then put `toolkit/build` on `PATH`.
+([README](../README.md#vs-code-extensions)). Each one's version, and the Claude Code plugin's, must
+be the tag's number, or the release stops naming the file, so before tagging set `version` to it in
+the `package.json` and `package-lock.json` (the top-level entry and `packages[""]`) of
+`vscode/metrics` and `vscode/branch-review`, and in `harness/.claude-plugin/plugin.json`. To build instead, see [Build](#build), then put `toolkit/build` on `PATH`.
 
 `forge help`, `forge --help`, and `forge -h` are equivalent: an index of every command
 grouped by subject, one row each, within 80 columns. `forge <command> --help` gives that command's

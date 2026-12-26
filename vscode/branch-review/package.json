@@ -2,7 +2,7 @@
     "name": "forge-branch-review",
     "displayName": "Forge Branch Review",
     "description": "Review committed branch changes and Forge Similar Code findings in native VS Code diffs.",
-    "version": "0.0.1",
+    "version": "0.6.0",
     "publisher": "poorHungryDoctor",
     "private": true,
     "repository": { "type": "git", "url": "https://github.com/poorHungryDoctor/Forge.git" },
