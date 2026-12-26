@@ -17,10 +17,12 @@ one, each file is read with its own flags. On micropython it finds
 `ports/renesas-ra` and `ports/stm32` holding the same timer, storage and thread
 code; on libgit2, `commit_graph.c` and `midx.c` as one reader written twice. Of
 240 copies labelled by reading the code of 22 revisions of three projects (Forge
-33, Ipopt 103, nektar++ 5.0.3 104), on which its rules were tuned, it finds 198
-(jscpd 198, PMD CPD 181, Duplo 124 to 129). Examples, how to read the output and
-what it costs: [docs/similar.md](docs/similar.md). Download it for Windows x64 or
-Linux x64, or build it from source: [Getting started](#getting-started).
+33, Ipopt 103, nektar++ 5.0.3 104), on which its rules were tuned, one finding
+holds at least half of both the copy and its original for 158 (jscpd 168), and
+for 140 also lies mostly inside them (jscpd 102). Every tool under three rules,
+examples, how to read the output and what it costs:
+[docs/similar.md](docs/similar.md#how-well-it-finds-copies-and-what-it-costs).
+Download it for Windows x64 or Linux x64, or build it from source: [Getting started](#getting-started).
 
 Forge combines a native, deterministic developer-tools CLI with reusable AI
 workflow skills for Claude Code and GitHub Copilot. Its VS Code extensions add

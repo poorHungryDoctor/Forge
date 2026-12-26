@@ -137,54 +137,66 @@ command reference](../toolkit/README.md#forge-similar) define them all.
 240 copies were labelled by reading the code of 22 revisions of three projects:
 Forge's own repository (33 copies, 11 revisions), Ipopt (103, 10 revisions) and
 nektar++ 5.0.3 (104). forge's matching rules were tuned on these labels, which
-favours it here. forge 0.6.0 finds 198 of them (26, 89 and 83). jscpd 5.4.3 in
-its rename-tolerant mode finds 198 too, PMD CPD 7.30.0 in its rename-tolerant
-mode 181 (on 20 larger open-source trees, among them those in the table below,
-it ran out of memory or time on 10), and Duplo 2.3.15 124 to 129.
+favours it here. The labels say where each copy and its original are, not how much
+of them a finding must hold, so each tool is scored under three rules:
 
-forge and jscpd both find the same 184; each finds 14 the other misses, and
-neither finds 28.
+- **touch**: one finding has a place sharing a line with the copy and another
+  sharing a line with its original.
+- **coverage**: one finding has two places, each holding at least half of the
+  copy's lines and of the original's.
+- **strict**: coverage, and each of the two places also lies at least half inside
+  the copy or original it holds, not in a larger region around it.
 
-- forge's 14 all lie inside function bodies: 5 are the same job written
-  differently, 5 copies changed after copying (renamed or edited) and 4
-  identical. For example nektar++'s `HexExp::v_GetCoord`,
-  `library/LocalRegions/HexExp.cpp:690-707`, and `TetExp.cpp:514-531`: the two
-  differ only in the class name, an `ASSERTL1` whose comparisons are reversed
-  and a call commented out. `ASSERTL1` expands to nothing unless `NEKTAR_DEBUG`
-  is defined, so forge reads the same statements in both, and jscpd's run of
-  matching tokens is cut at the comparisons (reasoned).
-- jscpd's 14 are 12 copies changed after copying, 1 identical and 1 the same
-  job written differently; 12 lie inside function bodies and 2 are
-  declarations. For example nektar++'s `CompressibleSolver::v_Solve`,
-  `solvers/CompressibleFlowSolver/RiemannSolvers/CompressibleSolver.cpp:57-131`,
-  against `NonlinearSWESolver::v_Solve` and `LinearSWESolver::v_Solve` in
-  `solvers/ShallowWaterSolver/RiemannSolvers/`: different functions whose
-  shared run is their head and parameter list. forge compares function bodies,
-  and a parameter list is not in one (reasoned). The other 13, each reasoned
-  from the code, not measured:
-  - `Forcing::EvaluateTimeFunction` (nektar++): as above, the shared run
-    includes the parameter list.
-  - Two loops of different structure, and case blocks with different map types
-    (nektar++ `OutputNekpp.cpp`).
-  - File-scope declarations of fewer than 12 tokens each, below forge's
-    declaration unit, and a function prototype, not a unit forge compares
-    (Ipopt).
-  - Two blocks edited beyond renaming: an index expression, a call against a
-    constructor (Ipopt).
-  - Four sibling runs of four statements in one block, which forge takes as one
-    list (Ipopt, 4 labels).
-  - One-statement function bodies (nektar++).
-  - One Ipopt function, `IFTSchurDriver::SchurFactorize`, that an earlier forge
-    build found: not yet explained.
+| Tool, settings | touch | coverage | strict | Entries printed |
+|---|---:|---:|---:|---:|
+| forge 0.6.0 | 198 | 158 | 140 | 72,475 groups |
+| forge, a group and its related groups as one | 198 | 159 | 144 | 34,896 groups |
+| jscpd 5.4.3, rename-tolerant (names ignored) | 198 | 168 | 102 | 194,861 pairs |
+| jscpd, rename-tolerant (names consistent) | 196 | 167 | 101 | 172,152 pairs |
+| PMD CPD 7.30.0, rename-tolerant | 181 | 128 | 102 | 301,155 groups |
+| Duplo 2.3.15, rename-tolerant | 129 | 60 | 56 | 618,679 pairs |
 
-Against PMD CPD's rename-tolerant mode, forge finds 31 labels CPD misses, 13 of
-them on preprocessor lines (`#define` and `#if`), and CPD 14 that forge misses.
+Entries are summed over the 22 revisions. A jscpd or Duplo entry is one pair of
+places. A forge group lists every copy of one piece of code, two places or more;
+its related groups are listed under it, and the first row counts each one. A CPD
+group is one run of tokens and the places it was found at. On 20 larger open-source
+trees, among them those in the table below, CPD ran out of memory or time on 10.
 
-Each tool prints a different kind of entry. A jscpd entry is one pair of places.
-A forge group lists every copy of one piece of code, two places or more, and
-holds the related groups listed under it. On the 22 revisions, counting each
-related group, forge prints 72,475 groups for its 198 labels and jscpd 194,889
-pairs for its 198: 366 entries and 984 for each label found.
+forge against jscpd, names ignored:
+
+| Rule | Both | forge only | jscpd only | Neither |
+|---|---:|---:|---:|---:|
+| touch | 184 | 14 | 14 | 28 |
+| coverage | 141 | 17 | 27 | 55 |
+| strict | 80 | 60 | 22 | 78 |
+
+- Under coverage jscpd finds more, 168 against 158. Its long token runs take in
+  whole labelled copies. Of forge's 198 touched, 40 are fragments: forge's places
+  lie inside the copy but hold less than half of it, often the statements two
+  edited copies share and not the ones added.
+- Under strict forge finds more, 140 against 102. jscpd's runs often go on past
+  the copy into the code around it: 64 of its 198 touched are held only by such
+  a larger region, against 18 of forge's. forge also prints fewer entries for
+  each label found: 366 against 984 under touch, 459 against 1,160 under
+  coverage, 518 against 1,910 under strict.
+- Under strict, forge's 60 that jscpd misses are 46 identical copies, 13 copies
+  changed after copying (renamed or edited) and 1 the same job written
+  differently; jscpd held 43 of them only in a larger region, 9 only as a
+  fragment, 1 only in a finding both too small and too large, and 7 not at
+  all. For example nektar++'s `DisContField3DHomogeneous1D::v_GetBndElmtExpansion`,
+  `library/MultiRegions/DisContField3DHomogeneous1D.cpp:465-515`, an identical
+  copy of `DisContField3DHomogeneous2D.cpp:341-391`: forge's group holds lines
+  469-511 and 345-387; jscpd's one pair runs from 404 to 515 and 287 to 391, this
+  function and the three before it as one run.
+- jscpd's 22 that forge misses under strict are 11 changed copies and 11
+  identical; forge held 10 of them only as a fragment, 6 only in a larger region
+  and 6 not at all. For example nektar++'s `CADSurfCFI::D2`,
+  `library/NekMeshUtils/CADSystem/CFI/CADSurfCFI.cpp:162-188`, which is `D1`
+  (lines 143-160) with nine more rows: jscpd's pair is the two functions; forge's
+  group holds the rows they share, 145-157 and 164-176, 13 of `D2`'s 27 lines.
+
+Against PMD CPD, forge finds 31 labels CPD misses and CPD 14 that forge misses
+under touch, 49 and 19 under coverage, 60 and 22 under strict.
 
 Wall time and peak memory, `--all --jobs 8`, minimum wall and maximum peak of 3
 interleaved runs (AMD Ryzen AI Max+ PRO 395, 16 cores, no other work, 2026-12-20):
@@ -204,7 +216,15 @@ The output does not depend on it.
 ### What it does not do
 
 It finds code that was copied. The same work written another way is not a copy
-here; for that, see the IR modes below. Code under `#if` arms the configuration
+here; for that, see the IR modes below. Two copies are compared only where they
+share a fingerprint, the hash of a window of 12 tokens kept when it is the smallest
+of 5 windows in a row: an exact run of 16 tokens or more always shares one, a
+run of 12 to 15 only when its window is the smallest on both sides, and a shorter
+run never. Ipopt's
+`IFTSchurDriver::SchurFactorize` and `DenseGenSchurDriver::SchurFactorize` share
+12, and are not found.
+
+Code under `#if` arms the configuration
 does not take is read too, but only in the file the arm is in, not in the
 headers it includes. An entry's rank comes from its best group, so a small group
 elsewhere in the tree can move a copy's rank.
