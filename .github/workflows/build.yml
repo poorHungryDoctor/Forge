@@ -5,10 +5,10 @@
 # tag beside each.
 #
 # A push of a v<major>.<minor>.<patch> tag and workflow_dispatch also pack the Windows and Linux
-# builds (toolkit/package.sh), check each package on a runner with nothing else of forge's
-# (package-check), and check the two together and write their SHA-256 sums (release). The tag push
-# then opens a draft release of them, for the owner to publish; workflow_dispatch leaves them as
-# the run's artifacts.
+# builds (toolkit/package.sh) and keep the two VS Code extensions' VSIX files (extensions), check
+# each package on a runner with nothing else of forge's (package-check), and check the four together
+# and write their SHA-256 sums (release). The tag push then opens a draft release of them, for the
+# owner to publish; workflow_dispatch leaves them as the run's artifacts.
 name: build
 
 on:
@@ -123,8 +123,10 @@ jobs:
         include:
           - folder: metrics
             package: forge-metrics
+            artifact: forgeExtensionMetrics
           - folder: branch-review
             package: forge-branch-review
+            artifact: forgeExtensionBranchReview
     env:
       EXTENSION_PACKAGE: ${{ matrix.package }}
     steps:
@@ -148,6 +150,13 @@ jobs:
           fi
           diff -u <(printf '%s\n' "${expected[@]}" | sort) \
             <(unzip -Z1 "../../$EXTENSION_PACKAGE.vsix" | sort)
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.package }}.vsix
+          if-no-files-found: error
+          compression-level: 0
 
   extensions-host:
     needs: [windows, linux]
@@ -372,9 +381,9 @@ jobs:
             if ! grep -Eq '^forge similar: 1 units \(1 with a header not found, ' "$temp/cpuidAwayErr.txt"; then echo "::error::cpuid.h was found with lib/clang moved away, so finding it does not show the package's headers are read"; exit 1; fi
           fi
 
-  # Once every other job has passed: both packages, named by one version, and their SHA-256 sums;
-  # then, on a tag push only, a draft release of them, which the owner publishes. workflow_dispatch
-  # runs every step but the release.
+  # Once every other job has passed: both packages, named by one version, and both VSIX files, of
+  # the same version, and their SHA-256 sums; then, on a tag push only, a draft release of them,
+  # which the owner publishes. workflow_dispatch runs every step but the release.
   release:
     needs: [windows, linux, extensions, extensions-host, harness-tests, package-check]
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_type == 'tag')
@@ -388,13 +397,18 @@ jobs:
           pattern: forgePackage*
           merge-multiple: true
           path: packages
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: forgeExtension*
+          merge-multiple: true
+          path: packages
       - name: Check the packages and write their sums
         working-directory: packages
         run: |
           set -euo pipefail
           ls -l
           files=(*)
-          if [ "${#files[@]}" -ne 2 ]; then echo "::error::the package artifacts hold ${#files[@]} files, not two"; exit 1; fi
+          if [ "${#files[@]}" -ne 4 ]; then echo "::error::the package and extension artifacts hold ${#files[@]} files, not four"; exit 1; fi
           # Each package is named by its forge --version: on a tag push, the tag, when build.sh's git
           # describe (v<major>.<minor>.<patch> tags) found it on the commit; on workflow_dispatch,
           # whatever it found, the same for both.
@@ -409,7 +423,30 @@ jobs:
           for package in "${packages[@]}"; do
             if [ ! -f "$package" ]; then echo "::error::no $package: the packages are not named by the version $version"; exit 1; fi
           done
-          sha256sum "${packages[@]}" >SHA256SUMS
+          # A VSIX's version is the one its extension/package.json holds, which VS Code shows and
+          # compares when updating. On a tag push it must be the tag's number; on workflow_dispatch,
+          # whose version is a tag only when the commit has one, the two must agree.
+          extensions=(forge-metrics.vsix forge-branch-review.vsix)
+          if [ "$GITHUB_EVENT_NAME" = push ] || [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            expected="${version#v}"
+            against="the tag $version"
+          else
+            expected=""
+            echo "the version $version is not a tag: the VSIX versions are compared with each other only"
+          fi
+          for extension in "${extensions[@]}"; do
+            if [ ! -f "$extension" ]; then echo "::error::no $extension"; exit 1; fi
+            extensionVersion="$(python3 -I -c 'import json, sys, zipfile; print(json.loads(zipfile.ZipFile(sys.argv[1]).read("extension/package.json"))["version"])' "$extension")"
+            echo "$extension: version $extensionVersion"
+            if [ -z "$expected" ]; then
+              expected="$extensionVersion"
+              against="$extension"
+            elif [ "$extensionVersion" != "$expected" ]; then
+              echo "::error::$extension is version $extensionVersion, not $expected as $against"
+              exit 1
+            fi
+          done
+          sha256sum "${packages[@]}" "${extensions[@]}" >SHA256SUMS
           cat SHA256SUMS
       # --target: the commit this run built, which the tag named when it was pushed. GitHub's REST
       # docs say a release's target is unused when its tag exists, so the tag is first read back
@@ -434,4 +471,5 @@ jobs:
           fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --target "$GITHUB_SHA" \
             --title "forge $GITHUB_REF_NAME" --generate-notes \
-            "forge-$GITHUB_REF_NAME-windows-x64.zip" "forge-$GITHUB_REF_NAME-linux-x64.tar.xz" SHA256SUMS
+            "forge-$GITHUB_REF_NAME-windows-x64.zip" "forge-$GITHUB_REF_NAME-linux-x64.tar.xz" \
+            forge-metrics.vsix forge-branch-review.vsix SHA256SUMS

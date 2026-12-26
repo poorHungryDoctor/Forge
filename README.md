@@ -63,13 +63,14 @@ overview aligned; see the [contributor conventions](CONTRIBUTING.md#conventions)
 ### Download
 
 Each [release](https://github.com/poorHungryDoctor/Forge/releases/latest) has one
-package per system, both x64, and `SHA256SUMS`, which has each package's SHA-256;
-`<version>` is the release's tag:
+package per system, both x64, the two [VS Code extensions](#vs-code-extensions), and
+`SHA256SUMS`, which has each file's SHA-256; `<version>` is the release's tag:
 
 | System | Package |
 | --- | --- |
 | Windows x64 | `forge-<version>-windows-x64.zip` |
 | Linux x64 | `forge-<version>-linux-x64.tar.xz` |
+| VS Code 1.90 or newer | `forge-metrics.vsix` (Forge Process Metrics), `forge-branch-review.vsix` (Forge Branch Review) |
 
 Check the package against `SHA256SUMS`, unpack it anywhere, and put the folder it
 made, named like the package, on `PATH`. On Linux, in the folder the package and
@@ -181,7 +182,14 @@ To debug Forge itself, use [a separate sanitizer build](toolkit/README.md#saniti
 
 ##### VS Code extensions
 
-With Node.js 22, package and install each extension from its folder in the clone:
+From a [release](#download): download `forge-metrics.vsix` or `forge-branch-review.vsix`,
+check it against `SHA256SUMS` as above, and install it:
+
+```bash
+code --install-extension forge-metrics.vsix   # or forge-branch-review.vsix
+```
+
+Or, with Node.js 22, package and install each extension from its folder in the clone:
 
 ```bash
 cd vscode/branch-review   # or vscode/metrics
