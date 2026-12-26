@@ -101,29 +101,90 @@ boards' clock setup, 330 lines each, and a 5-board family inside it.
   examples, other projects' code or separate programs, then small copies), then
   kind, then share, then size. Vendored and generated files are left out and
   named in the JSON summary.
-- The first stderr line counts what was read. "with a header not found" means
-  an include forge could not find; such a header's code is not read. The second
-  line says how many pairs a cap left unformed: a place is paired with at most
-  the 256 places after it that share its fingerprint. A line after them names
-  the platform's headers that were not found (on Windows clang's own, on Linux
-  the gcc on `PATH` to ask). On Windows with no MSVC or Windows SDK found, one
-  says how many units were read without their headers and how to get them: the
-  Visual Studio Build Tools with the C++ workload, or `toolkit/fetchMsvc.sh`
-  from a clone of this repository. One says when git did not list the files (not
-  in a git repository, or git could not be started) and every file below the
-  working directory that no `.gitignore` names was read.
-- Two expansions of one macro, or one call site read twice, are not copies. A
-  comment that admits a copy ("copied from", "keep in sync") marks the entry
-  "acknowledged in a comment"; it keeps its place.
+- Status goes to stderr, one line per message:
+  - The first line counts what was read. "with a header not found" means an
+    include forge could not find; such a header's code is not read.
+  - The second says how many pairs a cap left unformed: a place is paired with
+    at most the 256 places after it that share its fingerprint.
+  - One names the platform's headers that were not found: on Windows clang's
+    own, on Linux the gcc on `PATH` to ask.
+  - On Windows with no MSVC or Windows SDK found, one says how many units were
+    read without their headers and how to get them: the Visual Studio Build
+    Tools with the C++ workload, or `toolkit/fetchMsvc.sh` from a clone of this
+    repository.
+  - One says when git did not list the files (not in a git repository, or git
+    could not be started): every file below the working directory that no
+    `.gitignore` names was read.
+- Two expansions of one macro, or one call site read twice, are not copies.
 
 The JSON has the same entries with every field; `forge similar --help` and [the
 command reference](../toolkit/README.md#forge-similar) define them all.
 
+### After a finding
+
+- Open both places: each copy's file and lines are in the entry.
+- Merge them into the copy marked `keep`, or leave them and say why in a comment
+  just above a copy or inside it ("copied from", "keep in sync"): the entry is
+  then marked "acknowledged in a comment" (JSON `acknowledged`) and keeps its
+  place in the list.
+- To keep new copies out of a review, run `forge similar --source --changed`
+  before committing (copies touching your uncommitted edits) or
+  `forge similar --source --base origin/main` before asking for a review (copies
+  touching your branch).
+
 ### How well it finds copies, and what it costs
 
-On 20 open-source C and C++ trees with 240 copies labelled by hand, forge finds
-198. jscpd, in its rename-tolerant mode, finds 198, PMD CPD in its rename-tolerant
-mode 181 (it failed on 10 of the 20 trees), and Duplo 124 to 129.
+240 copies were labelled by reading the code of 22 revisions of three projects:
+Forge's own repository (33 copies, 11 revisions), Ipopt (103, 10 revisions) and
+nektar++ 5.0.3 (104). forge's matching rules were tuned on these labels, which
+favours it here. forge 0.6.0 finds 198 of them (26, 89 and 83). jscpd 5.4.3 in
+its rename-tolerant mode finds 198 too, PMD CPD 7.30.0 in its rename-tolerant
+mode 181 (on 20 larger open-source trees, among them those in the table below,
+it ran out of memory or time on 10), and Duplo 2.3.15 124 to 129.
+
+forge and jscpd both find the same 184; each finds 14 the other misses, and
+neither finds 28.
+
+- forge's 14 all lie inside function bodies: 5 are the same job written
+  differently, 5 copies changed after copying (renamed or edited) and 4
+  identical. For example nektar++'s `HexExp::v_GetCoord`,
+  `library/LocalRegions/HexExp.cpp:690-707`, and `TetExp.cpp:514-531`: the two
+  differ only in the class name, an `ASSERTL1` whose comparisons are reversed
+  and a call commented out. `ASSERTL1` expands to nothing unless `NEKTAR_DEBUG`
+  is defined, so forge reads the same statements in both, and jscpd's run of
+  matching tokens is cut at the comparisons (reasoned).
+- jscpd's 14 are 12 copies changed after copying, 1 identical and 1 the same
+  job written differently; 12 lie inside function bodies and 2 are
+  declarations. For example nektar++'s `CompressibleSolver::v_Solve`,
+  `solvers/CompressibleFlowSolver/RiemannSolvers/CompressibleSolver.cpp:57-131`,
+  against `NonlinearSWESolver::v_Solve` and `LinearSWESolver::v_Solve` in
+  `solvers/ShallowWaterSolver/RiemannSolvers/`: different functions whose
+  shared run is their head and parameter list. forge compares function bodies,
+  and a parameter list is not in one (reasoned). The other 13, each reasoned
+  from the code, not measured:
+  - `Forcing::EvaluateTimeFunction` (nektar++): as above, the shared run
+    includes the parameter list.
+  - Two loops of different structure, and case blocks with different map types
+    (nektar++ `OutputNekpp.cpp`).
+  - File-scope declarations of fewer than 12 tokens each, below forge's
+    declaration unit, and a function prototype, not a unit forge compares
+    (Ipopt).
+  - Two blocks edited beyond renaming: an index expression, a call against a
+    constructor (Ipopt).
+  - Four sibling runs of four statements in one block, which forge takes as one
+    list (Ipopt, 4 labels).
+  - One-statement function bodies (nektar++).
+  - One Ipopt function, `IFTSchurDriver::SchurFactorize`, that an earlier forge
+    build found: not yet explained.
+
+Against PMD CPD's rename-tolerant mode, forge finds 31 labels CPD misses, 13 of
+them on preprocessor lines (`#define` and `#if`), and CPD 14 that forge misses.
+
+Each tool prints a different kind of entry. A jscpd entry is one pair of places.
+A forge group lists every copy of one piece of code, two places or more, and
+holds the related groups listed under it. On the 22 revisions, counting each
+related group, forge prints 72,475 groups for its 198 labels and jscpd 194,889
+pairs for its 198: 366 entries and 984 for each label found.
 
 Wall time and peak memory, `--all --jobs 8`, minimum wall and maximum peak of 3
 interleaved runs (AMD Ryzen AI Max+ PRO 395, 16 cores, no other work, 2026-12-20):

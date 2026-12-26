@@ -15,11 +15,12 @@ identical, renamed (only the names differ) or edited (statements added, removed
 or changed), with the copy to keep marked. It needs no compile database; with
 one, each file is read with its own flags. On micropython it finds
 `ports/renesas-ra` and `ports/stm32` holding the same timer, storage and thread
-code; on libgit2, `commit_graph.c` and `midx.c` as one reader written twice. On
-20 open-source trees with 240 copies labelled by hand it finds 198 (jscpd 198,
-PMD CPD 181, Duplo 124 to 129). Examples, how to read the output and what it
-costs: [docs/similar.md](docs/similar.md). Download it for Windows x64 or Linux
-x64, or build it from source: [Getting started](#getting-started).
+code; on libgit2, `commit_graph.c` and `midx.c` as one reader written twice. Of
+240 copies labelled by reading the code of 22 revisions of three projects (Forge
+33, Ipopt 103, nektar++ 5.0.3 104), on which its rules were tuned, it finds 198
+(jscpd 198, PMD CPD 181, Duplo 124 to 129). Examples, how to read the output and
+what it costs: [docs/similar.md](docs/similar.md). Download it for Windows x64 or
+Linux x64, or build it from source: [Getting started](#getting-started).
 
 Forge combines a native, deterministic developer-tools CLI with reusable AI
 workflow skills for Claude Code and GitHub Copilot. Its VS Code extensions add
